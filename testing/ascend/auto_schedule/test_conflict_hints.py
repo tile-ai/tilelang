@@ -3,9 +3,8 @@
 import pytest
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
 from tilelang.ascend import transform
-from tvm import tirx
+from tvm_tirx import ir
 from testing.ascend._ir import calls, schedule, nodes
 
 
@@ -71,7 +70,7 @@ def test_assume_no_conflict_overrides_alias_conservatism():
 
     after = _insert_sync(main)
 
-    (loop,) = nodes(after, tirx.For)
+    (loop,) = nodes(after, ir.For)
     assert _event_count(loop, "set", "MTE2_MTE3") == 0
     assert _event_count(loop, "wait", "MTE2_MTE3") == 0
 
@@ -97,8 +96,7 @@ def test_assume_conflict_uses_common_projection_domain():
                 if i % 3 == 0:
                     T.copy(consumer, C[i * tile : (i + 1) * tile])
 
-    with tvm.target.Target("ascend"):
-        after = _insert_sync(main)
+    after = _insert_sync(main)
 
     assert _event_count(after, "set", "V_MTE3")
     assert _event_count(after, "wait", "V_MTE3")
@@ -129,8 +127,7 @@ def test_assume_conflict_keeps_same_and_cross_distances_separate():
                     T.copy(same_consumer, C[i * tile : (i + 1) * tile])
                     T.copy(cross_consumer, D[i * tile : (i + 1) * tile])
 
-    with tvm.target.Target("ascend"):
-        after = _insert_sync(main)
+    after = _insert_sync(main)
 
     assert _event_count(after, "wait", "MTE2_MTE3") == 1
     assert _event_count(after, "wait", "V_MTE3") == 2

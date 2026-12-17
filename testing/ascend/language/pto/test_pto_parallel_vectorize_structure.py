@@ -34,7 +34,8 @@ import tilelang.ascend.language as T
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
-import tvm
+import tvm_ffi
+from tvm_tirx import ir
 
 _REMAINING = "remaining"
 
@@ -78,6 +79,10 @@ def _as_int(expr) -> int:
     return int(value)
 
 
+def _extent(loop) -> int:
+    return _as_int(loop.end) - _as_int(loop.begin)
+
+
 @contextmanager
 def _vectorize_capture():
     """Capture the module returned by VectorizeParallelToPTO, then delegate."""
@@ -107,8 +112,7 @@ def _lower_capture(func, *, expect_error=False):
     error = None
     with _vectorize_capture() as captured:
         try:
-            with target:
-                _lower(func, target=target)
+            _lower(func, target=target)
         except Exception as exc:  # noqa: BLE001 - surfaced to the caller
             error = exc
     if error is not None and not expect_error:
@@ -128,7 +132,7 @@ def _collect(mod, predicate):
         if predicate(node):
             found.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    tvm_ffi.structural_walk(_body_of(mod), visit, order="post")
     return found
 
 
@@ -136,13 +140,13 @@ def _vmi_calls(mod):
     calls = {}
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Call):
+        if isinstance(node, ir.Call):
             op = getattr(node, "op", None)
             name = getattr(op, "name", None)
             if isinstance(name, str) and name.startswith("tl.vmi."):
                 calls.setdefault(name, []).append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    tvm_ffi.structural_walk(_body_of(mod), visit, order="post")
     return calls
 
 
@@ -150,12 +154,19 @@ def _buffers(mod):
     buffers = {}
 
     def visit(node):
-        if isinstance(node, tvm.tirx.AllocBuffer):
-            buffers[node.buffer.name] = node.buffer
-        if isinstance(node, (tvm.tirx.BufferStore, tvm.tirx.BufferLoad)):
-            buffers[node.buffer.name] = node.buffer
+        if (
+            isinstance(node, ir.Bind)
+            and isinstance(node.value, ir.Call)
+            and isinstance(node.value.op, ir.Op)
+            and node.value.op.name == "tirx.alloc_tensor"
+        ):
+            buffers[node.var.name] = node.var
+        elif isinstance(node, ir.TensorStore) and isinstance(node.dest, ir.Var):
+            buffers[node.dest.name] = node.dest
+        elif isinstance(node, ir.TensorLoad) and isinstance(node.source, ir.Var):
+            buffers[node.source.name] = node.source
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    tvm_ffi.structural_walk(_body_of(mod), visit, order="post")
     return buffers
 
 
@@ -167,10 +178,10 @@ def _remaining_stores(mod, buffer):
     stores = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.BufferStore) and node.buffer.same_as(buffer):
+        if isinstance(node, ir.TensorStore) and node.dest.same_as(buffer):
             stores.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    tvm_ffi.structural_walk(_body_of(mod), visit, order="post")
     return stores
 
 
@@ -179,10 +190,10 @@ def _subexpr_contains_constant(expr, value: int) -> bool:
     found = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.IntImm) and int(node.value) == value:
+        if isinstance(node, ir.IntImm) and int(node.value) == value:
             found.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(tvm.tirx.Evaluate(expr), visit)
+    tvm_ffi.structural_walk(expr, visit, order="post")
     return bool(found)
 
 
@@ -278,8 +289,8 @@ def test_divisible_unit_uses_the_shared_full_mask_without_remaining():
     assert mask_sizes == [lanes], f"the shared mask must be created with L={lanes}, got {mask_sizes}"
     assert "tl.vmi.vload" in calls and "tl.vmi.vstore" in calls
 
-    fors = _collect(mod, lambda n: isinstance(n, tvm.tirx.For))
-    extents = sorted(_as_int(f.extent) for f in fors)
+    fors = _collect(mod, lambda n: isinstance(n, ir.For))
+    extents = sorted(_extent(f) for f in fors)
     assert extents == [2], f"only the Q=2 chunk loop may remain, got {extents}"
 
 
@@ -292,10 +303,10 @@ def test_nondivisible_unit_builds_remaining_prefix_mask():
     buffers = _remaining_buffers(mod)
     assert len(buffers) == 1, f"expected exactly one remaining buffer, got {buffers}"
     remaining = buffers[0]
-    assert remaining.scope() == "local.var", f"remaining must be a scalar local, got {remaining.scope()}"
+    assert remaining.scope().name == "local.var", f"remaining must be a scalar local, got {remaining.scope()}"
 
     stores = _remaining_stores(mod, remaining)
-    values = [_as_int(store.value) for store in stores if isinstance(store.value, tvm.tirx.IntImm)]
+    values = [_as_int(store.value) for store in stores if isinstance(store.value, ir.IntImm)]
     assert E in values, f"remaining must be initialized to the logical extent {E}, got {values}"
 
     calls = _vmi_calls(mod)
@@ -306,12 +317,12 @@ def test_nondivisible_unit_builds_remaining_prefix_mask():
     prefix_masks = [
         call
         for call in calls.get("tl.vmi.create_mask", [])
-        if isinstance(call.args[0], tvm.tirx.BufferLoad) and call.args[0].buffer.same_as(remaining)
+        if isinstance(call.args[0], ir.TensorLoad) and call.args[0].source.same_as(remaining)
     ]
     assert len(prefix_masks) == 1, f"expected one prefixed create_mask(remaining), got {len(prefix_masks)}"
 
-    fors = _collect(mod, lambda n: isinstance(n, tvm.tirx.For))
-    assert [_as_int(f.extent) for f in fors] == [2], f"expected the Q=2 chunk loop, got {fors}"
+    fors = _collect(mod, lambda n: isinstance(n, ir.For))
+    assert [_extent(f) for f in fors] == [2], f"expected the Q=2 chunk loop, got {fors}"
 
 
 @pytest.mark.pto
@@ -323,9 +334,9 @@ def test_2d_unit_resets_remaining_inside_the_kept_loop():
     assert len(buffers) == 1, f"expected exactly one remaining buffer, got {buffers}"
     remaining = buffers[0]
 
-    fors = _collect(mod, lambda n: isinstance(n, tvm.tirx.For))
-    kept = [f for f in fors if _as_int(f.extent) == M]
-    chunk = [f for f in fors if _as_int(f.extent) == 2]
+    fors = _collect(mod, lambda n: isinstance(n, ir.For))
+    kept = [f for f in fors if _extent(f) == M]
+    chunk = [f for f in fors if _extent(f) == 2]
     assert len(kept) == 1 and len(chunk) == 1, f"expected one kept loop and one chunk loop, got {fors}"
 
     def _inside(outer, inner) -> bool:
@@ -335,12 +346,12 @@ def test_2d_unit_resets_remaining_inside_the_kept_loop():
             if node.same_as(inner):
                 seen.append(node)
 
-        tvm.tirx.stmt_functor.post_order_visit(outer, visit)
+        tvm_ffi.structural_walk(outer, visit, order="post")
         return bool(seen)
 
     assert _inside(kept[0], chunk[0]), "the chunk loop must be nested inside the kept loop"
     init_stores = [
-        store for store in _remaining_stores(mod, remaining) if isinstance(store.value, tvm.tirx.IntImm) and int(store.value.value) == N
+        store for store in _remaining_stores(mod, remaining) if isinstance(store.value, ir.IntImm) and int(store.value.value) == N
     ]
     assert init_stores, "remaining must be initialized to the selected extent N"
     assert _inside(kept[0], init_stores[0]), "the 2D reset must live inside the kept loop"
@@ -358,7 +369,7 @@ def test_real_stride_addresses_survive_vectorization():
     strides = []
     for call in calls["tl.vmi.vload"] + calls["tl.vmi.vstore"]:
         for arg in call.args:
-            if isinstance(arg, tvm.tirx.PrimExpr) and _subexpr_contains_constant(arg, P):
+            if isinstance(arg, ir.Expr) and _subexpr_contains_constant(arg, P):
                 strides.append(call)
                 break
     assert strides, f"the padded row stride {P} must appear in the vector addresses"
@@ -446,7 +457,7 @@ def test_vectorize_int_uniform_sub_folds_scalar():
     out = atx.VectorizeParallelToPTO()(mod)
     script = out["main"].script()
     assert script.count("tl.vmi.vsub") == 1, "expected exactly one vsub (the varying outer sub)\n" + script
-    scalar_sub = re.search(r"d: T\.int32 = .* - 1", script)
+    scalar_sub = re.search(r"d: T\.let\[T\.int32\] = .* - 1", script)
     assert scalar_sub is not None, "expected the runtime-uniform sub to stay a scalar bind\n" + script
 
 

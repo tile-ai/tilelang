@@ -67,7 +67,6 @@ CUTLASS_NOT_FOUND_MESSAGE = "CUTLASS is not installed or found in the expected p
 ", which may lead to compilation bugs when utilize tilelang backend."
 TL_TEMPLATE_NOT_FOUND_MESSAGE = "TileLang is not installed or found in the expected path"
 ", which may lead to compilation bugs when utilize tilelang backend."
-TVM_LIBRARY_NOT_FOUND_MESSAGE = "TVM is not installed or found in the expected path"
 
 TL_ROOT = os.path.dirname(os.path.abspath(__file__))
 # Only expose the internal lib directory to sys.path to avoid shadowing
@@ -84,14 +83,9 @@ if not os.path.exists(THIRD_PARTY_ROOT):
     dev_lib_root = os.path.join(tl_dev_root, "build")
     # In dev builds, place artifacts under build/lib and point search path there
     # to avoid adding the entire build root to sys.path.
-    TL_LIBS = [os.path.join(dev_lib_root, "lib"), os.path.join(dev_lib_root, "tvm")]
+    TL_LIBS = [os.path.join(dev_lib_root, "lib")]
     THIRD_PARTY_ROOT = os.path.join(tl_dev_root, "3rdparty")
     logger.warning(f"Loading tilelang libs from dev root: {dev_lib_root}")
-else:
-    try:
-        import z3  # noqa: F401
-    except ImportError:
-        logger.error("Failed to import z3, consider to reinstall tilelang.")
 
 assert TL_LIBS and all(os.path.exists(i) for i in TL_LIBS), f"tilelang lib root do not exists: {TL_LIBS}"
 
@@ -117,15 +111,9 @@ def prepend_dll_search_path(paths: list[str]) -> None:
 
 prepend_dll_search_path(TL_LIBS)
 
-# TVM's Python loader (3rdparty/tvm/python/tvm/base.py) ORs ``os.RTLD_LAZY``
-# into ``ctypes.CDLL`` mode unconditionally. Windows has no lazy dlopen mode,
-# so we expose a 0 sentinel to keep ``LoadLibrary``'s default behavior.
-if sys.platform.startswith("win32") and not hasattr(os, "RTLD_LAZY"):
-    os.RTLD_LAZY = 0  # type: ignore[attr-defined]
-
+if sys.platform.startswith("win32"):
     # tvm-ffi's Cython layer defaults to ``Py_BEGIN_ALLOW_THREADS`` around every
-    # global function call (see ``TVM_FFI_RELEASE_GIL_BY_DEFAULT`` in
-    # ``3rdparty/tvm/3rdparty/tvm-ffi/python/tvm_ffi/cython/function.pxi``).
+    # global function call (controlled by ``TVM_FFI_RELEASE_GIL_BY_DEFAULT``).
     # That default contradicts tvm-ffi's own ``TypeTable``/``GlobalFunctionTable``
     # single-threaded contract: with the GIL released, two Python threads can
     # enter the unsynchronized C++ registries concurrently. POSIX hides the race
@@ -392,10 +380,6 @@ class Environment:
     # External library include paths
     CUTLASS_INCLUDE_DIR = EnvVar("TL_CUTLASS_PATH", None)
 
-    # TVM integration
-    TVM_PYTHON_PATH = EnvVar("TVM_IMPORT_PYTHON_PATH", None)
-    TVM_LIBRARY_PATH = EnvVar("TVM_LIBRARY_PATH", None)
-
     # TileLang resources
     TILELANG_TEMPLATE_PATH = EnvVar("TL_TEMPLATE_PATH", None)
     TILELANG_CACHE_DIR = EnvVar("TILELANG_CACHE_DIR", os.path.expanduser("~/.tilelang/cache"))
@@ -457,9 +441,8 @@ class Environment:
         "TILELANG_LAYOUT_COST_MODEL", None
     )  # default for the `tl.layout_cost_model` pass config; unset keeps the built-in default
 
-    # TVM integration
+    # Native library loading
     SKIP_LOADING_TILELANG_SO = EnvVar("SKIP_LOADING_TILELANG_SO", "0")
-    TVM_IMPORT_PYTHON_PATH = EnvVar("TVM_IMPORT_PYTHON_PATH", None)
 
     def _initialize_torch_cuda_arch_flags(self) -> None:
         """
@@ -650,8 +633,8 @@ def get_cuda_dll_search_dirs() -> list[str]:
 def get_runtime_library_dirs() -> list[str]:
     """Return library directories shipped with sibling Python packages.
 
-    Currently locates ``tvm_ffi`` and ``z3`` install dirs so their libraries resolve
-    when TileLang is imported. Each lookup is best-effort; failures are ignored.
+    Locates external ``tvm_ffi`` and ``tvm_tirx`` install dirs so their shared
+    libraries resolve cleanly when TileLang is imported.
     """
     dirs: list[str] = []
     try:
@@ -661,41 +644,15 @@ def get_runtime_library_dirs() -> list[str]:
     except Exception:
         pass
     try:
-        import importlib.util
+        from tvm_tirx import config as tvm_tirx_config
 
-        spec = importlib.util.find_spec("z3")
-    except (ImportError, AttributeError, ValueError):
-        spec = None
-    if spec and spec.submodule_search_locations:
-        z3_root = next(iter(spec.submodule_search_locations), None)
-        if z3_root:
-            z3_lib = os.path.join(z3_root, "lib")
-            if os.path.isdir(z3_lib):
-                dirs.append(z3_lib)
+        tirx_lib_dir = tvm_tirx_config.configuration().get("library_dir")
+        if tirx_lib_dir and os.path.isdir(tirx_lib_dir):
+            dirs.append(tirx_lib_dir)
+    except Exception:
+        pass
     return dirs
 
-
-def prepend_pythonpath(path):
-    if not os.environ.get("PYTHONPATH", None):
-        os.environ["PYTHONPATH"] = path
-    else:
-        os.environ["PYTHONPATH"] = path + os.pathsep + os.environ["PYTHONPATH"]
-
-    sys.path.insert(0, path)
-
-
-# Initialize TVM paths
-if env.TVM_IMPORT_PYTHON_PATH is not None:
-    prepend_pythonpath(env.TVM_IMPORT_PYTHON_PATH)
-else:
-    tvm_path = os.path.join(THIRD_PARTY_ROOT, "tvm", "python")
-    assert os.path.exists(tvm_path), tvm_path
-    if tvm_path not in sys.path:
-        prepend_pythonpath(tvm_path)
-        env.TVM_IMPORT_PYTHON_PATH = tvm_path
-# By default, the built TVM-related libraries are stored in TL_LIBS.
-if os.environ.get("TVM_LIBRARY_PATH") is None:
-    os.environ["TVM_LIBRARY_PATH"] = env.TVM_LIBRARY_PATH = os.pathsep.join(TL_LIBS)
 
 # Initialize CUTLASS paths
 if os.environ.get("TL_CUTLASS_PATH", None) is None:

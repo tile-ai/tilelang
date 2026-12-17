@@ -3,7 +3,7 @@ from functools import cache
 import os.path as osp
 import cuda.bindings.nvrtc as nvrtc
 from typing import Literal
-from tvm.target import Target
+from tvm_tirx.target import Target
 from tilelang.env import CUDA_HOME
 from . import nvcc
 from .cuda_include import discover_cuda_include_paths
@@ -43,36 +43,11 @@ def compile_cuda(
     arch: int | str | None = None,
     options: str | list[str] | None = None,
     verbose: bool = False,
+    target: Target | None = None,
 ) -> bytearray:
-    """Compile cuda code with NVRTC.
-
-    Parameters
-    ----------
-    code : str
-        The cuda code.
-
-    target_format : Literal["ptx", "cubin"]
-        The target format of nvrtc compiler.
-
-    arch : Optional[Union[int, str]]
-        The CUDA architecture code. String tokens preserve the exact suffix,
-        such as "90", "90a", or "100f". Integer values use the legacy
-        architecture-specific suffix for SM90 and newer. If None, use the
-        current target architecture or detect it from the GPU, as in NVCC.
-
-    options : Optional[Union[str, List[str]]]
-        The additional options.
-
-    verbose : bool
-        Whether to print the verbose output.
-
-    Return
-    ------
-    result_bytes : bytearray
-        The bytearray of the cubin or ptx code.
-    """
+    """Compile cuda code with NVRTC."""
     if arch is None:
-        arch, _ = nvcc.get_target_arch_and_code(Target.current(allow_none=True))
+        arch, _ = nvcc.get_target_arch_and_code(target)
     elif isinstance(arch, int):
         arch = nvcc.get_target_arch(divmod(arch, 10))
     prefix = "compute" if target_format == "ptx" else "sm"

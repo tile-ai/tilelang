@@ -71,23 +71,23 @@ and easy to review.
 
 ## TVM Object And FFI Types
 
-TileLang C++ code uses TVM object handles heavily. Treat `Stmt`, `PrimExpr`,
-`Buffer`, `Var`, `SBlock`, `Layout`, and similar types as `ObjectRef` handles.
-Treat `StmtNode`, `BufferNode`, `VarNode`, and other `*Node` types as raw node
+TileLang C++ code uses TVM-TIRx object handles heavily. Treat `Stmt`, `PrimExpr`,
+`TensorType`, `Var`, `RegionStmt`, `Layout`, and similar types as `ObjectRef` handles.
+Treat `StmtObj`, `VarObj`, `RegionStmtObj`, and other `*Obj` types as raw node
 views used mainly for visitor callbacks and local inspection.
 
 Use handle types across function boundaries:
 
 ```cpp
 Optional<For> FindPipelineLoop(const Stmt& stmt);
-Map<Buffer, Layout> InferBufferLayouts(const SBlock& block);
+Map<Var, Layout> InferBufferLayouts(const RegionStmt& region);
 ```
 
 Keep raw node pointers local to visitor callbacks, pattern checks, and
 `CopyOnWrite()` mutation sites:
 
 ```cpp
-Stmt VisitStmt_(const ForNode* op) final {
+Stmt VisitStmt_(const ForObj* op) final {
   For loop = GetRef<For>(op);
   Optional<For> pipeline_loop = FindPipelineLoop(loop->body);
   if (pipeline_loop.defined() && pipeline_loop.value().same_as(loop)) {

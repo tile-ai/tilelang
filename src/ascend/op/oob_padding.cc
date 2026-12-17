@@ -10,6 +10,9 @@
 #include "op/builtin.h"
 #include "op/fill.h"
 #include "op/utils.h"
+#include "support/prim_expr_utils.h"
+
+#include <tvm/ir/prim/op.h>
 
 #include <algorithm>
 #include <tuple>
@@ -44,7 +47,7 @@ MakeFractalFillRegion(const CopyNode &op, const AscendFractalLayoutInfo &layout,
 
 } // namespace
 
-DMAPath GetDMAPath(const Buffer &src, const Buffer &dst) {
+DMAPath GetDMAPath(const tirx::TensorVar &src, const tirx::TensorVar &dst) {
   if (IsGlobalBuffer(src) && IsSharedBuffer(dst))
     return DMAPath::kGMToUB;
   if (IsSharedBuffer(src) && IsGlobalBuffer(dst))
@@ -68,16 +71,16 @@ DMAPath GetDMAPath(const Buffer &src, const Buffer &dst) {
   return DMAPath::kNone;
 }
 
-Optional<Layout> FindLayoutForBuffer(const LayoutMap &layout_map,
-                                     const Buffer &buffer) {
+ffi::Optional<Layout> FindLayoutForBuffer(const LayoutMap &layout_map,
+                                          const tirx::TensorVar &buffer) {
   return layout_map.Get(buffer);
 }
 
 BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
-                                      arith::Analyzer *analyzer) {
+                                      AnalyzerContext *analyzer) {
   BoundedDMACopyRanges result{op.src_range, op.dst_range, false};
-  if (op.src_range.size() != op.src->shape.size() ||
-      op.dst_range.size() != op.dst->shape.size()) {
+  if (op.src_range.size() != op.src.shape().size() ||
+      op.dst_range.size() != op.dst.shape().size()) {
     return result;
   }
 
@@ -118,7 +121,7 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
     auto collect_non_singleton_axes = [](const Array<Range> &ranges) {
       std::vector<size_t> axes, singleton_axes;
       for (size_t i = 0; i < ranges.size(); ++i) {
-        if (!is_one(ranges[i]->extent))
+        if (!prim::IsOne(ranges[i]->extent))
           axes.push_back(i);
         else
           singleton_axes.push_back(i);
@@ -148,10 +151,12 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
           !analyzer->CanProve(src->extent <= dst->extent))
         return result;
     }
-    if (!analyzer->CanProve(src->min + src->extent <= op.src->shape[src_axis],
-                            arith::ProofStrength::kSymbolicBound) ||
-        !analyzer->CanProve(dst->min + dst->extent <= op.dst->shape[dst_axis],
-                            arith::ProofStrength::kSymbolicBound)) {
+    if (!analyzer->CanProve(src->begin + src->extent <=
+                                op.src.shape()[src_axis],
+                            sym::ProofStrength::kSymbolicBound) ||
+        !analyzer->CanProve(dst->begin + dst->extent <=
+                                op.dst.shape()[dst_axis],
+                            sym::ProofStrength::kSymbolicBound)) {
       needs_clamp = true;
     }
   }
@@ -161,14 +166,14 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
                                     const std::vector<size_t> &singleton_axes) {
     for (auto &i : singleton_axes) {
       const Range &range = ranges[i];
-      if (!analyzer->CanProve(range->min + range->extent <= shape[i],
-                              arith::ProofStrength::kSymbolicBound)) {
+      if (!analyzer->CanProve(range->begin + range->extent <= shape[i],
+                              sym::ProofStrength::kSymbolicBound)) {
         needs_clamp = true;
       }
     }
   };
-  analyze_singleton_axes(op.src_range, op.src->shape, src_singleton_axes);
-  analyze_singleton_axes(op.dst_range, op.dst->shape, dst_singleton_axes);
+  analyze_singleton_axes(op.src_range, op.src.shape(), src_singleton_axes);
+  analyze_singleton_axes(op.dst_range, op.dst.shape(), dst_singleton_axes);
   if (!needs_clamp) {
     return result;
   }
@@ -179,19 +184,19 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
   for (size_t i = 0; i < src_axes.size(); ++i) {
     size_t src_axis = src_axes[i];
     size_t dst_axis = dst_axes[i];
-    DataType dtype = op.src_range[src_axis]->extent.dtype();
+    PrimType dtype = op.src_range[src_axis]->extent.ty();
     auto cast_to_dtype = [dtype](PrimExpr value) {
-      return value.dtype() == dtype ? value : cast(dtype, value);
+      return value.ty() == dtype ? value : prim::cast(value, dtype);
     };
-    PrimExpr zero = make_zero(dtype);
+    PrimExpr zero = MakeZero(dtype);
     PrimExpr extent = cast_to_dtype(op.src_range[src_axis]->extent);
-    PrimExpr src_remaining = cast_to_dtype(op.src->shape[src_axis]) -
-                             cast_to_dtype(op.src_range[src_axis]->min);
-    PrimExpr dst_remaining = cast_to_dtype(op.dst->shape[dst_axis]) -
-                             cast_to_dtype(op.dst_range[dst_axis]->min);
-    PrimExpr src_valid_extent = Min(extent, Max(src_remaining, zero));
-    PrimExpr dst_valid_extent = Min(extent, Max(dst_remaining, zero));
-    PrimExpr valid_extent = Min(src_valid_extent, dst_valid_extent);
+    PrimExpr src_remaining = cast_to_dtype(op.src.shape()[src_axis]) -
+                             cast_to_dtype(op.src_range[src_axis]->begin);
+    PrimExpr dst_remaining = cast_to_dtype(op.dst.shape()[dst_axis]) -
+                             cast_to_dtype(op.dst_range[dst_axis]->begin);
+    PrimExpr src_valid_extent = tvm::min(extent, tvm::max(src_remaining, zero));
+    PrimExpr dst_valid_extent = tvm::min(extent, tvm::max(dst_remaining, zero));
+    PrimExpr valid_extent = tvm::min(src_valid_extent, dst_valid_extent);
     src_valid_extent = analyzer->Simplify(src_valid_extent);
     valid_extent = analyzer->Simplify(valid_extent);
 
@@ -201,9 +206,9 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
     // in-bounds source extent while the destination carries valid_extent.
     PrimExpr src_transfer_extent =
         preserve_l0c_source_geometry ? src_valid_extent : valid_extent;
-    src_range.Set(src_axis, Range::FromMinExtent(op.src_range[src_axis]->min,
+    src_range.Set(src_axis, Range::FromMinExtent(op.src_range[src_axis]->begin,
                                                  src_transfer_extent));
-    dst_range.Set(dst_axis, Range::FromMinExtent(op.dst_range[dst_axis]->min,
+    dst_range.Set(dst_axis, Range::FromMinExtent(op.dst_range[dst_axis]->begin,
                                                  valid_extent));
   }
 
@@ -211,27 +216,28 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
   // 0/1 extent. LowerDMACopy consumes that information to build the final
   // in-bounds guard after AutoSchedule, then normalizes a possibly-empty unit
   // axis to extent 1 only for hardware DMA geometry.
-  auto clamp_singleton_axes =
-      [&](const Array<Range> &original, const Array<PrimExpr> &shape,
-          const std::vector<size_t> &axes, Array<Range> *clamped) {
-        for (size_t axis : axes) {
-          const Range &range = original[axis];
-          DataType dtype = range->extent.dtype();
-          auto cast_to_dtype = [dtype](PrimExpr value) {
-            return value.dtype() == dtype ? value : cast(dtype, value);
-          };
-          PrimExpr zero = make_zero(dtype);
-          PrimExpr remaining =
-              cast_to_dtype(shape[axis]) - cast_to_dtype(range->min);
-          PrimExpr valid_extent =
-              Min(cast_to_dtype(range->extent), Max(remaining, zero));
-          clamped->Set(axis, Range::FromMinExtent(
-                                 range->min, analyzer->Simplify(valid_extent)));
-        }
+  auto clamp_singleton_axes = [&](const Array<Range> &original,
+                                  const Array<PrimExpr> &shape,
+                                  const std::vector<size_t> &axes,
+                                  Array<Range> *clamped) {
+    for (size_t axis : axes) {
+      const Range &range = original[axis];
+      PrimType dtype = range->extent.ty();
+      auto cast_to_dtype = [dtype](PrimExpr value) {
+        return value.ty() == dtype ? value : prim::cast(value, dtype);
       };
-  clamp_singleton_axes(op.src_range, op.src->shape, src_singleton_axes,
+      PrimExpr zero = MakeZero(dtype);
+      PrimExpr remaining =
+          cast_to_dtype(shape[axis]) - cast_to_dtype(range->begin);
+      PrimExpr valid_extent =
+          tvm::min(cast_to_dtype(range->extent), tvm::max(remaining, zero));
+      clamped->Set(axis, Range::FromMinExtent(
+                             range->begin, analyzer->Simplify(valid_extent)));
+    }
+  };
+  clamp_singleton_axes(op.src_range, op.src.shape(), src_singleton_axes,
                        &src_range);
-  clamp_singleton_axes(op.dst_range, op.dst->shape, dst_singleton_axes,
+  clamp_singleton_axes(op.dst_range, op.dst.shape(), dst_singleton_axes,
                        &dst_range);
 
   result.src = std::move(src_range);
@@ -240,45 +246,36 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
   return result;
 }
 
-Stmt MakeL1Fill(const Buffer &dst, const Array<Range> &region,
+Stmt MakeL1Fill(const tirx::TensorVar &dst, const Array<Range> &region,
                 const PrimExpr &value) {
-  ICHECK_EQ(region.size(), dst->shape.size());
+  ICHECK_EQ(region.size(), dst.shape().size());
   for (size_t axis = 0; axis + 2 < region.size(); ++axis) {
     const Range &range = region[axis];
-    if (is_one(range->extent))
+    if (prim::IsOne(range->extent))
       continue;
-    Var plane("plane", range->extent.dtype());
+    PrimVar plane("plane", range->extent.ty());
     Array<Range> matrix_region = region;
-    matrix_region.Set(axis, Range::FromMinExtent(range->min + plane,
-                                                 make_const(plane.dtype(), 1)));
-    return For(plane, 0, range->extent, ForKind::kSerial,
-               MakeL1Fill(dst, matrix_region, value));
+    matrix_region.Set(
+        axis, Range::FromMinExtent(range->begin + plane, MakeOne(plane.ty())));
+    return For(plane, MakeZero(plane.ty()), range->extent, MakeOne(plane.ty()),
+               ForKind::kDefault,
+               SeqStmt({MakeL1Fill(dst, matrix_region, value)}));
   }
-  Array<PrimExpr> mins;
-  Array<PrimExpr> region_args;
-  for (const Range &range : region)
-    mins.push_back(range->min);
-  region_args.push_back(BufferLoad(dst, mins));
-  region_args.push_back(IntImm(DataType::Int(32), kAccessWrite));
-  for (const Range &range : region)
-    region_args.push_back(range->extent);
-
-  PrimExpr dst_region =
-      Call(DataType::Handle(), ::tvm::tl::region(), std::move(region_args));
-  return Evaluate(Call(DataType::Handle(), Fill::Get(), {dst_region, value}));
+  TensorRegion dst_region(dst, region, TensorRegionType());
+  return Evaluate(Call(PrimType::Void(), Fill::Get(), {dst_region, value}));
 }
 
-Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
-                                const AscendFractalLayoutInfo &layout,
-                                arith::Analyzer *analyzer,
-                                const PrimExpr &valid_cols) {
-  auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
+ffi::Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
+                                     const AscendFractalLayoutInfo &layout,
+                                     AnalyzerContext *analyzer,
+                                     const PrimExpr &valid_cols) {
+  auto I = [](int64_t v) { return IntImm::Int32(v); };
   size_t dst_ndim = op.dst_range.size();
   ICHECK_GE(dst_ndim, 2U);
   PrimExpr dst_rows = op.dst_range[dst_ndim - 2]->extent;
   PrimExpr dst_cols = op.dst_range[dst_ndim - 1]->extent;
-  PrimExpr dst_row_min = op.dst_range[dst_ndim - 2]->min;
-  PrimExpr dst_col_min = op.dst_range[dst_ndim - 1]->min;
+  PrimExpr dst_row_min = op.dst_range[dst_ndim - 2]->begin;
+  PrimExpr dst_col_min = op.dst_range[dst_ndim - 1]->begin;
   PrimExpr tail_cols = dst_cols - valid_cols;
   if (analyzer->CanProve(tail_cols <= I(0))) {
     return std::nullopt;
@@ -295,8 +292,10 @@ Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
          "region covering the full row axis; got destination ranges "
       << op.dst_range;
 
-  PrimExpr valid_c0_blocks = FloorDiv(valid_cols + layout.c0 - I(1), layout.c0);
-  PrimExpr dst_c0_blocks = FloorDiv(dst_cols + layout.c0 - I(1), layout.c0);
+  PrimExpr valid_c0_blocks =
+      tvm::floordiv(valid_cols + layout.c0 - I(1), layout.c0);
+  PrimExpr dst_c0_blocks =
+      tvm::floordiv(dst_cols + layout.c0 - I(1), layout.c0);
   PrimExpr tail_c0_blocks = dst_c0_blocks - valid_c0_blocks;
   if (analyzer->CanProve(tail_c0_blocks <= I(0))) {
     return std::nullopt;
@@ -306,25 +305,25 @@ Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
   Array<Range> fill_region =
       MakeFractalFillRegion(op, layout, valid_c0_blocks * layout.c0,
                             tail_c0_blocks * layout.c0, I(0), dst_n);
-  PrimExpr fill_value = op.pad_value.value_or(make_zero(op.dst->dtype));
+  PrimExpr fill_value = op.pad_value.value_or(MakeZero(op.dst.dtype()));
   return MakeL1Fill(op.dst, fill_region, fill_value);
 }
 
-Optional<Stmt> MakeL1RowPadding(const AscendCopyNode &op,
-                                const AscendFractalLayoutInfo &layout,
-                                arith::Analyzer *analyzer,
-                                const PrimExpr &valid_rows) {
-  auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
+ffi::Optional<Stmt> MakeL1RowPadding(const AscendCopyNode &op,
+                                     const AscendFractalLayoutInfo &layout,
+                                     AnalyzerContext *analyzer,
+                                     const PrimExpr &valid_rows) {
+  auto I = [](int64_t v) { return IntImm::Int32(v); };
   size_t dst_ndim = op.dst_range.size();
   ICHECK_GE(dst_ndim, 2U);
   PrimExpr dst_rows = op.dst_range[dst_ndim - 2]->extent;
   PrimExpr dst_cols = op.dst_range[dst_ndim - 1]->extent;
-  PrimExpr dst_row_min = op.dst_range[dst_ndim - 2]->min;
-  PrimExpr dst_col_min = op.dst_range[dst_ndim - 1]->min;
+  PrimExpr dst_row_min = op.dst_range[dst_ndim - 2]->begin;
+  PrimExpr dst_col_min = op.dst_range[dst_ndim - 1]->begin;
   PrimExpr tail_rows = dst_rows - valid_rows;
   // A full-row tail is outside the non-singleton tile-origin contract rather
   // than padding work for a valid partial tail.
-  PrimExpr no_partial_tail = Or(tail_rows <= I(0), tail_rows >= dst_rows);
+  PrimExpr no_partial_tail = (tail_rows <= I(0)) || (tail_rows >= dst_rows);
   if (analyzer->CanProve(no_partial_tail)) {
     return std::nullopt;
   }
@@ -342,10 +341,11 @@ Optional<Stmt> MakeL1RowPadding(const AscendCopyNode &op,
 
   // ND2NZ does not initialize missing rows inside a row16 fractal. Keep the
   // exact tail visible as tl.fill until target lowering.
-  PrimExpr dst_c0_blocks = FloorDiv(dst_cols + layout.c0 - I(1), layout.c0);
+  PrimExpr dst_c0_blocks =
+      tvm::floordiv(dst_cols + layout.c0 - I(1), layout.c0);
   Array<Range> fill_region = MakeFractalFillRegion(
       op, layout, I(0), dst_c0_blocks * layout.c0, valid_rows, tail_rows);
-  PrimExpr fill_value = op.pad_value.value_or(make_zero(op.dst->dtype));
+  PrimExpr fill_value = op.pad_value.value_or(MakeZero(op.dst.dtype()));
   return MakeL1Fill(op.dst, fill_region, fill_value);
 }
 

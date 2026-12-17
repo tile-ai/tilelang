@@ -2,11 +2,12 @@
 
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 
 
 def make_kernel(kind, live=False):
@@ -51,10 +52,8 @@ def test_loop_target_is_not_buffer_store(kind, live):
 
 def count_local_var_stores(kernel):
     stores = []
-    tvm.tirx.stmt_functor.post_order_visit(
-        kernel.body, lambda node: stores.append(node) if isinstance(node, tvm.tirx.BufferStore) else None
-    )
-    return len([node for node in stores if node.buffer.scope() == "local.var"])
+    tvm_ffi.structural_walk(kernel.body, (tvm_tirx.ir.TensorStore, lambda node: stores.append(node)))
+    return len([node for node in stores if str(node.dest.scope()) == "local.var"])
 
 
 def expired_var_kernel():

@@ -3,7 +3,7 @@
 import pytest
 import tilelang.ascend.language as T
 import tilelang.testing
-from tvm import tirx
+from tvm_tirx import ir
 from testing.ascend._ir import nodes
 
 
@@ -17,10 +17,14 @@ def test_buffer_version_annotations_use_storage_identity():
             inferred = T.alloc_shared((64,), "float32")
             T.annotate_buffer_versions({fixed: 2, alias: "counter", explicit: (3, "counter"), inferred: "iteration"})
 
-    root = next(block for block in nodes(main, tirx.SBlock) if block.name_hint == "tilelang_root")
-    storages = {buffer.name: buffer.data for buffer in root.alloc_buffers}
-    versions = root.annotations["tl.buffer_versions_map"]
-    modes = root.annotations["tl.buffer_version_mode"]
+    root = next(block for block in nodes(main, ir.RegionStmt) if block.attrs.get("tl.block_name") == "tilelang_root")
+    storages = {
+        b.var.name: b.var
+        for b in nodes(root, ir.Bind)
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.alloc_tensor"
+    }
+    versions = root.attrs["tl.buffer_versions_map"]
+    modes = root.attrs["tl.buffer_version_mode"]
     assert len(versions) == 2
     assert int(versions[storages["fixed"]]) == 2
     assert int(versions[storages["explicit"]]) == 3
@@ -70,7 +74,6 @@ def test_conflicting_alias_annotations(first, second, message):
 
 @pytest.mark.parametrize("specification", [None, "auto", "iteration", "counter", "manual"])
 def test_placement_requires_an_explicit_version_count(specification):
-    from tilelang import tvm
     from testing.ascend._ir import schedule_snapshots
 
     @T.prim_func
@@ -86,12 +89,11 @@ def test_placement_requires_an_explicit_version_count(specification):
                 T.copy(A[i, :], ub)
                 T.copy(ub, C[i, :])
 
-    with pytest.raises(tvm.error.InternalError, match="explicit version count.*annotate_buffer_versions"):
+    with pytest.raises(RuntimeError, match="explicit version count.*annotate_buffer_versions"):
         schedule_snapshots(main, ["tl.AutoSchedule"])
 
 
 def test_placement_rejects_unapplied_fixed_versions():
-    from tilelang import tvm
     from testing.ascend._ir import schedule_snapshots
 
     @T.prim_func
@@ -103,7 +105,7 @@ def test_placement_rejects_unapplied_fixed_versions():
             T.copy(A, ub)
             T.copy(ub, C)
 
-    with pytest.raises(tvm.error.InternalError, match="requested 2 versions.*selected 1"):
+    with pytest.raises(RuntimeError, match="requested 2 versions.*selected 1"):
         schedule_snapshots(main, ["tl.AutoSchedule"])
 
 

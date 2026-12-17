@@ -6,13 +6,11 @@ import tilelang.testing
 
 
 def _source(program):
-    with (
-        tilelang.tvm.target.Target("ascend"),
-        tilelang.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}),
-    ):
+    with tilelang.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}):
         return tilelang.lower(program, target="ascend").kernel_source
 
 
+@tilelang.testing.requires_ascend
 def test_device_assert():
     """T.device_assert(cond, no_stack_info=True) → device_assert via template."""
 
@@ -25,6 +23,7 @@ def test_device_assert():
     assert "device_assert" in source
 
 
+@tilelang.testing.requires_ascend
 def test_device_assert_in_vf():
     """T.device_assert() inside T.SimtVF → device_assert via template."""
 

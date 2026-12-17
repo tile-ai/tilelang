@@ -26,10 +26,12 @@
 #ifndef TVM_TL_ASCEND_TRANSFORM_ASCEND_PIPE_H_
 #define TVM_TL_ASCEND_TRANSFORM_ASCEND_PIPE_H_
 
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/memory.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +42,7 @@
 #include "ascend/op/utils.h"
 #include "op/copy.h"
 #include "op/fill.h"
+#include "op/operator.h"
 #include "op/utils.h"
 
 namespace tvm {
@@ -131,7 +134,8 @@ inline ResourcePipe GetFlagEndpointPipe(const std::string &hard_event,
              : ParseAscendPipe(hard_event.substr(separator + 1));
 }
 
-inline uint16_t GetAscendCopyPipeMask(const Buffer &src, const Buffer &dst) {
+inline uint16_t GetAscendCopyPipeMask(const tirx::TensorVar &src,
+                                      const tirx::TensorVar &dst) {
   if (IsGlobalBuffer(src) && (IsSharedBuffer(dst) || IsL1Buffer(dst))) {
     return PipeMask(ResourcePipe::kMTE2);
   }
@@ -151,19 +155,19 @@ inline uint16_t GetAscendCopyPipeMask(const Buffer &src, const Buffer &dst) {
 }
 
 // A fill on L1 lowers to ascend_fill_l1 (MTE2). Every other fill lowers to
-// element-wise BufferStores, and out-of-VF element-wise work is scalar work on
+// element-wise TensorStores, and out-of-VF element-wise work is scalar work on
 // Ascend: vector stores, vector arithmetic, and the vector constructors they
 // need are only available inside a VF body. A fill that does run on the vector
 // unit is therefore always inside a VF block, which contributes PIPE_V through
 // GetAscendBlockPipe before this classifier is ever consulted. Reporting a fill
 // as PIPE_V here would make InsertSync treat its scalar stores as vector work
 // and drop the S->V handshake with the consumer of the filled tile.
-inline uint16_t GetAscendFillPipeMask(const Buffer &dst) {
+inline uint16_t GetAscendFillPipeMask(const tirx::TensorVar &dst) {
   return PipeMask(IsL1Buffer(dst) ? ResourcePipe::kMTE2
                                   : ResourcePipe::kScalar);
 }
 
-inline ResourcePipe GetAscendBlockPipe(const String &name_hint) {
+inline ResourcePipe GetAscendBlockPipe(const ffi::String &name_hint) {
   if (name_hint == "VECTOR" || name_hint == "SIMT_VF" ||
       name_hint == "SIMD_VF") {
     return ResourcePipe::kVector;
@@ -171,20 +175,20 @@ inline ResourcePipe GetAscendBlockPipe(const String &name_hint) {
   return ResourcePipe::kUnknown;
 }
 
-inline ResourcePipe GetConstantPipeArgument(const CallNode *call,
+inline ResourcePipe GetConstantPipeArgument(const CallObj *call,
                                             size_t argument) {
   if (argument >= call->args.size())
     return ResourcePipe::kUnknown;
-  const auto *pipe = call->args[argument].as<StringImmNode>();
+  const auto *pipe = call->args[argument].as<StringImmObj>();
   return pipe == nullptr ? ResourcePipe::kUnknown
                          : ParseAscendPipe(pipe->value);
 }
 
-inline ResourcePipe GetConstantFlagEndpoint(const CallNode *call,
+inline ResourcePipe GetConstantFlagEndpoint(const CallObj *call,
                                             FlagEndpoint endpoint) {
   if (call->args.empty())
     return ResourcePipe::kUnknown;
-  const auto *event = call->args[0].as<StringImmNode>();
+  const auto *event = call->args[0].as<StringImmObj>();
   return event == nullptr ? ResourcePipe::kUnknown
                           : GetFlagEndpointPipe(event->value, endpoint);
 }
@@ -201,11 +205,11 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
 
   static const Op &fill_op = Op::Get("tl.tileop.fill");
   if (IsAscendCopyCall(call.get())) {
-    Copy copy(call->args, call->annotations);
+    Copy copy(call->args, GetCallAnnotations(call.get()));
     return GetAscendCopyPipeMask(copy->src, copy->dst);
   }
   if (op.same_as(fill_op)) {
-    Fill fill(call->args, call->annotations);
+    Fill fill(call->args, GetCallAnnotations(call.get()));
     return GetAscendFillPipeMask(fill->dst);
   }
 
@@ -282,13 +286,13 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_set_mmad_direction()) ||
       op.same_as(ascend_set_atomic()) || op.same_as(ascend_set_atomic_none()) ||
       op.same_as(ascend_read_gm_bypass_dcache()) ||
-      op.same_as(ascend_write_gm_bypass_dcache()) || op.same_as(loop_break()) ||
+      op.same_as(ascend_write_gm_bypass_dcache()) ||
       op.same_as(device_assert()) || op.same_as(device_assert_with_msg())) {
     return PipeMask(ResourcePipe::kScalar);
   }
 
-  if (op.same_as(builtin::call_extern()) && !call->args.empty()) {
-    if (const auto *symbol = call->args[0].as<StringImmNode>()) {
+  if (op.same_as(tirx::call_extern_op()) && !call->args.empty()) {
+    if (const auto *symbol = call->args[0].as<StringImmObj>()) {
       const std::string &external_name = symbol->value;
       if (external_name == "debug_print_msg" ||
           external_name == "debug_print_var" ||
@@ -296,13 +300,15 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
         return PipeMask(ResourcePipe::kScalar);
       }
       if (external_name == "debug_print_buffer_dump" && call->args.size() > 3) {
-        if (const auto *scope_call = call->args[3].as<CallNode>()) {
+        if (const auto *scope_call = call->args[3].as<CallObj>()) {
           if (!scope_call->args.empty()) {
-            if (const auto *load = scope_call->args[0].as<BufferLoadNode>()) {
-              std::string scope = load->buffer.scope();
-              return PipeMask(scope == "shared" || scope == "shared.dyn"
-                                  ? ResourcePipe::kVector
-                                  : ResourcePipe::kCube);
+            if (const auto *load = scope_call->args[0].as<TensorLoadObj>()) {
+              if (auto tv = load->source.as<tirx::TensorVar>()) {
+                ffi::String scope = tv.value().scope().name();
+                return PipeMask(scope == "shared" || scope == "shared.dyn"
+                                    ? ResourcePipe::kVector
+                                    : ResourcePipe::kCube);
+              }
             }
           }
         }

@@ -11,6 +11,8 @@
  */
 
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/transform.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/transform.h>
 
 namespace tvm {
@@ -20,9 +22,9 @@ using namespace tirx;
 using namespace tirx::transform;
 
 tvm::transform::Pass LegalizeParallelToPTO() {
-  auto pass_func = [](PrimFunc func, const IRModule &mod,
-                      const tvm::transform::PassContext &ctx) { return func; };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LegalizeParallelToPTO", {});
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const tvm::transform::PassContext &) { return func; };
+  return CreateFunctionPass(pass_func, 0, "tl.LegalizeParallelToPTO");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

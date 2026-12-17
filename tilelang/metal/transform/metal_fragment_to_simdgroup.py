@@ -1,19 +1,21 @@
-"""Rewrite local.fragment to metal.simdgroup for legacy Metal GEMM accumulators.
+"""Rewrite local.fragment to metal.simdgroup for Metal GEMM accumulators.
 
-M5 cooperative-tensor GEMM keeps fragment/local buffers in regular scopes until
-Metal codegen sees explicit tl.cooperative_tensor_* builtins.  Only legacy
-simdgroup GEMM requires changing the accumulator scope before layout inference.
+On Metal (both Metal 3 and Metal 4), GEMM accumulators allocated as
+``local.fragment`` are routed to the simdgroup GEMM path and must have their
+scope rewritten to ``metal.simdgroup`` before layout inference.  Metal 4
+cooperative-tensor GEMM targets shared/global or explicit
+``metal.cooperative_tensor`` outputs, which are untouched by this pass.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
 
-from tvm import IRModule
-from tvm import tirx as tir
-from tvm.ir import Op, PointerType
-from tvm.tirx import SBlock
-from tvm.tirx.transform import prim_func_pass
+import tvm_ffi
+from tvm_tirx import IRModule, tirx
+from tvm_tirx.ir import Bind, Call, Evaluate, Op, Stmt, TensorLoad, Var
+from tvm_tirx.tirx import Function, TensorType
+from tvm_tirx.tirx.transform import function_pass
 
 
 @lru_cache(maxsize=1)
@@ -22,132 +24,59 @@ def _get_gemm_ops():
 
 
 def _extract_buffer_var_from_region(region_call):
-    if not isinstance(region_call, tir.Call) or len(region_call.args) < 1:
+    if not isinstance(region_call, Call) or len(region_call.args) < 1:
         return None
     buf_load = region_call.args[0]
-    if isinstance(buf_load, tir.BufferLoad):
-        return buf_load.buffer.data
+    if isinstance(buf_load, TensorLoad):
+        return buf_load.source
     return None
 
 
-def _get_num_warps_from_body(body: tir.Stmt) -> int:
-    warp_size = 32
-    num_threads = None
-
-    def _visitor(stmt):
-        nonlocal num_threads
-        if (
-            isinstance(stmt, tir.AttrStmt)
-            and stmt.attr_key == "thread_extent"
-            and hasattr(stmt.node, "thread_tag")
-            and "threadIdx.x" in str(stmt.node.thread_tag)
-        ):
-            val = stmt.value
-            if isinstance(val, tir.IntImm):
-                num_threads = val.value
-
-    tir.stmt_functor.post_order_visit(body, _visitor)
-    return num_threads // warp_size if num_threads is not None else 1
-
-
-def _collect_fragment_gemm_accum_vars(body: tir.Stmt) -> set:
-    accum_vars: set = set()
+def _collect_fragment_gemm_accum_vars(body: Stmt) -> set[Var]:
+    accum_vars: set[Var] = set()
     gemm_ops = _get_gemm_ops()
 
-    def _visitor(stmt):
-        if isinstance(stmt, tir.Evaluate) and isinstance(stmt.value, tir.Call):
-            call = stmt.value
+    def _visitor(node):
+        if isinstance(node, Evaluate) and isinstance(node.value, Call):
+            call = node.value
             if call.op in gemm_ops and len(call.args) >= 3:
                 var = _extract_buffer_var_from_region(call.args[2])
-                if var is not None and hasattr(var, "type_annotation"):
-                    ta = var.type_annotation
-                    if ta is not None and hasattr(ta, "storage_scope") and ta.storage_scope == "local.fragment":
-                        accum_vars.add(var)
+                if var is not None and tirx.is_tensor_var(var) and str(var.scope()) == "local.fragment":
+                    accum_vars.add(var)
 
-    tir.stmt_functor.post_order_visit(body, _visitor)
+    tvm_ffi.structural_walk(body, _visitor, order="post")
     return accum_vars
 
 
-def _remap_buffer(buf, var_map, num_warps=1):
-    old_data = buf.data
-    new_data = var_map.get(old_data, None)
-    if new_data is None:
-        return buf
-    total = 1
-    for s in buf.shape:
-        total *= s.value if isinstance(s, tir.IntImm) else s
-    new_total = total // num_warps if num_warps > 1 else total
-    return tir.decl_buffer(
-        [tir.IntImm("int32", new_total)],
-        buf.dtype,
-        buf.name,
-        data=new_data,
-        scope="metal.simdgroup",
-        data_alignment=buf.data_alignment,
-        offset_factor=buf.offset_factor,
+def _rewrite_scope(body: Stmt, var_map: dict[Var, Var]) -> Stmt:
+    alloc_tensor_op = Op.get("tirx.alloc_tensor")
+
+    def on_bind(stmt: Bind, mutator):
+        new_var = var_map.get(stmt.var)
+        if new_var is None:
+            return mutator.default_mutate(stmt)
+        val = stmt.value
+        if isinstance(val, Call) and val.op.same_as(alloc_tensor_op):
+            new_args = [mutator.mutate(arg) for arg in val.args]
+            new_val = Call(alloc_tensor_op, new_args, ty_args=[new_var.ty], attrs=val.attrs, loc=val.loc)
+        else:
+            new_val = mutator.mutate(val)
+        return Bind(new_var, new_val, loc=stmt.loc)
+
+    def on_var(var: Var, mutator):
+        return var_map.get(var, var)
+
+    return tvm_ffi.structural_mutate(
+        body,
+        [
+            (Bind, on_bind),
+            (Var, on_var),
+        ],
     )
 
 
-def _remap_buffer_region(region, buf_map):
-    if region is None:
-        return region
-    new_buf = buf_map.get(region.buffer, None)
-    if new_buf is None:
-        return region
-    return tir.BufferRegion(new_buf, region.region)
-
-
-def _remap_match_buffer(match, buf_map):
-    if match is None:
-        return match
-    new_buf = buf_map.get(match.buffer, None)
-    new_src = _remap_buffer_region(match.source, buf_map)
-    if new_buf is None and new_src is match.source:
-        return match
-    return tir.MatchBufferRegion(new_buf if new_buf is not None else match.buffer, new_src)
-
-
-def _rewrite_scope(body, var_map, num_warps=1):
-    body = tir.stmt_functor.substitute(body, var_map)
-    buf_map = {}
-
-    def _pre_order(stmt):
-        if isinstance(stmt, SBlock):
-            new_alloc_bufs = []
-            changed = False
-            for buf in stmt.alloc_buffers:
-                new_buf = _remap_buffer(buf, var_map, num_warps)
-                new_alloc_bufs.append(new_buf)
-                if not new_buf.same_as(buf):
-                    buf_map[buf] = new_buf
-                    changed = True
-            if changed:
-                new_reads = [_remap_buffer_region(r, buf_map) for r in (stmt.reads or [])]
-                new_writes = [_remap_buffer_region(w, buf_map) for w in (stmt.writes or [])]
-                new_match_bufs = [_remap_match_buffer(m, buf_map) for m in (stmt.match_buffers or [])]
-                return SBlock(
-                    stmt.iter_vars,
-                    new_reads,
-                    new_writes,
-                    stmt.name_hint,
-                    stmt.body,
-                    stmt.init,
-                    new_alloc_bufs,
-                    new_match_bufs,
-                    stmt.annotations,
-                )
-        elif isinstance(stmt, tir.AllocBuffer):
-            new_buf = _remap_buffer(stmt.buffer, var_map, num_warps)
-            if not new_buf.same_as(stmt.buffer):
-                buf_map[stmt.buffer] = new_buf
-                return tir.AllocBuffer(new_buf, stmt.annotations, stmt.span)
-        return None
-
-    return tir.stmt_functor.ir_transform(body, _pre_order, None, ["tirx.SBlock", "tirx.AllocBuffer"])
-
-
-def _metal_fragment_to_simdgroup(func: tir.PrimFunc, mod: IRModule, ctx) -> tir.PrimFunc:
-    target = func.attrs.get("target", None)
+def _metal_fragment_to_simdgroup(func: Function, mod: IRModule, ctx) -> Function:
+    target = func.attrs.get("target", None) if func.attrs else None
     if target is None or target.kind.name != "metal":
         return func
 
@@ -155,17 +84,15 @@ def _metal_fragment_to_simdgroup(func: tir.PrimFunc, mod: IRModule, ctx) -> tir.
     if not accum_vars:
         return func
 
-    num_warps = _get_num_warps_from_body(func.body)
-    var_map: dict = {}
+    var_map: dict[Var, Var] = {}
     for var in accum_vars:
-        ptr_type = var.type_annotation
-        new_ptr = PointerType(ptr_type.element_type, "metal.simdgroup")
-        var_map[var] = tir.Var(var.name, new_ptr)
+        new_ty = TensorType(var.shape, var.dtype, scope="metal.simdgroup", align=var.ty.data_alignment)
+        var_map[var] = Var(var.name, new_ty, loc=var.loc)
 
-    return func.with_body(_rewrite_scope(func.body, var_map, num_warps), span=func.span)
+    return func.with_body(_rewrite_scope(func.body, var_map), loc=func.loc)
 
 
-MetalFragmentToSimdgroup = prim_func_pass(
+MetalFragmentToSimdgroup = function_pass(
     _metal_fragment_to_simdgroup,
     opt_level=0,
     name="tl.MetalFragmentToSimdgroup",

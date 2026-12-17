@@ -210,7 +210,7 @@ use `T.async_copy(src, dst)`. Unlike `T.copy`, it does not auto-insert any wait:
 you must explicitly insert `T.ptx_wait_group(...)` before consuming `dst`. A
 shared-memory barrier is still required for cross-thread consumption, but in
 most TileLang programs you do not need to write it manually because
-`ThreadSync("shared")` will insert the necessary `T.tvm_storage_sync("shared")`
+`ThreadSync("shared")` will insert the necessary `T.sync_threads()` (`tirx.gpu_storage_sync("shared")`)
 before the first read from `dst`.
 
 ## 6. A Minimal End‑to‑End Example (Vector Add)

@@ -288,7 +288,8 @@ class BaseBuilder:
     def ret(self, value: Any) -> Any:
         return value
 
-    def ctx_with(self, ctx: AbstractContextManager[Any]) -> AbstractContextManager[Any]:
+    def ctx_with(self, ctx: AbstractContextManager[Any], *, unpack: bool = False) -> AbstractContextManager[Any]:
+        del unpack
         return ctx
 
     def assert_expr(self, cond: Any, msg: Any):
@@ -652,7 +653,7 @@ class DSLMutator(ast.NodeTransformer):
         # case 1: attribute(T, float32)
         if isinstance(annot, ast.Attribute) and annot.attr in dtypes._all_dtypes:
             eval_res = self._try_eval(annot)
-            if isinstance(eval_res, dtypes.dtype):
+            if isinstance(eval_res, (dtypes.dtype, dtypes.TaggedDType)):
                 self.extra_type_hints[name] = eval_res
                 return
 
@@ -738,7 +739,10 @@ class DSLMutator(ast.NodeTransformer):
                     break
         node = self.generic_visit(node)
         for expr in node.items:
-            expr.context_expr = quote_expr("__tb.ctx_with(e)", e=expr.context_expr, span=node)
+            if isinstance(expr.optional_vars, (ast.Tuple, ast.List)) and len(expr.optional_vars.elts) == 1:
+                expr.context_expr = quote_expr("__tb.ctx_with(e, unpack=True)", e=expr.context_expr, span=node)
+            else:
+                expr.context_expr = quote_expr("__tb.ctx_with(e)", e=expr.context_expr, span=node)
         if is_kernel_ctx:
             return [quote1("if __tb.skip_kernel_ctx(): return", span=node), node]
         return node

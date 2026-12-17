@@ -6,7 +6,7 @@ import tilelang.language as T
 import tilelang.testing
 import pytest
 import torch
-from tilelang import tvm
+import tvm_tirx
 from tilelang.utils.language import to_tile_region
 
 tilelang.testing.set_random_seed()
@@ -392,7 +392,7 @@ def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
 def test_reduce_partial_thread_barrier_ignores_large_unused_layout_dimension():
     """Barrier resolution enumerates CTA threads, not layout coordinates."""
     target = {"kind": "cuda", "arch": "sm_80"}
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(_make_large_unused_reduce_dimension_kernel(), target=target)
     assert "tl::NamedBarrier<64>" in artifact.kernel_source
 
@@ -400,7 +400,7 @@ def test_reduce_partial_thread_barrier_ignores_large_unused_layout_dimension():
 @tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_sm80_batch_reduce_uses_named_barrier():
     target = {"kind": "cuda", "arch": "sm_80"}
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(_make_sm80_batch_reduce_kernel(), target=target)
     assert "NamedBarrier<" in artifact.kernel_source
     assert "tl::SyncThreadsBarrier" not in artifact.kernel_source
@@ -527,7 +527,7 @@ def test_reduce_local_packed_codegen(op, packed_op):
             B[0] = dst[0]
 
     target = {"kind": "cuda", "arch": "sm_80"}
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(main, target=target)
     assert f"tl::{packed_op}" in artifact.kernel_source
 
@@ -551,7 +551,7 @@ def test_reduce_local_noncontiguous_dim_packed_codegen(op, packed_op):
                 B[j] = dst[j]
 
     target = {"kind": "cuda", "arch": "sm_80"}
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(main, target=target)
     assert f"tl::{packed_op}" in artifact.kernel_source
 
@@ -573,7 +573,7 @@ def test_reduce_local_to_var_packed_codegen(op, packed_op):
             B[0] = dst
 
     target = {"kind": "cuda", "arch": "sm_80"}
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(main, target=target)
     assert f"tl::{packed_op}" in artifact.kernel_source
 
@@ -724,13 +724,13 @@ def test_reduce_rejects_invalid_destination_shape(out_shape):
             # before layout reshape could accept an unrelated equal-size shape.
             T.evaluate(
                 T.call_intrin(
-                    "handle", tvm.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), "sum", 1, True
+                    "void", tvm_tirx.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), "sum", 1, True
                 )
             )
             T.copy(dst, B)
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
-    with target, pytest.raises(tvm.error.InternalError, match="ReduceOp: invalid destination shape"):
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
+    with pytest.raises(RuntimeError, match="ReduceOp: invalid destination shape"):
         tilelang.lower(kernel, target=target)
 
 
@@ -810,7 +810,7 @@ def test_finalize_reducer_codegen(op, dtype, block_M, block_N, batch):
 @pytest.mark.parametrize("batch", [1, 4])
 def test_finalize_reducer_sm80_uses_named_barrier(batch):
     target = {"kind": "cuda", "arch": "sm_80"}
-    with tvm.transform.PassContext(config=_COMPILE_FLAGS), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext(config=_COMPILE_FLAGS):
         artifact = tilelang.lower(
             _make_finalize_reducer_kernel(128, 64, T.float32, "sum", batch),
             target=target,
@@ -1300,12 +1300,15 @@ def test_reduce_rejects_subbyte_accumulator(dtype, op, scope):
     @T.prim_func
     def kernel(A: T.Tensor((1, 128), T.int32), B: T.Tensor((1,), T.int32)):
         with T.Kernel(1, threads=128):
-            src = T.alloc_buffer((1, 128), T.int32, scope=scope)
-            dst = T.alloc_buffer((1,), dtype, scope=scope)
+            alloc = T.alloc_local if scope == "local" else T.alloc_fragment
+            src = alloc((1, 128), T.int32)
+            dst = alloc((1,), dtype)
             T.copy(A, src)
             # Exercise the native contract, including TIR that bypasses Python.
             T.evaluate(
-                T.call_intrin("handle", tvm.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), op, 1, True)
+                T.call_intrin(
+                    "void", tvm_tirx.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), op, 1, True
+                )
             )
             T.copy(dst, B)
 
@@ -1374,9 +1377,9 @@ def test_reduce_fp4_input_wider_accumulator_runtime(reduce_fn, torch_op, dtype):
 
 
 def _make_non_finite_const_kernel(dtype):
-    pos_inf = tvm.tirx.const(float("inf"), dtype)
-    neg_inf = tvm.tirx.const(float("-inf"), dtype)
-    nan = tvm.tirx.const(float("nan"), dtype)
+    pos_inf = tvm_tirx.tirx.const(float("inf"), dtype)
+    neg_inf = tvm_tirx.tirx.const(float("-inf"), dtype)
+    nan = tvm_tirx.tirx.const(float("nan"), dtype)
 
     @T.prim_func
     def kernel(A: T.Tensor((3,), T.float32), B: T.Tensor((6,), T.float32)):
@@ -1400,8 +1403,7 @@ def _make_non_finite_const_kernel(dtype):
 )
 def test_fp8_fp4_non_finite_const_codegen(dtype, cuda_type):
     target = {"kind": "cuda", "arch": "sm_100a"}
-    with tvm.target.Target(target):
-        src = tilelang.lower(_make_non_finite_const_kernel(dtype), target=target).kernel_source
+    src = tilelang.lower(_make_non_finite_const_kernel(dtype), target=target).kernel_source
     assert "#include <math_constants.h>" in src
     for value in ("CUDART_INF_F", "-CUDART_INF_F", "CUDART_NAN_F"):
         assert f"{cuda_type}({value})" in src

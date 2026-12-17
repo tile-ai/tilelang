@@ -10,9 +10,10 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/op_attr_types.h>
 
+#include "op/tl_ops.h"
 #include "span_utils.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {
@@ -48,18 +49,26 @@ const GemmBlockScaledImpl *ResolveGemmBlockScaledImpl(const Target &target) {
   return matched;
 }
 
-GemmBlockScaled::GemmBlockScaled(
-    ffi::Array<PrimExpr> args,
-    ffi::Map<ffi::String, ffi::ObjectRef> annotations) {
-  ICHECK_EQ(args.size(), 16)
+GemmBlockScaled::GemmBlockScaled(ffi::Array<Expr> args,
+                                 OpAnnotations annotations) {
+  ICHECK(args.size() == 16U || args.size() == 17U)
       << "tl.tileop.gemm_blockscaled expects the 13 dense GEMM slots followed "
-         "by SFA, SFB and k_start, but got "
+         "by SFA, SFB and k_start (and optional mbar_phase), but got "
       << args.size() << " arguments.";
   auto node = ffi::make_object<GemmBlockScaledNode>();
   GemmNode::InitFromDenseArgs(node.get(), args, annotations);
   node->sfaRegion_ = NormalizeToBufferRegion(args[13]);
   node->sfbRegion_ = NormalizeToBufferRegion(args[14]);
-  node->sfKStart_ = args[15].as<PrimExpr>().value();
+  node->sfKStart_ = args[15].as_or_throw<PrimExpr>();
+  if (args.size() == 17U) {
+    bool has_unit_flag_ctrl =
+        TryGetIntAnnotation(annotations, "has_unit_flag_ctrl").value_or(0) != 0;
+    if (has_unit_flag_ctrl) {
+      node->unitFlagCtrl_ = args[16].as_or_throw<PrimExpr>();
+    } else {
+      node->mbarPhase_ = args[16].as_or_throw<PrimExpr>();
+    }
+  }
   ICHECK(node->sfaRegion_.defined() && node->sfbRegion_.defined())
       << "Block-scaled GEMM requires both SFA and SFB scale-factor regions.";
   data_ = std::move(node);
@@ -72,9 +81,9 @@ AccessRegions GemmBlockScaledNode::GetAccessRegions() const {
   return result;
 }
 
-ffi::Array<tirx::BufferRegion>
+ffi::Array<TensorRegion>
 GemmBlockScaledNode::GetReadBeforeWriteRegions() const {
-  ffi::Array<tirx::BufferRegion> result = GemmNode::GetReadBeforeWriteRegions();
+  ffi::Array<TensorRegion> result = GemmNode::GetReadBeforeWriteRegions();
   result.push_back(sfaRegion_);
   result.push_back(sfbRegion_);
   return result;
@@ -96,18 +105,22 @@ ffi::String GemmBlockScaledNode::GetGemmInstructionKey(int block_size,
                << " backend (target=" << target->str()
                << "); a dense GEMM lowering would silently drop the SFA/SFB "
                   "scale factors."
-               << SpanHintSuffix({a_->span, b_->span, c_->span});
+               << SpanHintSuffix({a_->loc, b_->loc, c_->loc});
   }
   return impl->select_inst(ffi::GetRef<GemmBlockScaled>(this), block_size,
                            target);
 }
 
 TIR_REGISTER_TL_TILE_OP(GemmBlockScaled, gemm_blockscaled)
-    .set_num_inputs(-1)
-    .set_attr<tirx::TCallEffectKind>("TCallEffectKind",
-                                     Integer(tirx::CallEffectKind::kOpaque));
 
-TVM_FFI_STATIC_INIT_BLOCK() { GemmBlockScaledNode::RegisterReflection(); }
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tl.tileop.gemm_blockscaled")
+      .set_attr<OpBlockAnnotationHandlerFunc>(
+          kTLOpBlockAnnotationHandler, ApplyDtypeTagsBlockAnnotations<GemmNode>,
+          /*override=*/true);
+  GemmBlockScaledNode::RegisterReflection();
+  RegisterMetadataDocTranslate<GemmBlockScaledNode>();
+}
 
 } // namespace tl
 } // namespace tvm

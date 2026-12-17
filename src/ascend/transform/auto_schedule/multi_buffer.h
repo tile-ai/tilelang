@@ -25,13 +25,19 @@
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/map.h>
 #include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/optional.h>
 #include <tvm/ffi/string.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/buffer.h>
+#include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <functional>
@@ -47,8 +53,9 @@
 #include "./task_annotations.h"
 #include "ascend/transform/attr.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
-#include "tir/transforms/ir_utils.h"
+#include "transform/common/assume.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -73,136 +80,144 @@ enum class BufferVersionMode {
 };
 
 using BufferVersionModeMap = ffi::Map<Var, ffi::String>;
-using MultiBufferCounterMap = ffi::Map<Var, Buffer>;
+using MultiBufferCounterMap = ffi::Map<Var, tirx::TensorVar>;
 using StorageEpochGuardMap = ffi::Map<Var, PrimExpr>;
 using MultiBufferBroadcastFill = ffi::Array<Var>;
 
 // Mode annotations use the same storage data-Var key as BufferVersionMap.
 using BufferVersionModeTable =
-    std::unordered_map<Var, BufferVersionMode, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Var, BufferVersionMode, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
-// AttrStmt::node is an Any and generic TIR mutators do not traverse it. Keep a
-// narrow whitelist of attribute protocols whose node is known to be a
+// Keep a narrow whitelist of attribute/assume protocols whose payload is a
 // PrimExpr and can follow the same physical version as the guarded task.
 inline bool CanRewriteMultiBufferAttrNode(const ffi::String &attr_key,
                                           const ffi::Any &node) {
-  bool is_assume = attr_key == tirx::attr::tilelang_assume ||
-                   attr_key == attr::kAssumeRequiresRuntimeCheck;
-  return is_assume && node.as<PrimExprNode>();
+  bool is_assume = attr_key == tirx::assume_always_op()->name ||
+                   attr_key == attr::kAssumeRequiresRuntimeCheck ||
+                   attr_key == "tilelang_assume";
+  return is_assume && node.as<PrimExpr>().has_value();
 }
 
 // Owner-external fills can initialize every physical version independently.
 // Keep this predicate shared by the early owner planner and PrepareMultiBuffer
 // so automatic annotation never accepts a task that coverage validation later
 // rejects.
-inline bool CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage) {
+inline bool CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
+                                      const TensorStorageRootMap &roots = {}) {
   class Detector : public StmtExprVisitor {
   public:
-    explicit Detector(Var storage) : storage_(std::move(storage)) {}
+    using StmtExprVisitor::Visit;
+    using StmtExprVisitor::Visit_;
+
+    explicit Detector(Var storage, const TensorStorageRootMap &roots)
+        : storage_(std::move(storage)), roots_(roots) {}
 
     bool found{false};
     bool valid{true};
 
-  private:
-    void VisitStmt_(const AttrStmtNode *op) final {
-      if (CanRewriteMultiBufferAttrNode(op->attr_key, op->node))
-        VisitExpr(Downcast<PrimExpr>(op->node));
-      StmtExprVisitor::VisitStmt_(op);
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+      if (auto cond = tl::GetAssumeAlwaysExpr(ffi::GetRef<Stmt>(op))) {
+        Visit(cond.value());
+        return std::nullopt;
+      }
+      return StmtExprVisitor::Visit_(op);
     }
 
-    void VisitStmt_(const BufferStoreNode *op) final {
-      if (op->buffer->data.same_as(storage_))
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+      if (ResolveTensorStorageRoot(op->dest.as_or_throw<Var>(), roots_)
+              .same_as(storage_))
         valid = false;
-      StmtExprVisitor::VisitStmt_(op);
+      for (const PrimExpr &idx : op->indices)
+        Visit(idx);
+      Visit(op->value);
+      return std::nullopt;
     }
 
-    void VisitExpr_(const BufferLoadNode *op) final {
-      if (op->buffer->data.same_as(storage_))
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+      if (ResolveTensorStorageRoot(op->source.as_or_throw<Var>(), roots_)
+              .same_as(storage_))
         valid = false;
-      StmtExprVisitor::VisitExpr_(op);
+      for (const PrimExpr &idx : op->indices)
+        Visit(idx);
+      return std::nullopt;
     }
 
-    void VisitExpr_(const VarNode *op) final {
-      if (ffi::GetRef<Var>(op).same_as(storage_))
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorRegionObj *op) final {
+      if (ResolveTensorStorageRoot(op->source.as_or_throw<Var>(), roots_)
+              .same_as(storage_))
         valid = false;
-      StmtExprVisitor::VisitExpr_(op);
+      for (const Range &r : op->region) {
+        Visit(r->begin);
+        Visit(r->extent);
+      }
+      return std::nullopt;
     }
 
-    void VisitExpr_(const CallNode *op) final {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
+      if (ResolveTensorStorageRoot(ffi::GetRef<Var>(op), roots_)
+              .same_as(storage_))
+        valid = false;
+      return StmtExprVisitor::Visit_(op);
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
       static const Op &fill_op = Op::Get("tl.tileop.fill");
-      static const Op &region_op = region();
+      static const Op &region_op = tl::region();
       if (op->op.same_as(fill_op) && !op->args.empty()) {
-        const auto *region_call = op->args[0].as<CallNode>();
-        if (region_call && region_call->op.same_as(region_op)) {
-          BufferRegion buffer_region =
-              NormalizeToBufferRegion(ffi::GetRef<Call>(region_call));
-          if (buffer_region->buffer->data.same_as(storage_)) {
+        const auto *tr = op->args[0].as<TensorRegionObj>();
+        const auto *region_call = op->args[0].as<CallObj>();
+        if (tr != nullptr ||
+            (region_call != nullptr && region_call->op.same_as(region_op))) {
+          TensorRegion buffer_region = tl::NormalizeToBufferRegion(op->args[0]);
+          if (ResolveTensorStorageRoot(buffer_region->source.as_or_throw<Var>(),
+                                       roots_)
+                  .same_as(storage_)) {
             found = true;
-            // Skip the destination BufferLoad itself, but reject reads from
-            // the target storage used to compute the destination bounds.
             for (const Range &range : buffer_region->region) {
-              VisitExpr(range->min);
-              VisitExpr(range->extent);
+              Visit(range->begin);
+              Visit(range->extent);
             }
             for (size_t i = 1; i < op->args.size(); ++i)
-              VisitExpr(op->args[i]);
-            return;
+              Visit(op->args[i]);
+            return std::nullopt;
           }
         }
       }
       if (op->op.same_as(region_op)) {
-        BufferRegion buffer_region =
-            NormalizeToBufferRegion(ffi::GetRef<Call>(op));
-        if (buffer_region->buffer->data.same_as(storage_))
+        TensorRegion buffer_region =
+            tl::NormalizeToBufferRegion(ffi::GetRef<Call>(op));
+        if (ResolveTensorStorageRoot(buffer_region->source.as_or_throw<Var>(),
+                                     roots_)
+                .same_as(storage_))
           valid = false;
       }
-      StmtExprVisitor::VisitExpr_(op);
+      return StmtExprVisitor::Visit_(op);
     }
 
+  private:
     Var storage_;
-  } detector(storage);
-  detector(stmt);
-  return detector.found && detector.valid;
+    const TensorStorageRootMap &roots_;
+  };
+  auto detector = ffi::make_object<Detector>(storage, roots);
+  detector->Visit(stmt);
+  return detector->found && detector->valid;
 }
 
 struct MultiBufferOwnerInfo {
   ControlNode *loop{nullptr};
-  PrimExpr active_guard{Bool(true)};
+  PrimExpr active_guard{IntImm::Bool(true)};
 };
 
-// One scheduler-selected storage ring. A storage may have multiple disjoint
-// owner loops. Compatible storages with the same ordered owners, owner-local
-// guards, and schedule stages may share one physical counter group; iteration
-// mode derives the slot lexically and therefore requires one owner.
-//
-// MultiBufferPlan contains every scheduler-selected storage, including a
-// one-version storage. Every info has at least one owner. Physical buffer
-// rewriting is needed only when num_versions > 1; version-one entries still
-// use the same iteration/counter ownership and synchronization protocols.
-//
-// Entries stored in a plan have exactly one of these forms:
-//   iteration: counter_group_id == 0, counter undefined,
-//              exactly one owner whose active_guard is true;
-//   counter:   counter_group_id > 0, counter defined,
-//              every owner has an active_guard (possibly true).
-//   write_counter: counter_group_id > 0, counter defined, write_counter true,
-//              active_guard records whether this owner iteration updates the
-//              value (a writer-guard union or a first-write latch). One update
-//              may contain multiple writing Tasks, but advances only once.
-// Write clocks share a group for identical writing Tasks or bound L0 planes.
-// Their dynamic READY/FREE lifecycles do not use lexical iteration distances;
-// dependencies inside an update still participate in lexical domains.
-// Compatible storages still have one info per storage; sharing a counter means
-// those infos carry the same counter_group_id and counter.
 struct MultiBufferInfo {
   int counter_group_id{0};
-  Var storage;
+  Var storage{ffi::UnsafeInit{}};
   int num_versions{0};
   std::vector<MultiBufferOwnerInfo> owners;
-  Buffer counter;
+  ffi::Optional<tirx::TensorVar> counter;
   bool write_counter{false};
 
-  bool UsesCounter() const { return counter.defined(); }
+  bool UsesCounter() const { return counter.has_value(); }
   bool NeedsVersionDimension() const { return num_versions > 1; }
 
   const MultiBufferOwnerInfo *FindOwner(const IRStructure *node) const {
@@ -214,35 +229,26 @@ struct MultiBufferInfo {
       ICHECK(result == nullptr)
           << "An IRStructure node belongs to nested multi-buffer owners for "
              "storage "
-          << storage->name_hint;
+          << storage->name;
       result = &owner;
     }
     return result;
   }
 };
 
-// Multi-buffer metadata shared by PrepareMultiBuffer, ResolveCore, InsertSync,
-// and MaterializeMultiBuffer. Logical epoch domains are represented separately
-// by loop annotations and EpochDomainRegistry below; they never participate in
-// physical counter-group identity.
 class MultiBufferPlan {
 public:
   const std::vector<MultiBufferInfo> &Infos() const { return infos_; }
 
-  // Null means that this storage has no selected automatic multi-buffer plan.
-  // Storage access/dependency visitors may observe null; code handling a
-  // selected plan must require a non-null result instead of inventing fallback
-  // state.
   const MultiBufferInfo *Find(const Var &storage) const {
     auto it = storage_indices_.find(storage);
     return it == storage_indices_.end() ? nullptr : &infos_[it->second];
   }
 
-  const MultiBufferInfo *Find(const Buffer &buffer) const {
-    return Find(buffer->data);
+  const MultiBufferInfo *Find(const tirx::TensorVar &buffer) const {
+    return Find(Var(buffer));
   }
 
-  // Pass-local builders append resolved storage records through this method.
   void AddInfo(MultiBufferInfo info) {
     ICHECK_GT(info.num_versions, 0);
     ICHECK(!info.owners.empty());
@@ -253,7 +259,7 @@ public:
       if (!inserted) {
         const MultiBufferInfo &existing = infos_[group_it->second];
         ICHECK(existing.UsesCounter() &&
-               existing.counter.same_as(info.counter));
+               existing.counter.value().same_as(info.counter.value()));
         ICHECK_EQ(existing.owners.size(), info.owners.size());
         for (size_t i = 0; i < info.owners.size(); ++i) {
           ICHECK_EQ(existing.owners[i].loop, info.owners[i].loop);
@@ -261,9 +267,9 @@ public:
       }
     } else {
       ICHECK_EQ(info.counter_group_id, 0);
-      ICHECK(!info.counter.defined());
+      ICHECK(!info.counter.has_value());
       ICHECK_EQ(info.owners.size(), 1U);
-      ICHECK(is_one(info.owners.front().active_guard));
+      ICHECK(prim::IsOne(info.owners.front().active_guard));
     }
     size_t index = infos_.size();
     auto [_, inserted] = storage_indices_.emplace(info.storage, index);
@@ -273,27 +279,34 @@ public:
 
 private:
   std::vector<MultiBufferInfo> infos_;
-  std::unordered_map<Var, size_t, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_map<Var, size_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       storage_indices_;
   std::unordered_map<int, size_t> counter_group_representatives_;
 };
 
 namespace multi_buffer_detail {
 
-inline ffi::Optional<AttrStmt> AsSemanticTask(const Stmt &stmt) {
-  const auto *task = stmt.as<AttrStmtNode>();
-  if (task == nullptr || (task->attr_key != attr::kAscendTask &&
-                          task->attr_key != attr::kAscendPerCoreTask)) {
+inline ffi::Optional<RegionStmt> AsSemanticTask(const Stmt &stmt) {
+  const auto *task = stmt.as<RegionStmtObj>();
+  if (task == nullptr || !task->op.same_as(tl::region_op::code_block()) ||
+      (!task->attrs->dict.Get(attr::kAscendTask).has_value() &&
+       !task->attrs->dict.Get(attr::kAscendPerCoreTask).has_value())) {
     return std::nullopt;
   }
-  return ffi::GetRef<AttrStmt>(task);
+  return ffi::GetRef<RegionStmt>(task);
 }
 
-inline AttrStmt RequireSemanticTask(const Stmt &stmt) {
-  ffi::Optional<AttrStmt> task = AsSemanticTask(stmt);
+inline RegionStmt RequireSemanticTask(const Stmt &stmt) {
+  ffi::Optional<RegionStmt> task = AsSemanticTask(stmt);
   ICHECK(task.has_value())
       << "Multi-buffer task annotation requires T.Task/T.PerCoreTask";
   return task.value();
+}
+
+inline ffi::String SemanticTaskAttrKey(const RegionStmtObj *task) {
+  if (task->attrs->dict.Get(attr::kAscendTask).has_value())
+    return attr::kAscendTask;
+  return attr::kAscendPerCoreTask;
 }
 
 } // namespace multi_buffer_detail
@@ -301,13 +314,12 @@ inline AttrStmt RequireSemanticTask(const Stmt &stmt) {
 inline MultiBufferBroadcastFill
 GetMultiBufferBroadcastFills(const TaskNode *task) {
   ICHECK(task != nullptr);
-  // Control headers also use TaskNode for access analysis, but only semantic
-  // T.Task/T.PerCoreTask nodes can carry broadcast-fill metadata.
-  ffi::Optional<AttrStmt> semantic_task =
+  ffi::Optional<RegionStmt> semantic_task =
       multi_buffer_detail::AsSemanticTask(task->stmt);
   if (!semantic_task.has_value())
     return MultiBufferBroadcastFill();
-  const auto *metadata = semantic_task.value()->node.as<ffi::MapObj>();
+  ffi::Any payload = GetTaskMarkerPayload(semantic_task.value().get());
+  const auto *metadata = payload.as<ffi::MapObj>();
   if (metadata == nullptr)
     return {};
   for (const auto &[key, value] : *metadata) {
@@ -333,23 +345,37 @@ inline void AddMultiBufferBroadcastFill(TaskNode *task, const Var &storage) {
       return;
   }
   storages.push_back(storage);
-  AttrStmt semantic_task = multi_buffer_detail::RequireSemanticTask(task->stmt);
+  RegionStmt semantic_task =
+      multi_buffer_detail::RequireSemanticTask(task->stmt);
+  ffi::String attr_key =
+      multi_buffer_detail::SemanticTaskAttrKey(semantic_task.get());
   ffi::Map<ffi::String, ffi::Any> metadata =
-      task_metadata_detail::CopyTaskMetadata(semantic_task->node);
+      task_metadata_detail::CopyTaskMetadata(
+          GetTaskMarkerPayload(semantic_task.get()));
   metadata.Set(kMultiBufferBroadcastFill, std::move(storages));
-  task->stmt =
-      AttrStmt(std::move(metadata), semantic_task->attr_key,
-               semantic_task->value, semantic_task->body, semantic_task->span);
+  ffi::Map<ffi::String, ffi::Any> attrs = semantic_task->attrs->dict;
+  attrs.Set(attr_key, std::move(metadata));
+  task->stmt = RegionStmt(semantic_task->op, semantic_task->args,
+                          semantic_task->body_params,
+                          DictAttrs(std::move(attrs)), semantic_task->body,
+                          semantic_task->result_vars, semantic_task->loc);
 }
 
 inline void ClearMultiBufferBroadcastFills(TaskNode *task) {
-  AttrStmt semantic_task = multi_buffer_detail::RequireSemanticTask(task->stmt);
+  RegionStmt semantic_task =
+      multi_buffer_detail::RequireSemanticTask(task->stmt);
+  ffi::String attr_key =
+      multi_buffer_detail::SemanticTaskAttrKey(semantic_task.get());
   ffi::Map<ffi::String, ffi::Any> metadata =
-      task_metadata_detail::CopyTaskMetadata(semantic_task->node);
+      task_metadata_detail::CopyTaskMetadata(
+          GetTaskMarkerPayload(semantic_task.get()));
   metadata.erase(kMultiBufferBroadcastFill);
-  task->stmt =
-      AttrStmt(std::move(metadata), semantic_task->attr_key,
-               semantic_task->value, semantic_task->body, semantic_task->span);
+  ffi::Map<ffi::String, ffi::Any> attrs = semantic_task->attrs->dict;
+  attrs.Set(attr_key, std::move(metadata));
+  task->stmt = RegionStmt(semantic_task->op, semantic_task->args,
+                          semantic_task->body_params,
+                          DictAttrs(std::move(attrs)), semantic_task->body,
+                          semantic_task->result_vars, semantic_task->loc);
 }
 
 inline MultiBufferOwnerMap
@@ -362,8 +388,8 @@ CollectMultiBufferOwners(const std::vector<std::shared_ptr<IRStructure>> &root,
     auto *control = static_cast<ControlNode *>(node);
     auto annotation = control->control->annotations.Get(kMultiBufferEligible);
     if (annotation.has_value()) {
-      for (const Var &storage : annotation.value().cast<Array<Var>>()) {
-        Array<Var> members = groups.Members(storage);
+      for (const Var &storage : annotation.value().cast<ffi::Array<Var>>()) {
+        ffi::Array<Var> members = groups.Members(storage);
         if (std::any_of(members.begin(), members.end(), [&](const Var &member) {
               return control->BodyTouchesStorage(member);
             }))
@@ -378,8 +404,6 @@ CollectMultiBufferOwners(const std::vector<std::shared_ptr<IRStructure>> &root,
   return owners;
 }
 
-// Recover the prepared plan in a later scheduled-TIR pass. This re-discovers
-// the annotated owners but does not recompute mode or active guards.
 inline MultiBufferPlan
 ReadMultiBufferPlan(const std::vector<std::shared_ptr<IRStructure>> &root,
                     const BufferVersionMap &selected_versions,
@@ -387,14 +411,13 @@ ReadMultiBufferPlan(const std::vector<std::shared_ptr<IRStructure>> &root,
   MultiBufferPlan plan;
   MultiBufferOwnerMap owners_by_storage =
       CollectMultiBufferOwners(root, groups);
-  std::unordered_map<Var, int, ObjectPtrHash, ObjectPtrEqual> counter_groups;
+  std::unordered_map<Var, int, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      counter_groups;
   int next_counter_group_id = 1;
   for (const auto &[storage, num_versions] : selected_versions) {
-    // Preserve scheduled order: owner position is part of the shared counter
-    // protocol identity and later grouping compares owners pairwise.
     auto owners_it = owners_by_storage.find(storage);
     ICHECK(owners_it != owners_by_storage.end() && !owners_it->second.empty())
-        << "Prepared multi-buffer storage " << storage->name_hint
+        << "Prepared multi-buffer storage " << storage->name
         << " has no owner loop";
     const std::vector<ControlNode *> &owners = owners_it->second;
 
@@ -408,13 +431,12 @@ ReadMultiBufferPlan(const std::vector<std::shared_ptr<IRStructure>> &root,
       bool write_counter = false;
       if (auto value = owner_loop->control->annotations.Get(
               kWriteCounterUpdateGuardMap)) {
-        // Read-only owners retain an entry with a false update guard.
         write_counter =
             value.value().cast<StorageEpochGuardMap>().count(storage);
       }
       ICHECK(info.owners.empty() || info.write_counter == write_counter)
           << "Disjoint multi-buffer owners must agree on the write clock for "
-          << storage->name_hint;
+          << storage->name;
       info.write_counter = write_counter;
       auto counters =
           owner_loop->control->annotations.Get(kMultiBufferCounterMap);
@@ -423,7 +445,7 @@ ReadMultiBufferPlan(const std::vector<std::shared_ptr<IRStructure>> &root,
             counters.value().cast<MultiBufferCounterMap>();
         if (auto counter = counter_map.Get(storage)) {
           if (uses_counter) {
-            ICHECK(info.counter.same_as(counter.value()))
+            ICHECK(info.counter.value().same_as(counter.value()))
                 << "Disjoint multi-buffer owners must share one counter";
           } else {
             info.counter = counter.value();
@@ -447,11 +469,8 @@ ReadMultiBufferPlan(const std::vector<std::shared_ptr<IRStructure>> &root,
     ICHECK(!info.write_counter || uses_counter)
         << "Prepared write_counter storage is missing its physical counter";
     if (uses_counter) {
-      // Counter storage identity reconstructs the shared physical group. One
-      // group may cover several disjoint owners; each owner is independently
-      // bound to its active-epoch domain below.
       auto [group, inserted] =
-          counter_groups.emplace(info.counter->data, next_counter_group_id);
+          counter_groups.emplace(info.counter.value(), next_counter_group_id);
       if (inserted)
         ++next_counter_group_id;
       info.counter_group_id = group->second;
@@ -476,24 +495,16 @@ enum class EpochDomainKind {
   kCounter,
 };
 
-// One logical active-epoch sequence reconstructed independently in each pass.
-// A lexical domain is owned by the sibling list containing its path_begin. A
-// counter domain is owned by one concrete multi-buffer owner and may contain
-// sites anywhere strictly inside that owner.
 struct EpochDomain {
   int id{0};
   EpochDomainKind kind{EpochDomainKind::kLexical};
   ControlNode *owner{nullptr};
-  PrimExpr active_guard{Bool(true)};
-  Buffer counter;
+  PrimExpr active_guard{IntImm::Bool(true)};
+  ffi::Optional<tirx::TensorVar> counter;
 
   bool IsCounter() const { return kind == EpochDomainKind::kCounter; }
 };
 
-// Reconstruct counter and lexical domains from the physical multi-buffer plan
-// and per-loop storage guards. Domain ids are pass-local and are interned using
-// structural equality only; PrepareMultiBuffer has already canonicalized
-// proof-equivalent guards to one representative expression.
 class EpochDomainRegistry {
 public:
   EpochDomainRegistry(const std::vector<std::shared_ptr<IRStructure>> &root,
@@ -534,8 +545,7 @@ public:
             const int *domain_id =
                 FindStorageBinding(counter_bindings_, storage, owner->loop);
             ICHECK(domain_id != nullptr)
-                << "Missing counter epoch domain for storage "
-                << storage->name_hint;
+                << "Missing counter epoch domain for storage " << storage->name;
             return *domain_id;
           }
         }
@@ -564,17 +574,18 @@ public:
   }
 
 private:
-  int InternDomain(EpochDomainKind kind, ControlNode *owner,
-                   const PrimExpr &active_guard,
-                   const Buffer &counter = Buffer()) {
+  int InternDomain(
+      EpochDomainKind kind, ControlNode *owner, const PrimExpr &active_guard,
+      const ffi::Optional<tirx::TensorVar> &counter = std::nullopt) {
     ICHECK(kind == EpochDomainKind::kLexical || owner != nullptr);
-    ICHECK_EQ(kind == EpochDomainKind::kCounter, counter.defined());
+    ICHECK_EQ(kind == EpochDomainKind::kCounter, counter.has_value());
     for (const EpochDomain &domain : domains_) {
       if (domain.kind != kind || domain.owner != owner)
         continue;
-      if (counter.defined() && !domain.counter.same_as(counter))
+      if (counter.has_value() &&
+          !domain.counter.value().same_as(counter.value()))
         continue;
-      if (!counter.defined() && domain.counter.defined())
+      if (!counter.has_value() && domain.counter.has_value())
         continue;
       if (domain.active_guard.same_as(active_guard) ||
           ffi::StructuralEqual()(domain.active_guard, active_guard)) {
@@ -611,18 +622,18 @@ private:
       if (guards.has_value()) {
         StorageEpochGuardMap guard_map =
             guards.value().cast<StorageEpochGuardMap>();
-        std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> counter_storages;
+        std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+            counter_storages;
         if (auto counters =
                 loop->control->annotations.Get(kMultiBufferCounterMap)) {
           MultiBufferCounterMap counter_map =
               counters.value().cast<MultiBufferCounterMap>();
-          for (const auto &[storage, _] : counter_map)
+          for (const auto &[storage, _] : counter_map) {
+            (void)_;
             counter_storages.insert(storage);
+          }
         }
         for (const auto &[storage, guard] : guard_map) {
-          // Counter storages are bound once by RegisterCounterDomains. Their
-          // entries remain in this shared annotation only to serialize the
-          // canonical active guard alongside the physical counter binding.
           const MultiBufferInfo *info = multi_buffer_plan_.Find(storage);
           if (counter_storages.count(storage) && !(info && info->write_counter))
             continue;
@@ -658,6 +669,7 @@ private:
 
     ConstrSet empty_ctx;
     for (const auto &[scope, _] : lexical_domain_ids_) {
+      (void)_;
       const ConstrSet &ctx =
           scope != nullptr ? scope->GetLoopBodyContext() : empty_ctx;
       ProjectionMatrix &scope_projection = projections_by_scope[scope];
@@ -733,15 +745,23 @@ private:
       ICHECK_LT(static_cast<size_t>(*domain_id), old_to_new.size());
       *domain_id = old_to_new[*domain_id];
     };
-    for (auto &[_, domain_id] : lexical_domain_ids_)
+    for (auto &[_, domain_id] : lexical_domain_ids_) {
+      (void)_;
       remap(&domain_id);
+    }
     for (auto &[_, by_scope] : lexical_bindings_) {
-      for (auto &[_, domain_id] : by_scope)
+      (void)_;
+      for (auto &[__, domain_id] : by_scope) {
+        (void)__;
         remap(&domain_id);
+      }
     }
     for (auto &[_, by_scope] : counter_bindings_) {
-      for (auto &[_, domain_id] : by_scope)
+      (void)_;
+      for (auto &[__, domain_id] : by_scope) {
+        (void)__;
         remap(&domain_id);
+      }
     }
 
     for (const auto &[scope, scope_projection] : projections_by_scope) {
@@ -760,19 +780,19 @@ private:
 
   void BindStorage(
       std::unordered_map<Var, std::unordered_map<const ControlNode *, int>,
-                         ObjectPtrHash, ObjectPtrEqual> *bindings,
+                         ffi::ObjectPtrHash, ffi::ObjectPtrEqual> *bindings,
       const Var &storage, ControlNode *owner, int domain_id) {
     ICHECK(bindings != nullptr);
     auto [_, inserted] = (*bindings)[storage].emplace(owner, domain_id);
-    ICHECK(inserted) << "Duplicate storage epoch binding for "
-                     << storage->name_hint;
+    (void)_;
+    ICHECK(inserted) << "Duplicate storage epoch binding for " << storage->name;
   }
 
-  const int *FindStorageBinding(
-      const std::unordered_map<Var,
-                               std::unordered_map<const ControlNode *, int>,
-                               ObjectPtrHash, ObjectPtrEqual> &bindings,
-      const Var &storage, const ControlNode *owner) const {
+  const int *
+  FindStorageBinding(const std::unordered_map<
+                         Var, std::unordered_map<const ControlNode *, int>,
+                         ffi::ObjectPtrHash, ffi::ObjectPtrEqual> &bindings,
+                     const Var &storage, const ControlNode *owner) const {
     auto storage_it = bindings.find(storage);
     if (storage_it == bindings.end())
       return nullptr;
@@ -789,7 +809,8 @@ private:
   }
 
   void AddLexicalScope(ControlNode *scope) {
-    int domain_id = InternDomain(EpochDomainKind::kLexical, scope, Bool(true));
+    int domain_id =
+        InternDomain(EpochDomainKind::kLexical, scope, IntImm::Bool(true));
     auto [it, inserted] = lexical_domain_ids_.emplace(scope, domain_id);
     ICHECK(inserted || it->second == domain_id)
         << "A lexical scope has inconsistent unconditional domains";
@@ -801,13 +822,21 @@ private:
       return existing->second;
 
     std::vector<Var> storages;
-    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> seen_storages;
-    auto append = [&](const std::vector<BufferRegion> &regions) {
-      for (const BufferRegion &region : regions) {
-        const Var &storage = region->buffer->data;
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+        seen_storages;
+    auto append = [&](const std::vector<TensorRegion> &regions) {
+      for (const TensorRegion &region : regions) {
+        Var storage = task->StorageRoot(region->source);
         if (!seen_storages.insert(storage).second)
           continue;
-        std::string storage_scope = GetPtrStorageScope(storage);
+        ffi::String storage_scope;
+        if (auto tv = region->source.as<tirx::TensorVar>()) {
+          storage_scope = tv.value().scope().name();
+        } else if (const auto *tt = storage->ty.as<tirx::TensorTypeObj>()) {
+          storage_scope = tt->scope.name();
+        } else if (const auto *pt = storage->ty.as<PtrTypeObj>()) {
+          storage_scope = pt->scope.name();
+        }
         if (storage_scope == "local" || storage_scope == "local.var" ||
             storage_scope == "local.fragment") {
           continue;
@@ -816,7 +845,7 @@ private:
           if (!IsMultiBufferBroadcastFill(task, info->storage)) {
             ICHECK(info->FindOwner(task) != nullptr)
                 << "Multi-buffer task is outside every owner for storage "
-                << info->storage->name_hint;
+                << info->storage->name;
           }
         }
         storages.push_back(storage);
@@ -831,15 +860,13 @@ private:
   std::vector<EpochDomain> domains_;
   std::unordered_map<const ControlNode *, int> lexical_domain_ids_;
   std::unordered_map<Var, std::unordered_map<const ControlNode *, int>,
-                     ObjectPtrHash, ObjectPtrEqual>
+                     ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       lexical_bindings_;
   std::unordered_map<Var, std::unordered_map<const ControlNode *, int>,
-                     ObjectPtrHash, ObjectPtrEqual>
+                     ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       counter_bindings_;
   std::map<const ControlNode *, std::map<int, std::vector<int>>>
       projection_targets_;
-  // Pass-local lazy cache. EpochDomainRegistry is owned and consumed by one
-  // single-threaded kernel rewrite.
   mutable std::unordered_map<const TaskNode *, std::vector<Var>> task_storages_;
 };
 

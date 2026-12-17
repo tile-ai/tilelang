@@ -1,5 +1,5 @@
 import tilelang.language as T
-from tilelang import tvm as tvm
+import tvm_tirx
 import tilelang.testing
 import tilelang as tl
 import pytest
@@ -9,10 +9,8 @@ import torch
 def view_test(N, M, dtype, new_dtype=None):
     new_shape = [N // M, M]
     if new_dtype:
-        from tvm import DataType
-
-        dtype_src = DataType(dtype)
-        dtype_dst = DataType(new_dtype)
+        dtype_src = T.dtype(dtype)
+        dtype_dst = T.dtype(new_dtype)
         src_bits = dtype_src.bits
         dst_bits = dtype_dst.bits
         scale = src_bits / dst_bits
@@ -57,10 +55,8 @@ def test_reshape_view():
 def view_shape_mismatch_test(N, M, dtype, new_dtype=None):
     new_shape = [N // M, M + 1]
     if new_dtype:
-        from tvm import DataType
-
-        dtype_src = DataType(dtype)
-        dtype_dst = DataType(new_dtype)
+        dtype_src = T.dtype(dtype)
+        dtype_dst = T.dtype(new_dtype)
         src_bits = dtype_src.bits
         dst_bits = dtype_dst.bits
         scale = src_bits / dst_bits
@@ -84,11 +80,24 @@ def test_view_shape_mismatch():
 
 
 def test_view_subbyte_dtype_change():
-    A = tvm.tirx.decl_buffer((16, 32), "float4_e2m1fn", name="A")
-    A_viewed = T.view(A, (16, 16), dtype=T.uint8)
+    import tvm_ffi
+
+    IRBuilder = tvm_tirx.script.ir_builder.IRBuilder
+    T_ib = tvm_tirx.script.ir_builder.tirx
+
+    with IRBuilder() as ib, T_ib.function():
+        A = T_ib.arg_("A", tvm_tirx.tirx.TensorType((16, 32), "float4_e2m1fn", "global"))
+        A_viewed = T.view(A, (16, 16), dtype=T.uint8)
+        T_ib.func_ret_type_(tvm_tirx.ir.PrimType("void"))
+    func = ib.get()
     assert str(A_viewed.dtype) == "uint8"
     assert tuple(int(dim) for dim in A_viewed.shape) == (16, 16)
-    assert A_viewed.data.same_as(A.data)
+    decl_binds = []
+    tvm_ffi.structural_walk(func.body, (tvm_tirx.ir.Bind, lambda b: decl_binds.append(b)))
+    assert len(decl_binds) == 1
+    assert decl_binds[0].var.same_as(A_viewed)
+    assert decl_binds[0].value.op.same_as(tvm_tirx.ir.Op.get("tirx.decl_tensor"))
+    tvm_tirx.ir.assert_structural_equal(decl_binds[0].value.args[0], A.data)
 
 
 def fp4_to_uint8_view_test(rows_per_cta=16, mask_k=256):

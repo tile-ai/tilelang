@@ -2,20 +2,138 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Self, TYPE_CHECKING
+
+import tvm_ffi
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Expr, Var
+from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
+
 from tilelang._typing import DType, ShapeType
-
-from tvm import DataType, ir as tvm_ir, tirx
-from tvm.tirx import Var, PrimExpr
-from tvm.tirx.script.builder import bind, buffer, handle, match_buffer
-from tilelang.utils import deprecated
 from tilelang.jit.exceptions import JITNoBuilderError
-
 from tilelang.language import dtypes as _dtypes
+from tilelang.language.utils import make_tile_layout as _make_tile_layout
+from tilelang.utils import deprecated
+
+
+def _is_dtype_arg(obj: Any) -> bool:
+    return isinstance(obj, (str, tvm_ffi.dtype, _dtypes.dtype, _dtypes.TaggedDType)) or obj is ptr
+
+
+def _infer_scope_from_data(data: Any) -> Any:
+    if tirx.is_tensor_var(data):
+        return data.scope()
+    ty = getattr(data, "ty", None)
+    if isinstance(ty, ir.PtrType):
+        return ty.scope
+    return None
+
+
+def _build_tensor_type_and_tag(
+    shape: ShapeType,
+    dtype: DType,
+    strides: Sequence[Any] | None,
+    elem_offset: Any,
+    scope: Any,
+    align: int,
+) -> tuple[tirx.TensorType, str | None]:
+    storage_dtype, tag = _dtypes.split_storage_dtype_and_tag(dtype)
+    layout = _make_tile_layout(shape, strides, elem_offset)
+    tensor_ty = tirx.TensorType(shape, storage_dtype, scope=scope, align=align or 0, layout=layout)
+    return tensor_ty, tag
+
+
+def _emit_decl_tensor_view(
+    ptr_or_tensor: Expr,
+    tensor_ty: tirx.TensorType,
+    tag: str | None,
+    *,
+    name: str | None = None,
+) -> Var:
+    ptr_expr = ptr_or_tensor.data if tirx.is_tensor_var(ptr_or_tensor) else ptr_or_tensor
+    tv = T_ib.bind_(T_ib.decl_tensor(ptr_expr, ty_args=[tensor_ty]), name=name)
+    _dtypes.record_tensor_dtype_tag(tv, tag)
+    return tv
+
+
+def match_buffer(
+    param_or_ptr: Var | Expr,
+    shape: ShapeType,
+    dtype: DType = "float32",
+    strides: Sequence[Any] | None = None,
+    elem_offset: Any = None,
+    scope: Any = None,
+    align: int = 0,
+    offset_factor: int = 0,
+    buffer_type: str = "",
+    axis_separators=None,
+    name: str | None = None,
+) -> Var:
+    """Bind a function parameter or pointer expression as a TIRx TensorVar.
+
+    If *param_or_ptr* is a placeholder handle parameter of the active
+    :class:`Builder`, upgrades that function parameter in-place to a
+    ``TensorVar`` (no ``buffer_map`` exists in ``tvm-tirx``). Otherwise emits
+    ``T.decl_tensor`` inside the active ``IRBuilder`` to create an aliasing
+    tensor view.
+    """
+    dtype = _normalize_tensor_dtype(dtype)
+    if scope is None:
+        scope = _infer_scope_from_data(param_or_ptr) or "global"
+    tensor_ty, tag = _build_tensor_type_and_tag(shape, dtype, strides, elem_offset, scope, align)
+
+    from tilelang.language.eager.builder import Builder
+
+    builder = Builder.current()
+    if (
+        builder is not None
+        and isinstance(param_or_ptr, Var)
+        and not tirx.is_tensor_var(param_or_ptr)
+        and builder.is_function_param(param_or_ptr)
+    ):
+        tv = ir.Var(name or param_or_ptr.name or "v", tensor_ty)
+        builder.register_param_replacement(param_or_ptr, tv)
+        _dtypes.record_tensor_dtype_tag(tv, tag, is_param=True)
+        return tv
+
+    if IRBuilder.is_in_scope():
+        return _emit_decl_tensor_view(param_or_ptr, tensor_ty, tag, name=name)
+
+    tv = ir.Var(name or "v", tensor_ty)
+    _dtypes.record_tensor_dtype_tag(tv, tag, is_param=True)
+    return tv
+
+
+def _make_buffer_var(
+    shape: ShapeType,
+    dtype: DType = _dtypes.float32,
+    data=None,
+    strides=None,
+    elem_offset=None,
+    scope: Any = "global",
+    align: int = 0,
+    offset_factor: int = 0,
+    buffer_type: str = "",
+    axis_separators=None,
+) -> Var:
+    """Create a TIRx TensorVar descriptor or aliasing view (when *data* is provided)."""
+    tensor_ty, tag = _build_tensor_type_and_tag(shape, dtype, strides, elem_offset, scope, align)
+
+    if data is not None and IRBuilder.is_in_scope():
+        return _emit_decl_tensor_view(data, tensor_ty, tag)
+
+    tv = ir.Var("v", tensor_ty)
+    if tag is not None:
+        # Prototype tensor descriptor (e.g. parameter annotation `A: T.Tensor(...)`):
+        # carry the logical dtype tag on the Python wrapper without registering the
+        # temporary prototype Var into the active Builder's `tl.dtype_tags`.
+        tv._tl_dtype_tag = tag
+    return tv
 
 
 class BufferProxy:
-    """Buffer proxy class for constructing tir buffer."""
+    """Buffer proxy class for constructing TIRx TensorVar descriptors/views."""
 
     # Index via T.Buffer(...)
     @deprecated("T.Buffer(...)", "T.Tensor(...)")
@@ -26,13 +144,17 @@ class BufferProxy:
         data=None,
         strides=None,
         elem_offset=None,
-        scope="global",
+        scope=None,
         align=0,
         offset_factor=0,
         buffer_type="",
         axis_separators=None,
-    ) -> tirx.Buffer:
-        return buffer(
+    ) -> Var:
+        if scope is None:
+            scope = _infer_scope_from_data(data) if data is not None else "global"
+            if scope is None:
+                scope = "global"
+        return _make_buffer_var(
             shape,
             dtype=dtype,
             data=data,
@@ -47,26 +169,15 @@ class BufferProxy:
 
     # Index via T.Buffer[...]
     @deprecated("T.Buffer[...]", "T.Tensor(...)")
-    def __getitem__(self, keys) -> tirx.Buffer:
+    def __getitem__(self, keys) -> Var:
         if not isinstance(keys, tuple):
             return self(keys)
-        if len(keys) >= 2 and not isinstance(keys[1], str):
+        if len(keys) >= 2 and not _is_dtype_arg(keys[1]):
             return self(keys)
         return self(*keys)  # type: ignore[attr-defined] # pylint: disable=no-member
 
-    def from_ptr(
-        self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[PrimExpr, ...] | None = None
-    ) -> tirx.Buffer:
-        """Create a buffer from a pointer, shape, and data type.
-
-        Args:
-            pointer_var: The pointer variable
-            shape: The shape of the buffer
-            dtype: The data type of the buffer (default: float32)
-
-        Returns:
-            A buffer created from the given parameters
-        """
+    def from_ptr(self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:
+        """Create a tensor view from a pointer, shape, and data type."""
         return match_buffer(pointer_var, shape, dtype=dtype, strides=strides)
 
 
@@ -84,7 +195,7 @@ class BaseTensorProxy:
 
     This class serves as a foundation for different tensor proxy types, providing
     customizable default values for scope, alignment, and offset factors. It implements
-    the core functionality for creating TIR buffers with specific memory configurations.
+    the core functionality for creating TIRx TensorVars with specific memory configurations.
     """
 
     default_scope = "global"
@@ -98,18 +209,19 @@ class BaseTensorProxy:
         data=None,
         strides=None,
         elem_offset=None,
-        scope=None,  # Changed to None to use class default
+        scope=None,  # Changed to None to use class default (or data's scope)
         align=None,
         offset_factor=None,
         buffer_type="",
         axis_separators=None,
-    ) -> tirx.Buffer:
-        # Use class defaults if not specified
+    ) -> Var:
         dtype = _normalize_tensor_dtype(dtype)
+        if scope is None and data is not None:
+            scope = _infer_scope_from_data(data)
         scope = scope or self.default_scope
         align = align or self.default_align
         offset_factor = offset_factor or self.default_offset_factor
-        return buffer(
+        return _make_buffer_var(
             shape,
             dtype=dtype,
             data=data,
@@ -122,28 +234,18 @@ class BaseTensorProxy:
             axis_separators=axis_separators,
         )
 
-    def __getitem__(self, keys) -> tirx.Buffer:
+    def __getitem__(self, keys) -> Var:
         assert isinstance(keys, tuple)
         # Single argument (the shape)
-        if all([not isinstance(s, (tuple, list, str)) for s in keys]):
+        if all(not isinstance(s, (tuple, list)) and not _is_dtype_arg(s) for s in keys):
             keys = (keys,)
         return self(*keys)
 
-    def from_ptr(
-        self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[PrimExpr, ...] | None = None
-    ) -> tirx.Buffer:
-        """Create a buffer from a pointer, shape, and data type.
-
-        Args:
-            pointer_var: The pointer variable
-            shape: The shape of the buffer
-            dtype: The data type of the buffer (default: float32)
-
-        Returns:
-            A buffer created from the given parameters
-        """
+    def from_ptr(self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:
+        """Create a tensor view from a pointer, shape, and data type."""
         dtype = _normalize_tensor_dtype(dtype)
-        return match_buffer(pointer_var, shape, dtype=dtype, strides=strides)
+        inferred_scope = _infer_scope_from_data(pointer_var) or self.default_scope
+        return match_buffer(pointer_var, shape, dtype=dtype, strides=strides, scope=inferred_scope)
 
 
 class TensorProxy(BaseTensorProxy):
@@ -153,12 +255,12 @@ class TensorProxy(BaseTensorProxy):
     the tensor should be by default contiguous.
     """
 
-    def __call__(self, shape: ShapeType | PrimExpr | int, dtype: DType = "float32", data=None, scope=None) -> tirx.Buffer:
+    def __call__(self, shape: ShapeType | Expr | int, dtype: DType = "float32", data=None, scope=None) -> Var:
         # Imported lazily: `tilelang.language.eager` pulls in the builder, which
         # imports this module transitively.
         from tilelang.language.eager.utils import construct_strides
 
-        if isinstance(shape, (int, PrimExpr)):
+        if isinstance(shape, (int, Expr)):
             shape = (shape,)
         return super().__call__(shape, dtype=dtype, strides=construct_strides(shape), data=data, scope=scope)
 
@@ -169,38 +271,26 @@ class StridedTensorProxy(BaseTensorProxy):
     This class implements the default tensor proxy with global memory scope, with the stride information required.
     """
 
-    def __call__(self, shape: ShapeType, strides: tuple[Any], dtype: DType = "float32", scope=None, *, data=None) -> tirx.Buffer:
+    def __call__(self, shape: ShapeType, strides: tuple[Any], dtype: DType = "float32", scope=None, *, data=None) -> Var:
         if len(shape) != len(strides):
             raise ValueError("Invalid shape/strides' dimensions")
         return super().__call__(shape, dtype=dtype, data=data, strides=strides, scope=scope)
 
 
 class FragmentBufferProxy(BaseTensorProxy):
-    """Proxy class for fragment memory buffers.
-
-    This class represents tensor proxies specifically for local fragment memory,
-    typically used in GPU tensor core operations.
-    """
+    """Proxy class for fragment memory buffers."""
 
     default_scope = "local.fragment"
 
 
 class SharedBufferProxy(BaseTensorProxy):
-    """Proxy class for shared memory buffers.
-
-    This class represents tensor proxies for dynamic shared memory,
-    commonly used in GPU shared memory operations.
-    """
+    """Proxy class for shared memory buffers."""
 
     default_scope = "shared.dyn"
 
 
 class LocalBufferProxy(BaseTensorProxy):
-    """Proxy class for local memory buffers.
-
-    This class represents tensor proxies for local memory scope,
-    typically used for temporary computations in GPU kernels.
-    """
+    """Proxy class for local memory buffers."""
 
     default_scope = "local"
 
@@ -226,7 +316,7 @@ if TYPE_CHECKING:
             data=None,
             strides=None,
             elem_offset=None,
-            scope=None,  # Changed to None to use class default
+            scope=None,
             align=None,
             offset_factor=None,
             buffer_type="",
@@ -235,7 +325,7 @@ if TYPE_CHECKING:
 
         @classmethod
         def from_ptr(
-            cls, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[PrimExpr, ...] | None = None
+            cls, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None
         ) -> Self: ...
 
     class Tensor(BaseTensor): ...
@@ -256,53 +346,57 @@ else:
 
 
 def ptr(dtype: DType | None = None, storage_scope: str = "global", *, is_size_var: bool = False) -> Var:
-    """Create a TIR var that represents a pointer.
+    """Create a TIRx var that represents a pointer.
 
     Parameters
     ----------
-    dtype: DType
-        The data type of the pointer.
-
-    storage_scope: str
+    dtype : DType | None
+        The element data type of the pointer (None for ``void*``).
+    storage_scope : str
         The storage scope of the pointer.
-
-    is_size_var: bool
-        Whether or not to return a SizeVar instead of Var.
+    is_size_var : bool
+        Kept for signature compatibility.
 
     Returns
     -------
-    res : PrimExpr
-        The new tirx.Var with type handle or casted expression with type handle.
+    Var
+        The new pointer ``ir.Var`` with ``PtrType``.
     """
-    return handle(dtype=dtype, storage_scope=storage_scope, is_size_var=is_size_var)
+    dtype_str = str(_dtypes.get_storage_dtype(dtype)) if dtype is not None else None
+    return T_ib.handle(dtype=dtype_str, storage_scope=storage_scope)
 
 
-def _get_pointer_type_annotation(value: object) -> tvm_ir.PointerType | None:
-    type_annotation = getattr(value, "type_annotation", None)
-    if isinstance(type_annotation, tvm_ir.PointerType):
-        return type_annotation
+def _get_pointer_type_annotation(value: object) -> ir.PtrType | None:
+    ty = getattr(value, "ty", None)
+    if isinstance(ty, ir.PtrType):
+        return ty
     return None
 
 
-def _materialize_pointer_from_addr(addr: PrimExpr, dtype: DType, storage_scope: str = "global") -> Var:
+def _materialize_pointer_from_addr(addr: Expr, dtype: DType, storage_scope: str = "global") -> Var:
     from tilelang.language.eager.builder import Builder
 
     builder = Builder.current()
     if builder is None:
         raise JITNoBuilderError("T.make_tensor() can only be used inside @tilelang.jit or @T.prim_func context. No Builder is available.")
 
-    value = addr if str(addr.dtype) == "handle" else tirx.reinterpret("handle", addr)
-    ptr_type = tvm_ir.PointerType(tvm_ir.PrimType(DataType(dtype)), storage_scope)
-    return bind(value, type_annotation=ptr_type)
+    storage_dtype = _dtypes.get_storage_dtype(dtype)
+    ptr_type = ir.PtrType(ir.PrimType(storage_dtype), storage_scope)
+    addr_ty = getattr(addr, "ty", None)
+    if isinstance(addr_ty, ir.PtrType) and tvm_ffi.structural_equal(addr_ty, ptr_type):
+        value = addr
+    else:
+        value = tirx.reinterpret(addr, ty=ptr_type)
+    return T_ib.bind_(value, ty=ptr_type)
 
 
 def make_tensor_from_addr(
-    addr: PrimExpr,
+    addr: Expr,
     shape: ShapeType,
     dtype: DType = "float32",
-    strides: tuple[PrimExpr, ...] | None = None,
+    strides: tuple[Expr, ...] | None = None,
     storage_scope: str = "global",
-) -> tirx.Buffer:
+) -> Var:
     from tilelang.language.eager.builder import Builder
 
     if Builder.current() is None:
@@ -312,21 +406,21 @@ def make_tensor_from_addr(
 
     dtype = _normalize_tensor_dtype(dtype)
     pointer_var = _materialize_pointer_from_addr(addr, dtype, storage_scope)
-    return buffer(shape, dtype=dtype, data=pointer_var, strides=strides, scope=storage_scope)
+    tv = _make_buffer_var(shape, dtype=dtype, data=pointer_var, strides=strides, scope=storage_scope)
+    tv._tl_backing_ptr = pointer_var
+    return tv
 
 
-def make_tensor(
-    ptr: Var | PrimExpr, shape: ShapeType, dtype: DType = "float32", strides: tuple[PrimExpr, ...] | None = None
-) -> tirx.Buffer:
+def make_tensor(ptr: Var | Expr, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:
     from tilelang.language.eager.builder import Builder
 
     if Builder.current() is None:
         raise JITNoBuilderError("T.make_tensor() can only be used inside @tilelang.jit or @T.prim_func context. No Builder is available.")
 
     dtype = _normalize_tensor_dtype(dtype)
-    if isinstance(ptr, Var):
+    if isinstance(ptr, Var) and (isinstance(getattr(ptr, "ty", None), ir.PtrType) or tirx.is_tensor_var(ptr)):
         return Tensor.from_ptr(ptr, shape, dtype, strides)
 
     ptr_type = _get_pointer_type_annotation(ptr)
-    storage_scope = ptr_type.storage_scope if ptr_type is not None and ptr_type.storage_scope else "global"
+    storage_scope = str(ptr_type.scope) if ptr_type is not None and ptr_type.scope is not None else "global"
     return make_tensor_from_addr(ptr, shape, dtype=dtype, strides=strides, storage_scope=storage_scope)

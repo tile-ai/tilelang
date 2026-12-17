@@ -2,8 +2,8 @@ import tilelang
 import tilelang.testing
 from tilelang.testing.ir import assert_call_count, collect_calls
 import tilelang.language as T
-from tilelang import tvm
-from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
+import tvm_tirx
+from tilelang.cuda.pipeline import CUDAPassPipelineBody, CUDAPassPipelineBodyPrologue
 from tilelang.transform import LowerAccessPtr
 
 
@@ -33,13 +33,13 @@ def issue_2123_atomic_load_repro(num_tiles, threads=32):
 
 
 def _assert_access_ptr_lowered(mod):
-    assert collect_calls(mod["main"], op="tirx.tvm_access_ptr")
+    assert collect_calls(mod["main"], op="tirx.address_of")
     assert_call_count(mod["main"], op="tl.access_ptr", count=0)
 
 
 def test_issue_2123_atomic_load_lower_access_ptr_direct():
     func = issue_2123_atomic_load_repro(4).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
 
     lowered = LowerAccessPtr()(mod)
 
@@ -48,13 +48,22 @@ def test_issue_2123_atomic_load_lower_access_ptr_direct():
 
 @tilelang.testing.requires_cuda
 def test_issue_2123_atomic_load_lower_access_ptr_pipeline():
-    target = tvm.target.Target("cuda", host="llvm")
+    target = tvm_tirx.target.Target("cuda", host="llvm")
     func = issue_2123_atomic_load_repro(4).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
 
-    lowered = CUDAPassPipelineBodyPrologue(mod, target)
+    prologue = CUDAPassPipelineBodyPrologue(mod, target)
+    assert collect_calls(prologue["main"], op="tl.access_ptr")
 
-    _assert_access_ptr_lowered(lowered)
+    lowered = CUDAPassPipelineBody(mod, target)
+    for lowered_func in lowered.functions.values():
+        if isinstance(lowered_func, tvm_tirx.tirx.Function):
+            assert_call_count(lowered_func, op="tl.access_ptr", count=0)
+    assert any(
+        collect_calls(lowered_func, op="tirx.address_of")
+        for lowered_func in lowered.functions.values()
+        if isinstance(lowered_func, tvm_tirx.tirx.Function)
+    )
 
 
 if __name__ == "__main__":

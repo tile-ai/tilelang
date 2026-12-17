@@ -11,8 +11,7 @@ Usage
 
     # Pass chain with named steps
     pass_diff(func, [
-        ("AnnotateDeviceRegions", tvm.tirx.transform.AnnotateDeviceRegions()),
-        ("SplitHostDevice",       tvm.tirx.transform.SplitHostDevice()),
+        ("SplitHostDevice",       tilelang.transform.SplitHostDevice()),
         ("ThreadSync",            tilelang.transform.ThreadSync("shared")),
     ])
 
@@ -31,7 +30,7 @@ import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tilelang.tvm import IRModule
+    from tvm_tirx import IRModule
 
 # ANSI color codes
 _RED = "\033[91m"
@@ -48,12 +47,12 @@ _RESET = "\033[0m"
 
 
 def _to_mod(func_or_mod) -> IRModule:
-    """Convert a PrimFunc or IRModule to IRModule."""
-    from tilelang import tvm
+    """Convert a tirx.Function or IRModule to IRModule."""
+    import tvm_tirx
 
-    if isinstance(func_or_mod, tvm.IRModule):
+    if isinstance(func_or_mod, tvm_tirx.IRModule):
         return func_or_mod
-    return tvm.IRModule({"main": func_or_mod})
+    return tvm_tirx.IRModule({"main": func_or_mod})
 
 
 def _get_script(mod: IRModule) -> str:
@@ -1039,7 +1038,7 @@ def pass_diff(
 
     Parameters
     ----------
-    func_or_mod : PrimFunc or IRModule
+    func_or_mod : tirx.Function or IRModule
         The starting IR.
     passes : Pass or list[Pass] or list[tuple[str, Pass]]
         A single pass, a list of passes, or a list of (name, pass) pairs.

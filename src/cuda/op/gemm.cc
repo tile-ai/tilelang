@@ -4,7 +4,11 @@
  */
 
 #include "op/gemm.h"
+#include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include <tvm/ffi/dtype.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 
 #include "cuda/op/builtin.h"
@@ -12,8 +16,6 @@
 #include "op/tcgen5_meta.h"
 #include "op/utils.h"
 #include "span_utils.h"
-
-#include <tvm/tirx/transform.h>
 
 #include <algorithm>
 #include <cmath>
@@ -37,40 +39,43 @@ constexpr const char *kCudaFMA = "cuda.fma";
 constexpr const char *kCudaWGMMA = "cuda.wgmma";
 constexpr const char *kCudaTCGEN05 = "cuda.tcgen05";
 
+bool IsTFloat32Operand(const GemmNode &op, const TensorVar &buf) {
+  return buf.dtype().MatchesElementType(DLDataTypeCode::kDLFloat, 32) &&
+         IsTFloat32Tag(op.GetDtypeTag(buf));
+}
+
 bool CheckWgmma(const GemmNode &op) {
-  if (op.b_.scope() != "shared.dyn" && op.b_.scope() != "shared") {
+  if (!IsSharedBuffer(op.b_)) {
     return false;
   }
 
-  if (op.c_->dtype == DataType::Float(16)) {
-    if (op.a_->dtype == DataType::Float(16) &&
-        op.b_->dtype == DataType::Float(16))
+  PrimType a = op.a_.dtype(), b = op.b_.dtype(), c = op.c_.dtype();
+  if (c == PrimType::Float(16)) {
+    if (a == PrimType::Float(16) && b == PrimType::Float(16))
       return op.k_ % 16 == 0;
-    if (op.a_->dtype.is_float8() && op.b_->dtype.is_float8())
+    if (IsFloat8Type(a) && IsFloat8Type(b))
       return (!op.transA_) && op.transB_ && op.k_ % 32 == 0;
     return false;
   }
-  if (op.c_->dtype == DataType::Float(32)) {
-    if (op.a_->dtype == DataType::Float(16) &&
-        op.b_->dtype == DataType::Float(16))
+  if (c == PrimType::Float(32)) {
+    if (a == PrimType::Float(16) && b == PrimType::Float(16))
       return op.k_ % 16 == 0;
-    if (op.a_->dtype == DataType::BFloat(16) &&
-        op.b_->dtype == DataType::BFloat(16))
+    if (a == PrimType::BFloat(16) && b == PrimType::BFloat(16))
       return op.k_ % 16 == 0;
-    if (op.a_->dtype.is_tfloat32() && op.b_->dtype.is_tfloat32())
+    if (IsTFloat32Operand(op, op.a_) && IsTFloat32Operand(op, op.b_))
       return (!op.transA_) && op.transB_ && op.k_ % 8 == 0;
-    if (op.a_->dtype.is_float8() && op.b_->dtype.is_float8())
+    if (IsFloat8Type(a) && IsFloat8Type(b))
       return (!op.transA_) && op.transB_ && op.k_ % 32 == 0;
     return false;
   }
-  if (op.c_->dtype == DataType::Int(32)) {
-    if (op.a_->dtype == DataType::Int(8) && op.b_->dtype == DataType::Int(8))
+  if (c == PrimType::Int(32)) {
+    if (a == PrimType::Int(8) && b == PrimType::Int(8))
       return (!op.transA_) && op.transB_ && op.k_ % 32 == 0;
-    if (op.a_->dtype == DataType::Int(8) && op.b_->dtype == DataType::UInt(8))
+    if (a == PrimType::Int(8) && b == PrimType::UInt(8))
       return (!op.transA_) && op.transB_ && op.k_ % 32 == 0;
-    if (op.a_->dtype == DataType::UInt(8) && op.b_->dtype == DataType::Int(8))
+    if (a == PrimType::UInt(8) && b == PrimType::Int(8))
       return (!op.transA_) && op.transB_ && op.k_ % 32 == 0;
-    if (op.a_->dtype == DataType::UInt(8) && op.b_->dtype == DataType::UInt(8))
+    if (a == PrimType::UInt(8) && b == PrimType::UInt(8))
       return (!op.transA_) && op.transB_ && op.k_ % 32 == 0;
     return false;
   }
@@ -82,8 +87,11 @@ bool AllowTcgen5Mma(const GemmNode &op, Target target) {
                   IsSharedBuffer(op.b_) && IsTmemBuffer(op.c_);
   if (!TargetIsSm100(target) || !scope_ok)
     return false;
-  DataType ab_dtype = IsTmemBuffer(op.a_) ? op.b_->dtype : op.a_->dtype;
-  return GetTCGEN5MMAMeta(op.m_, op.n_, op.k_, ab_dtype, op.c_->dtype).first;
+  const TensorVar &ab_buf = IsTmemBuffer(op.a_) ? op.b_ : op.a_;
+  return GetTCGEN5MMAMeta(op.m_, op.n_, op.k_, ab_buf.dtype(), op.c_.dtype(),
+                          /*disable_2cta=*/false, /*disable_ws=*/false,
+                          op.GetDtypeTag(ab_buf))
+      .first;
 }
 
 bool AllowWgmma(const GemmNode &op, int block_size, Target target) {
@@ -91,7 +99,7 @@ bool AllowWgmma(const GemmNode &op, int block_size, Target target) {
 
   int warp_size = TargetCudaGetWarpSize(target);
   int num_warps = block_size / warp_size;
-  return !ctxt->GetConfig(kDisableWGMMA, Optional<Bool>()).value_or(false) &&
+  return !ctxt->GetConfig<bool>(kDisableWGMMA).value_or(false) &&
          TargetIsHopper(target) && op.m_ >= 64 && num_warps % 4 == 0 &&
          CheckWgmma(op);
 }
@@ -105,23 +113,23 @@ bool AllowVoltaMma(const GemmNode &op) {
   if (op.transA_) {
     return false;
   }
-  if (op.a_->dtype != DataType::Float(16) ||
-      op.b_->dtype != DataType::Float(16)) {
+  if (op.a_.dtype() != PrimType::Float(16) ||
+      op.b_.dtype() != PrimType::Float(16)) {
     return false;
   }
-  if (op.c_->dtype != DataType::Float(16) &&
-      op.c_->dtype != DataType::Float(32)) {
+  if (op.c_.dtype() != PrimType::Float(16) &&
+      op.c_.dtype() != PrimType::Float(32)) {
     return false;
   }
   return op.m_ % 16 == 0 && op.n_ % 16 == 0 && op.k_ % 4 == 0;
 }
 
 bool Use2CtaRequested(const GemmNode &op) {
-  if (auto val = op.annotations_.Get("use_2cta")) {
-    const auto *imm = val.value().as<IntImmNode>();
-    ICHECK(imm) << "use_2cta annotation must be an IntImmNode";
-    return imm->value != 0;
+  if (auto val = TryGetIntAnnotation(op.annotations_, "use_2cta")) {
+    return *val != 0;
   }
+  ICHECK(!op.annotations_.count("use_2cta"))
+      << "use_2cta annotation must be an integer";
   return false;
 }
 
@@ -129,44 +137,47 @@ bool Use2CtaRequested(const GemmNode &op) {
 // Dtype-only on purpose: SM75 MMA handles the same scopes and transposes as
 // the generic path, so scope checks here would wrongly demote f16 to FMA.
 bool AllowTuringMma(const GemmNode &op) {
-  DataType a = op.a_->dtype;
-  if (a != op.b_->dtype) {
+  PrimType a = op.a_.dtype();
+  if (a != op.b_.dtype() ||
+      IsTFloat32Operand(op, op.a_) != IsTFloat32Operand(op, op.b_)) {
     return false;
   }
-  if (a == DataType::Float(16)) {
-    return op.c_->dtype == DataType::Float(16) ||
-           op.c_->dtype == DataType::Float(32);
+  if (a == PrimType::Float(16)) {
+    return op.c_.dtype() == PrimType::Float(16) ||
+           op.c_.dtype() == PrimType::Float(32);
   }
-  if ((a.is_int() || a.is_uint()) && (a.bits() == 8 || a.bits() == 4)) {
-    return op.c_->dtype == DataType::Int(32);
+  if ((IsIntType(a) || IsUIntType(a)) && (a.bits() == 8 || a.bits() == 4)) {
+    return op.c_.dtype() == PrimType::Int(32);
   }
   return false;
 }
 
 bool AllowAmpereMMA(const GemmNode &op, Target target) {
-  DataType a = op.a_->dtype, b = op.b_->dtype, c = op.c_->dtype;
-  if (a.is_float8() && b.is_float8()) {
+  PrimType a = op.a_.dtype(), b = op.b_.dtype(), c = op.c_.dtype();
+  if (IsFloat8Type(a) && IsFloat8Type(b)) {
     return TargetHasSMVersionGE(target, 89) &&
-           (c == DataType::Float(16) || c == DataType::Float(32));
+           (c == PrimType::Float(16) || c == PrimType::Float(32));
   }
-  if (a != b) {
+  bool a_tf32 = IsTFloat32Operand(op, op.a_);
+  bool b_tf32 = IsTFloat32Operand(op, op.b_);
+  if (a != b || a_tf32 != b_tf32) {
     return false;
   }
-  if (a == DataType::Float(16)) {
-    return c == DataType::Float(16) || c == DataType::Float(32);
+  if (a == PrimType::Float(16)) {
+    return c == PrimType::Float(16) || c == PrimType::Float(32);
   }
-  if ((a.is_int() || a.is_uint()) && (a.bits() == 8 || a.bits() == 4)) {
-    return c == DataType::Int(32);
+  if ((IsIntType(a) || IsUIntType(a)) && (a.bits() == 8 || a.bits() == 4)) {
+    return c == PrimType::Int(32);
   }
-  if (a.is_tfloat32() && b.is_tfloat32()) {
-    return c == DataType::Float(32);
+  if (a_tf32 && b_tf32) {
+    return c == PrimType::Float(32);
   }
-  if (a == DataType::BFloat(16))
-    return c == DataType::Float(32);
-  if (a == DataType::Float(32))
-    return c == DataType::Float(32);
-  if (a == DataType::Float(64))
-    return c == DataType::Float(64);
+  if (a == PrimType::BFloat(16))
+    return c == PrimType::Float(32);
+  if (a == PrimType::Float(32))
+    return c == PrimType::Float(32);
+  if (a == PrimType::Float(64))
+    return c == PrimType::Float(64);
   return false;
 }
 
@@ -175,50 +186,51 @@ bool AllowAmpereMMA(const GemmNode &op, Target target) {
 // CUTE_INVALID_CONTROL_PATH, so without this gate nvcc succeeds and the
 // device traps at launch with a bare `device-side assert triggered`.
 bool NeedsSm89Fp8Mma(const GemmNode &op) {
-  return op.a_->dtype.is_float8() || op.b_->dtype.is_float8();
+  return IsFloat8Type(op.a_.dtype()) || IsFloat8Type(op.b_.dtype());
 }
 
 void FatalFp8MmaUnavailable(const GemmNode &op, Target target) {
   LOG(FATAL) << "T.gemm() with fp8 operands requires a CUDA target with fp8 "
                 "mma.sync atoms (SM89+), but got target="
-             << target << " with A(dtype=" << op.a_->dtype
-             << "), B(dtype=" << op.b_->dtype
+             << target->str() << " with A(dtype=" << op.a_.dtype()
+             << "), B(dtype=" << op.b_.dtype()
              << "). SM80/SM86 have no .e4m3/.e5m2 mma instruction; the kernel "
                 "would compile and then trap at launch."
-             << SpanHintSuffix({op.a_->span, op.b_->span, op.c_->span});
+             << SpanHintSuffix({op.a_->loc, op.b_->loc, op.c_->loc});
 }
 
 void FatalWgmmaUnavailable(const GemmNode &op, Target target) {
   LOG(FATAL) << "T.wgmma_gemm() requires Hopper WGMMA lowering, but "
                 "constraints were not satisfied. Got target="
-             << target << ", A(scope=" << op.a_.scope()
-             << ", dtype=" << op.a_->dtype << "), B(scope=" << op.b_.scope()
-             << ", dtype=" << op.b_->dtype << "), C(scope=" << op.c_.scope()
-             << ", dtype=" << op.c_->dtype << "), M=" << op.m_
+             << target->str() << ", A(scope=" << op.a_.scope()
+             << ", dtype=" << op.a_.dtype() << "), B(scope=" << op.b_.scope()
+             << ", dtype=" << op.b_.dtype() << "), C(scope=" << op.c_.scope()
+             << ", dtype=" << op.c_.dtype() << "), M=" << op.m_
              << ", N=" << op.n_ << ", K=" << op.k_ << "."
-             << SpanHintSuffix({op.a_->span, op.b_->span, op.c_->span});
+             << SpanHintSuffix({op.a_->loc, op.b_->loc, op.c_->loc});
 }
 
 void FatalTcgen5Unavailable(const GemmNode &op, Target target) {
   LOG(FATAL) << "T.tcgen05_gemm() requires Blackwell TCGEN5MMA lowering, "
                 "but constraints were not satisfied. Got target="
-             << target << ", A(scope=" << op.a_.scope()
-             << ", dtype=" << op.a_->dtype << "), B(scope=" << op.b_.scope()
-             << ", dtype=" << op.b_->dtype << "), C(scope=" << op.c_.scope()
-             << ", dtype=" << op.c_->dtype << "), M=" << op.m_
+             << target->str() << ", A(scope=" << op.a_.scope()
+             << ", dtype=" << op.a_.dtype() << "), B(scope=" << op.b_.scope()
+             << ", dtype=" << op.b_.dtype() << "), C(scope=" << op.c_.scope()
+             << ", dtype=" << op.c_.dtype() << "), M=" << op.m_
              << ", N=" << op.n_ << ", K=" << op.k_ << "."
-             << SpanHintSuffix({op.a_->span, op.b_->span, op.c_->span});
+             << SpanHintSuffix({op.a_->loc, op.b_->loc, op.c_->loc});
 }
 
 void FatalMmaSyncUnavailable(const GemmNode &op, Target target) {
   LOG(FATAL)
       << "T.gemm requires native mma.sync lowering on Ampere/Ada, "
          "but the operand dtype configuration is not supported. Got target="
-      << target << ", A(scope=" << op.a_.scope() << ", dtype=" << op.a_->dtype
-      << "), B(scope=" << op.b_.scope() << ", dtype=" << op.b_->dtype
-      << "), C(scope=" << op.c_.scope() << ", dtype=" << op.c_->dtype
-      << "), M=" << op.m_ << ", N=" << op.n_ << ", K=" << op.k_ << "."
-      << SpanHintSuffix({op.a_->span, op.b_->span, op.c_->span});
+      << target->str() << ", A(scope=" << op.a_.scope()
+      << ", dtype=" << op.a_.dtype() << "), B(scope=" << op.b_.scope()
+      << ", dtype=" << op.b_.dtype() << "), C(scope=" << op.c_.scope()
+      << ", dtype=" << op.c_.dtype() << "), M=" << op.m_ << ", N=" << op.n_
+      << ", K=" << op.k_ << "."
+      << SpanHintSuffix({op.a_->loc, op.b_->loc, op.c_->loc});
 }
 
 std::pair<int, int>
@@ -460,7 +472,7 @@ struct Gemm {
   }
 
   static bool ReuseExistingSharedLayout(String gemm_inst, const tvm::tl::Gemm &,
-                                        const Buffer &, const Layout &,
+                                        const tirx::TensorVar &, const Layout &,
                                         const Target &) {
     return gemm_inst == kCudaMMA || gemm_inst == kCudaMMABlockScaled;
   }
@@ -493,29 +505,36 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
   refl::GlobalDef().def(
       "tl.get_tcgen5_mma_meta",
-      [](int M, int N, int K, DataType ab_dtype, DataType c_dtype,
-         bool disable_2cta, bool disable_ws = false) {
-        auto [success, meta] = GetTCGEN5MMAMeta(M, N, K, ab_dtype, c_dtype,
-                                                disable_2cta, disable_ws);
-        Array<Integer> result;
+      [](int M, int N, int K, AnyView ab_dtype_arg, AnyView c_dtype_arg,
+         bool disable_2cta, bool disable_ws) {
+        auto [ab_dtype, ab_tag] = tl::ParseDtypeAndTag(ab_dtype_arg);
+        auto [c_dtype, c_tag] = tl::ParseDtypeAndTag(c_dtype_arg);
+        (void)c_tag;
+        auto [success, meta] = GetTCGEN5MMAMeta(
+            M, N, K, ab_dtype, c_dtype, disable_2cta, disable_ws, ab_tag);
+        Array<IntImm> result;
         if (success) {
-          result.push_back(Integer(meta.atom_m));
-          result.push_back(Integer(meta.atom_n));
-          result.push_back(Integer(meta.atom_k));
-          result.push_back(Integer(meta.enable_ws));
-          result.push_back(Integer(meta.enable_2cta));
+          result.push_back(IntImm::Int32(meta.atom_m));
+          result.push_back(IntImm::Int32(meta.atom_n));
+          result.push_back(IntImm::Int32(meta.atom_k));
+          result.push_back(IntImm::Int32(meta.enable_ws ? 1 : 0));
+          result.push_back(IntImm::Int32(meta.enable_2cta ? 1 : 0));
         }
         return result;
       });
   refl::GlobalDef().def(
       "tl.get_tcgen5_instr_desc",
-      [](int atom_m, int atom_n, int atom_k, DataType a_dtype, DataType b_dtype,
-         DataType c_dtype, bool a_is_k_major, bool b_is_k_major, int scale_in_a,
-         int scale_in_b) {
+      [](int atom_m, int atom_n, int atom_k, AnyView a_dtype_arg,
+         AnyView b_dtype_arg, AnyView c_dtype_arg, bool a_is_k_major,
+         bool b_is_k_major, int scale_in_a, int scale_in_b) {
+        auto [a_dtype, a_tag] = tl::ParseDtypeAndTag(a_dtype_arg);
+        auto [b_dtype, b_tag] = tl::ParseDtypeAndTag(b_dtype_arg);
+        auto [c_dtype, c_tag] = tl::ParseDtypeAndTag(c_dtype_arg);
+        (void)c_tag;
         uint32_t desc = GetTCGEN5InstrDesc(
             atom_m, atom_n, atom_k, a_dtype, b_dtype, c_dtype, a_is_k_major,
-            b_is_k_major, scale_in_a, scale_in_b);
-        return Integer(static_cast<int64_t>(desc));
+            b_is_k_major, scale_in_a, scale_in_b, a_tag, b_tag);
+        return IntImm::Int64(static_cast<int64_t>(desc));
       });
 }
 

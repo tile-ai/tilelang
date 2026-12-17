@@ -5,18 +5,27 @@
 
 #include "pto_parallel_layout.h"
 
-#include <tvm/arith/analyzer.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/op.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/iter_affine_map.h>
+#include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "layout/utils.h"
 #include "pto_index_analysis.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -34,14 +43,20 @@ namespace {
 // body (including serial loops between parallel layers).
 class PtoParallelLoopCollector : public tirx::StmtExprVisitor {
 public:
-  Array<IterVar> loop_vars;
+  struct LoopEntry {
+    PrimVar var;
+    Range dom;
+  };
+  std::vector<LoopEntry> loop_vars;
 
-  void VisitStmt_(const ForNode *op) final {
+  using tirx::StmtExprVisitor::Visit;
+  using tirx::StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
     if (op->kind == ForKind::kParallel) {
-      loop_vars.push_back(IterVar(Range(op->min, op->extent), op->loop_var,
-                                  IterVarType::kDataPar));
+      loop_vars.push_back({op->var, Range(op->begin, op->end)});
     }
-    tirx::StmtExprVisitor::VisitStmt_(op);
+    return tirx::StmtExprVisitor::Visit_(op);
   }
 };
 
@@ -55,7 +70,7 @@ public:
 class PtoAccessCollector : public tirx::StmtExprVisitor {
 public:
   struct Access {
-    Buffer buffer;
+    TensorVar buffer;
     Array<PrimExpr> indices;
     bool is_write;
     /*! The definition environment at this access's program point
@@ -64,31 +79,68 @@ public:
   };
   std::vector<Access> accesses;
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    accesses.push_back({op->buffer, op->indices, /*is_write=*/true, bind_env_});
-    tirx::StmtExprVisitor::VisitStmt_(op);
+  using tirx::StmtExprVisitor::Visit;
+  using tirx::StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      accesses.push_back(
+          {tv.value(), op->indices, /*is_write=*/true, bind_env_});
+    }
+    return tirx::StmtExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const BufferLoadNode *op) final {
-    accesses.push_back(
-        {op->buffer, op->indices, /*is_write=*/false, bind_env_});
-    tirx::StmtExprVisitor::VisitExpr_(op);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      accesses.push_back(
+          {tv.value(), op->indices, /*is_write=*/false, bind_env_});
+    }
+    return tirx::StmtExprVisitor::Visit_(op);
   }
-  void VisitStmt_(const BindNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
     // Flat sequence semantics (same as the consumers): the value is
     // visited *before* the var is registered, so a self reference is not
-    // in scope; every bind — including load-valued ones — is registered
-    // so ResolveIndexAliases can apply its loaded-value identity rule
-    // along alias chains.
-    tirx::StmtExprVisitor::VisitStmt_(op);
-    bind_env_.Set(op->var, op->value);
+    // in scope; every scalar bind — including load-valued ones — is
+    // registered so ResolveIndexAliases can apply its loaded-value identity
+    // rule along alias chains.
+    auto res = tirx::StmtExprVisitor::Visit_(op);
+    if (auto prim_val = op->value.as<PrimExpr>()) {
+      bind_env_.Set(op->var, prim_val.value());
+    }
+    return res;
   }
-  void VisitStmt_(const AttrStmtNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     // Nested statement scope (mirror of the consumers' rule):
-    // binds defined inside an AttrStmt body must not leak to later
+    // binds defined inside a RegionStmt body must not leak to later
     // siblings, while outer binds stay visible inside.
     Map<Var, PrimExpr> saved = bind_env_;
-    tirx::StmtExprVisitor::VisitStmt_(op);
+    auto res = tirx::StmtExprVisitor::Visit_(op);
     bind_env_ = std::move(saved);
+    return res;
+  }
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    Map<Var, PrimExpr> saved = bind_env_;
+    auto res = tirx::StmtExprVisitor::Visit_(op);
+    bind_env_ = std::move(saved);
+    return res;
+  }
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+    if (auto res = Visit(op->condition)) {
+      return res;
+    }
+    Map<Var, PrimExpr> saved = bind_env_;
+    if (auto res = Visit(op->then_case)) {
+      bind_env_ = std::move(saved);
+      return res;
+    }
+    bind_env_ = saved;
+    if (op->else_case.has_value()) {
+      if (auto res = Visit(op->else_case.value())) {
+        bind_env_ = std::move(saved);
+        return res;
+      }
+      bind_env_ = std::move(saved);
+    }
+    return std::nullopt;
   }
 
 private:
@@ -121,16 +173,16 @@ std::pair<int64_t, int64_t> CheckedPaddingForInference(int64_t extent,
   }
 }
 
-int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
+int PtoRequiredVectorDim(const For &root, const PrimVar &iv, const PrimVar &jv,
                          int64_t M, int64_t N, int64_t lanes,
                          std::string *why) {
-  PtoAccessCollector collector;
-  collector(root->body);
+  auto collector = ffi::make_object<PtoAccessCollector>();
+  collector->Visit(root->body);
 
   auto candidate_ok = [&](bool select_inner) -> bool {
     const int64_t sel_extent = select_inner ? N : M;
-    const Var &sel_var = select_inner ? jv : iv;
-    const Var &kept_var = select_inner ? iv : jv;
+    const PrimVar &sel_var = select_inner ? jv : iv;
+    const PrimVar &kept_var = select_inner ? iv : jv;
     const int64_t kept_extent = select_inner ? M : N;
     // A non-divisible extent is padded to P = ceil(E/L)*L when the
     // fragment is built; the candidate proof below works over the padded
@@ -145,11 +197,11 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
         CheckedPaddingForInference(sel_extent, lanes);
     (void)pad;
     const int64_t chunk_count = padded_extent / lanes;
-    DataType dt = sel_var.dtype();
-    Var lane("probe_lane", dt);
-    Var q("probe_q", dt);
+    PrimType dt = sel_var.ty();
+    PrimVar lane("probe_lane", dt);
+    PrimVar q("probe_q", dt);
     PrimExpr sel_expr = q * IntImm(dt, lanes) + lane;
-    for (const auto &access : collector.accesses) {
+    for (const auto &access : collector->accesses) {
       // Resolve Bind aliases per index with the shared resolver (cycle /
       // depth / loaded-value failure, 4096-node budget, error conversion)
       // against this access's program-point environment, then apply the
@@ -193,7 +245,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
       for (const auto &idx : resolved) {
         indices_after.push_back(SubstituteVar(idx, sel_var.get(), sel_expr));
       }
-      Array<PrimExpr> raw = access.buffer->ElemOffset(indices_after);
+      Array<PrimExpr> raw = access.buffer.ty()->ElemOffset(indices_after);
       if (raw.size() != 1) {
         *why = "multi-axis element offsets are not supported";
         return false;
@@ -201,25 +253,35 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
       PrimExpr off = raw[0];
       Array<PrimExpr> start_indices;
       for (const auto &idx : indices_after) {
-        start_indices.push_back(SubstituteVar(idx, lane.get(), make_zero(dt)));
+        start_indices.push_back(SubstituteVar(idx, lane.get(), MakeZero(dt)));
       }
-      PrimExpr start = access.buffer->ElemOffset(start_indices)[0];
-      arith::Analyzer probe;
-      probe.Bind(lane, Range::FromMinExtent(make_zero(dt), IntImm(dt, lanes)));
+      PrimExpr start = access.buffer.ty()->ElemOffset(start_indices)[0];
+      AnalyzerContext probe;
+      probe.Bind(lane, Range::FromMinExtent(MakeZero(dt), IntImm(dt, lanes)));
       // In-row chunk range only: q is the per-row chunk index in [0, Q),
       // never the global position (K*Q for a kept extent K). The kept
       // coordinate is separately bounded below, so the proof domain is
       // exactly (q, lane, kept) — the same domain the final consumers'
       // proof uses.
       probe.Bind(q,
-                 Range::FromMinExtent(make_zero(dt), IntImm(dt, chunk_count)));
+                 Range::FromMinExtent(MakeZero(dt), IntImm(dt, chunk_count)));
       // The kept coordinate is bounded by its loop extent; the
       // final consumers' proof binds the same fact.
-      probe.Bind(kept_var,
-                 Range::FromMinExtent(make_zero(dt), IntImm(dt, kept_extent)));
-      const bool continuous = probe.CanProveEqual(off, start + lane);
+      PrimType kept_dt = kept_var.ty();
+      constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
+      if (kept_extent < 0 ||
+          (kept_dt == PrimType::Int(32) && kept_extent > kMaxIndex)) {
+        *why = "kept dimension extent is negative or overflows int32";
+        return false;
+      }
+      probe.Bind(kept_var, Range::FromMinExtent(MakeZero(kept_dt),
+                                                IntImm(kept_dt, kept_extent)));
+      PrimType off_dt = off.ty();
+      PrimExpr lane_in_off =
+          (off_dt == dt) ? PrimExpr(lane) : prim::cast(lane, off_dt);
+      const bool continuous = probe.CanProveEqual(off, start + lane_in_off);
       const bool uniform = probe.CanProveEqual(
-          off, probe.Simplify(SubstituteVar(off, lane.get(), make_zero(dt))));
+          off, probe.Simplify(SubstituteVar(off, lane.get(), MakeZero(dt))));
       if (!continuous && !(uniform && !access.is_write)) {
         std::ostringstream oss;
         oss << "buffer `" << access.buffer->name << "` ("
@@ -286,30 +348,43 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
 // VerifyParallelToPTO; the checks below are only the minimal conditions
 // needed to construct a valid layout, reported as layout-inference errors.
 Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
-  PtoParallelLoopCollector loop_collector;
-  loop_collector(root);
-  const Array<IterVar> &loop_vars = loop_collector.loop_vars;
+  auto loop_collector = ffi::make_object<PtoParallelLoopCollector>();
+  loop_collector->Visit(root);
+  const auto &loop_vars = loop_collector->loop_vars;
 
-  const int64_t *lanes_ptr = as_const_int(lane_bounds->extent);
-  ICHECK(lanes_ptr != nullptr && *lanes_ptr > 0)
+  std::optional<int64_t> lanes_opt = AsConstInt(lane_bounds->extent);
+  ICHECK(lanes_opt.has_value() && *lanes_opt > 0)
       << "[PTO layout inference] lane count must be a positive compile-time "
          "constant, got "
       << lane_bounds->extent;
-  int64_t lanes = *lanes_ptr;
+  int64_t lanes = *lanes_opt;
+  constexpr int64_t kMaxIndex = std::numeric_limits<int32_t>::max();
+  if (lanes > kMaxIndex) {
+    std::ostringstream oss;
+    oss << "[PTO layout inference] lane count " << lanes
+        << " overflows the int32 index space";
+    throw LoopLayoutInjectiveException(oss.str());
+  }
 
   // Loop extents must be compile-time constants. Keep the
   // int64 value: narrowing here would silently truncate large static
   // extents.
   std::vector<int64_t> extents;
   for (const auto &iv : loop_vars) {
-    const int64_t *ext = as_const_int(iv->dom->extent);
-    ICHECK(ext != nullptr)
+    std::optional<int64_t> ext = AsConstInt(iv.dom->extent);
+    ICHECK(ext.has_value())
         << "[PTO layout inference] requires compile-time constant loop "
            "extents, got "
-        << iv->dom->extent << " for loop " << iv->var->name_hint;
-    ICHECK(is_zero(iv->dom->min))
-        << "[PTO layout inference] requires loop min = 0, got " << iv->dom->min
-        << " for loop " << iv->var->name_hint;
+        << iv.dom->extent << " for loop " << iv.var->name;
+    ICHECK(prim::IsZero(iv.dom->begin))
+        << "[PTO layout inference] requires loop min = 0, got " << iv.dom->begin
+        << " for loop " << iv.var->name;
+    if (*ext < 0) {
+      std::ostringstream oss;
+      oss << "[PTO layout inference] loop extent must be non-negative, got "
+          << *ext << " for loop " << iv.var->name;
+      throw LoopLayoutInjectiveException(oss.str());
+    }
     extents.push_back(*ext);
   }
   ICHECK(loop_vars.size() == 1u || loop_vars.size() == 2u)
@@ -319,27 +394,29 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
 
   // 1D mapping: t = i, lane = i % L,
   // forward_index = [i // L]. A non-divisible extent E is padded to
-  // P = ceil(E/L)*L in the *fragment input space only* — the IterVar extent
+  // P = ceil(E/L)*L in the *fragment input space only* — the input extent
   // below is the padded one, while buffer addresses keep using the real
   // extents/strides (the tail's readable range is a caller precondition).
-  DataType idx_dtype = loop_vars[0]->var.dtype();
-  PrimExpr flattened;
+  // FragmentNode always constructs int32 forward_vars_ (MakeLayoutVars), so
+  // normalize fragment construction to PrimType::Int(32) after checking bounds.
+  const PrimType frag_dtype = PrimType::Int(32);
+  PrimExpr flattened = MakeZero(frag_dtype);
   // The forward vars handed to the Fragment constructor: the selected
-  // dimension's IterVar is padded up to P so the thread extent L times the
+  // dimension's extent is padded up to P so the thread extent L times the
   // chunk extent P/L covers the padded input space bijectively; the kept
   // dimension keeps its original extent.
-  Array<IterVar> frag_vars;
+  Array<PrimExpr> frag_input_size;
+  Array<PrimVar> frag_vars;
   if (loop_vars.size() == 1u) {
     const int64_t E = extents[0];
     const auto [pad, P] = CheckedPaddingForInference(E, lanes);
-    frag_vars = loop_vars;
-    if (pad != 0) {
-      // Reuse the loop var; only the input-space extent is padded.
-      frag_vars.Set(0, IterVar(Range::FromMinExtent(make_zero(idx_dtype),
-                                                    IntImm(idx_dtype, P)),
-                               loop_vars[0]->var, IterVarType::kDataPar));
-    }
-    flattened = frag_vars[0]->var;
+    (void)pad;
+    PrimVar i_frag = (loop_vars[0].var.ty() == frag_dtype)
+                         ? loop_vars[0].var
+                         : PrimVar(loop_vars[0].var->name, frag_dtype);
+    frag_input_size = {IntImm(frag_dtype, P)};
+    frag_vars = {i_frag};
+    flattened = i_frag;
   } else {
     // 2D mapping: the vectorized dimension is
     // chosen from the buffer accesses (indices + strides), then the
@@ -349,8 +426,8 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
     // padded input space. Both extents stay compile-time constants.
     const int64_t M = extents[0];
     const int64_t N = extents[1];
-    const Var &i_var = loop_vars[0]->var;
-    const Var &j_var = loop_vars[1]->var;
+    const PrimVar &i_var = loop_vars[0].var;
+    const PrimVar &j_var = loop_vars[1].var;
     std::string candidate_why;
     int required =
         PtoRequiredVectorDim(root, i_var, j_var, M, N, lanes, &candidate_why);
@@ -370,11 +447,12 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
     const int64_t kept_extent = select_inner ? M : N;
     // Shared checked padding for the selected dimension.
     const auto [pad, P_sel] = CheckedPaddingForInference(sel_extent, lanes);
+    (void)pad;
     // The flattened product K*P_sel indexes the int32 loop-var space; both
     // operands of every t = kept * P_sel + sel evaluation must stay
     // representable.
-    if (P_sel > std::numeric_limits<int32_t>::max() ||
-        kept_extent > std::numeric_limits<int32_t>::max() / P_sel) {
+    if (P_sel > kMaxIndex || kept_extent > kMaxIndex ||
+        (P_sel > 0 && kept_extent > kMaxIndex / P_sel)) {
       std::ostringstream oss;
       oss << "[PTO layout inference] padded flattened extent " << kept_extent
           << "*" << P_sel
@@ -383,25 +461,22 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
           << lanes;
       throw LoopLayoutInjectiveException(oss.str());
     }
-    frag_vars = loop_vars;
-    if (pad != 0) {
-      frag_vars.Set(select_inner ? 1 : 0,
-                    IterVar(Range::FromMinExtent(make_zero(idx_dtype),
-                                                 IntImm(idx_dtype, P_sel)),
-                            select_inner ? j_var : i_var,
-                            IterVarType::kDataPar));
-    }
-    flattened = select_inner ? i_var * IntImm(idx_dtype, P_sel) + j_var
-                             : j_var * IntImm(idx_dtype, P_sel) + i_var;
+    const int64_t P_M = select_inner ? M : P_sel;
+    const int64_t P_N = select_inner ? P_sel : N;
+    frag_input_size = {IntImm(frag_dtype, P_M), IntImm(frag_dtype, P_N)};
+    PrimVar i_frag =
+        (i_var.ty() == frag_dtype) ? i_var : PrimVar(i_var->name, frag_dtype);
+    PrimVar j_frag =
+        (j_var.ty() == frag_dtype) ? j_var : PrimVar(j_var->name, frag_dtype);
+    frag_vars = {i_frag, j_frag};
+    flattened = select_inner ? i_frag * IntImm(frag_dtype, P_sel) + j_frag
+                             : j_frag * IntImm(frag_dtype, P_sel) + i_frag;
   }
-  PrimExpr lane = FloorMod(flattened, IntImm(idx_dtype, lanes));
-  PrimExpr chunk = FloorDiv(flattened, IntImm(idx_dtype, lanes));
-  Var rep_var;
-  IterVar rep_iter =
-      IterVar(Range::FromMinExtent(make_zero(idx_dtype), IntImm(idx_dtype, 1)),
-              rep_var, IterVarType::kDataPar);
-  auto fragment = Fragment(frag_vars, {chunk}, lane, rep_iter)
-                      ->BindThreadRange(lane_bounds);
+  PrimExpr lane = prim::FloorMod(flattened, IntImm(frag_dtype, lanes));
+  PrimExpr chunk = prim::FloorDiv(flattened, IntImm(frag_dtype, lanes));
+  auto fragment =
+      Fragment(frag_input_size, frag_vars, {chunk}, lane, IntImm(frag_dtype, 1))
+          ->BindThreadRange(lane_bounds);
 
   // The fragment must not only be forward-injective: Vectorize consumes it
   // through Fragment::InverseWithLevel, so a layout that cannot be inverted
@@ -410,11 +485,18 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
   try {
     auto inverse_info = fragment->InverseWithLevel(
         /*require_padding_guard=*/false);
-    ICHECK(inverse_info.second == arith::IterMapLevel::Bijective)
+    ICHECK(inverse_info.second == sym::IterMapLevel::Bijective)
         << "[PTO layout inference] PTO lane layout must invert at "
            "Bijective level, got "
         << static_cast<int>(inverse_info.second) << " for "
         << fragment->DebugOutput();
+  } catch (const NormalizeIterException &err) {
+    std::ostringstream oss;
+    oss << "[PTO layout inference] lane layout cannot be inverted by "
+           "InverseWithLevel: "
+        << fragment->DebugOutput() << "\n  error: " << err.what()
+        << "\n  loop AST: " << root;
+    throw LoopLayoutInjectiveException(oss.str());
   } catch (const ffi::Error &err) {
     std::ostringstream oss;
     oss << "[PTO layout inference] lane layout cannot be inverted by "

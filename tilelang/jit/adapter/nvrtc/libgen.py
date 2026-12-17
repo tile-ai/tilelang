@@ -20,9 +20,7 @@ import logging
 import tempfile
 from types import ModuleType
 
-from tvm.target import Target
-
-from tilelang import tvm as tvm
+from tvm_tirx.target import Target
 from tilelang.jit.adapter.libgen import LibraryGenerator
 from tilelang.jit.adapter.utils import is_cuda_target
 from tilelang.jit.adapter.nvrtc import is_nvrtc_available, NVRTC_UNAVAILABLE_MESSAGE
@@ -170,7 +168,7 @@ class NVRTCLibraryGenerator(LibraryGenerator):
             libpath = src.name.replace(".cu", ".cubin")
 
             options = default_compile_options(self.compile_flags)
-            cubin_bytes = compile_cuda(self.lib_code, target_format="cubin", options=options, verbose=verbose)
+            cubin_bytes = compile_cuda(self.lib_code, target_format="cubin", options=options, verbose=verbose, target=target)
             with open(libpath, "wb") as f:
                 f.write(cubin_bytes)
 

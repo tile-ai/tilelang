@@ -59,9 +59,7 @@ def LowerBlackwell2SM():
 
 def LowerHopperIntrin():
     """LowerHopperIntrin"""
-    if hasattr(_ffi_api, "LowerHopperIntrin"):
-        return _ffi_api.LowerHopperIntrin()  # type: ignore
-    return lambda f: f
+    return _ffi_api.LowerHopperIntrin()  # type: ignore
 
 
 def LowerL2Persistent():

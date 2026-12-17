@@ -24,14 +24,15 @@
 
 #pragma once
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/transform.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -45,8 +46,9 @@
 #include "./memory_detector.h"
 #include "ascend/op/utils.h"
 #include "ascend/transform/buffer_version.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
-#include "tir/transforms/ir_utils.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/constr_visitor.h"
 
 namespace tvm {
@@ -67,20 +69,21 @@ public:
 
   // Dynamic generations use a whole-allocation lifetime at kernel scope;
   // reuse still requires must-write coverage and completion proofs.
-  virtual bool RequiresWholeAllocationLifetime(const tirx::Var &storage) const {
+  virtual bool RequiresWholeAllocationLifetime(const Var &storage) const {
+    (void)storage;
     return false;
   }
 
   virtual std::vector<size_t>
-  ResolveLifetimeEndpoints(const tirx::Var &storage, TaskNode *task,
+  ResolveLifetimeEndpoints(const Var &storage, TaskNode *task,
                            bool at_beginning, ControlNode *scope) const = 0;
   virtual bool HappensBefore(ControlNode *scope, size_t src, size_t dst,
                              int64_t distance) const = 0;
   virtual std::optional<int64_t> MinimumDistance(ControlNode *scope, size_t src,
                                                  size_t dst) const = 0;
   virtual std::optional<StorageIterationPeriod>
-  StoragePeriod(const tirx::Var &storage, ControlNode *scope) const = 0;
-  virtual size_t PromoteLifetimeSite(const tirx::Var &storage, size_t site_id,
+  StoragePeriod(const Var &storage, ControlNode *scope) const = 0;
+  virtual size_t PromoteLifetimeSite(const Var &storage, size_t site_id,
                                      ControlNode *control) const = 0;
 };
 
@@ -88,13 +91,15 @@ namespace buffer_alias_analysis_detail {
 
 using namespace tirx;
 using ffi::GetRef;
+using ffi::ObjectPtrEqual;
+using ffi::ObjectPtrHash;
 
 // Local to buffer-lifetime analysis; never copied into TaskNode or scheduled
 // TIR.
 struct PhysicalTaskAccesses {
-  std::vector<BufferRegion> reads;
-  std::vector<BufferRegion> writes;
-  std::vector<BufferRegion> must_writes;
+  std::vector<TensorRegion> reads;
+  std::vector<TensorRegion> writes;
+  std::vector<TensorRegion> must_writes;
   std::vector<Var> opaque_vars;
   std::vector<Var> read_vars;
   std::vector<Var> write_vars;
@@ -106,7 +111,10 @@ inline PhysicalTaskAccesses AnalyzePhysicalTaskAccesses(const TaskNode *task) {
     dst.insert(dst.end(), src.begin(), src.end());
   };
   auto analyze = [&](const Stmt &stmt) {
-    MemoryAccessDetector detector(MemoryAccessDetector::AccessMode::kPhysical);
+    MemoryAccessDetector detector(
+        MemoryAccessDetector::AccessMode::kPhysical, {},
+        task->GetStorageRoots() ? *task->GetStorageRoots()
+                                : TensorStorageRootMap{});
     detector.Analyze(stmt);
     append(result.reads, detector.GetReadRegions());
     append(result.writes, detector.GetWriteRegions());
@@ -120,12 +128,11 @@ inline PhysicalTaskAccesses AnalyzePhysicalTaskAccesses(const TaskNode *task) {
       parent && parent->IsControl() &&
       static_cast<const ControlNode *>(parent)->task.get() == task) {
     guard_owner = parent;
-    const auto *loop = task->stmt.as<ForNode>();
+    const auto *loop = task->stmt.as<ForObj>();
     ICHECK(loop);
-    analyze(Evaluate(loop->min));
-    analyze(Evaluate(loop->extent));
-    if (loop->step.defined())
-      analyze(Evaluate(loop->step.value()));
+    analyze(Evaluate(loop->begin));
+    analyze(Evaluate(loop->end));
+    analyze(Evaluate(loop->step));
   } else {
     analyze(task->stmt);
   }
@@ -144,16 +151,16 @@ inline PhysicalTaskAccesses AnalyzePhysicalTaskAccesses(const TaskNode *task) {
 
 struct TaskStorageAccess {
   TaskNode *task;
-  std::vector<BufferRegion> read_regions;
-  std::vector<BufferRegion> write_regions;
-  std::vector<BufferRegion> must_write_regions;
+  std::vector<TensorRegion> read_regions;
+  std::vector<TensorRegion> write_regions;
+  std::vector<TensorRegion> must_write_regions;
 
   bool Reads() const { return !read_regions.empty(); }
   bool Writes() const { return !write_regions.empty(); }
 };
 
 struct StorageAccessInfo {
-  Var storage;
+  Var storage{ffi::UnsafeInit{}};
   std::vector<TaskStorageAccess> accesses;
   bool opaque{false};
 };
@@ -167,7 +174,7 @@ struct ControlLifetimeComponent {
 };
 
 struct LifetimeSummary {
-  Var storage;
+  Var storage{ffi::UnsafeInit{}};
   bool valid{false};
   bool live_in{false};
   bool live_out{false};
@@ -190,9 +197,9 @@ struct ConditionSignature {
 using LifetimeSummaryMap =
     std::unordered_map<Var, LifetimeSummary, ObjectPtrHash, ObjectPtrEqual>;
 
-inline std::optional<BufferRegion>
-TryMergeDenseRegions(const BufferRegion &lhs, const BufferRegion &rhs) {
-  if (!lhs->buffer.same_as(rhs->buffer) ||
+inline std::optional<TensorRegion>
+TryMergeDenseRegions(const TensorRegion &lhs, const TensorRegion &rhs) {
+  if (!lhs->source.same_as(rhs->source) ||
       lhs->region.size() != rhs->region.size()) {
     return std::nullopt;
   }
@@ -201,12 +208,12 @@ TryMergeDenseRegions(const BufferRegion &lhs, const BufferRegion &rhs) {
   if (RegionCovers(rhs->region, lhs->region))
     return rhs;
 
-  arith::Analyzer analyzer;
+  tl::AnalyzerContext analyzer;
   std::optional<size_t> differing_axis;
   for (size_t i = 0; i < lhs->region.size(); ++i) {
     const Range &lhs_range = lhs->region[i];
     const Range &rhs_range = rhs->region[i];
-    if (analyzer.CanProveEqual(lhs_range->min, rhs_range->min) &&
+    if (analyzer.CanProveEqual(lhs_range->begin, rhs_range->begin) &&
         analyzer.CanProveEqual(lhs_range->extent, rhs_range->extent)) {
       continue;
     }
@@ -220,20 +227,20 @@ TryMergeDenseRegions(const BufferRegion &lhs, const BufferRegion &rhs) {
   size_t axis = differing_axis.value();
   const Range &lhs_range = lhs->region[axis];
   const Range &rhs_range = rhs->region[axis];
-  PrimExpr lhs_end = lhs_range->min + lhs_range->extent;
-  PrimExpr rhs_end = rhs_range->min + rhs_range->extent;
-  PrimExpr merged_min;
-  if (analyzer.CanProve(lhs_range->min <= rhs_range->min) &&
-      analyzer.CanProve(rhs_range->min <= lhs_end)) {
-    merged_min = lhs_range->min;
-  } else if (analyzer.CanProve(rhs_range->min <= lhs_range->min) &&
-             analyzer.CanProve(lhs_range->min <= rhs_end)) {
-    merged_min = rhs_range->min;
+  PrimExpr lhs_end = lhs_range->begin + lhs_range->extent;
+  PrimExpr rhs_end = rhs_range->begin + rhs_range->extent;
+  PrimExpr merged_min{ffi::UnsafeInit{}};
+  if (analyzer.CanProve(lhs_range->begin <= rhs_range->begin) &&
+      analyzer.CanProve(rhs_range->begin <= lhs_end)) {
+    merged_min = lhs_range->begin;
+  } else if (analyzer.CanProve(rhs_range->begin <= lhs_range->begin) &&
+             analyzer.CanProve(lhs_range->begin <= rhs_end)) {
+    merged_min = rhs_range->begin;
   } else {
     return std::nullopt;
   }
 
-  PrimExpr merged_end;
+  PrimExpr merged_end{ffi::UnsafeInit{}};
   if (analyzer.CanProve(lhs_end >= rhs_end)) {
     merged_end = lhs_end;
   } else if (analyzer.CanProve(rhs_end >= lhs_end)) {
@@ -241,31 +248,31 @@ TryMergeDenseRegions(const BufferRegion &lhs, const BufferRegion &rhs) {
   } else {
     return std::nullopt;
   }
-  Region merged = lhs->region;
+  ffi::Array<Range> merged = lhs->region;
   merged.Set(axis, Range::FromMinExtent(merged_min, merged_end - merged_min));
-  return BufferRegion(lhs->buffer, std::move(merged));
+  return TensorRegion(lhs->source, std::move(merged), lhs->ty);
 }
 
-inline bool DenseRegionsCover(const std::vector<BufferRegion> &writes,
-                              const BufferRegion &read) {
+inline bool DenseRegionsCover(const std::vector<TensorRegion> &writes,
+                              const TensorRegion &read) {
   // Regions describe different access points. A store can change an index
-  // buffer between them, so identical BufferLoads are not an equality proof.
+  // tensor between them, so identical TensorLoads are not an equality proof.
   // Snapshot each write independently before merging: otherwise two changing
   // boundaries could falsely appear adjacent and merge into a constant range.
-  auto snapshot = [](const BufferRegion &region) {
+  auto snapshot = [](const TensorRegion &region) {
     FreshenMutableReads freshen(FreshenMutableReads::Mode::kSnapshot);
-    Region bounds;
+    ffi::Array<Range> bounds;
     bounds.reserve(region->region.size());
     for (const Range &axis : region->region) {
       bounds.push_back(
-          Range::FromMinExtent(freshen(axis->min), freshen(axis->extent)));
+          Range::FromMinExtent(freshen(axis->begin), freshen(axis->extent)));
     }
-    return BufferRegion(region->buffer, std::move(bounds));
+    return TensorRegion(region->source, std::move(bounds), region->ty);
   };
-  BufferRegion read_snapshot = snapshot(read);
-  std::vector<BufferRegion> merged;
-  for (const BufferRegion &write : writes) {
-    if (write->buffer.same_as(read->buffer))
+  TensorRegion read_snapshot = snapshot(read);
+  std::vector<TensorRegion> merged;
+  for (const TensorRegion &write : writes) {
+    if (write->source.same_as(read->source))
       merged.push_back(snapshot(write));
   }
 
@@ -274,7 +281,7 @@ inline bool DenseRegionsCover(const std::vector<BufferRegion> &writes,
     changed = false;
     for (size_t i = 0; i < merged.size() && !changed; ++i) {
       for (size_t j = i + 1; j < merged.size(); ++j) {
-        std::optional<BufferRegion> combined =
+        std::optional<TensorRegion> combined =
             TryMergeDenseRegions(merged[i], merged[j]);
         if (!combined.has_value())
           continue;
@@ -294,17 +301,16 @@ inline bool IsGuaranteedSingleTrip(const ControlNode *control) {
   if (control == nullptr || control->BodyHasLoopBreak())
     return false;
 
-  const ForNode *loop = control->control.get();
-  PrimExpr extent = loop->extent;
-  PrimExpr step = loop->step.has_value() ? loop->step.value()
-                                         : make_const(extent.dtype(), 1);
-  if (step.dtype() != extent.dtype())
-    step = cast(extent.dtype(), step);
+  const ForObj *loop = control->control.get();
+  PrimExpr extent = loop->end - loop->begin;
+  PrimExpr step = loop->step;
+  if (step.ty() != extent.ty())
+    step = prim::cast(step, extent.ty());
 
-  arith::Analyzer analyzer;
+  tl::AnalyzerContext analyzer;
   if (control->task)
     control->task->outer_ctx.Populate(analyzer);
-  PrimExpr zero = make_const(extent.dtype(), 0);
+  PrimExpr zero = tl::MakeZero(extent.ty());
   return analyzer.CanProve(extent > zero) && analyzer.CanProve(step > zero) &&
          analyzer.CanProve(extent <= step);
 }
@@ -334,36 +340,38 @@ public:
           physical_accesses.emplace(task, AnalyzePhysicalTaskAccesses(task))
               .first->second;
       struct TaskAccessRegions {
-        std::vector<BufferRegion> reads;
-        std::vector<BufferRegion> writes;
-        std::vector<BufferRegion> must_writes;
+        std::vector<TensorRegion> reads;
+        std::vector<TensorRegion> writes;
+        std::vector<TensorRegion> must_writes;
       };
       std::unordered_map<Var, TaskAccessRegions, ObjectPtrHash, ObjectPtrEqual>
           task_accesses;
       std::vector<Var> task_storage_order;
       auto get_task_access =
-          [&](const BufferRegion &region) -> TaskAccessRegions * {
+          [&](const TensorRegion &region) -> TaskAccessRegions * {
+        auto buf = region->source.as<TensorVar>();
+        if (!buf.has_value())
+          return nullptr;
         // SS allocations are packed without lifetime reuse.
-        if (IsSSBuffer(region->buffer))
+        if (IsSSBuffer(*buf))
           return nullptr;
-        if (!IsAscendOnChipBuffer(region->buffer) &&
-            !IsL0SFBuffer(region->buffer))
+        if (!IsAscendOnChipBuffer(*buf) && !IsL0SFBuffer(*buf))
           return nullptr;
-        const Var &storage = region->buffer->data;
+        Var storage = task->StorageRoot(region->source.as_or_throw<Var>());
         auto [it, inserted] = task_accesses.try_emplace(storage);
         if (inserted)
           task_storage_order.push_back(storage);
         return &it->second;
       };
-      for (const BufferRegion &region : physical.reads) {
+      for (const TensorRegion &region : physical.reads) {
         if (TaskAccessRegions *access = get_task_access(region))
           access->reads.push_back(region);
       }
-      for (const BufferRegion &region : physical.writes) {
+      for (const TensorRegion &region : physical.writes) {
         if (TaskAccessRegions *access = get_task_access(region))
           access->writes.push_back(region);
       }
-      for (const BufferRegion &region : physical.must_writes) {
+      for (const TensorRegion &region : physical.must_writes) {
         if (TaskAccessRegions *access = get_task_access(region))
           access->must_writes.push_back(region);
       }
@@ -387,11 +395,12 @@ public:
     for (TaskNode *task : tasks) {
       const PhysicalTaskAccesses &physical = physical_accesses.at(task);
       for (const Var &var : physical.opaque_vars) {
-        auto info = storage_access_info_.find(var);
+        auto info = storage_access_info_.find(task->StorageRoot(var));
         if (info != storage_access_info_.end())
           info->second.opaque = true;
       }
-      auto mark_unrepresented = [&](const Var &var) {
+      auto mark_unrepresented = [&](const Var &raw_var) {
+        Var var = task->StorageRoot(raw_var);
         auto info = storage_access_info_.find(var);
         if (info == storage_access_info_.end())
           return;
@@ -510,7 +519,7 @@ private:
         if (!writer.Writes())
           continue;
         for (const TaskStorageAccess &reader : info.accesses)
-          for (const BufferRegion &read : reader.read_regions)
+          for (const TensorRegion &read : reader.read_regions)
             if (!DenseRegionsCover(writer.must_write_regions, read))
               return std::nullopt;
       }
@@ -518,7 +527,7 @@ private:
       result.storage = info.storage;
       result.valid = true;
       GenerationLifetime allocation;
-      allocation.guard = Bool(true);
+      allocation.guard = IntImm::Bool(true);
       allocation.guard_iteration_invariant = true;
       for (const TaskStorageAccess &access : info.accesses) {
         for (size_t site : context_->ResolveLifetimeEndpoints(
@@ -664,39 +673,69 @@ private:
                                     const VarExprMap &bindings,
                                     const VarSet &variant_vars,
                                     VarSet *visiting) const {
-    bool varies = false;
-    PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (varies)
-        return;
-      if (node.as<BufferLoadNode>() || node.as<ProducerLoadNode>() ||
-          node.as<ReduceNode>()) {
+    class Detector : public StmtExprVisitor {
+    public:
+      using StmtExprVisitor::Visit;
+      using StmtExprVisitor::Visit_;
+
+      Detector(const BufferAliasAnalyzerImpl *owner, const VarExprMap &bindings,
+               const VarSet &variant_vars, VarSet *visiting)
+          : owner_(owner), bindings_(bindings), variant_vars_(variant_vars),
+            visiting_(visiting) {}
+
+      bool varies{false};
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+        (void)op;
         varies = true;
-        return;
+        return ffi::VisitInterrupt{};
       }
-      if (const auto *call = node.as<CallNode>()) {
-        if (SideEffect(GetRef<PrimExpr>(call)) > CallEffectKind::kPure)
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+        if (SideEffect(GetRef<Call>(op)) > CallEffectKind::kPure) {
           varies = true;
-        return;
-      }
-      const auto *var_node = node.as<VarNode>();
-      if (var_node == nullptr)
-        return;
-      Var var = GetRef<Var>(var_node);
-      auto binding = bindings.find(var);
-      if (binding != bindings.end()) {
-        if (!visiting->insert(var).second) {
-          varies = true;
-          return;
+          return ffi::VisitInterrupt{};
         }
-        varies = ExpressionDependsOnIteration(binding->second, bindings,
-                                              variant_vars, visiting);
-        visiting->erase(var);
-        return;
+        return StmtExprVisitor::Visit_(op);
       }
-      if (variant_vars.count(var))
-        varies = true;
-    });
-    return varies;
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
+        if (varies)
+          return ffi::VisitInterrupt{};
+        Var var = GetRef<Var>(op);
+        auto binding = bindings_.find(var);
+        if (binding != bindings_.end()) {
+          if (!visiting_->insert(var).second) {
+            varies = true;
+            return ffi::VisitInterrupt{};
+          }
+          if (owner_->ExpressionDependsOnIteration(binding->second, bindings_,
+                                                   variant_vars_, visiting_)) {
+            varies = true;
+          }
+          visiting_->erase(var);
+          return varies
+                     ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                     : std::nullopt;
+        }
+        if (variant_vars_.count(var)) {
+          varies = true;
+          return ffi::VisitInterrupt{};
+        }
+        return std::nullopt;
+      }
+
+    private:
+      const BufferAliasAnalyzerImpl *owner_;
+      const VarExprMap &bindings_;
+      const VarSet &variant_vars_;
+      VarSet *visiting_;
+    };
+
+    auto detector =
+        ffi::make_object<Detector>(this, bindings, variant_vars, visiting);
+    detector->Visit(expr);
+    return detector->varies;
   }
 
   bool AreConditionsIterationInvariant(TaskNode *task,
@@ -709,7 +748,8 @@ private:
     if (task != nullptr) {
       for (const Constr &constraint : task->outer_ctx.constrs_) {
         if (constraint.kind == Constr::kBindValue)
-          bindings[constraint.var] = constraint.value;
+          bindings.insert_or_assign(constraint.var.value(),
+                                    constraint.value.value());
       }
     }
     VarSet variant_vars = CollectIterationVariantVars(scope);
@@ -735,7 +775,7 @@ private:
     }
     std::reverse(path.begin(), path.end());
 
-    arith::Analyzer analyzer;
+    tl::AnalyzerContext analyzer;
     for (const Constr &constraint : task->outer_ctx.constrs_) {
       if (constraint.kind != Constr::kConstr)
         constraint.Populate(analyzer);
@@ -758,7 +798,7 @@ private:
   }
 
   PrimExpr ConditionPredicate(const std::vector<PrimExpr> &signature) const {
-    PrimExpr predicate = Bool(true);
+    PrimExpr predicate = IntImm::Bool(true);
     for (const PrimExpr &condition : signature)
       predicate = predicate && condition;
     return predicate;
@@ -769,28 +809,28 @@ private:
                              ControlNode *scope) const {
     if (conclusion.empty())
       return true;
-    arith::Analyzer analyzer;
-    analyzer.z3_prover.SetRLimit(50000);
+    tl::AnalyzerContext analyzer;
+    analyzer.RawAnalyzer()->z3_prover.SetRLimit(50000);
     if (scope != nullptr && scope->task)
       scope->task->outer_ctx.Populate(analyzer);
     PrimExpr implication =
         !ConditionPredicate(premise) || ConditionPredicate(conclusion);
     implication = analyzer.Simplify(implication);
     return analyzer.CanProve(implication) ||
-           analyzer.z3_prover.CanProve(implication);
+           analyzer.RawAnalyzer()->z3_prover.CanProve(implication);
   }
 
   bool ProveMutuallyExclusive(const PrimExpr &lhs, const PrimExpr &rhs,
                               ControlNode *scope) const {
     if (!lhs.defined() || !rhs.defined())
       return false;
-    arith::Analyzer analyzer;
-    analyzer.z3_prover.SetRLimit(50000);
+    tl::AnalyzerContext analyzer;
+    analyzer.RawAnalyzer()->z3_prover.SetRLimit(50000);
     if (scope != nullptr && scope->task)
       scope->task->outer_ctx.Populate(analyzer);
     PrimExpr exclusive = analyzer.Simplify(!(lhs && rhs));
     return analyzer.CanProve(exclusive) ||
-           analyzer.z3_prover.CanProve(exclusive);
+           analyzer.RawAnalyzer()->z3_prover.CanProve(exclusive);
   }
 
   LifetimeSummary
@@ -889,7 +929,7 @@ private:
     };
     auto covers = [](const TaskStorageAccess &writer,
                      const TaskStorageAccess &reader) {
-      for (const BufferRegion &read : reader.read_regions) {
+      for (const TensorRegion &read : reader.read_regions) {
         if (!DenseRegionsCover(writer.must_write_regions, read))
           return false;
       }
@@ -957,27 +997,31 @@ private:
     // the regions repeat, one nearest ordered writer per residue represents
     // every older writer in that residue, by same-pipe event recurrence.
     auto period = context_->StoragePeriod(info.storage, analysis_scope);
-    auto shift_regions = [&](const std::vector<BufferRegion> &regions,
+    auto shift_regions = [&](const std::vector<TensorRegion> &regions,
                              int64_t distance) {
       if (analysis_scope == nullptr || distance == 0)
         return regions;
-      const ForNode *loop = analysis_scope->control.get();
-      PrimExpr step =
-          loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
+      const ForObj *loop = analysis_scope->control.get();
+      PrimExpr step = loop->step;
       ffi::Map<Var, PrimExpr> substitution{
-          {loop->loop_var,
-           loop->loop_var +
-               make_const(loop->loop_var.dtype(), distance) * step}};
-      std::vector<BufferRegion> shifted;
-      for (const BufferRegion &region : regions)
-        shifted.emplace_back(region->buffer,
-                             Substitute(region->region, substitution));
+          {loop->var, loop->var + IntImm(loop->var.ty(), distance) * step}};
+      std::vector<TensorRegion> shifted;
+      for (const TensorRegion &region : regions) {
+        ffi::Array<Range> new_ranges;
+        new_ranges.reserve(region->region.size());
+        for (const Range &r : region->region) {
+          new_ranges.push_back(
+              Range::FromMinExtent(tl::SubstituteMap(r->begin, substitution),
+                                   tl::SubstituteMap(r->extent, substitution)));
+        }
+        shifted.emplace_back(region->source, std::move(new_ranges), region->ty);
+      }
       return shifted;
     };
     int64_t max_offset = 0;
     if (analysis_scope != nullptr) {
-      DataType dtype = analysis_scope->control->loop_var.dtype();
-      if (dtype.is_int())
+      PrimType dtype = analysis_scope->control->var.ty();
+      if (tl::IsIntType(dtype))
         max_offset = dtype.bits() >= 64
                          ? std::numeric_limits<int64_t>::max()
                          : (int64_t{1} << (dtype.bits() - 1)) - 1;
@@ -986,24 +1030,25 @@ private:
                             period->iterations > 0 &&
                             period->iterations <= max_offset;
     if (regions_periodic) {
-      arith::Analyzer analyzer;
+      tl::AnalyzerContext analyzer;
       // Do not bind the loop variable to its finite range: periodicity must
       // hold for shifted generations as well as the current iteration.
       VarSet variant_vars = CollectIterationVariantVars(analysis_scope);
-      const Var &loop_var = analysis_scope->control->loop_var;
-      Var explicit_ordinal("generation_ordinal", loop_var.dtype());
+      const PrimVar &loop_var = analysis_scope->control->var;
+      PrimVar explicit_ordinal("generation_ordinal", loop_var.ty());
       for (const TaskStorageAccess &access : accesses) {
         VarExprMap bindings;
         for (const Constr &constraint : access.task->outer_ctx.constrs_) {
           if (constraint.kind == Constr::kBindValue)
-            bindings[constraint.var] = constraint.value;
+            bindings.insert_or_assign(constraint.var.value(),
+                                      constraint.value.value());
         }
         auto has_stable_parameters = [&](const PrimExpr &expr) {
           // Only the explicit coordinate is shifted below. An unresolved let
           // alias of the loop variable must not make a changing slot appear
           // invariant merely because substitution did not reach its binding.
           PrimExpr explicit_coordinate =
-              Substitute(expr, {{loop_var, explicit_ordinal}});
+              tl::SubstituteMap(expr, {{loop_var, explicit_ordinal}});
           VarSet visiting;
           return !ExpressionDependsOnIteration(explicit_coordinate, bindings,
                                                variant_vars, &visiting);
@@ -1015,10 +1060,10 @@ private:
             for (size_t axis = 0; axis < (*regions)[i]->region.size(); ++axis) {
               const Range &original = (*regions)[i]->region[axis];
               const Range &next = shifted[i]->region[axis];
-              regions_periodic &= has_stable_parameters(original->min) &&
+              regions_periodic &= has_stable_parameters(original->begin) &&
                                   has_stable_parameters(original->extent);
               regions_periodic &=
-                  analyzer.CanProveEqual(original->min, next->min) &&
+                  analyzer.CanProveEqual(original->begin, next->begin) &&
                   analyzer.CanProveEqual(original->extent, next->extent);
             }
           }
@@ -1081,7 +1126,7 @@ private:
           auto writes = shift_regions(writer.must_write_regions, -*distance);
           bool covers_read = std::all_of(
               reader.read_regions.begin(), reader.read_regions.end(),
-              [&](const BufferRegion &read) {
+              [&](const TensorRegion &read) {
                 return DenseRegionsCover(writes, read);
               });
           if (covers_read)
@@ -1189,15 +1234,14 @@ private:
       bool scope_must_execute = !analysis_scope->HasConditions() &&
                                 !analysis_scope->BodyHasLoopBreak();
       if (scope_must_execute) {
-        const ForNode *loop = analysis_scope->control.get();
-        PrimExpr step = loop->step.has_value()
-                            ? loop->step.value()
-                            : make_const(loop->extent.dtype(), 1);
-        arith::Analyzer analyzer;
+        const ForObj *loop = analysis_scope->control.get();
+        PrimExpr extent = loop->end - loop->begin;
+        PrimExpr step = loop->step;
+        tl::AnalyzerContext analyzer;
         if (analysis_scope->task)
           analysis_scope->task->outer_ctx.Populate(analyzer);
         scope_must_execute =
-            analyzer.CanProve(loop->extent > 0) && analyzer.CanProve(step > 0);
+            analyzer.CanProve(extent > 0) && analyzer.CanProve(step > 0);
       }
       bool outside_reads_have_must_def = scope_must_execute;
       for (const TaskStorageAccess &reader : reads_after_scope) {
@@ -1285,12 +1329,11 @@ private:
     ICHECK(child_result.components.empty());
 
     For loop = control->control;
-    PrimExpr extent = loop->extent;
-    PrimExpr step = loop->step.has_value() ? loop->step.value()
-                                           : make_const(extent.dtype(), 1);
-    if (step.dtype() != extent.dtype())
-      step = cast(extent.dtype(), step);
-    arith::Analyzer analyzer;
+    PrimExpr extent = loop->end - loop->begin;
+    PrimExpr step = loop->step;
+    if (step.ty() != extent.ty())
+      step = prim::cast(step, extent.ty());
+    tl::AnalyzerContext analyzer;
     if (control->task)
       control->task->outer_ctx.Populate(analyzer);
     if (!analyzer.CanProve(step > 0) || !analyzer.CanProve(extent > 0))
@@ -1324,14 +1367,14 @@ private:
     }
     std::vector<GenerationLifetime> generations;
     if (!parent_live_through) {
-      arith::Analyzer guard_analyzer;
+      tl::AnalyzerContext guard_analyzer;
       if (control->task) {
         for (const Constr &constraint : control->task->outer_ctx.constrs_) {
           if (constraint.kind != Constr::kConstr)
             constraint.Populate(guard_analyzer);
         }
       }
-      PrimExpr control_guard = Bool(true);
+      PrimExpr control_guard = IntImm::Bool(true);
       std::vector<PrimExpr> raw_control_conditions;
       for (const std::unique_ptr<Guard> &guard : control->GetGuards()) {
         if (!guard->IsCondition())
@@ -1348,8 +1391,9 @@ private:
       ffi::StructuralEqual structural_equal;
       std::vector<GenerationLifetime> local_summaries;
       for (const GenerationLifetime &generation : child_result.generations) {
-        PrimExpr generation_guard =
-            generation.guard.defined() ? generation.guard : Bool(true);
+        PrimExpr generation_guard = generation.guard.has_value()
+                                        ? generation.guard.value()
+                                        : IntImm::Bool(true);
         PrimExpr promoted_guard =
             guard_analyzer.Simplify(control_guard && generation_guard);
         auto existing = std::find_if(

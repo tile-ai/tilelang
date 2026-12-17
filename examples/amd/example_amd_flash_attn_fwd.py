@@ -26,7 +26,7 @@ def supply_tensors_gpu(params):
             # Force creation on GPU device
             shape = [int(s) for s in param.shape]
             # Convert TileLang dtype to PyTorch dtype
-            torch_dtype = param.dtype.as_torch()
+            torch_dtype = param.torch_dtype()
             tensor = torch.randn(shape, dtype=torch_dtype, device="cuda")
             tensors.append(tensor)
         else:

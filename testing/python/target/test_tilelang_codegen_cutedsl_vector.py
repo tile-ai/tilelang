@@ -20,8 +20,7 @@ from tilelang.cuda.target import normalize_cutedsl_target
 
 def _lower_cutedsl(prog):
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_90"})
-    with target:
-        return lower(prog.with_attr("global_symbol", "main"), target=target)
+    return lower(prog.with_attr("global_symbol", "main"), target=target)
 
 
 @tilelang.testing.requires_cutedsl(support_required="compile-only")

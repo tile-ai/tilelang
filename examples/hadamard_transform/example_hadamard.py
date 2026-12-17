@@ -49,7 +49,7 @@ def hadamard(A, n, dtype):
     logN = int(math.log2(n))
     threads = [0, 1, 1, 1, 2, 4, 8, 16, 32, 32, 128, 256, 256, 256, 256, 256][logN]
     target = determine_target("auto", return_object=True)
-    is_hip = target.kind.name == "hip"
+    is_hip = target.kind.name == "rocm"
     if is_hip:
         target_warp_size = target.attrs.get("thread_warp_size")
         if target_warp_size is None:

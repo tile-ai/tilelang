@@ -117,6 +117,7 @@ _TCGEN05_KIND_MAP = {
     "float16": prims.Tcgen05MMAKind.F16,
     "bfloat16": prims.Tcgen05MMAKind.F16,
     "tf32": prims.Tcgen05MMAKind.TF32,
+    "tfloat32": prims.Tcgen05MMAKind.TF32,
     "float32": prims.Tcgen05MMAKind.TF32,
     "s8": prims.Tcgen05MMAKind.INT8,
     "u8": prims.Tcgen05MMAKind.INT8,
@@ -134,14 +135,16 @@ _TCGEN05_KIND_MAP = {
 
 
 def _kind_for(dtype_str):
-    kind = _TCGEN05_KIND_MAP.get(dtype_str)
+    dtype_key = str(dtype_str)
+    kind = _TCGEN05_KIND_MAP.get(dtype_key)
     if kind is None:
         raise ValueError(f"tcgen05mma: unsupported dtype '{dtype_str}'")
     return kind
 
 
 def _blockscaled_kind_for(dtype_str):
-    if dtype_str not in _TCGEN05_KIND_MAP:
+    dtype_key = str(dtype_str)
+    if dtype_key not in _TCGEN05_KIND_MAP:
         raise ValueError(f"tcgen05mma blockscaled: unsupported dtype '{dtype_str}'")
     return prims.MMABlockScaleKind.MXF8F6F4
 

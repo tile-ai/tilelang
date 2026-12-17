@@ -17,18 +17,16 @@ import torch
 
 import tilelang
 import tilelang.cpu.language as T
-from tilelang import tvm
 
 
 def _compile_c(func, out_idx):
-    with tvm.target.Target("c"):
-        return tilelang.compile(
-            func,
-            out_idx=out_idx,
-            target="c",
-            target_host="c",
-            execution_backend="cython",
-        )
+    return tilelang.compile(
+        func,
+        out_idx=out_idx,
+        target="c",
+        target_host="c",
+        execution_backend="cython",
+    )
 
 
 def _make_input(shape, dtype, seed=7):

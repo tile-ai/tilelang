@@ -4,8 +4,8 @@
 from . import _ffi_api
 from .simplify import Simplify, simplify_prim_func, LetInline  # noqa: F401
 from .pass_config import PassConfigKey  # noqa: F401
-from tilelang import tvm as tvm  # noqa: F401
-from tvm.ir.transform import PassContext  # noqa: F401
+from tvm_tirx.ir.transform import PassContext  # noqa: F401
+from tvm_tirx.tirx import transform as _tirx_transform
 from .add_bufstore_wrapper import AddWrapperForSingleBufStore  # noqa: F401
 from .hoist_broadcast_values import HoistBroadcastValues  # noqa: F401
 from .decouple_type_cast import DecoupleTypeCast  # noqa: F401
@@ -181,7 +181,7 @@ def LegalizeSafeMemoryAccess():
 
 
 def LowerAccessPtr():
-    """Lower TileLang frontend `tl.access_ptr` to `tir.builtin.tvm_access_ptr`.
+    """Lower TileLang `tl.access_ptr` to native `tirx.address_of` / `tirx.ptr_byte_offset` / `tirx.tensor_data_ptr`.
 
     Returns
     -------
@@ -273,17 +273,6 @@ def MaterializeKernelLaunch(
     return _ffi_api.MaterializeKernelLaunch(  # type: ignore
         lower_grid_binding, lower_thread_binding, default_threads, unsupported_annotations, launch_dim_tags
     )
-
-
-def AnnotateDeviceRegions():
-    """AnnotateDeviceRegions
-
-    Returns
-    -------
-    fpass : tvm.transform.Pass
-        The result pass
-    """
-    return _ffi_api.AnnotateDeviceRegions()  # type: ignore
 
 
 def SplitHostDevice():
@@ -406,7 +395,12 @@ def LowerThreadAllreduce():
 
 def LowerIntrin():
     """LowerIntrin"""
-    return _ffi_api.LowerIntrin()  # type: ignore
+    return _tirx_transform.LowerIntrin()
+
+
+def LowerHIPIntrin():
+    """LowerHIPIntrin: lower TileLang HIP C++ intrinsics without invoking LLVM AMDGPU rules."""
+    return _ffi_api.LowerHIPIntrin()  # type: ignore
 
 
 def LowerDeviceKernelLaunch():
@@ -470,6 +464,11 @@ def VerifyReducerConsumed():
         tvm.transform.Pass: The verification pass.
     """
     return _ffi_api.VerifyReducerConsumed()  # type: ignore
+
+
+def UnwrapLexicalAllocScope():
+    """Unwrap tl.lexical_alloc_scope RegionStmts before host/LLVM/C codegen."""
+    return _ffi_api.UnwrapLexicalAllocScope()  # type: ignore
 
 
 def UnrollLoop():

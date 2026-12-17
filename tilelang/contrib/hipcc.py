@@ -5,19 +5,21 @@
 # Source Path:
 # https://github1s.com/TileLang/tvm/blob/upstream/python/tvm/contrib/hipcc.py
 
-from __future__ import absolute_import as _abs
+from __future__ import annotations
 
 import os
 import subprocess
 import tempfile
 
-from tilelang import tvm as tvm
+from tvm_tirx.ir.transform import PassContext
+from tvm_tirx.support import utils
+from tvm_tirx.target import Target
+
 from tilelang.env import env
-from tvm.contrib import utils
-from tvm.base import py_str
 
 from .rocm import find_hipcc, find_rocm_path, get_rocm_arch
 
+from .cc import _py_str as py_str
 from .hip_resource_info import filter_and_record, hipcc_remark_flag
 
 
@@ -33,7 +35,15 @@ def _resolve_artifact_paths(temp, file_name, target_format, kernels_output_dir=N
     return temp_code, temp_target
 
 
-def compile_hip(code, target_format="hsaco", arch=None, options=None, path_target=None, verbose=False):
+def compile_hip(
+    code,
+    target_format="hsaco",
+    arch=None,
+    options=None,
+    path_target=None,
+    verbose=False,
+    target: Target | None = None,
+):
     """Compile HIP code with hipcc.
 
     Parameters
@@ -59,14 +69,17 @@ def compile_hip(code, target_format="hsaco", arch=None, options=None, path_targe
         The bytearray of the hsaco
     """
     if arch is None:
-        rocm_path = find_rocm_path()
-        arch = get_rocm_arch(rocm_path)
+        if target is not None and "mcpu" in target.attrs:
+            arch = str(target.attrs["mcpu"])
+        else:
+            rocm_path = find_rocm_path()
+            arch = get_rocm_arch(rocm_path)
 
     temp = utils.tempdir(keep_for_debug=not env.should_cleanup_temp_files())
     file_name = "my_kernel"
     if target_format not in ["hsaco"]:
         raise ValueError("target_format must be hsaco")
-    pass_context = tvm.get_global_func("transform.GetCurrentPassContext")()
+    pass_context = PassContext.current()
     kernels_output_dir = pass_context.config.get("hip.kernels_output_dir", None)
     temp_code, temp_target = _resolve_artifact_paths(temp, file_name, target_format, kernels_output_dir=kernels_output_dir)
 

@@ -5,16 +5,16 @@
 # set can read a bind var the second set defines. Replaying that order
 # digested the predicate before its definition existed (EnterConstraint
 # evaluates eagerly, exactly like Bind) and the guard fact was lost.
+import tvm_ffi
 import tilelang.testing
-from tilelang import tvm
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
-_prove_raw = tvm.get_global_func("tl.analysis.ConstrSetsProve")
+_prove_raw = tvm_ffi.get_global_func("tl.analysis.ConstrSetsProve")
 
 
 def _prove(first, second, goal):
     def tag(entries):
-        return [[tirx.StringImm(e[0]), *e[1:]] for e in entries]
+        return [[ir.StringImm(e[0]), *e[1:]] for e in entries]
 
     return _prove_raw(tag(first), tag(second), goal)
 
@@ -24,7 +24,7 @@ def _i32(name):
 
 
 def _c(value):
-    return tirx.IntImm("int32", value)
+    return ir.IntImm("int32", value)
 
 
 def test_merged_predicate_before_bind_recovers_guard():

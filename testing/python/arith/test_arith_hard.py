@@ -1,20 +1,21 @@
 import tilelang.testing
 import tilelang.language as T
-from tvm.arith import Analyzer
-from tvm.ir.expr import Range
-from tvm.tirx.expr import Not, Or
-from tvm import tirx
+from tvm_tirx import tirx
+from tvm_tirx.ir import Range
+from tvm_tirx.sym import Analyzer, ConstraintContext, ProofStrength, RangeConstraint
 
 
 def implies(x, y):
-    return Or(Not(x), y)
+    return tirx.Or(tirx.Not(x), y)
 
 
 def test_cloned_analyzer_outlives_source():
     x = T.Var("x", T.int32)
 
     analyzer = Analyzer()
-    analyzer.bind(x, Range.from_min_extent(0, 16))
+    ctx = ConstraintContext()
+    ctx.append(RangeConstraint(x, Range.from_min_extent(0, 16)))
+    analyzer.sync_constraint_context(ctx)
 
     # CopyFrom must keep the clone's Z3 handles valid on their own context
     # even after the source Analyzer is destroyed.
@@ -33,7 +34,7 @@ def test_hard_prove():
 
     def check_expr(expr):
         analyzer = Analyzer()
-        result = analyzer.can_prove(expr, 1)
+        result = analyzer.can_prove(expr, ProofStrength.SYMBOLIC_BOUND)
         if not result:
             smtlib2 = analyzer.get_smtlib2(expr)
             raise AssertionError(f"Failed to prove: {expr}\nSMT-LIB2:\n{smtlib2}")
@@ -89,14 +90,16 @@ def test_bind():
     c = T.Var("c", T.int32)
 
     analyzer = Analyzer()
-    analyzer.bind(a, Range(1, 100000))
-    analyzer.bind(b, Range(1, 100000))
-    analyzer.bind(c, Range(1, 100000))
+    ctx = ConstraintContext()
+    ctx.append(RangeConstraint(a, Range(1, 100000)))
+    ctx.append(RangeConstraint(b, Range(1, 100000)))
+    ctx.append(RangeConstraint(c, Range(1, 100000)))
+    analyzer.sync_constraint_context(ctx)
 
     expr = ((b - a) // c) * c + a <= b
     smtlib2 = analyzer.get_smtlib2(expr)
     try:
-        result = analyzer.can_prove(expr, 1)
+        result = analyzer.can_prove(expr, ProofStrength.SYMBOLIC_BOUND)
         assert result, f"Failed to prove with bindings: {expr}"
     except Exception as e:
         print(smtlib2)

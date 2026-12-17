@@ -14,17 +14,21 @@ from __future__ import annotations
 import re
 from typing import Any, ClassVar
 
-from tvm import IRModule
-from tvm.target import Target
-from tvm.tirx.stmt_functor import post_order_visit
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import IRModule, ir, tirx
+from tvm_tirx.target import Target
 
-from tilelang import tvm as tvm
 from tilelang.jit.adapter.wrapper import TLCUDASourceWrapper
 from tilelang.jit.adapter.utils import (
+    collect_host_var_aliases,
     extract_python_func_declaration,
-    pythonic_expr,
     parse_tma_descriptor_args,
+    pythonic_expr,
+    unwrap_tensor_var,
 )
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.utils import get_tensor_strides
 
 # =============================================================================
 # C++ LAUNCHER TEMPLATES (using named parameters for clarity)
@@ -695,7 +699,7 @@ import os
 from pathlib import Path
 
 # Minimal imports for runtime (no cutlass/cute - only needed for cubin generation)
-import tvm.runtime as runtime
+import tvm_ffi
 {workspace_imports}
 _cpp_launcher = None
 _cpp_launcher_lib = None
@@ -868,7 +872,7 @@ def _load_cpp_launcher():
   if not os.path.exists(lib_path):
     raise FileNotFoundError(f"Launcher not found: {{lib_path}}")
 
-  _cpp_launcher_lib = runtime.load_module(lib_path)
+  _cpp_launcher_lib = tvm_ffi.load_module(lib_path)
   _cpp_launcher = _cpp_launcher_lib["launch_kernel"]
   return _cpp_launcher
 
@@ -1048,7 +1052,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
     # Utility Methods
     # =========================================================================
 
-    def _pythonic_expr(self, expr: tvm.tirx.PrimExpr) -> str:
+    def _pythonic_expr(self, expr: ir.Expr) -> str:
         """Convert TVM expression to Python string, ignoring casts."""
         return pythonic_expr(
             expr,
@@ -1070,7 +1074,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
         arch = self.target.attrs.get("arch") if self.target is not None else None
         return str(arch) if arch is not None else "sm_80"
 
-    def _cxx_expr(self, expr: tvm.tirx.PrimExpr) -> str:
+    def _cxx_expr(self, expr: ir.Expr) -> str:
         """Convert TVM expression to C++ string for generated launcher code."""
         return pythonic_expr(
             expr,
@@ -1089,12 +1093,12 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
         """Return the packed function name when a TIR argument names one."""
         if isinstance(arg, str):
             return arg
-        if isinstance(arg, tvm.tirx.StringImm):
+        if isinstance(arg, ir.StringImm):
             return arg.value
         return None
 
-    def _host_entry_func(self) -> tvm.tirx.PrimFunc:
-        """Return the lowered host entry PrimFunc, not the generated Python wrapper."""
+    def _host_entry_func(self) -> tirx.Function:
+        """Return the lowered host entry Function, not the generated Python wrapper."""
         return TLCUDASourceWrapper.host_func.fget(self)
 
     def _collect_host_kernel_call_sites(self) -> list[dict[str, Any]]:
@@ -1106,12 +1110,13 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
 
         device_function_names = set(self.function_names or [])
         kernel_call_sites: list[dict[str, Any]] = []
+        call_packed_op = ir.Op.get("tirx.call_packed")
 
         def visitor(node):
             """Record CuTeDSL kernel calls from one host TIR node."""
-            if not isinstance(node, tvm.tirx.Call):
+            if not isinstance(node, ir.Call):
                 return
-            if not (hasattr(node, "op") and node.op == tvm.ir.Op.get("tirx.tvm_call_packed")):
+            if node.op != call_packed_op:
                 return
             args = node.args
             if not args:
@@ -1126,7 +1131,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
             device_func = self.device_mod[function_name]
             kernel_params_cnt = len(device_func.params)
             if len(args) < 1 + kernel_params_cnt:
-                raise AssertionError("tvm_call_packed should have at least 1 argument and match device function parameters")
+                raise AssertionError("tirx.call_packed should have at least 1 argument and match device function parameters")
 
             kernel_call_sites.append(
                 {
@@ -1135,7 +1140,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
                 }
             )
 
-        post_order_visit(self._host_entry_func().body, visitor)
+        tvm_ffi.structural_walk(self._host_entry_func().body, visitor)
 
         if not kernel_call_sites:
             raise AssertionError("No CuTeDSL kernel call sites found in host entry function")
@@ -1175,46 +1180,56 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
                 buffer_args.append(name)
 
         for param in self.prim_func.params:
-            if param in self.prim_func.buffer_map:
-                buffer = self.prim_func.buffer_map[param]
+            if tirx.is_tensor_var(param):
                 append(
-                    buffer.data,
+                    param,
                     "buffer",
-                    self._TYPE_MAP.get(buffer.dtype) or self._TYPE_MAP.get(str(buffer.dtype)),
+                    self._TYPE_MAP.get(param.dtype) or self._TYPE_MAP.get(str(param.dtype)),
                 )
-            elif isinstance(param, tvm.tirx.Var):
-                append(param, self._TYPE_MAP[param.dtype])
+            elif isinstance(param, ir.Var):
+                append(param, self._TYPE_MAP[str(expr_dtype(param))])
             else:
-                raise ValueError(f"Parameter {param} not in buffer map")
+                raise ValueError(f"Unsupported parameter type in primary function: {param}")
 
-        for field in ("shape", "strides"):
-            for param in self.prim_func.params:
-                if param in self.prim_func.buffer_map:
-                    for value in getattr(self.prim_func.buffer_map[param], field):
-                        if isinstance(value, tvm.tirx.Var):
-                            append(value, self._TYPE_MAP.get(str(value.dtype), "int"))
+        for param in self.prim_func.params:
+            if tirx.is_tensor_var(param):
+                for value in param.shape:
+                    if isinstance(value, ir.Var):
+                        append(value, self._TYPE_MAP.get(str(expr_dtype(value)), "int"))
+        for param in self.prim_func.params:
+            if tirx.is_tensor_var(param):
+                for value in get_tensor_strides(param):
+                    if isinstance(value, ir.Var):
+                        append(value, self._TYPE_MAP.get(str(expr_dtype(value)), "int"))
 
         # T.alloc_global buffers are host allocations that the CUDA host codegen
         # turns into TVMBackendAllocWorkspace; here the Python host allocates them.
-        for buffer in self._collect_global_workspaces():
+        for tensor_var in self._collect_global_workspaces():
             append(
-                buffer.data,
+                tensor_var,
                 "buffer",
-                self._TYPE_MAP.get(buffer.dtype) or self._TYPE_MAP.get(str(buffer.dtype)),
+                self._TYPE_MAP.get(tensor_var.dtype) or self._TYPE_MAP.get(str(tensor_var.dtype)),
             )
-            function_args[-1]["workspace"] = buffer
+            function_args[-1]["workspace"] = tensor_var
 
         return function_args, buffer_args
 
-    def _collect_global_workspaces(self) -> list[tvm.tirx.Buffer]:
-        """Global-scope buffers allocated by the lowered host entry (T.alloc_global)."""
+    def _collect_global_workspaces(self) -> list[ir.Var]:
+        """Global-scope tensors allocated by the lowered host entry (T.alloc_global)."""
         workspaces = []
+        alloc_tensor_op = ir.Op.get("tirx.alloc_tensor")
 
         def visitor(node):
-            if isinstance(node, tvm.tirx.AllocBuffer) and node.buffer.scope() == "global":
-                workspaces.append(node.buffer)
+            if (
+                isinstance(node, ir.Bind)
+                and isinstance(node.value, ir.Call)
+                and node.value.op == alloc_tensor_op
+                and tirx.is_tensor_var(node.var)
+                and str(node.var.scope()) == "global"
+            ):
+                workspaces.append(node.var)
 
-        post_order_visit(self._host_entry_func().body, visitor)
+        tvm_ffi.structural_walk(self._host_entry_func().body, visitor)
         return workspaces
 
     def _generate_workspace_alloc_code(self, function_args: list[dict]) -> str:
@@ -1247,7 +1262,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
             pack = 8 // element_bits if element_bits < 8 else 1
             if pack > 1:
                 last = buffer.shape[-1] if buffer.shape else 1
-                if not isinstance(last, tvm.tirx.IntImm) or int(last) % pack != 0:
+                if not isinstance(last, ir.IntImm) or int(last) % pack != 0:
                     raise ValueError(
                         f"T.alloc_global buffer {buffer.name} of {buffer.dtype} needs a final extent that is a "
                         f"constant multiple of {pack} to be stored packed"
@@ -1263,7 +1278,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
         function_args: list[dict],
         function_params: list,
         desc_name_map: dict[str, str] | None = None,
-        desc_name_var_map: dict[str, tvm.tirx.Var] | None = None,
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var] | None = None,
     ) -> list[tuple[str, str]]:
         """Extract function call arguments from Python function declaration."""
 
@@ -1333,7 +1348,9 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
 
         call_args = []
         by_var = {arg["var"]: arg for arg in function_args}
-        for param_name, param in zip(param_names, function_params, strict=True):
+        for param_name, raw_param in zip(param_names, function_params, strict=True):
+            param = unwrap_tensor_var(raw_param)
+            param = getattr(self, "_host_var_aliases", {}).get(param, param)
             if param in by_var:
                 arg = by_var[param]
                 call_args.append((arg["name"], arg["type"]))
@@ -1342,7 +1359,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
                 desc_name_map[param_name] = self._pythonic_expr(self.tma_descriptor_args[param][4])
                 desc_name_var_map[param_name] = param
             else:
-                raise ValueError(f"Cannot resolve CuTeDSL kernel argument by identity: {param}")
+                raise ValueError(f"Cannot resolve CuTeDSL kernel argument by identity: {raw_param}")
         return call_args
 
     @staticmethod
@@ -1896,7 +1913,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
     def generate_tma_descriptor_args(
         self,
         desc_name_map: dict[str, str],
-        desc_name_var_map: dict[str, tvm.tirx.Var],
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var],
         tma_desc_code_map: dict[str, str],
     ) -> list[str]:
         """Generate TMA descriptor information for C++ code generation.
@@ -1997,6 +2014,19 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
     def create_dispatch_func_cpp_launcher(self, code, function_informations):
         """Create dispatch function using C++ launcher."""
         function_args, buffer_args = self._collect_function_args()
+        workspace_vars = [arg["workspace"] for arg in function_args if "workspace" in arg]
+        host_var_aliases = dict(getattr(self, "_host_var_aliases", {}))
+        host_var_aliases.update(
+            collect_host_var_aliases(
+                self._host_entry_func(),
+                self.prim_func,
+                extra_canon_vars=workspace_vars,
+            )
+        )
+        self._host_var_aliases = host_var_aliases
+        for alias_var, canon_var in self._host_var_aliases.items():
+            if alias_var not in self._argument_names and canon_var in self._argument_names:
+                self._argument_names[alias_var] = self._argument_names[canon_var]
 
         # Process each kernel and collect metadata
         kernel_metadata = []
@@ -2014,12 +2044,14 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
                 values = function_info.get(field)
                 if values is not None:
                     function_info[field] = [
-                        tvm.tirx.stmt_functor.substitute(value, parameter_map) if isinstance(value, tvm.tirx.PrimExpr) else value
+                        tvm_ffi.structural_map(value, (ir.Var, lambda v, m=parameter_map: m.get(v, v)))
+                        if isinstance(value, ir.Expr)
+                        else value
                         for value in values
                     ]
             declaration = extract_python_func_declaration(code, function_name)
             desc_name_map: dict[str, str] = {}
-            desc_name_var_map: dict[str, tvm.tirx.Var] = {}
+            desc_name_var_map: dict[str, tvm_tirx.tirx.Var] = {}
             call_args = self._extract_func_call_args(
                 declaration,
                 function_args,

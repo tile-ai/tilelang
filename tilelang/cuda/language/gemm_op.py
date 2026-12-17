@@ -8,7 +8,7 @@ variants (``wgmma_gemm``, ``tcgen05_gemm``, ``tcgen05_gemm_blockscaled``,
 
 from __future__ import annotations
 
-from tvm import tirx
+from tvm_tirx import ir
 
 from tilelang._typing import BufferLikeType
 from tilelang.language.experimental.gemm_sp_op import _gemm_sp_impl
@@ -39,7 +39,7 @@ def gemm(
     clear_accum: bool = False,
     mbar: BarrierType | None = None,
     annotations: dict | None = None,
-) -> tirx.PrimExpr:
+) -> ir.Expr:
     """TileLang GEMM operator for CUDA.
 
     Same semantics as the common :func:`tilelang.language.gemm_op.gemm`: the
@@ -92,14 +92,14 @@ def gemm_blockscaled(
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     *,
-    k_start: int | tirx.PrimExpr,
+    k_start: int | ir.Expr,
     sf_a_granularity_k: int,
     sf_b_granularity_k: int,
     mbar: BarrierType | None = None,
     use_2cta: bool = False,
     sf_layout: str | None = None,
     annotations: dict | None = None,
-) -> tirx.PrimExpr:
+) -> ir.Expr:
     """Block-scaled GEMM for CUDA: ``C (+)= (A * SFA) @ (B * SFB)``.
 
     Extends :func:`tilelang.language.gemm_op.gemm_blockscaled` with CUDA
@@ -170,10 +170,10 @@ def gemm_blockscaled(
 
 
 def gemm_sp(
-    A_sparse: BufferLikeType | tirx.Var,
-    E: BufferLikeType | tirx.Var,
-    B: BufferLikeType | tirx.Var,
-    C: BufferLikeType | tirx.Var,
+    A_sparse: BufferLikeType | ir.Var,
+    E: BufferLikeType | ir.Var,
+    B: BufferLikeType | ir.Var,
+    C: BufferLikeType | ir.Var,
     transpose_A: bool = False,
     transpose_E: bool = False,
     transpose_B: bool = False,
@@ -181,7 +181,7 @@ def gemm_sp(
     clear_accum: bool = False,
     wg_wait: int = 0,
     annotations: dict | None = None,
-) -> tirx.Call:
+) -> ir.Call:
     """Sparse GEMM (2:4 structured sparsity) for CUDA.
 
     Same semantics as the common :func:`tilelang.language.experimental.gemm_sp_op.gemm_sp`.
@@ -232,7 +232,7 @@ def wgmma_gemm(
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     annotations: dict | None = None,
-) -> tirx.PrimExpr:
+) -> ir.Expr:
     """Explicit Hopper WGMMA GEMM without an implicit wait.
 
     This is the explicit asynchronous Hopper WGMMA counterpart to the default
@@ -273,7 +273,7 @@ def tcgen05_gemm(
     mbar: BarrierType | None,
     use_2cta: bool = False,
     annotations: dict | None = None,
-) -> tirx.PrimExpr:
+) -> ir.Expr:
     """Explicit Blackwell TCGEN05 GEMM without an implicit wait.
 
     This is the explicit asynchronous Blackwell TCGEN5MMA counterpart to the
@@ -322,11 +322,11 @@ def tcgen05_gemm_blockscaled(
     wg_wait: int = 0,
     mbar: BarrierType | None = None,
     *,
-    k_start: int | tirx.PrimExpr,
+    k_start: int | ir.Expr,
     sf_a_granularity_k: int,
     sf_b_granularity_k: int,
     use_2cta: bool = False,
-) -> tirx.PrimExpr:
+) -> ir.Expr:
     """Explicit Blackwell TCGEN05 block-scaled GEMM without an implicit wait.
 
     This is the explicit counterpart of `T.gemm_blockscaled(...)` for
@@ -406,11 +406,11 @@ def mma_gemm_blockscaled(
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     *,
-    k_start: int | tirx.PrimExpr,
+    k_start: int | ir.Expr,
     sf_a_granularity_k: int,
     sf_b_granularity_k: int,
     sf_layout: str | None = None,
-) -> tirx.PrimExpr:
+) -> ir.Expr:
     """Explicit SM120 warp-level block-scaled MMA GEMM.
 
     This is the explicit counterpart of `T.gemm_blockscaled(...)` for the
@@ -475,8 +475,8 @@ def make_blockscaled_gemm_layout(
 
     M, N = int(C_shape[0]), int(C_shape[1])
     K = int(A_shape[-2] if transpose_A else A_shape[-1])
-    a_dtype = str(A_region.buffer.dtype)
-    accum_dtype = str(C_region.buffer.dtype)
+    a_dtype = str(A_region.source.dtype)
+    accum_dtype = str(C_region.source.dtype)
 
     emitter = TensorCoreIntrinEmitter(
         a_dtype=a_dtype,
@@ -493,5 +493,5 @@ def make_blockscaled_gemm_layout(
     # Block-scaled GEMM is 1CTA dense (no .ws), matching GemmTCGEN5BlockScaled.
     emitter.get_tcgen5_mma_meta(M, N, K, disable_2cta=True, disable_ws=True)
 
-    c_buf = C_region.buffer if isinstance(C_region, tirx.BufferRegion) else C
+    c_buf = C_region.source if isinstance(C_region, ir.TensorRegion) else C
     return emitter.make_mma_store_layout(c_buf)

@@ -8,31 +8,31 @@ node reconstruction can lose them), so that codegen-time source mapping
 """
 
 import pytest
+import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.ir import get_stmt_span, span_to_location
-from tvm.ir.instrument import pass_instrument
-from tvm.tirx.stmt_functor import post_order_visit
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir.transform import pass_instrument
 
 
 def _count_spans(mod) -> tuple[int, int]:
-    """Return (stmts_with_span, total_stmts) over all PrimFuncs in the module."""
+    """Return (stmts_with_span, total_stmts) over all Functions in the module."""
     with_span = 0
     total = 0
     for _, func in mod.functions.items():
-        if not isinstance(func, tvm.tirx.PrimFunc):
+        if not isinstance(func, tirx.Function):
             continue
 
         def visit(node):
             nonlocal with_span, total
-            if isinstance(node, tvm.tirx.Stmt):
-                total += 1
-                if get_stmt_span(node) is not None:
-                    with_span += 1
+            total += 1
+            if get_stmt_span(node) is not None:
+                with_span += 1
 
-        post_order_visit(func.body, visit)
+        tvm_ffi.structural_walk(func.body, (ir.Stmt, visit))
     return with_span, total
 
 
@@ -91,7 +91,7 @@ def _make_gemm():
 
 def _lower_with_recorder(func, target: str) -> _SpanCoverageRecorder:
     recorder = _SpanCoverageRecorder()
-    with tvm.target.Target(target), tvm.transform.PassContext(opt_level=3, instruments=[recorder]):
+    with tvm_tirx.transform.PassContext(opt_level=3, instruments=[recorder]):
         tilelang.lower(func, target=target)
     return recorder
 
@@ -131,16 +131,15 @@ def test_span_survives_lowering_cpu():
     assert recorder.rows, "no passes recorded"
     _assert_no_span_loss(recorder)
 
-    # The final IR still contains a BufferStore pointing at the user store line.
+    # The final IR still contains a TensorStore pointing at the user store line.
     # (Checked on the last pipeline row's module indirectly: re-lower and walk.)
-    with tvm.target.Target("c"):
-        artifact = tilelang.lower(_make_vector_add(), target="c")
+    artifact = tilelang.lower(_make_vector_add(), target="c")
 
     found = False
 
     def visit(node):
         nonlocal found
-        if isinstance(node, tvm.tirx.BufferStore):
+        if isinstance(node, ir.TensorStore):
             loc = span_to_location(get_stmt_span(node))
             if loc is not None and loc[0] == __file__ and loc[1] == store_line:
                 found = True
@@ -148,9 +147,9 @@ def test_span_survives_lowering_cpu():
     for mod in (artifact.device_mod, artifact.host_mod):
         if mod is not None:
             for _, f in mod.functions.items():
-                if isinstance(f, tvm.tirx.PrimFunc):
-                    post_order_visit(f.body, visit)
-    assert found, "lowered IR lost the span of the user's BufferStore line"
+                if isinstance(f, tirx.Function):
+                    tvm_ffi.structural_walk(f.body, (ir.Stmt, visit))
+    assert found, "lowered IR lost the span of the user's TensorStore line"
 
 
 def test_span_survives_lowering_gemm_metal():
@@ -163,22 +162,20 @@ def test_span_survives_lowering_gemm_metal():
     recorder = _lower_with_recorder(_make_gemm(), target="metal")
     _assert_no_span_loss(recorder)
 
-    with tvm.target.Target("metal"):
-        artifact = tilelang.lower(_make_gemm(), target="metal")
+    artifact = tilelang.lower(_make_gemm(), target="metal")
 
     lines = set()
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Stmt):
-            loc = span_to_location(get_stmt_span(node))
-            if loc is not None and loc[0] == __file__:
-                lines.add(loc[1])
+        loc = span_to_location(get_stmt_span(node))
+        if loc is not None and loc[0] == __file__:
+            lines.add(loc[1])
 
     for mod in (artifact.device_mod, artifact.host_mod):
         if mod is not None:
             for _, f in mod.functions.items():
-                if isinstance(f, tvm.tirx.PrimFunc):
-                    post_order_visit(f.body, visit)
+                if isinstance(f, tirx.Function):
+                    tvm_ffi.structural_walk(f.body, (ir.Stmt, visit))
 
     # The copy/clear user statements are lowered into loops; their source lines
     # must still be present somewhere in the lowered IR.

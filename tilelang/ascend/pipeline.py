@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from tvm import IRModule, s_tir, tirx
-from tvm.target import Target
+from tvm_tirx import IRModule, tirx
+from tvm_tirx.target import Target
 
 import tilelang
 from tilelang.backend.pass_pipeline import PassPipeline
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
-    allow_global_thread_synchronization,
     allow_vectorize,
     should_disable_shared_memory_reuse,
     should_enable_race_check,
@@ -144,23 +143,17 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.DecoupleTypeCast()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     mod = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
-    mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.HoistNonRestrictParams()(mod)
 
     mod = tilelang.transform.HoistGlobalBufferAllocations()(mod)
     mod = tilelang.transform.LowerOpaqueBlock()(mod)
-    # Block lowering preserves the VMI allocation-kind carriers but
-    # materializes each allocation before them.  Import matches carriers to
-    # the final AllocBuffers by data Var identity and consumes them.
-    if target_is_pto(target):
-        mod = ascend_transform.ImportPTOAllocMarkers()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = ascend_transform.RewriteAscendBufferVersionLayout()(mod)
     mod = tirx.transform.NarrowDataType(32)(mod)
     mod = tilelang.transform.FlattenBuffer()(mod)
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
-    mod = tirx.transform.Simplify()(mod)
+    mod = tirx.transform.StmtSimplify()(mod)
     mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
 
     # Retype packed 4-bit float (float4_e2m1fn) storage into the 1-byte
@@ -171,21 +164,17 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     mod = tilelang.transform.LoopUnswitching()(mod)
     mod = tilelang.transform.UnrollLoop()(mod)
-    mod = s_tir.transform.RenormalizeSplitPattern()(mod)
-    mod = tirx.transform.Simplify()(mod)
+    mod = tirx.transform.RenormalizeSplitPattern()(mod)
+    mod = tirx.transform.StmtSimplify()(mod)
     mod = ascend_transform.AscendRemoveNoOp()(mod)
-    mod = s_tir.transform.HoistIfThenElse().passes[0](mod)
-    mod = tirx.transform.Simplify()(mod)
+    mod = tirx.transform.HoistIf()(mod)
+    mod = tirx.transform.StmtSimplify()(mod)
     mod = ascend_transform.AscendRemoveNoOp()(mod)
 
     mod = tirx.transform.VerifyMemory()(mod)
     mod = tirx.transform.AnnotateEntryFunc()(mod)
-    mod = s_tir.transform.InferFragment()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
 
-    if allow_global_thread_synchronization(pass_ctx=pass_ctx):
-        mod = ascend_transform.AscendThreadSync("global")(mod)
-    mod = tilelang.transform.AnnotateDeviceRegions()(mod)
     mod = ascend_transform.MarkScalarDcacheBypass()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
@@ -204,6 +193,7 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     mod = ascend_transform.AscendThreadSync("shared")(mod)
     mod = ascend_transform.AscendThreadSync("shared.dyn")(mod)
+    mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)

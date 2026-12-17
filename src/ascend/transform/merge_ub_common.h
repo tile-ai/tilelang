@@ -24,20 +24,27 @@
 
 #pragma once
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ffi/container/map.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/target/target.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -45,22 +52,21 @@
 
 #include "onchip_memory_limits.h"
 #include "op/builtin.h"
-#include "runtime/thread_storage_scope.h"
 #include "support/check.h"
-#include "tir/transforms/ir_utils.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
 namespace merge_ub {
 
-using AllocationMap =
-    std::unordered_map<const tirx::VarNode *, const tirx::AllocBufferNode *>;
-using AllocationOrder = std::vector<const tirx::VarNode *>;
-using BufferByteOffsetMap = std::unordered_map<const tirx::VarNode *, PrimExpr>;
+using AllocationMap = std::unordered_map<const VarObj *, tirx::TensorVar>;
+using AllocationOrder = std::vector<const VarObj *>;
+using BufferByteOffsetMap = std::unordered_map<const VarObj *, PrimExpr>;
 
 struct MemoryPlan {
   BufferByteOffsetMap byte_offsets;
-  PrimExpr total_size;
+  PrimExpr total_size{IntImm::Int32(0)};
   /*!
    * \brief Aligned byte size of all constant-sized allocations in this plan.
    * Dynamic extents are placed after this prefix. Both alias and sequential
@@ -71,20 +77,36 @@ struct MemoryPlan {
   int64_t constant_arena_bytes{0};
 };
 
-inline bool IsDynamicSharedMemory(tirx::Var buffer_var) {
-  if (!buffer_var->type_annotation.as<PointerTypeNode>())
+inline bool IsDynamicSharedMemory(const VarObj *var) {
+  auto scope_opt = GetVarMemoryScope(var);
+  if (!scope_opt.has_value()) {
     return false;
-  runtime::StorageScope storage_scope =
-      runtime::StorageScope::Create(GetPtrStorageScope(std::move(buffer_var)));
-  return storage_scope.rank == runtime::StorageRank::kShared &&
-         storage_scope.tag == ".dyn";
+  }
+  const ffi::String scope = scope_opt.value().name();
+  std::string_view sv(scope.data(), scope.size());
+  if (sv == "shared.dyn") {
+    return true;
+  }
+  return sv.rfind("shared.", 0) == 0 && sv.size() >= 4 &&
+         sv.compare(sv.size() - 4, 4, ".dyn") == 0;
 }
 
-inline bool IsScopeMemory(tirx::Var buffer_var,
-                          const std::string &target_scope) {
-  if (!buffer_var->type_annotation.as<PointerTypeNode>())
+inline bool IsDynamicSharedMemory(const Var &buffer_var) {
+  return IsDynamicSharedMemory(buffer_var.get());
+}
+
+inline bool IsScopeMemory(const VarObj *var, const std::string &target_scope) {
+  auto scope_opt = GetVarMemoryScope(var);
+  if (!scope_opt.has_value()) {
     return false;
-  return GetPtrStorageScope(std::move(buffer_var)) == target_scope;
+  }
+  const ffi::String scope = scope_opt.value().name();
+  return std::string_view(scope.data(), scope.size()) == target_scope;
+}
+
+inline bool IsScopeMemory(const Var &buffer_var,
+                          const std::string &target_scope) {
+  return IsScopeMemory(buffer_var.get(), target_scope);
 }
 
 inline int AscendScopeAlignBytes(const std::string &scope) {
@@ -94,10 +116,11 @@ inline int AscendScopeAlignBytes(const std::string &scope) {
   return 0;
 }
 
-inline int AscendScopeAlignBytes(const tirx::AllocBufferNode *alloc) {
-  if (alloc == nullptr)
+inline int AscendScopeAlignBytes(const tirx::TensorVar &tv) {
+  if (!tv.defined())
     return 0;
-  return AscendScopeAlignBytes(GetPtrStorageScope(alloc->buffer->data));
+  const ffi::String scope = tv.scope().name();
+  return AscendScopeAlignBytes(std::string(scope.data(), scope.size()));
 }
 
 inline int64_t SaturatingAddBytes(int64_t lhs, int64_t rhs) {
@@ -124,27 +147,21 @@ inline int64_t PackedBytesFromElems(int64_t elements, int elem_bits) {
 
 inline PrimExpr PackedBytesFromElems(PrimExpr elements, int elem_bits) {
   if (elem_bits % 8 == 0)
-    return elements * tirx::make_const(elements.dtype(), elem_bits / 8);
-  return tirx::FloorDiv(elements *
-                                tirx::make_const(elements.dtype(), elem_bits) +
-                            tirx::make_const(elements.dtype(), 7),
-                        tirx::make_const(elements.dtype(), 8));
-}
-
-inline PrimExpr PackedElemsFromBytes(PrimExpr bytes, int elem_bits) {
-  return tirx::FloorDiv(bytes * tirx::make_const(bytes.dtype(), 8),
-                        tirx::make_const(bytes.dtype(), elem_bits));
+    return elements * MakeConst(elements.ty(), elem_bits / 8);
+  return tvm::floordiv(elements * MakeConst(elements.ty(), elem_bits) +
+                           MakeConst(elements.ty(), 7),
+                       MakeConst(elements.ty(), 8));
 }
 
 inline PrimExpr AlignPrimExpr(const PrimExpr &value, int alignment) {
   if (alignment <= 1)
     return value;
-  DataType dtype = value.dtype();
-  ICHECK(dtype.is_int() || dtype.is_uint())
+  PrimType dtype = value.ty();
+  ICHECK(IsIntType(dtype) || IsUIntType(dtype))
       << "Expected integer dtype for alignment, but got " << dtype;
-  PrimExpr align_expr = tirx::make_const(dtype, alignment);
-  PrimExpr adjust = tirx::make_const(dtype, alignment - 1);
-  return indexdiv(value + adjust, align_expr) * align_expr;
+  PrimExpr align_expr = MakeConst(dtype, alignment);
+  PrimExpr adjust = MakeConst(dtype, alignment - 1);
+  return tvm::indexdiv(value + adjust, align_expr) * align_expr;
 }
 
 /*!
@@ -154,22 +171,22 @@ inline PrimExpr AlignPrimExpr(const PrimExpr &value, int alignment) {
  * on 64-bit overflow so oversized allocations never wrap below capacity.
  */
 inline std::optional<int64_t>
-GetStaticBufferSizeBytes(const tirx::AllocBufferNode *alloc) {
-  int64_t elem_bits = static_cast<int64_t>(alloc->buffer->dtype.bits()) *
-                      alloc->buffer->dtype.lanes();
+GetStaticBufferSizeBytes(const tirx::TensorVar &tv) {
+  int64_t elem_bits =
+      static_cast<int64_t>(tv.dtype().bits()) * tv.dtype().lanes();
   if (elem_bits <= 0)
     return std::nullopt;
   constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
   int64_t elements = 1;
-  for (const PrimExpr &extent : alloc->buffer->shape) {
-    const auto *imm = extent.as<tirx::IntImmNode>();
-    if (imm == nullptr)
+  for (const PrimExpr &extent : tv.shape()) {
+    auto imm = AsConstInt(extent);
+    if (!imm.has_value())
       return std::nullopt;
-    if (imm->value <= 0)
+    if (*imm <= 0)
       return int64_t{0};
-    if (elements > kMaxI64 / imm->value)
+    if (elements > kMaxI64 / *imm)
       return kMaxI64;
-    elements *= imm->value;
+    elements *= *imm;
   }
   if (elem_bits % 8 == 0) {
     int64_t elem_bytes = elem_bits / 8;
@@ -182,33 +199,44 @@ GetStaticBufferSizeBytes(const tirx::AllocBufferNode *alloc) {
   return (elements * elem_bits + 7) / 8;
 }
 
-inline PrimExpr GetBufferSizeBytes(const tirx::AllocBufferNode *alloc,
-                                   DataType result_dtype) {
-  if (std::optional<int64_t> static_bytes = GetStaticBufferSizeBytes(alloc)) {
-    return tirx::make_const(result_dtype, static_bytes.value());
+inline PrimExpr GetBufferSizeBytes(const tirx::TensorVar &tv,
+                                   const PrimType &result_dtype) {
+  if (std::optional<int64_t> static_bytes = GetStaticBufferSizeBytes(tv)) {
+    return MakeConst(result_dtype, static_bytes.value());
   }
-  DataType size_dtype = DataType::Int(32);
-  if (!alloc->buffer->shape.empty())
-    size_dtype = alloc->buffer->shape[0].dtype();
-  if (!size_dtype.is_int() && !size_dtype.is_uint())
-    size_dtype = DataType::Int(32);
-  if ((result_dtype.is_int() || result_dtype.is_uint()) &&
+  PrimType size_dtype = PrimType::Int(32);
+  if (!tv.shape().empty())
+    size_dtype = tv.shape()[0].ty();
+  if (!IsIntType(size_dtype) && !IsUIntType(size_dtype))
+    size_dtype = PrimType::Int(32);
+  if ((IsIntType(result_dtype) || IsUIntType(result_dtype)) &&
       result_dtype.bits() > size_dtype.bits()) {
     size_dtype = result_dtype;
   }
 
-  PrimExpr total_elems = tirx::make_const(size_dtype, 1);
-  for (const PrimExpr &extent : alloc->buffer->shape) {
+  PrimExpr total_elems = MakeConst(size_dtype, 1);
+  for (const PrimExpr &extent : tv.shape()) {
     PrimExpr normalized_extent = extent;
-    if (normalized_extent.dtype() != size_dtype)
-      normalized_extent = cast(size_dtype, normalized_extent);
+    if (normalized_extent.ty() != size_dtype)
+      normalized_extent = prim::cast(normalized_extent, size_dtype);
     total_elems = total_elems * normalized_extent;
   }
-  int elem_bits = alloc->buffer->dtype.bits() * alloc->buffer->dtype.lanes();
+  int elem_bits = tv.dtype().bits() * tv.dtype().lanes();
   PrimExpr size_bytes = PackedBytesFromElems(total_elems, elem_bits);
-  if (size_bytes.dtype() != result_dtype)
-    size_bytes = cast(result_dtype, size_bytes);
+  if (size_bytes.ty() != result_dtype)
+    size_bytes = prim::cast(size_bytes, result_dtype);
   return size_bytes;
+}
+
+inline bool IsVirtualThreadLaunch(const RegionStmtObj *op) {
+  if (!op->op.same_as(tirx::launch_thread_op()) || op->args.empty()) {
+    return false;
+  }
+  if (const auto *tag = op->args[0].as<StringImmObj>()) {
+    std::string_view sv(tag->value.data(), tag->value.size());
+    return sv.rfind("vthread", 0) == 0;
+  }
+  return false;
 }
 
 /*!
@@ -221,8 +249,10 @@ inline PrimExpr GetBufferSizeBytes(const tirx::AllocBufferNode *alloc,
 inline void CheckOnChipCapacity(const std::string &scope,
                                 const PrimExpr &footprint,
                                 int64_t constant_arena_bytes,
-                                const Target &target, bool has_simt_vf) {
-  if (!TargetIsAscend(target) || !footprint.defined())
+                                const ffi::Optional<Target> &target,
+                                bool has_simt_vf) {
+  if (!target.has_value() || !TargetIsAscend(target.value()) ||
+      !footprint.defined())
     return;
   // SS static total size (3072 B) and MIX 1:2 kernel mode are validated in
   // CodeGenTileLangAscend with a dedicated SS diagnostic.
@@ -234,24 +264,23 @@ inline void CheckOnChipCapacity(const std::string &scope,
   const char *name = spec->name;
   const int64_t capacity = spec->capacity;
 
-  arith::Analyzer analyzer;
-  PrimExpr required = analyzer.Simplify(footprint);
-  const auto *constant = required.as<IntImmNode>();
+  sym::Analyzer analyzer;
+  PrimExpr required = analyzer->Simplify(footprint);
+  auto constant = AsConstInt(required);
   bool overflows =
-      constant != nullptr
-          ? constant->value > capacity
-          : analyzer.CanProve(required >
-                              tirx::make_const(required.dtype(), capacity));
-  if (!overflows && constant == nullptr && constant_arena_bytes > capacity) {
+      constant.has_value()
+          ? constant.value() > capacity
+          : analyzer->CanProve(required > MakeConst(required.ty(), capacity));
+  if (!overflows && !constant.has_value() && constant_arena_bytes > capacity) {
     // A bare extent is not assumed non-negative, so the analyzer may not bound
     // a symbolic footprint. The planned constant arena is a lower bound.
-    required = tirx::make_const(DataType::Int(64), constant_arena_bytes);
+    required = MakeConst(PrimType::Int(64), constant_arena_bytes);
     overflows = true;
   }
   if (!overflows)
     return;
-  if (const auto *imm = required.as<IntImmNode>())
-    LOG(FATAL) << name << " memory overflow: " << imm->value
+  if (auto imm = AsConstInt(required))
+    LOG(FATAL) << name << " memory overflow: " << imm.value()
                << " bytes required (capacity " << capacity << " bytes).";
   LOG(FATAL) << name << " memory overflow: " << required
              << " bytes required (capacity " << capacity << " bytes).";
@@ -259,25 +288,32 @@ inline void CheckOnChipCapacity(const std::string &scope,
 
 class AllocateCollector : public tirx::StmtExprVisitor {
 public:
-  void VisitStmt_(const tirx::AllocBufferNode *op) final {
-    if (IsDynamicSharedMemory(op->buffer->data)) {
-      const tirx::VarNode *key = op->buffer->data.get();
-      if (dyn_shmem_allocs.emplace(key, op).second)
-        dyn_shmem_order.push_back(key);
-    } else {
-      std::string scope = GetPtrStorageScope(op->buffer->data);
-      for (const std::string &candidate :
-           {"shared.l0a", "shared.l0b", "shared.l0c", "shared.l1",
-            "shared.ss"}) {
-        if (scope != candidate)
-          continue;
-        const tirx::VarNode *key = op->buffer->data.get();
-        if (ascend_scope_allocs[candidate].emplace(key, op).second)
-          ascend_scope_order[candidate].push_back(key);
-        break;
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv_opt = op->var.as<tirx::TensorVar>()) {
+          const tirx::TensorVar &tv = tv_opt.value();
+          const VarObj *key = tv.get();
+          if (IsDynamicSharedMemory(key)) {
+            if (dyn_shmem_allocs.emplace(key, tv).second)
+              dyn_shmem_order.push_back(key);
+          } else {
+            const ffi::String scope_str = tv.scope().name();
+            std::string scope(scope_str.data(), scope_str.size());
+            for (const char *candidate :
+                 {"shared.l0a", "shared.l0b", "shared.l0c", "shared.l1",
+                  "shared.ss"}) {
+              if (scope != candidate)
+                continue;
+              if (ascend_scope_allocs[candidate].emplace(key, tv).second)
+                ascend_scope_order[candidate].push_back(key);
+              break;
+            }
+          }
+        }
       }
     }
-    tirx::StmtExprVisitor::VisitStmt_(op);
+    return tirx::StmtExprVisitor::Visit_(op);
   }
 
   AllocationMap dyn_shmem_allocs;
@@ -290,50 +326,51 @@ inline MemoryPlan BuildSequentialPlan(const AllocationMap &allocations,
                                       int align_bytes) {
   MemoryPlan plan;
   if (allocations.empty()) {
-    plan.total_size = tirx::make_const(DataType::Int(64), 0);
+    plan.total_size = MakeConst(PrimType::Int(32), 0);
     return plan;
   }
 
-  std::vector<const tirx::VarNode *> sorted_vars;
+  std::vector<const VarObj *> sorted_vars;
   sorted_vars.reserve(allocations.size());
   for (const auto &[var, _] : allocations)
     sorted_vars.push_back(var);
   std::sort(sorted_vars.begin(), sorted_vars.end(),
-            [](const tirx::VarNode *lhs, const tirx::VarNode *rhs) {
-              return lhs->name_hint < rhs->name_hint;
+            [](const VarObj *lhs, const VarObj *rhs) {
+              return std::string_view(lhs->name.data(), lhs->name.size()) <
+                     std::string_view(rhs->name.data(), rhs->name.size());
             });
 
   // Lay out constant-sized allocations first in int64 with full alignment so
   // `constant_arena_bytes` is the exact aligned static prefix, matching
   // BuildAliasMemoryPlan's layout invariant.
-  std::vector<const tirx::VarNode *> dynamic_vars;
+  std::vector<const VarObj *> dynamic_vars;
   int64_t arena_top = 0;
   constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
-  for (const tirx::VarNode *var : sorted_vars) {
-    const tirx::AllocBufferNode *alloc = allocations.at(var);
-    std::optional<int64_t> bytes = GetStaticBufferSizeBytes(alloc);
+  for (const VarObj *var : sorted_vars) {
+    const tirx::TensorVar &tv = allocations.at(var);
+    std::optional<int64_t> bytes = GetStaticBufferSizeBytes(tv);
     if (!bytes.has_value()) {
       dynamic_vars.push_back(var);
       continue;
     }
-    int alignment = std::max(align_bytes, AscendScopeAlignBytes(alloc));
+    int alignment = std::max(align_bytes, AscendScopeAlignBytes(tv));
     arena_top = AlignUpBytes(arena_top, alignment);
-    DataType offset_dtype =
-        arena_top <= kMaxI32 ? DataType::Int(32) : DataType::Int(64);
-    plan.byte_offsets[var] = tirx::make_const(offset_dtype, arena_top);
+    PrimType offset_dtype =
+        arena_top <= kMaxI32 ? PrimType::Int(32) : PrimType::Int(64);
+    plan.byte_offsets.insert_or_assign(var, MakeConst(offset_dtype, arena_top));
     arena_top = SaturatingAddBytes(arena_top, bytes.value());
   }
   arena_top = AlignUpBytes(arena_top, align_bytes);
   plan.constant_arena_bytes = arena_top;
 
-  DataType offset_dtype = DataType::Int(64);
-  PrimExpr cursor = tirx::make_const(offset_dtype, arena_top);
-  for (const tirx::VarNode *var : dynamic_vars) {
-    const tirx::AllocBufferNode *alloc = allocations.at(var);
-    int alignment = std::max(align_bytes, AscendScopeAlignBytes(alloc));
+  PrimType offset_dtype = PrimType::Int(64);
+  PrimExpr cursor = MakeConst(offset_dtype, arena_top);
+  for (const VarObj *var : dynamic_vars) {
+    const tirx::TensorVar &tv = allocations.at(var);
+    int alignment = std::max(align_bytes, AscendScopeAlignBytes(tv));
     cursor = AlignPrimExpr(cursor, alignment);
-    plan.byte_offsets[var] = cursor;
-    cursor = cursor + GetBufferSizeBytes(alloc, offset_dtype);
+    plan.byte_offsets.insert_or_assign(var, cursor);
+    cursor = cursor + GetBufferSizeBytes(tv, offset_dtype);
   }
   plan.total_size = AlignPrimExpr(cursor, align_bytes);
   return plan;
@@ -342,186 +379,239 @@ inline MemoryPlan BuildSequentialPlan(const AllocationMap &allocations,
 class SharedMemoryRewriter : public tirx::StmtExprMutator {
 public:
   SharedMemoryRewriter(const AllocationMap &allocations, bool verbose = false,
-                       int align_bytes = 0, const std::string &merged_name = "",
-                       const std::string &merged_scope = "",
+                       int align_bytes = 0,
+                       const std::string &merged_name = "buf_dyn_shmem",
+                       const std::string &merged_scope = "shared.dyn",
                        const std::string &target_scope = "")
       : allocations_(allocations), verbose_(verbose), align_bytes_(align_bytes),
-        target_scope_(target_scope) {
-    if (!merged_name.empty() && !merged_scope.empty()) {
-      merged_buf_var_ = tirx::Var(
-          merged_name, PointerType(PrimType(DataType::UInt(8)), merged_scope));
-    }
-  }
+        merged_name_(merged_name.empty() ? "buf_dyn_shmem" : merged_name),
+        merged_scope_(merged_scope.empty() ? "shared.dyn" : merged_scope),
+        target_scope_(target_scope) {}
 
   void SetPlan(MemoryPlan plan) {
     buffer_byte_offsets_ = std::move(plan.byte_offsets);
     merged_alloc_size_ = std::move(plan.total_size);
+    var_remap_.clear();
+    if (!allocations_.empty()) {
+      runtime::MemoryScope scope = runtime::MemoryScope::Get(merged_scope_);
+      tirx::TensorType merged_ty({merged_alloc_size_}, PrimType::UInt(8),
+                                 scope);
+      merged_buf_var_ = tirx::TensorVar(merged_name_, merged_ty);
+      for (const auto &[var, orig_tv] : allocations_) {
+        if (orig_tv.scope() != scope) {
+          tirx::TensorType orig_ty = orig_tv.ty();
+          tirx::TensorType new_ty(orig_ty->shape, orig_ty->dtype, scope,
+                                  orig_ty->data_alignment, orig_ty->layout,
+                                  orig_ty->loc);
+          var_remap_.emplace(
+              var, tirx::TensorVar(orig_tv->name, new_ty, orig_tv->loc));
+        }
+      }
+    }
+  }
+
+  Stmt Rewrite(Stmt stmt) {
+    stmt = Mutate(stmt, ffi::InplaceMode::kDisallow)
+               .ValueOrUnchanged(std::move(stmt));
+    if (!allocated_ && !allocations_.empty() && merged_buf_var_.has_value()) {
+      stmt = PrependMergedAllocation(std::move(stmt));
+    }
+    return stmt;
   }
 
 private:
-  tirx::Stmt VisitStmt_(const tirx::AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent && !allocated_) {
-      if (verbose_) {
-        LOG(DEBUG) << "Memory Allocation Plan for Ascend UB:";
-        LOG(DEBUG) << "  Merged Buffer Name: " << merged_buf_var_->name_hint;
-        LOG(DEBUG) << "  Total Merged Size: " << merged_alloc_size_ << " bytes";
-        for (const auto &[var, byte_offset] : buffer_byte_offsets_) {
-          auto allocation = allocations_.find(var);
-          if (allocation == allocations_.end())
-            continue;
-          const tirx::AllocBufferNode *alloc = allocation->second;
-          int elem_bits =
-              alloc->buffer->dtype.bits() * alloc->buffer->dtype.lanes();
-          PrimExpr buffer_size_bytes =
-              PackedBytesFromElems(alloc->buffer->shape[0], elem_bits);
-          LOG(DEBUG) << "    Buffer: " << var->name_hint
-                     << " (Type: " << alloc->buffer->dtype << ")"
-                     << ", Start Offset: " << byte_offset
-                     << ", Size: " << buffer_size_bytes << " bytes";
-        }
-        LOG(DEBUG) << "End of Memory Allocation Plan.";
-      }
+  using Parent = tirx::StmtExprMutator;
 
+  Stmt PrependMergedAllocation(Stmt body) {
+    const tirx::TensorVar &merged_buf = merged_buf_var_.value();
+    if (verbose_) {
+      LOG(DEBUG) << "Memory Allocation Plan for Ascend UB:";
+      LOG(DEBUG) << "  Merged Buffer Name: " << merged_buf->name;
+      LOG(DEBUG) << "  Total Merged Size: " << merged_alloc_size_ << " bytes";
+      for (const auto &[var, byte_offset] : buffer_byte_offsets_) {
+        auto allocation = allocations_.find(var);
+        if (allocation == allocations_.end())
+          continue;
+        const tirx::TensorVar &tv = allocation->second;
+        PrimExpr buffer_size_bytes = GetBufferSizeBytes(tv, PrimType::Int(32));
+        LOG(DEBUG) << "    Buffer: " << var->name << " (Type: " << tv.dtype()
+                   << ")"
+                   << ", Start Offset: " << byte_offset
+                   << ", Size: " << buffer_size_bytes << " bytes";
+      }
+      LOG(DEBUG) << "End of Memory Allocation Plan.";
+    }
+    allocated_ = true;
+    ffi::Array<Stmt> sequence;
+    sequence.push_back(
+        Bind(merged_buf,
+             Call(merged_buf.ty(), tirx::alloc_tensor_op(), {}, std::nullopt,
+                  {merged_buf.ty()}, merged_buf->loc),
+             merged_buf->loc));
+    if (const auto *body_seq = body.as<SeqStmtObj>()) {
+      for (const Stmt &s : body_seq->seq) {
+        sequence.push_back(s);
+      }
+    } else {
+      sequence.push_back(body);
+    }
+    return SeqStmt(std::move(sequence), body->loc);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (op->op.same_as(tirx::launch_thread_op()) &&
+        !IsVirtualThreadLaunch(op) && !allocated_ && !allocations_.empty() &&
+        merged_buf_var_.has_value()) {
       allocated_ = true;
-      tirx::Buffer merged_buf(merged_buf_var_, DataType::UInt(8),
-                              {merged_alloc_size_}, {}, PrimExpr(),
-                              merged_buf_var_->name_hint, 0, 0, tirx::kDefault);
-      ffi::Array<tirx::Stmt> sequence;
-      sequence.push_back(tirx::AllocBuffer(merged_buf));
-      sequence.push_back(tirx::StmtExprMutator::VisitStmt(op->body));
-      return tirx::AttrStmt(op->node, op->attr_key, op->value,
-                            tirx::SeqStmt(std::move(sequence)), op->span);
+      Stmt mutated_body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+      Stmt new_body = PrependMergedAllocation(std::move(mutated_body));
+      RegionStmt region = ffi::GetRef<RegionStmt>(op);
+      region.CopyOnWrite()->body = std::move(new_body);
+      return Stmt(std::move(region));
     }
-    return tirx::StmtMutator::VisitStmt_(op);
+    return Parent::Mutate_(op, mode);
   }
 
-  tirx::Stmt VisitStmt_(const tirx::SeqStmtNode *op) final {
-    ffi::Array<tirx::Stmt> sequence;
-    for (const tirx::Stmt &stmt : op->seq) {
-      tirx::Stmt rewritten = VisitStmt(stmt);
-      if (!rewritten.defined())
-        continue;
-      if (const auto *evaluate = rewritten.as<tirx::EvaluateNode>()) {
-        if (const auto *integer = evaluate->value.as<tirx::IntImmNode>()) {
-          if (integer->value == 0)
-            continue;
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op()) &&
+          IsAppropriateSharedMemory(op->var.get()) &&
+          IsManagedAllocation(op->var.get())) {
+        auto offset_it = buffer_byte_offsets_.find(op->var.get());
+        ICHECK(offset_it != buffer_byte_offsets_.end())
+            << "Ascend buffer allocation " << op->var->name
+            << " was collected for merging but was not assigned an offset.";
+        tirx::TensorVar view_tv =
+            GetRemappedTensor(allocations_.at(op->var.get()));
+        PrimExpr byte_off = offset_it->second;
+        Expr ptr_arg = IsConstInt(byte_off, 0)
+                           ? merged_buf_var_.value().data()
+                           : MakePtrByteOffset(view_tv.ty()->DataPtrType(),
+                                               merged_buf_var_.value().data(),
+                                               std::move(byte_off), call->loc);
+        return Stmt(Bind(view_tv,
+                         Call(view_tv.ty(), tirx::decl_tensor_op(),
+                              {std::move(ptr_arg)}, std::nullopt,
+                              {view_tv.ty()}, call->loc),
+                         op->loc));
+      }
+      if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
+        Expr new_arg =
+            Mutate(call->args[0], mode).ValueOrUnchanged(call->args[0]);
+        if (auto tv_opt = op->var.as<tirx::TensorVar>();
+            tv_opt.has_value() && !var_remap_.empty()) {
+          if (auto root = ExtractPointerRootVar(call->args[0]);
+              root.has_value() && var_remap_.count(root.value().get())) {
+            runtime::MemoryScope scope =
+                runtime::MemoryScope::Get(merged_scope_);
+            const tirx::TensorVar &orig_tv = tv_opt.value();
+            if (orig_tv.scope() != scope) {
+              tirx::TensorType orig_ty = orig_tv.ty();
+              tirx::TensorType new_ty(orig_ty->shape, orig_ty->dtype, scope,
+                                      orig_ty->data_alignment, orig_ty->layout,
+                                      orig_ty->loc);
+              tirx::TensorVar new_tv(orig_tv->name, new_ty, orig_tv->loc);
+              var_remap_.emplace(orig_tv.get(), new_tv);
+              return Stmt(Bind(new_tv,
+                               Call(new_tv.ty(), tirx::decl_tensor_op(),
+                                    {std::move(new_arg)}, call->attrs,
+                                    {new_tv.ty()}, call->loc),
+                               op->loc));
+            }
+          }
         }
-      }
-      if (const auto *nested = rewritten.as<tirx::SeqStmtNode>()) {
-        sequence.insert(sequence.end(), nested->seq.begin(), nested->seq.end());
-      } else {
-        sequence.push_back(std::move(rewritten));
+        if (new_arg.same_as(call->args[0])) {
+          return ffi::Unchanged();
+        }
+        return Stmt(Bind(op->var,
+                         Call(call->ty, call->op, {std::move(new_arg)},
+                              call->attrs, call->ty_args, call->loc),
+                         op->loc));
       }
     }
-    if (sequence.empty())
-      return tirx::Evaluate(0);
-    return tirx::SeqStmt::Flatten(std::move(sequence));
-  }
-
-  tirx::Stmt VisitStmt_(const tirx::AllocBufferNode *op) final {
-    if (IsAppropriateSharedMemory(op->buffer->data))
-      return tirx::Evaluate(0);
-    return tirx::StmtExprMutator::VisitStmt_(op);
-  }
-
-  tirx::Stmt VisitStmt_(const tirx::DeclBufferNode *op) final {
-    tirx::DeclBuffer node =
-        Downcast<tirx::DeclBuffer>(tirx::StmtExprMutator::VisitStmt_(op));
-    tirx::Buffer new_buffer = GetUpdatedBuffer(node->buffer);
-    if (!new_buffer.same_as(node->buffer))
-      node.CopyOnWrite()->buffer = std::move(new_buffer);
-    return node;
-  }
-
-  PrimExpr VisitExpr_(const tirx::BufferLoadNode *op) final {
-    tirx::BufferLoad node =
-        Downcast<tirx::BufferLoad>(tirx::StmtExprMutator::VisitExpr_(op));
-    return VisitBufferAccess(std::move(node));
-  }
-
-  tirx::Stmt VisitStmt_(const tirx::BufferStoreNode *op) final {
-    tirx::BufferStore node =
-        Downcast<tirx::BufferStore>(tirx::StmtExprMutator::VisitStmt_(op));
-    return VisitBufferAccess(std::move(node));
-  }
-
-  template <typename Node> Node VisitBufferAccess(Node node) {
-    if (!IsAppropriateSharedMemory(node->buffer->data))
-      return node;
-    ICHECK_EQ(node->indices.size(), 1)
-        << "MergeUBAllocations expects flat memory buffers, and is to be run "
-           "after StorageFlatten (TE schedules) or FlattenBuffer (TIR "
-           "schedules)";
-    ffi::Array<PrimExpr> indices = {
-        node->indices[0] +
-        GetBufferOffset(node->buffer->data, node->buffer->dtype)};
-    auto *writer = node.CopyOnWrite();
-    writer->buffer = GetUpdatedBuffer(node->buffer);
-    writer->indices = std::move(indices);
-    return node;
-  }
-
-  tirx::Buffer GetUpdatedBuffer(tirx::Buffer buffer) {
-    auto cached = buffer_remap_.find(buffer);
-    if (cached != buffer_remap_.end())
-      return cached->second;
-    tirx::Buffer original = buffer;
-    if (IsAppropriateSharedMemory(buffer->data)) {
-      ICHECK_EQ(buffer->shape.size(), 1)
-          << "Buffer " << buffer << " has shape " << buffer->shape
-          << ". MergeUBAllocations expects flat memory buffers, and is to be "
-             "run after StorageFlatten (TE schedules) or FlattenBuffer (TIR "
-             "schedules)";
-      buffer.CopyOnWrite()->data = merged_buf_var_;
+    if (!var_remap_.empty() && op->var->ty.as<PtrTypeObj>() != nullptr) {
+      Expr new_val = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+      if (!new_val.same_as(op->value) &&
+          new_val->ty.as<PtrTypeObj>() != nullptr &&
+          !ffi::StructuralEqual()(new_val->ty, op->var->ty)) {
+        Var new_var(op->var->name, new_val->ty, op->var->loc);
+        var_remap_.emplace(op->var.get(), new_var);
+        return Stmt(Bind(std::move(new_var), std::move(new_val), op->loc));
+      }
+      if (new_val.same_as(op->value)) {
+        return ffi::Unchanged();
+      }
+      return Stmt(Bind(op->var, std::move(new_val), op->loc));
     }
-    buffer_remap_.emplace(std::move(original), buffer);
-    return buffer;
+    return Parent::Mutate_(op, mode);
   }
 
-  PrimExpr VisitExpr_(const tirx::VarNode *op) final {
-    auto allocation = allocations_.find(op);
-    if (allocation == allocations_.end())
-      return ffi::GetRef<tirx::Var>(op);
-    // Raw storage pointers can escape through extern calls or handle values.
-    // Reuse the typed access_ptr rewrite, conservatively allowing reads/writes.
-    return VisitExpr(allocation->second->buffer.access_ptr(3));
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      return Parent::Mutate_(op, mode);
+    }
+    if (auto it = var_remap_.find(op); it != var_remap_.end()) {
+      return Expr(it->second);
+    }
+    return Parent::Mutate_(op, mode);
   }
 
-  PrimExpr VisitExpr_(const tirx::CallNode *op) final {
-    if (!op->op.same_as(tirx::builtin::tvm_access_ptr()))
-      return tirx::StmtExprMutator::VisitExpr_(op);
-    ICHECK_EQ(op->args.size(), 5U);
-    DataType dtype = op->args[0].dtype();
-    tirx::Var buffer = Downcast<tirx::Var>(op->args[1]);
-    if (!IsAppropriateSharedMemory(buffer) || !IsManagedAllocation(buffer))
-      return tirx::StmtExprMutator::VisitExpr_(op);
-    ICHECK(HasBufferOffset(buffer))
-        << "Ascend buffer allocation " << buffer->name_hint
-        << " was collected for merging but was not assigned an offset.";
-    PrimExpr offset = VisitExpr(op->args[2]);
-    PrimExpr extent = VisitExpr(op->args[3]);
-    return tirx::Call(op->dtype, op->op,
-                      {op->args[0], merged_buf_var_,
-                       GetBufferOffset(buffer, dtype) + offset, extent,
-                       op->args[4]});
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (var_remap_.empty()) {
+      return Parent::Mutate_(op, mode);
+    }
+    bool remapped_ptr_base = false;
+    if (op->ty.as<PtrTypeObj>() != nullptr && !op->args.empty()) {
+      if (auto root = ExtractPointerRootVar(op->args[0]);
+          root.has_value() && var_remap_.count(root.value().get())) {
+        remapped_ptr_base = true;
+      }
+    }
+    auto res = Parent::Mutate_(op, mode);
+    if (!remapped_ptr_base) {
+      return res;
+    }
+    Expr mutated = res.IsUnchanged() ? Expr(ffi::GetRef<Call>(op))
+                                     : std::move(res).ValueUnchecked();
+    const auto *call = mutated.as<CallObj>();
+    if (!call) {
+      return mutated;
+    }
+    Type new_ty = UpdatePtrScope(call->ty);
+    if (ffi::StructuralEqual()(new_ty, call->ty)) {
+      return res.IsUnchanged() ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
+                               : ffi::UnchangedOr<Expr>(std::move(mutated));
+    }
+    return Expr(Call(std::move(new_ty), call->op, call->args, call->attrs,
+                     call->ty_args, call->loc));
   }
 
-  PrimExpr GetBufferOffset(const tirx::Var &buffer_var, DataType dtype) const {
-    auto offset = buffer_byte_offsets_.find(buffer_var.get());
-    ICHECK(offset != buffer_byte_offsets_.end())
-        << "buffer_var = " << buffer_var->name_hint << ", dtype = " << dtype;
-    return PackedElemsFromBytes(offset->second, dtype.bits() * dtype.lanes());
+  Type UpdatePtrScope(const Type &ty) const {
+    if (const auto *ptr = ty.as<PtrTypeObj>()) {
+      runtime::MemoryScope scope = runtime::MemoryScope::Get(merged_scope_);
+      if (ptr->scope != scope) {
+        return PtrType(ptr->element_type, scope);
+      }
+    }
+    return ty;
   }
 
-  bool HasBufferOffset(const tirx::Var &buffer_var) const {
-    return buffer_byte_offsets_.count(buffer_var.get());
+  tirx::TensorVar GetRemappedTensor(const tirx::TensorVar &tensor) const {
+    if (auto it = var_remap_.find(tensor.get()); it != var_remap_.end()) {
+      return it->second.as_or_throw<tirx::TensorVar>();
+    }
+    return tensor;
   }
 
-  bool IsManagedAllocation(const tirx::Var &buffer_var) const {
-    return allocations_.count(buffer_var.get());
+  bool IsManagedAllocation(const VarObj *buffer_var) const {
+    return allocations_.count(buffer_var);
   }
 
-  bool IsAppropriateSharedMemory(const tirx::Var &var) const {
+  bool IsAppropriateSharedMemory(const VarObj *var) const {
     if (!target_scope_.empty())
       return IsScopeMemory(var, target_scope_);
     return IsDynamicSharedMemory(var);
@@ -530,26 +620,26 @@ private:
   AllocationMap allocations_;
   bool verbose_{false};
   int align_bytes_{16};
-  tirx::Var merged_buf_var_{
-      "buf_dyn_shmem", PointerType(PrimType(DataType::UInt(8)), "shared.dyn")};
+  std::string merged_name_;
+  std::string merged_scope_;
   std::string target_scope_;
-  PrimExpr merged_alloc_size_{0};
+  ffi::Optional<tirx::TensorVar> merged_buf_var_;
+  PrimExpr merged_alloc_size_{IntImm::Int32(0)};
   BufferByteOffsetMap buffer_byte_offsets_;
-  std::unordered_map<tirx::Buffer, tirx::Buffer, ffi::ObjectPtrHash,
-                     ffi::ObjectPtrEqual>
-      buffer_remap_;
+  std::unordered_map<const VarObj *, Var> var_remap_;
   bool allocated_{false};
 };
 
 template <typename Planner>
-tirx::Stmt
-MergeAllocations(tirx::Stmt stmt, int align_bytes, bool verbose,
-                 bool rewrite_allocations, const Planner &planner,
-                 const Target &target, bool has_simt_vf,
-                 const std::unordered_set<std::string> &required_scopes = {}) {
-  AllocateCollector collector;
-  collector(stmt);
-  const bool check_capacity = TargetIsAscend(target);
+Stmt MergeAllocations(
+    Stmt stmt, int align_bytes, bool verbose, bool rewrite_allocations,
+    const Planner &planner, const ffi::Optional<Target> &target,
+    bool has_simt_vf,
+    const std::unordered_set<std::string> &required_scopes = {}) {
+  auto collector = ffi::make_object<AllocateCollector>();
+  collector->Visit(stmt);
+  const bool check_capacity =
+      target.has_value() && TargetIsAscend(target.value());
   auto process_scope =
       [&](const std::string &scope_key, const AllocationMap &allocations,
           const AllocationOrder &allocation_order,
@@ -570,27 +660,28 @@ MergeAllocations(tirx::Stmt stmt, int align_bytes, bool verbose,
         }
         if (!should_rewrite)
           return;
-        SharedMemoryRewriter rewriter(allocations, verbose, align_bytes,
-                                      merged_name, merged_scope, target_scope);
-        rewriter.SetPlan(std::move(plan));
-        stmt = rewriter(std::move(stmt));
+        auto rewriter = ffi::make_object<SharedMemoryRewriter>(
+            allocations, verbose, align_bytes, merged_name, merged_scope,
+            target_scope);
+        rewriter->SetPlan(std::move(plan));
+        stmt = rewriter->Rewrite(std::move(stmt));
       };
 
-  process_scope("shared.dyn", collector.dyn_shmem_allocs,
-                collector.dyn_shmem_order, "", "", "");
+  process_scope("shared.dyn", collector->dyn_shmem_allocs,
+                collector->dyn_shmem_order, "", "", "");
 
   std::vector<std::string> scopes;
-  scopes.reserve(collector.ascend_scope_allocs.size());
-  for (const auto &[scope, _] : collector.ascend_scope_allocs)
+  scopes.reserve(collector->ascend_scope_allocs.size());
+  for (const auto &[scope, _] : collector->ascend_scope_allocs)
     scopes.push_back(scope);
   std::sort(scopes.begin(), scopes.end());
   const AllocationOrder empty_order;
   for (const std::string &scope : scopes) {
-    const AllocationMap &allocations = collector.ascend_scope_allocs.at(scope);
-    auto order = collector.ascend_scope_order.find(scope);
+    const AllocationMap &allocations = collector->ascend_scope_allocs.at(scope);
+    auto order = collector->ascend_scope_order.find(scope);
     const AllocationOrder &allocation_order =
-        order == collector.ascend_scope_order.end() ? empty_order
-                                                    : order->second;
+        order == collector->ascend_scope_order.end() ? empty_order
+                                                     : order->second;
     std::string suffix = scope.substr(7);
     process_scope(scope, allocations, allocation_order, scope,
                   "buf_dyn_" + suffix, scope + ".dyn");

@@ -90,18 +90,18 @@ __forceinline__ __device__ void AtomicStore(T1 *ref, T2 value,
                      __HIP_MEMORY_SCOPE_AGENT);
 }
 
-__forceinline__ __device__ void AtomicAddx2(float *ref, float *val,
+__forceinline__ __device__ void AtomicAddx2(float *ref, const float *val,
                                             int memory_order = 0) {
-  float2 add_val = *reinterpret_cast<float2 *>(val);
+  float2 add_val = *reinterpret_cast<const float2 *>(val);
   atomicAdd(ref + 0, add_val.x);
   atomicAdd(ref + 1, add_val.y);
 }
 
 // Add an extra unused input to accommodate the additional 'memory_order'
 // argument during lowering.
-__forceinline__ __device__ float2 AtomicAddx2Ret(float *ref, float *val,
+__forceinline__ __device__ float2 AtomicAddx2Ret(float *ref, const float *val,
                                                  int memory_order = 0) {
-  float2 add_val = *reinterpret_cast<float2 *>(val);
+  float2 add_val = *reinterpret_cast<const float2 *>(val);
   float2 ret;
   ret.x = atomicAdd(ref + 0, add_val.x);
   ret.y = atomicAdd(ref + 1, add_val.y);
@@ -110,9 +110,9 @@ __forceinline__ __device__ float2 AtomicAddx2Ret(float *ref, float *val,
 
 // Add an extra unused input to accommodate the additional 'memory_order'
 // argument during lowering.
-__forceinline__ __device__ void AtomicAddx4(float *ref, float *val,
+__forceinline__ __device__ void AtomicAddx4(float *ref, const float *val,
                                             int memory_order = 0) {
-  float4 add_val = *reinterpret_cast<float4 *>(val);
+  float4 add_val = *reinterpret_cast<const float4 *>(val);
   atomicAdd(ref + 0, add_val.x);
   atomicAdd(ref + 1, add_val.y);
   atomicAdd(ref + 2, add_val.z);
@@ -121,9 +121,9 @@ __forceinline__ __device__ void AtomicAddx4(float *ref, float *val,
 
 // Add an extra unused input to accommodate the additional 'memory_order'
 // argument during lowering.
-__forceinline__ __device__ float4 AtomicAddx4Ret(float *ref, float *val,
+__forceinline__ __device__ float4 AtomicAddx4Ret(float *ref, const float *val,
                                                  int memory_order = 0) {
-  float4 add_val = *reinterpret_cast<float4 *>(val);
+  float4 add_val = *reinterpret_cast<const float4 *>(val);
   float4 ret;
   ret.x = atomicAdd(ref + 0, add_val.x);
   ret.y = atomicAdd(ref + 1, add_val.y);

@@ -11,7 +11,6 @@ from .language import (
     array_reduce,  # noqa: F401
     retrieve_stride,  # noqa: F401
     retrieve_shape,  # noqa: F401
-    retrive_ptr_from_buffer_region,  # noqa: F401
     is_full_region,  # noqa: F401
     to_buffer_region,  # noqa: F401
     get_buffer_region_from_load,  # noqa: F401

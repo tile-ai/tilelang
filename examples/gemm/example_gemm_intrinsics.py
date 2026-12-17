@@ -1,5 +1,3 @@
-from tilelang import tvm as tvm
-from tvm import DataType
 import tilelang
 import tilelang.language as T
 from tilelang.cuda.intrinsics import get_swizzle_layout
@@ -12,7 +10,7 @@ def make_swizzle_layout(shared_buf):
     dtype = shared_buf.dtype
     shape = shared_buf.shape
 
-    can_swizzle = shape[-1] * DataType(dtype).bits == 512
+    can_swizzle = shape[-1] * T.dtype(dtype).bits == 512
     if not can_swizzle:
         return T.Layout(shape, lambda *args: args)
 

@@ -2,7 +2,6 @@ import tilelang
 import tilelang.language as T
 import torch
 import tilelang.testing
-from tilelang import tvm
 from tilelang.layout import make_gemm_fragment_8x8_transposed
 
 print(torch.__version__)
@@ -55,10 +54,10 @@ def test_scalar_copy_annotations_preserved():
             T.async_copy(A[0], A_shared[0], annotations={"test.copy": "async"})
 
     lines = main.script().splitlines()
-    copy_line = next(line for line in lines if "T.copy(" in line)
-    async_line = next(line for line in lines if "T.async_copy(" in line)
-    assert 'test.copy="sync"' in copy_line
-    assert 'test.copy="async"' in async_line
+    copy_line = next(line for line in lines if "tl.tileop.copy" in line)
+    async_line = next(line for line in lines if "tl.tileop.async_copy" in line)
+    assert '"test.copy": T.StringImm("sync")' in copy_line
+    assert '"test.copy": T.StringImm("async")' in async_line
 
 
 def run_tilelang_copy_cross_dtype(M=256, N=256, block_M=128, block_N=128, src_dtype=T.float16, dst_dtype=T.bfloat16):
@@ -196,13 +195,9 @@ def tilelang_copy_oob_safe_value_lexical_scope():
         with T.Kernel(1, threads=128):
             inner = T.alloc_shared((BM, BN), "int32")
             outer = T.alloc_shared((BM, BN), "int32")
-            with T.sblock("outer"):
-                T.reads()
-                T.writes()
+            with T.region("tl.kernel_root", [], attrs={"tl.block_name": "outer"}):
                 T.annotate_safe_value({A: -1})
-                with T.sblock("inner"):
-                    T.reads()
-                    T.writes()
+                with T.region("tl.kernel_root", [], attrs={"tl.block_name": "inner"}):
                     T.annotate_safe_value({A: -99})
                     T.copy(A[0:BM, 0:BN], inner)
                 T.copy(A[0:BM, 0:BN], outer)
@@ -447,8 +442,7 @@ def test_tilelang_copy_uses_stmatrix_m16n8_for_sm100_int8_shared_store():
             T.copy(frag, smem)
 
     target = {"kind": "cuda", "arch": "sm_100a"}
-    with tvm.target.Target(target):
-        artifact = tilelang.lower(main, target=target)
+    artifact = tilelang.lower(main, target=target)
 
     assert "tl::ptx_stmatrix_m16n8_x1_trans" in artifact.kernel_source
 

@@ -1,61 +1,65 @@
 /*!
- * \file tl/transform/persist_threadblock.cc
+ * \file cuda/transform/persist_threadblock.cc
  * \brief Persist thread blocks with cooperative groups.
  */
 
-#include "support/check.h"
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include "cuda/op/builtin.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
 
 namespace attr {
-// BlockAttr, Containing the layout for all the buffers in the block
+// Function attr indicating cooperative group kernel launch is required.
 constexpr const char *kUseCooperativeGroups = "use_cooperative_groups";
 } // namespace attr
 
 using namespace tirx;
 
-class PersistThreadblock : public StmtExprMutator {
+class PersistThreadblock : public StmtExprVisitor {
 public:
-  static PrimFunc Substitute(PrimFunc &f) {
-    PrimFuncNode *fptr = f.CopyOnWrite();
-    PersistThreadblock substituter;
-    // Trace the buffer map for tvm_access_ptr
-    fptr->body = substituter.VisitStmt(f->body);
-    if (substituter.has_sync_grid_) {
-      f = WithAttr(std::move(f), attr::kUseCooperativeGroups,
-                   IntImm(DataType::Int(32), 1));
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static tirx::Function Substitute(tirx::Function f) {
+    auto visitor = ffi::make_object<PersistThreadblock>();
+    visitor->Visit(f->body);
+    if (visitor->has_sync_grid_) {
+      f = WithAttr(std::move(f), attr::kUseCooperativeGroups, true);
     }
     return f;
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    if (const auto *call = op->value.as<CallNode>()) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(sync_grid())) {
         has_sync_grid_ = true;
       }
     }
-    return StmtExprMutator::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
 private:
-  PersistThreadblock() = default;
   bool has_sync_grid_ = false;
 };
 
 using namespace tirx::transform;
 
 tvm::transform::Pass PersistThreadblock() {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    return PersistThreadblock::Substitute(f);
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    return PersistThreadblock::Substitute(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.PersistThreadblock", {});
+  return CreateFunctionPass(pass_func, 0, "tl.PersistThreadblock");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

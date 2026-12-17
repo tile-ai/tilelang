@@ -10,16 +10,20 @@ SFU algorithms also retain their wrappers, including the default exact FP32
 division and the ``ftz_false`` variants of ``vexp``, ``vln``, and ``vsqrt``.
 """
 
-from tvm import tirx
-from tvm.tirx import BufferLoad
-from tvm.tirx.script.builder.ir import bind as _bind, sblock_attr
-from tvm.script.ir_builder import IRBuilder
-from tilelang import tvm
+import threading
+
+from tvm_tirx import ir
+from tvm_tirx.ir import Expr, IntImm, TensorLoad
+from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
 from tilelang._typing import DType, ShapeType
 from tilelang.language.allocate import alloc_var as _alloc_var, alloc_local as _alloc_local
+from tilelang.language.annotations import annotate_region
 from tilelang.language.builtin import access_ptr
+from tilelang.language.dtypes import expr_dtype, get_tensor_dtype_tag, get_tvm_dtype
+from tilelang.language.tir.op import call_intrin as _call_intrin, reinterpret as _reinterpret
 
-_Op = tirx.op.Op.get
+_Op = ir.Op.get
+_bind = T_ib.bind_
 
 
 class SimdPair:
@@ -38,12 +42,13 @@ class SimdPair:
     def __init__(self, pair, dtype=None):
         self._pair = pair
         if dtype is None:
-            dtype = (pair.dtype, pair.dtype)
+            pair_dt = expr_dtype(pair)
+            dtype = (pair_dt, pair_dt)
         if not isinstance(dtype, (tuple, list)):
             raise TypeError(f"SimdPair `dtype` must be a tuple or list, got {type(dtype).__name__}")
         if len(dtype) != 2:
             raise ValueError(f"SimdPair requires exactly two result dtypes, got {len(dtype)}")
-        self._dtype = tuple(tvm.DataType(result_dtype) for result_dtype in dtype)
+        self._dtype = tuple(get_tvm_dtype(result_dtype) for result_dtype in dtype)
 
     @property
     def dtype(self):
@@ -51,7 +56,7 @@ class SimdPair:
 
     def __getitem__(self, index):
         index = _pair_index(index)
-        return tirx.call_intrin(str(self._dtype[index]), _Op("tl.simd.pair_get"), self._pair, index)
+        return _call_intrin(str(self._dtype[index]), _Op("tl.simd.pair_get"), self._pair, index)
 
     def __iter__(self):
         yield self[0]
@@ -59,7 +64,7 @@ class SimdPair:
 
 
 def _pair_index(index) -> int:
-    if isinstance(index, tirx.IntImm):
+    if isinstance(index, IntImm):
         index = int(index.value)
     if not isinstance(index, int) or isinstance(index, bool):
         raise TypeError(f"SIMD pair index must be the integer 0 or 1, got {type(index).__name__}")
@@ -114,17 +119,17 @@ def pset(elem_width: int, dist: str = "PAT_ALL"):
     Returns a vector_bool (boolx256).
     dist: "PAT_ALL", "PAT_VL1".."PAT_VL128", "PAT_M3", "PAT_M4", "PAT_H", "PAT_Q", etc.
     """
-    return tirx.call_intrin("boolx256", _Op("tl.simd.pset"), elem_width, dist)
+    return _call_intrin("boolx256", _Op("tl.simd.pset"), elem_width, dist)
 
 
 def pge(elem_width: int, dist: str = "PAT_ALL"):
     """Create a predicate mask from pge_bXX(dist)."""
-    return tirx.call_intrin("boolx256", _Op("tl.simd.pge"), elem_width, dist)
+    return _call_intrin("boolx256", _Op("tl.simd.pge"), elem_width, dist)
 
 
 def update_mask(value, width=32):
     """Runtime tail predicate: lanes [0, value) active (b8/b16/b32)."""
-    return tirx.call_intrin("boolx256", _Op("tl.simd.update_mask"), value, width)
+    return _call_intrin("boolx256", _Op("tl.simd.update_mask"), value, width)
 
 
 def _mask_bits(dtype_like) -> int:
@@ -135,15 +140,24 @@ def _mask_bits(dtype_like) -> int:
     return max(_ELEM_BITS[elem], 8)  # CCE has no pset_b4; float4 -> b8
 
 
-# Auto default-mask cache: one bound pset per element-bit width, reused across maskless
-# ops as long as the frame it was bound into is still an enclosing scope. The TVMScript
-# parser hands out a fresh Python wrapper per frame access, so identity is compared with
-# ``same_as`` (underlying-object equality), not ``id()``. Reset per SimdVF block by its frame.
-_default_mask_cache: dict = {}  # elem_bits -> (declaring_frame, mask_var)
+# Thread-local auto default-mask cache: one bound pset per element-bit width,
+# reused across maskless ops as long as the frame it was bound into is still an
+# enclosing scope. The TVMScript parser hands out a fresh Python wrapper per
+# frame access, so identity is compared with ``same_as`` (underlying-object
+# equality), not ``id()``. Reset per SimdVF block by its frame.
+_default_mask_state = threading.local()
+
+
+def _get_default_mask_cache() -> dict:
+    cache = getattr(_default_mask_state, "cache", None)
+    if cache is None:
+        cache = {}
+        _default_mask_state.cache = cache
+    return cache
 
 
 def _reset_default_mask_cache() -> None:
-    _default_mask_cache.clear()
+    _get_default_mask_cache().clear()
 
 
 def _frame_on_stack(frame) -> bool:
@@ -162,13 +176,14 @@ def _default_mask_bits(bits: int):
     expression context). Repeated maskless ops reuse the same bound mask while its
     declaring scope is still open, instead of emitting a new pset each time.
     """
-    cached = _default_mask_cache.get(bits)
+    cache = _get_default_mask_cache()
+    cached = cache.get(bits)
     if cached is not None and _frame_on_stack(cached[0]):
         return cached[1]
     var = _bind(pset(bits, "PAT_ALL"))
     if IRBuilder.is_in_scope():
         frames = IRBuilder.current().frames
-        _default_mask_cache[bits] = (frames[-1] if len(frames) else None, var)
+        cache[bits] = (frames[-1] if len(frames) else None, var)
     return var
 
 
@@ -178,46 +193,46 @@ def _default_mask(dtype_like):
 
 
 def pand(src0, src1, mask):
-    return tirx.call_intrin("boolx256", _Op("tl.simd.pand"), src0, src1, mask)
+    return _call_intrin("boolx256", _Op("tl.simd.pand"), src0, src1, mask)
 
 
 def por(src0, src1, mask):  # codespell:ignore
-    return tirx.call_intrin("boolx256", _Op("tl.simd.por"), src0, src1, mask)  # codespell:ignore
+    return _call_intrin("boolx256", _Op("tl.simd.por"), src0, src1, mask)  # codespell:ignore
 
 
 def pxor(src0, src1, mask):
-    return tirx.call_intrin("boolx256", _Op("tl.simd.pxor"), src0, src1, mask)
+    return _call_intrin("boolx256", _Op("tl.simd.pxor"), src0, src1, mask)
 
 
 def pnot(src, mask):
-    return tirx.call_intrin("boolx256", _Op("tl.simd.pnot"), src, mask)
+    return _call_intrin("boolx256", _Op("tl.simd.pnot"), src, mask)
 
 
 def psel(src0, src1, mask):
-    return tirx.call_intrin("boolx256", _Op("tl.simd.psel"), src0, src1, mask)
+    return _call_intrin("boolx256", _Op("tl.simd.psel"), src0, src1, mask)
 
 
 def ppack(src, part=0):
     """Predicate pack 2:1 (zeroing): dst = ppack(src, LOWER/HIGHER)."""
-    if isinstance(part, tirx.IntImm):
+    if isinstance(part, IntImm):
         part = int(part.value)
     if isinstance(part, int):
         part = ("LOWER", "HIGHER")[part]
-    return tirx.call_intrin("boolx256", _Op("tl.simd.ppack"), src, part)
+    return _call_intrin("boolx256", _Op("tl.simd.ppack"), src, part)
 
 
 def punpack(src, part=0):
     """Predicate unpack 1:2 (zeroing): dst = punpack(src, LOWER/HIGHER)."""
-    if isinstance(part, tirx.IntImm):
+    if isinstance(part, IntImm):
         part = int(part.value)
     if isinstance(part, int):
         part = ("LOWER", "HIGHER")[part]
-    return tirx.call_intrin("boolx256", _Op("tl.simd.punpack"), src, part)
+    return _call_intrin("boolx256", _Op("tl.simd.punpack"), src, part)
 
 
 def pintlv(src0, src1, width=32):
     """Predicate interleave -> pair of predicates (b8/b16/b32)."""
-    pair = tirx.call_intrin("boolx256", _Op("tl.simd.pintlv"), src0, src1, width)
+    pair = _call_intrin("boolx256", _Op("tl.simd.pintlv"), src0, src1, width)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("pintlv requires an active IRBuilder to bind the pair")
     return SimdPair(_bind(pair), ("boolx256", "boolx256"))
@@ -225,7 +240,7 @@ def pintlv(src0, src1, width=32):
 
 def pdintlv(src0, src1, width=32):
     """Predicate deinterleave -> pair of predicates (b8/b16/b32)."""
-    pair = tirx.call_intrin("boolx256", _Op("tl.simd.pdintlv"), src0, src1, width)
+    pair = _call_intrin("boolx256", _Op("tl.simd.pdintlv"), src0, src1, width)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("pdintlv requires an active IRBuilder to bind the pair")
     return SimdPair(_bind(pair), ("boolx256", "boolx256"))
@@ -274,9 +289,9 @@ def _validate_predicate_dist(name: str, dist: str, allowed: tuple[str, ...]) -> 
 
 
 def _predicate_access_ptr(addr, access_type: str, dist: str):
-    if not isinstance(addr, BufferLoad):
+    if not isinstance(addr, TensorLoad):
         return addr
-    elem_dtype = str(addr.buffer.dtype)
+    elem_dtype = str(addr.source.dtype)
     if elem_dtype not in _ELEM_BITS:
         raise ValueError(f"Predicate load/store does not support buffer dtype {elem_dtype!r}")
     payload_bits = _PREDICATE_PAYLOAD_BYTES[dist] * 8
@@ -289,14 +304,14 @@ def pld(addr, dist="NORM"):
     """Load a predicate from UB. Express address offsets in ``addr``."""
     _validate_predicate_dist("pld", dist, _PREDICATE_LOAD_DISTS)
     addr = _predicate_access_ptr(addr, "r", dist)
-    return tirx.call_intrin("boolx256", _Op("tl.simd.pld"), addr, dist)
+    return _call_intrin("boolx256", _Op("tl.simd.pld"), addr, dist)
 
 
 def pst(addr, src, dist="NORM"):
     """Store a predicate to UB. Express address offsets in ``addr``."""
     _validate_predicate_dist("pst", dist, _PREDICATE_STORE_DISTS)
     addr = _predicate_access_ptr(addr, "w", dist)
-    return tirx.call_intrin("void", _Op("tl.simd.pst"), addr, src, dist)
+    return _call_intrin("void", _Op("tl.simd.pst"), addr, src, dist)
 
 
 _VLD_POSTUPDATE_DISTS = (
@@ -349,7 +364,7 @@ def vld(addr, dist="NORM", *, post_inc=None):
     must agree with it.
     """
     if post_inc is not None:
-        if not (isinstance(addr, BufferLoad) and addr.buffer.scope() == "local.var" and str(addr.dtype) == "handle"):
+        if not _is_mutable_ubuf_ptr(addr):
             raise ValueError("vld post_inc requires a mutable pointer from make_ubuf_ptr")
         elem_dtype = _ubuf_ptr_dtype(addr)
         bits = _ELEM_BITS.get(elem_dtype)
@@ -364,14 +379,14 @@ def vld(addr, dist="NORM", *, post_inc=None):
         if isinstance(post_inc, int):
             if not -(1 << 31) <= post_inc < (1 << 31):
                 raise ValueError("vld post_inc element increment must fit int32")
-            post_inc = tirx.const(post_inc, "int32")
-        if not isinstance(post_inc, tirx.PrimExpr) or str(post_inc.dtype) != "int32":
+            post_inc = ir.const(post_inc, "int32")
+        if not isinstance(post_inc, Expr) or str(expr_dtype(post_inc)) != "int32":
             raise TypeError("vld post_inc must be a signed int32 element increment")
         vec_dtype = _vec_dtype(elem_dtype)
-        pair = tirx.call_intrin(vec_dtype, _Op("tl.simd.vld"), addr, dist, post_inc)
+        pair = _call_intrin(vec_dtype, _Op("tl.simd.vld"), addr, dist, post_inc)
         return SimdPair(_bind(pair), (vec_dtype, "handle"))
-    if isinstance(addr, BufferLoad):
-        elem_dtype = str(addr.buffer.dtype)
+    if isinstance(addr, TensorLoad):
+        elem_dtype = str(addr.source.dtype)
         elem_bits = _ELEM_BITS.get(elem_dtype)
         lanes = _vreg_lanes(elem_dtype)
         extent = lanes
@@ -406,9 +421,9 @@ def vld(addr, dist="NORM", *, post_inc=None):
         vec_dtype = f"{elem_dtype}x{lanes}"
     else:
         inner_load = addr.args[0]
-        vec_dtype = _vec_dtype(inner_load.buffer.dtype)
+        vec_dtype = _vec_dtype(inner_load.source.dtype)
 
-    return tirx.call_intrin(vec_dtype, _Op("tl.simd.vld"), addr, dist)
+    return _call_intrin(vec_dtype, _Op("tl.simd.vld"), addr, dist)
 
 
 _VLD2_DISTS = ("DINTLV_B8", "DINTLV_B16", "DINTLV_B32")
@@ -429,8 +444,8 @@ def vld2(addr, dist="DINTLV_B16", off=None):
     """
     if isinstance(dist, str) and dist not in _VLD2_DISTS:
         raise ValueError(f"vld2 only supports dist in {_VLD2_DISTS}, got {dist!r}")
-    if isinstance(addr, BufferLoad):
-        elem_dtype = str(addr.buffer.dtype)
+    if isinstance(addr, TensorLoad):
+        elem_dtype = str(addr.source.dtype)
         lanes = _vreg_lanes(elem_dtype)
         # Dual-dest deinterleave always consumes 2x vector width from UB.
         extent = lanes * 2
@@ -440,12 +455,12 @@ def vld2(addr, dist="DINTLV_B16", off=None):
         # Pre-wrapped access_ptr: this path does not auto-double the footprint
         # (same as vld). Callers must size extent to 2x vector width themselves.
         inner_load = addr.args[0]
-        vec_dtype = _vec_dtype(inner_load.buffer.dtype)
+        vec_dtype = _vec_dtype(inner_load.source.dtype)
 
     args = [addr, dist]
     if off is not None:
         args.append(off)
-    pair = tirx.call_intrin(vec_dtype, _Op("tl.simd.vld2"), *args)
+    pair = _call_intrin(vec_dtype, _Op("tl.simd.vld2"), *args)
     # Bind at the original site (opaque load). Requires an active IRBuilder -
     # do not fall back to an unbound SimdPair (that reintroduces duplicate
     # inline loads under unpack).
@@ -457,15 +472,15 @@ def vld2(addr, dist="DINTLV_B16", off=None):
 def vsts(addr, src, mask=None, dist="NORM_B32", extent=None):
     """Vector store to ``addr``.
 
-    addr can be a BufferLoad auto-wrapped as tl.access_ptr. Express address
+    addr can be a TensorLoad auto-wrapped as tl.access_ptr. Express address
     offsets in ``addr``.
     Optional ``extent`` overrides the default access_ptr footprint (e.g. 8 for
     a dense PAT_VL8 NORM_B16 recip pack).
     """
     if mask is None:
-        mask = _default_mask(src.dtype)
-    if isinstance(addr, BufferLoad):
-        lanes = _vreg_lanes(addr.buffer.dtype)
+        mask = _default_mask(expr_dtype(src))
+    if isinstance(addr, TensorLoad):
+        lanes = _vreg_lanes(addr.source.dtype)
         if extent is None:
             extent = lanes
             if isinstance(dist, str):
@@ -476,7 +491,7 @@ def vsts(addr, src, mask=None, dist="NORM_B32", extent=None):
                 elif dist.startswith("PK4_"):
                     extent = lanes // 4
         addr = access_ptr(addr, "w", extent=extent)
-    return tirx.call_intrin("void", _Op("tl.simd.vsts"), addr, src, mask, dist)
+    return _call_intrin("void", _Op("tl.simd.vsts"), addr, src, mask, dist)
 
 
 def vst2(addr, src0, src1):
@@ -487,14 +502,16 @@ def vst2(addr, src0, src1):
     dtype. The destination must be 32-byte aligned. There is no mask;
     a pre-wrapped access_ptr must cover both vectors.
     """
-    dtype = tvm.DataType(src0.dtype)
-    if str(src0.dtype) != str(src1.dtype) or dtype.bits not in (8, 16, 32) or dtype.lanes != 2048 // dtype.bits:
+    src0_dt = expr_dtype(src0)
+    src1_dt = expr_dtype(src1)
+    dtype = get_tvm_dtype(src0_dt)
+    if str(src0_dt) != str(src1_dt) or dtype.bits not in (8, 16, 32) or dtype.lanes != 2048 // dtype.bits:
         raise TypeError("vst2 requires two matching full vectors with 8/16/32-bit elements")
-    if isinstance(addr, BufferLoad):
-        if str(addr.buffer.dtype) != str(src0.dtype).split("x")[0]:
+    if isinstance(addr, TensorLoad):
+        if str(addr.source.dtype) != str(src0_dt).split("x")[0]:
             raise TypeError("vst2 destination element dtype must match the source vectors")
         addr = access_ptr(addr, "w", extent=dtype.lanes * 2)
-    return tirx.call_intrin("void", _Op("tl.simd.vst2"), addr, src0, src1)
+    return _call_intrin("void", _Op("tl.simd.vst2"), addr, src0, src1)
 
 
 def vsstb(src, base, stride, mask=None, update=False):
@@ -508,34 +525,61 @@ def vsstb(src, base, stride, mask=None, update=False):
         dst_ptr = T.simd.make_ubuf_ptr(dst_ub[0], "bfloat16")
         dst_ptr = T.simd.vsstb(src, dst_ptr, stride, mask, update=True)
     """
+    src_dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    mutable_pointer = isinstance(base, BufferLoad) and base.buffer.scope() == "local.var" and str(base.dtype) == "handle"
+        mask = _default_mask(src_dt)
+    mutable_pointer = _is_mutable_ubuf_ptr(base)
     if update:
         if not mutable_pointer:
             raise ValueError("vsstb update=True base must be a pointer from make_ubuf_ptr")
-        if _ubuf_ptr_dtype(base) != str(src.dtype).split("x")[0]:
+        if _ubuf_ptr_dtype(base) != str(src_dt).split("x")[0]:
             raise ValueError("vsstb source element dtype must match the pointer dtype")
-    if isinstance(base, BufferLoad) and not mutable_pointer:
-        base = access_ptr(base, "w", extent=_vreg_lanes(base.buffer.dtype))
+    if isinstance(base, TensorLoad) and not mutable_pointer:
+        base = access_ptr(base, "w", extent=_vreg_lanes(base.source.dtype))
     args = [src, base, stride, mask]
     if update:
         args.append("POST_UPDATE")
-    return tirx.call_intrin(
+    return _call_intrin(
         "handle" if update else "void",
         _Op("tl.simd.vsstb"),
         *args,
     )
 
 
+def _unwrap_ubuf_ptr_load(addr):
+    if isinstance(addr, ir.Call) and isinstance(addr.op, ir.Op) and addr.op.name == "tirx.reinterpret" and addr.args:
+        return addr.args[0]
+    return addr
+
+
+def _lookup_ubuf_ptr_dtype(var):
+    from tilelang.language.eager.builder import Builder
+
+    builder = Builder.current()
+    if builder is not None:
+        dtype = builder.lookup_region_map_attr("tl.simd_pointer_dtypes", var)
+        if dtype is not None:
+            return str(dtype)
+    return None
+
+
+def _is_mutable_ubuf_ptr(addr):
+    load = _unwrap_ubuf_ptr_load(addr)
+    if not (isinstance(load, TensorLoad) and str(load.source.scope()) == "local.var"):
+        return False
+    return (
+        str(expr_dtype(addr)) == "handle"
+        or get_tensor_dtype_tag(load.source) == "handle"
+        or _lookup_ubuf_ptr_dtype(load.source) is not None
+    )
+
+
 def _ubuf_ptr_dtype(addr):
-    if IRBuilder.is_in_scope():
-        for frame in reversed(IRBuilder.current().frames):
-            annotations = getattr(frame, "annotations", None)
-            if annotations is not None:
-                dtype = annotations.get("tl.simd_pointer_dtypes", {}).get(addr.buffer.data)
-                if dtype is not None:
-                    return str(dtype)
+    load = _unwrap_ubuf_ptr_load(addr)
+    if isinstance(load, TensorLoad):
+        dtype = _lookup_ubuf_ptr_dtype(load.source)
+        if dtype is not None:
+            return dtype
     raise ValueError("SIMD pointer must be declared with make_ubuf_ptr in the current IRBuilder")
 
 
@@ -553,16 +597,16 @@ def make_ubuf_ptr(buf_access, dtype):
         dst_ptr = T.simd.make_ubuf_ptr(dst_ub[0], "bfloat16")
         dst_ptr = T.simd.vsstb(src, dst_ptr, stride, mask, update=True)
     """
-    if isinstance(buf_access, BufferLoad):
+    if isinstance(buf_access, TensorLoad):
         buf_access = access_ptr(buf_access, "rw")
-    elif str(buf_access.dtype) != "handle":
+    elif str(expr_dtype(buf_access)) != "handle":
         raise ValueError("make_ubuf_ptr expects a buffer access or handle expression")
 
-    dtype = tvm.DataType(dtype)
+    dtype = get_tvm_dtype(dtype)
     if dtype.lanes != 1 or str(dtype) not in _ELEM_BITS:
         raise ValueError("make_ubuf_ptr requires a scalar numeric element dtype")
     pointer = _alloc_var("handle", buf_access)
-    sblock_attr({"tl.simd_pointer_dtypes": {pointer.data: str(dtype)}})
+    annotate_region({"tl.simd_pointer_dtypes": {pointer: str(dtype)}})
     return pointer
 
 
@@ -570,9 +614,10 @@ def make_ubuf_ptr(buf_access, dtype):
 
 
 def vadd(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vadd"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vadd"), src0, src1, mask, mode)
 
 
 def vaddc(src0, src1, mask=None):
@@ -582,13 +627,14 @@ def vaddc(src0, src1, mask=None):
     dtype as the inputs. The underlying Ascend ``vaddc`` instruction only
     supports full-register ``int32x64`` and ``uint32x64`` operands.
     """
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
+        mask = _default_mask(dt)
 
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vaddc"), src0, src1, mask)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vaddc"), src0, src1, mask)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vaddc requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), ("boolx256", src0.dtype))
+    return SimdPair(_bind(pair), ("boolx256", dt))
 
 
 def vsubc(src0, src1, mask=None):
@@ -596,100 +642,106 @@ def vsubc(src0, src1, mask=None):
 
     ``carry`` is 1 where the subtraction completes without borrow.
     """
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
+        mask = _default_mask(dt)
 
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vsubc"), src0, src1, mask)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vsubc"), src0, src1, mask)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vsubc requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), ("boolx256", src0.dtype))
+    return SimdPair(_bind(pair), ("boolx256", dt))
 
 
 def vaddcs(src0, src1, carrysrcp, mask=None):
     """Add int32/uint32 with carry-in predicate and return ``(carry, result)``."""
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
+        mask = _default_mask(dt)
 
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vaddcs"), src0, src1, carrysrcp, mask)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vaddcs"), src0, src1, carrysrcp, mask)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vaddcs requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), ("boolx256", src0.dtype))
+    return SimdPair(_bind(pair), ("boolx256", dt))
 
 
 def vsubcs(src0, src1, carrysrcp, mask=None):
     """Subtract int32/uint32 with carry-in predicate and return ``(carry, result)``."""
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
+        mask = _default_mask(dt)
 
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vsubcs"), src0, src1, carrysrcp, mask)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vsubcs"), src0, src1, carrysrcp, mask)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vsubcs requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), ("boolx256", src0.dtype))
+    return SimdPair(_bind(pair), ("boolx256", dt))
 
 
 def vmull(src0, src1, mask=None):
     """Widening 32x32->64 multiply returning ``(lo, hi)`` (int32/uint32)."""
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
+        mask = _default_mask(dt)
 
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vmull"), src0, src1, mask)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vmull"), src0, src1, mask)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vmull requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), (src0.dtype, src0.dtype))
+    return SimdPair(_bind(pair), (dt, dt))
 
 
 def vsub(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vsub"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vsub"), src0, src1, mask, mode)
 
 
 def vmul(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vmul"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vmul"), src0, src1, mask, mode)
 
 
 def vmula(dst, src0, src1, mask=None, mode="MODE_ZEROING"):
     """Fused multiply-add: dst = dst + src0 * src1."""
     if mask is None:
-        mask = _default_mask(dst.dtype)
-    if not isinstance(dst, BufferLoad):
+        mask = _default_mask(expr_dtype(dst))
+    if not isinstance(dst, TensorLoad):
         raise ValueError(
             "vmula: `dst` must be a buffer access (e.g. c[0]) allocated with "
             "T.simd.alloc_local()/alloc_var(), not an immutable register value. "
             f"Got {type(dst).__name__} {dst}."
         )
     dst = access_ptr(dst, "rw")
-    return tirx.call_intrin("void", _Op("tl.simd.vmula"), dst, src0, src1, mask, mode)
+    return _call_intrin("void", _Op("tl.simd.vmula"), dst, src0, src1, mask, mode)
 
 
 def vmadd(dst, src0, src1, mask=None, mode="MODE_ZEROING"):
     """Fused multiply-add: dst = dst * src0 + src1."""
     if mask is None:
-        mask = _default_mask(dst.dtype)
-    if not isinstance(dst, BufferLoad):
+        mask = _default_mask(expr_dtype(dst))
+    if not isinstance(dst, TensorLoad):
         raise ValueError(
             "vmadd: `dst` must be a buffer access (e.g. c[0]) allocated with "
             "T.simd.alloc_local()/alloc_var(), not an immutable register value. "
             f"Got {type(dst).__name__} {dst}."
         )
     dst = access_ptr(dst, "rw")
-    return tirx.call_intrin("void", _Op("tl.simd.vmadd"), dst, src0, src1, mask, mode)
+    return _call_intrin("void", _Op("tl.simd.vmadd"), dst, src0, src1, mask, mode)
 
 
 def vaxpy(dst, src, scalar, mask=None, mode="MODE_ZEROING"):
     """Fused scalar multiply-add: dst = src * scalar + dst."""
     if mask is None:
-        mask = _default_mask(dst.dtype)
-    if not isinstance(dst, BufferLoad):
+        mask = _default_mask(expr_dtype(dst))
+    if not isinstance(dst, TensorLoad):
         raise ValueError(
             "vaxpy: `dst` must be a buffer access (e.g. c[0]) allocated with "
             "T.simd.alloc_local()/alloc_var(), not an immutable register value. "
             f"Got {type(dst).__name__} {dst}."
         )
     dst = access_ptr(dst, "rw")
-    return tirx.call_intrin("void", _Op("tl.simd.vaxpy"), dst, src, scalar, mask, mode)
+    return _call_intrin("void", _Op("tl.simd.vaxpy"), dst, src, scalar, mask, mode)
 
 
 # Per-op SFU precision selectors (mirrors the l2_cache_ctrl pattern in
@@ -726,7 +778,7 @@ _PRECISION_MODES = {
 
 
 def _histogram_bin(bin):  # noqa: A002
-    if isinstance(bin, tirx.IntImm):
+    if isinstance(bin, IntImm):
         bin = int(bin.value)
     if not isinstance(bin, int) or isinstance(bin, bool):
         raise TypeError(f"Histogram bin must be the integer 0 or 1, got {bin!r}")
@@ -736,20 +788,22 @@ def _histogram_bin(bin):  # noqa: A002
 
 
 def _histogram(op_name, dst, src, mask, bin):  # noqa: A002
-    if not isinstance(dst, BufferLoad):
+    if not isinstance(dst, TensorLoad):
         raise ValueError(
             f"{op_name}: `dst` must be a buffer access (e.g. hist[0]) allocated with "
             "T.simd.alloc_local()/alloc_var(), not an immutable register value. "
             f"Got {type(dst).__name__} {dst}."
         )
-    if str(dst.dtype) != "uint16x128":
-        raise TypeError(f"{op_name}: `dst` must be a uint16 vector, got {dst.dtype}")
-    if str(src.dtype) != "uint8x256":
-        raise TypeError(f"{op_name}: `src` must be a uint8 vector, got {src.dtype}")
+    dst_dt = expr_dtype(dst)
+    src_dt = expr_dtype(src)
+    if str(dst_dt) != "uint16x128":
+        raise TypeError(f"{op_name}: `dst` must be a uint16 vector, got {dst_dt}")
+    if str(src_dt) != "uint8x256":
+        raise TypeError(f"{op_name}: `src` must be a uint8 vector, got {src_dt}")
     if mask is None:
-        mask = _default_mask(src.dtype)
+        mask = _default_mask(src_dt)
     dst = access_ptr(dst, "rw")
-    return tirx.call_intrin("void", _Op(f"tl.simd.{op_name}"), dst, src, mask, _histogram_bin(bin))
+    return _call_intrin("void", _Op(f"tl.simd.{op_name}"), dst, src, mask, _histogram_bin(bin))
 
 
 def dhistv2(dst, src, mask=None, bin=0):  # noqa: A002
@@ -800,11 +854,11 @@ def _precision_annotation(op, precision, dtype=None):
     uses the hardware instruction.
     """
     code = _normalize_precision(precision, op)
-    if code != 0 and dtype is not None and tvm.DataType(dtype).with_lanes(1) != "float32":
+    if code != 0 and dtype is not None and str(get_tvm_dtype(dtype).with_lanes(1)) != "float32":
         raise ValueError(
             f"{op}: precision={precision!r} requires float32 operands (got {dtype}); non-fp32 always uses the hardware instruction"
         )
-    return {"precision": tirx.IntImm("int32", code)}
+    return {"precision": IntImm("int32", code)}
 
 
 def vdiv(src0, src1, mask=None, mode="MODE_ZEROING", precision=None):
@@ -822,116 +876,133 @@ def vdiv(src0, src1, mask=None, mode="MODE_ZEROING", precision=None):
 
     Requires float32 for precise paths.
     """
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
+        mask = _default_mask(dt)
     annotations = None
     if precision is not None:
-        annotations = _precision_annotation("vdiv", precision, dtype=src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vdiv"), src0, src1, mask, mode, annotations=annotations)
+        annotations = _precision_annotation("vdiv", precision, dtype=dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vdiv"), src0, src1, mask, mode, annotations=annotations)
 
 
 def vmax(src0, src1, mask=None, mode="MODE_ZEROING"):  # noqa: A001
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vmax"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vmax"), src0, src1, mask, mode)
 
 
 def vmin(src0, src1, mask=None, mode="MODE_ZEROING"):  # noqa: A001
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vmin"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vmin"), src0, src1, mask, mode)
 
 
 def vand(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vand"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vand"), src0, src1, mask, mode)
 
 
 def vor(src0, src1, mask=None, mode="MODE_ZEROING"):  # codespell:ignore
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vor"), src0, src1, mask, mode)  # codespell:ignore
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vor"), src0, src1, mask, mode)  # codespell:ignore
 
 
 def vxor(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vxor"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vxor"), src0, src1, mask, mode)
 
 
 def vshl(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vshl"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vshl"), src0, src1, mask, mode)
 
 
 def vshr(src0, src1, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vshr"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vshr"), src0, src1, mask, mode)
 
 
 # -- Unary ------------------------------------------------------------------------
 
 
 def vexp(src, mask=None, mode="MODE_ZEROING", precision=None):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    annotations = None if precision is None else _precision_annotation("vexp", precision, dtype=src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vexp"), src, mask, mode, annotations=annotations)
+        mask = _default_mask(dt)
+    annotations = None if precision is None else _precision_annotation("vexp", precision, dtype=dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vexp"), src, mask, mode, annotations=annotations)
 
 
 def vln(src, mask=None, mode="MODE_ZEROING", precision=None):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    annotations = None if precision is None else _precision_annotation("vln", precision, dtype=src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vln"), src, mask, mode, annotations=annotations)
+        mask = _default_mask(dt)
+    annotations = None if precision is None else _precision_annotation("vln", precision, dtype=dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vln"), src, mask, mode, annotations=annotations)
 
 
 def vsqrt(src, mask=None, mode="MODE_ZEROING", precision=None):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    annotations = None if precision is None else _precision_annotation("vsqrt", precision, dtype=src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vsqrt"), src, mask, mode, annotations=annotations)
+        mask = _default_mask(dt)
+    annotations = None if precision is None else _precision_annotation("vsqrt", precision, dtype=dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vsqrt"), src, mask, mode, annotations=annotations)
 
 
 def vabs(src, mask=None, mode="MODE_ZEROING"):  # noqa: A001
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vabs"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vabs"), src, mask, mode)
 
 
 def vneg(src, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vneg"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vneg"), src, mask, mode)
 
 
 def vrelu(src, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vrelu"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vrelu"), src, mask, mode)
 
 
 def vlrelu(src, alpha, mask=None):
     """Leaky ReLU with scalar slope (f16/f32): dst = src >= 0 ? src : alpha * src."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vlrelu"), src, alpha, mask)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vlrelu"), src, alpha, mask)
 
 
 def vprelu(src0, src1, mask=None):
     """Parametric ReLU with per-lane slope vector (f16/f32)."""
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vprelu"), src0, src1, mask)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vprelu"), src0, src1, mask)
 
 
 def vnot(src, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vnot"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vnot"), src, mask, mode)
 
 
 # -- Broadcast --------------------------------------------------------------------
@@ -945,7 +1016,7 @@ def vdup(src, dtype_str: DType, mask=None, mode="MODE_ZEROING"):
     if mask is None:
         mask = _default_mask(dtype_str)
     vec_dtype = _vec_dtype(dtype_str)
-    return tirx.call_intrin(vec_dtype, _Op("tl.simd.vdup"), src, mask, mode)
+    return _call_intrin(vec_dtype, _Op("tl.simd.vdup"), src, mask, mode)
 
 
 def vdupv(src, mask=None, pos="POS_LOWEST", mode="MODE_ZEROING"):
@@ -953,9 +1024,10 @@ def vdupv(src, mask=None, pos="POS_LOWEST", mode="MODE_ZEROING"):
 
     pos: "POS_LOWEST" (lane 0) or "POS_HIGHEST" (lane N).
     """
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vdupv"), src, mask, pos, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vdupv"), src, mask, pos, mode)
 
 
 # -- Cross-lane reduction ---------------------------------------------------------
@@ -967,68 +1039,76 @@ def vcpadd(src, mask=None, mode="MODE_ZEROING"):
     The sums of adjacent source lanes are packed into the low half of the
     result vector. Supported types: float32, float16.
     """
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vcpadd"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vcpadd"), src, mask, mode)
 
 
 def vcadd(src, mask=None, mode="MODE_ZEROING"):
     """Pairwise add reduction: dst = vcadd(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    src_elem = str(src.dtype).split("x", 1)[0]
+        mask = _default_mask(dt)
+    src_elem = str(dt).split("x", 1)[0]
     out_dtype = {
         "int16": _vec_dtype("int32"),
         "uint16": _vec_dtype("uint32"),
-    }.get(src_elem, str(src.dtype))
-    return tirx.call_intrin(out_dtype, _Op("tl.simd.vcadd"), src, mask, mode)
+    }.get(src_elem, str(dt))
+    return _call_intrin(out_dtype, _Op("tl.simd.vcadd"), src, mask, mode)
 
 
 def vcmax(src, mask=None, mode="MODE_ZEROING"):
     """Pairwise max reduction: dst = vcmax(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vcmax"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vcmax"), src, mask, mode)
 
 
 def vcmin(src, mask=None, mode="MODE_ZEROING"):
     """Pairwise min reduction: dst = vcmin(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vcmin"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vcmin"), src, mask, mode)
 
 
 def vcgadd(src, mask=None, mode="MODE_ZEROING"):
     """Grouped add reduction: dst = vcgadd(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vcgadd"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vcgadd"), src, mask, mode)
 
 
 def vcgmax(src, mask=None, mode="MODE_ZEROING"):
     """Grouped max reduction: dst = vcgmax(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vcgmax"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vcgmax"), src, mask, mode)
 
 
 def vcgmin(src, mask=None, mode="MODE_ZEROING"):
     """Grouped min reduction: dst = vcgmin(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vcgmin"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vcgmin"), src, mask, mode)
 
 
 def vsqz(src, mask=None, mode="MODE_STORED"):
     """Squeeze selected lanes toward the low lanes: dst = vsqz(src, mask)."""
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vsqz"), src, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vsqz"), src, mask, mode)
 
 
 def vusqz(mask, dtype="int32"):
     """Per-lane exclusive prefix count of mask (s8/s16/s32)."""
-    return tirx.call_intrin(_vec_dtype(dtype), _Op("tl.simd.vusqz"), mask)
+    return _call_intrin(_vec_dtype(dtype), _Op("tl.simd.vusqz"), mask)
 
 
 # -- Index ramp / compare ---------------------------------------------------------
@@ -1041,7 +1121,7 @@ def vci(index, dtype_str: DType, order="INC_ORDER"):
     dtype_str is the destination vector element type (e.g. "int32", "float32").
     """
     vec_dtype = _vec_dtype(dtype_str)
-    return tirx.call_intrin(vec_dtype, _Op("tl.simd.vci"), index, order)
+    return _call_intrin(vec_dtype, _Op("tl.simd.vci"), index, order)
 
 
 def vcmp(src0, src1, mask=None, op="eq"):
@@ -1050,8 +1130,8 @@ def vcmp(src0, src1, mask=None, op="eq"):
     op: eq/ne/gt/ge/lt/le.
     """
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin("boolx256", _Op("tl.simd.vcmp"), src0, src1, mask, op)
+        mask = _default_mask(expr_dtype(src0))
+    return _call_intrin("boolx256", _Op("tl.simd.vcmp"), src0, src1, mask, op)
 
 
 def vcmps(src, scalar, mask=None, op="lt"):
@@ -1060,8 +1140,8 @@ def vcmps(src, scalar, mask=None, op="lt"):
     op: eq/ne/gt/ge/lt/le.
     """
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin("boolx256", _Op("tl.simd.vcmps"), src, scalar, mask, op)
+        mask = _default_mask(expr_dtype(src))
+    return _call_intrin("boolx256", _Op("tl.simd.vcmps"), src, scalar, mask, op)
 
 
 # -- Register permutation ---------------------------------------------------------
@@ -1076,10 +1156,11 @@ def vintlv(src0, src1):
     calls share a single permutation instruction instead of inlining the pair
     expression twice.
     """
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vintlv"), src0, src1)
+    dt = expr_dtype(src0)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vintlv"), src0, src1)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vintlv requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), (src0.dtype, src0.dtype))
+    return SimdPair(_bind(pair), (dt, dt))
 
 
 def vdintlv(src0, src1):
@@ -1091,10 +1172,11 @@ def vdintlv(src0, src1):
     calls share a single permutation instruction instead of inlining the pair
     expression twice.
     """
-    pair = tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vdintlv"), src0, src1)
+    dt = expr_dtype(src0)
+    pair = _call_intrin(str(dt), _Op("tl.simd.vdintlv"), src0, src1)
     if not IRBuilder.is_in_scope():
         raise RuntimeError("vdintlv requires an active IRBuilder to bind the pair")
-    return SimdPair(_bind(pair), (src0.dtype, src0.dtype))
+    return SimdPair(_bind(pair), (dt, dt))
 
 
 def pair_get(pair, index):
@@ -1102,7 +1184,7 @@ def pair_get(pair, index):
     if isinstance(pair, SimdPair):
         return pair[index]
     index = _pair_index(index)
-    return tirx.call_intrin(str(pair.dtype), _Op("tl.simd.pair_get"), pair, index)
+    return _call_intrin(str(expr_dtype(pair)), _Op("tl.simd.pair_get"), pair, index)
 
 
 def vpack(src, part=0):
@@ -1110,12 +1192,13 @@ def vpack(src, part=0):
 
     Supports u32->u16 and u16->u8 (needed for dense UE8M0 scale packing).
     """
-    if isinstance(part, tirx.IntImm):
+    if isinstance(part, IntImm):
         part = int(part.value)
     if isinstance(part, int):
         part = ("LOWER", "HIGHER")[part]
-    src_elem = str(src.dtype).split("x", 1)[0]
-    src_lanes = src.dtype.lanes
+    src_dt = get_tvm_dtype(expr_dtype(src))
+    src_elem = str(src_dt).split("x", 1)[0]
+    src_lanes = src_dt.lanes
     pack_map = {
         "float32": "float16",
         "int32": "int16",
@@ -1125,45 +1208,45 @@ def vpack(src, part=0):
     }
     dst_elem = pack_map.get(src_elem, src_elem)
     vec_dtype = f"{dst_elem}x{src_lanes * 2}"
-    return tirx.call_intrin(vec_dtype, _Op("tl.simd.vpack"), src, part)
+    return _call_intrin(vec_dtype, _Op("tl.simd.vpack"), src, part)
 
 
 def vunpack(src, part=0):
     """Widen half of src: u8->u16, s8->s16, u16->u32, s16->s32."""
-    if isinstance(part, tirx.IntImm):
+    if isinstance(part, IntImm):
         part = int(part.value)
     if isinstance(part, int):
         part = ("LOWER", "HIGHER")[part]
-    src_elem = str(src.dtype).split("x", 1)[0]
+    src_elem = str(expr_dtype(src)).split("x", 1)[0]
     widen_map = {"uint8": "uint16", "int8": "int16", "uint16": "uint32", "int16": "int32"}
     if src_elem not in widen_map:
         raise ValueError(f"vunpack does not support {src_elem}")
-    return tirx.call_intrin(_vec_dtype(widen_map[src_elem]), _Op("tl.simd.vunpack"), src, part)
+    return _call_intrin(_vec_dtype(widen_map[src_elem]), _Op("tl.simd.vunpack"), src, part)
 
 
 def vgatherb(base, index, mask=None):
     """Gather 32B blocks from base using vector_u32 block offsets. Returns a vector."""
-    if isinstance(base, BufferLoad):
-        elem_dtype = base.buffer.dtype
+    if isinstance(base, TensorLoad):
+        elem_dtype = base.source.dtype
         base = access_ptr(base, "r", extent=_vreg_lanes(elem_dtype))
         vec_dtype = _vec_dtype(elem_dtype)
     else:
         inner_load = base.args[0]
-        vec_dtype = _vec_dtype(inner_load.buffer.dtype)
+        vec_dtype = _vec_dtype(inner_load.source.dtype)
     args = [base, index]
     if mask is not None:
         args.append(mask)
-    return tirx.call_intrin(vec_dtype, _Op("tl.simd.vgatherb"), *args)
+    return _call_intrin(vec_dtype, _Op("tl.simd.vgatherb"), *args)
 
 
 def vgather2(base, index, mask=None):
     """Gather elements from base using per-lane offsets."""
-    if isinstance(base, BufferLoad):
-        elem_dtype = str(base.buffer.dtype)
+    if isinstance(base, TensorLoad):
+        elem_dtype = str(base.source.dtype)
         base = access_ptr(base, "r", extent=_vreg_lanes(elem_dtype))
     else:
         inner_load = base.args[0]
-        elem_dtype = str(inner_load.buffer.dtype)
+        elem_dtype = str(inner_load.source.dtype)
     if mask is None:
         # gather reads source elements, so the predicate aligns to the source (low-lane)
         # width -- e.g. an int8 gather widens the output to int16 but masks with asc_create_mask_b8.
@@ -1172,7 +1255,7 @@ def vgather2(base, index, mask=None):
         "int8": "int16",
         "uint8": "uint16",
     }.get(elem_dtype, elem_dtype)
-    return tirx.call_intrin(
+    return _call_intrin(
         _vec_dtype(out_elem),
         _Op("tl.simd.vgather2"),
         base,
@@ -1188,10 +1271,10 @@ def vscatter(src, base, index, mask=None):
     per-lane element offsets (uint32 for 32-bit elements, uint16 for 8/16-bit).
     """
     if mask is None:
-        mask = _default_mask(src.dtype)
-    if isinstance(base, BufferLoad):
-        base = access_ptr(base, "w", extent=_vreg_lanes(base.buffer.dtype))
-    return tirx.call_intrin("void", _Op("tl.simd.vscatter"), src, base, index, mask)
+        mask = _default_mask(expr_dtype(src))
+    if isinstance(base, TensorLoad):
+        base = access_ptr(base, "w", extent=_vreg_lanes(base.source.dtype))
+    return _call_intrin("void", _Op("tl.simd.vscatter"), src, base, index, mask)
 
 
 # -- Type conversion --------------------------------------------------------------
@@ -1204,13 +1287,14 @@ def vexpdif(src0, src1, mask=None):
     inputs to float32 requires separate even/odd results and is not represented
     by this API.
     """
-    src0_dtype = str(src0.dtype)
-    src1_dtype = str(src1.dtype)
+    src0_dt = expr_dtype(src0)
+    src0_dtype = str(src0_dt)
+    src1_dtype = str(expr_dtype(src1))
     if src0_dtype != src1_dtype or src0_dtype.split("x", 1)[0] != "float32":
         raise TypeError("T.simd.vexpdif requires matching float32 vectors")
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(src0_dtype, _Op("tl.simd.vexpdif"), src0, src1, mask)
+        mask = _default_mask(src0_dt)
+    return _call_intrin(src0_dtype, _Op("tl.simd.vexpdif"), src0, src1, mask)
 
 
 def vabsdif(src0, src1, mask=None, mode="MODE_ZEROING"):
@@ -1219,9 +1303,10 @@ def vabsdif(src0, src1, mask=None, mode="MODE_ZEROING"):
     Computes dst = abs(src0 - src1) in a single instruction.
     Supported types: float32, float16.
     """
+    dt = expr_dtype(src0)
     if mask is None:
-        mask = _default_mask(src0.dtype)
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vabsdif"), src0, src1, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vabsdif"), src0, src1, mask, mode)
 
 
 def vcvt(
@@ -1285,14 +1370,15 @@ def vcvt(
     * Int->Int: Most s/u{8,16,32,64} widening/narrowing pairs.
     """
 
+    src_dt = expr_dtype(src)
     if mask is None:
         # vcvt masks by the narrower (low-lane) element: source when widening, target
         # when narrowing. So the predicate width is min(src, target), e.g. u8<->u16 both
         # use asc_create_mask_b8 and u16<->u32 both use asc_create_mask_b16.
-        mask = _default_mask_bits(min(_mask_bits(src.dtype), _mask_bits(target_dtype)))
+        mask = _default_mask_bits(min(_mask_bits(src_dt), _mask_bits(target_dtype)))
 
     target_dtype = str(target_dtype)
-    src_dtype = str(src.dtype).split("x", 1)[0]
+    src_dtype = str(src_dt).split("x", 1)[0]
     fp16_dtypes = ("float16", "bfloat16")
     fp8_dtypes = ("float8_e4m3", "float8_e4m3fn", "float8_e5m2")
     fp4_dtypes = ("float4_e2m1fn",)
@@ -1305,7 +1391,7 @@ def vcvt(
 
     part_x2 = ("PART_EVEN", "PART_ODD")
     part_x4 = ("PART_P0", "PART_P1", "PART_P2", "PART_P3")
-    if isinstance(part, tirx.IntImm):
+    if isinstance(part, IntImm):
         part = int(part.value)
 
     modes = ("MODE_ZEROING", "MODE_MERGING")
@@ -1315,7 +1401,7 @@ def vcvt(
     vec_dtype = _vec_dtype(target_dtype)
 
     def call(*args):
-        return tirx.call_intrin(vec_dtype, _Op("tl.simd.vcvt"), src, mask, *args)
+        return _call_intrin(vec_dtype, _Op("tl.simd.vcvt"), src, mask, *args)
 
     # =========================================================================
     # 1. Float to Int
@@ -1446,61 +1532,67 @@ def vcvt(
 
 def vsel(src0, src1, mask):
     """Bitwise select: mask ? src0 : src1."""
-    return tirx.call_intrin(str(src0.dtype), _Op("tl.simd.vsel"), src0, src1, mask)
+    return _call_intrin(str(expr_dtype(src0)), _Op("tl.simd.vsel"), src0, src1, mask)
 
 
 def vselr(src, index):
     """Select lanes from src using per-lane indices."""
-    src_dtype = str(src.dtype)
-    index_dtype = str(index.dtype)
+    src_dtype = str(expr_dtype(src))
+    index_dtype = str(expr_dtype(index))
     # The index must be an unsigned integer vector.
     if index_dtype.startswith("int"):
-        index = tirx.reinterpret("u" + index_dtype, index)
+        index = _reinterpret(index, "u" + index_dtype)
     # vselr supports f16/bf16 natively but not f32: reinterpret f32 to the same-width unsigned integer, select, then reinterpret back.
     if src_dtype.startswith("float32"):
         uint_dtype = src_dtype.replace("float", "uint")
-        src = tirx.reinterpret(uint_dtype, src)
-        res = tirx.call_intrin(uint_dtype, _Op("tl.simd.vselr"), src, index)
-        return tirx.reinterpret(src_dtype, res)
-    return tirx.call_intrin(src_dtype, _Op("tl.simd.vselr"), src, index)
+        src = _reinterpret(src, uint_dtype)
+        res = _call_intrin(uint_dtype, _Op("tl.simd.vselr"), src, index)
+        return _reinterpret(res, src_dtype)
+    return _call_intrin(src_dtype, _Op("tl.simd.vselr"), src, index)
 
 
 def vmaxs(src, scalar, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vmaxs"), src, scalar, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vmaxs"), src, scalar, mask, mode)
 
 
 def vmins(src, scalar, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vmins"), src, scalar, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vmins"), src, scalar, mask, mode)
 
 
 def vmuls(src, scalar, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vmuls"), src, scalar, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vmuls"), src, scalar, mask, mode)
 
 
 def vadds(src, scalar, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vadds"), src, scalar, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vadds"), src, scalar, mask, mode)
 
 
 def vshls(src, scalar, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vshls"), src, scalar, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vshls"), src, scalar, mask, mode)
 
 
 def vshrs(src, scalar, mask=None, mode="MODE_ZEROING"):
+    dt = expr_dtype(src)
     if mask is None:
-        mask = _default_mask(src.dtype)
-    return tirx.call_intrin(str(src.dtype), _Op("tl.simd.vshrs"), src, scalar, mask, mode)
+        mask = _default_mask(dt)
+    return _call_intrin(str(dt), _Op("tl.simd.vshrs"), src, scalar, mask, mode)
 
 
 def mem_bar(mem_type):
     """Memory barrier: mem_bar(mem_type), e.g. mem_bar(VST_VLD)."""
-    return tirx.call_intrin("void", _Op("tl.simd.mem_bar"), mem_type)
+    return _call_intrin("void", _Op("tl.simd.mem_bar"), mem_type)

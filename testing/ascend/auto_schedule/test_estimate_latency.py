@@ -1,10 +1,10 @@
 """Estimate latency contracts."""
 
 import pytest
+import tvm_ffi
 import tilelang
 import tilelang.ascend.transform as ascend_transform
 import tilelang.ascend.language as T
-from tilelang import tvm
 from testing.ascend.auto_schedule._task_utils import (
     _bind_target,
     _collect_schedule_units,
@@ -114,7 +114,7 @@ def _make_ordinary_copy_program(split_n: bool, use_sid: bool, bind_sid: bool = F
     ):
         with T.MixedKernel(1) as (_, sid):
             temp = T.alloc_shared(half_shape, "bfloat16")
-            partition = T.bind(sid) if bind_sid else sid
+            partition = (sid + 1) - 1 if bind_sid else sid
             if not use_sid:
                 partition = 0
             if split_n:
@@ -476,7 +476,7 @@ def test_updated_non_aiv_copy_costs_match_full_path_remeasurement():
 def test_mx_sf_copy_cost_uses_region_payload(rows, k, sf_dtype, dynamic_rows, measured):
     # CANN 9.2 / npusim: 32, 512 and 1024 B SF loads on either L0 side.
     # Slice a larger allocation so the cost must use the region and SF dtype.
-    sf_columns = k // (32 * (tvm.DataType(sf_dtype).bits // 8))
+    sf_columns = k // (32 * (tvm_ffi.dtype(sf_dtype).bits // 8))
 
     @T.prim_func
     def main(tail_rows: T.int32):
@@ -514,7 +514,7 @@ def test_task_cost_arguments_are_validated():
         _make_program(ii=0)
     with pytest.raises(ValueError, match="greater than or equal to ii"):
         _make_program(latency=1, ii=2)
-    with pytest.raises(tvm.error.InternalError, match="greater than or equal to ii"):
+    with pytest.raises(RuntimeError, match="greater than or equal to ii"):
         ascend_transform.EstimateLatency()(_materialize_schedule_units(_bind_target(_make_program(latency=0))))
 
 

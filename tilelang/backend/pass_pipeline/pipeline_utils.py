@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import os
 
-from tvm import IRModule
-from tvm.target import Target
+from tvm_tirx import IRModule
+from tvm_tirx.target import Target
 
 import tilelang
 from tilelang.transform import PassContext
@@ -27,13 +27,6 @@ def allow_vectorize(pass_ctx: PassContext | None = None) -> bool:
         pass_ctx = tilelang.transform.get_pass_context()
     disable_vectorize = pass_ctx.config.get("tirx.disable_vectorize", False)
     return not disable_vectorize
-
-
-def allow_global_thread_synchronization(pass_ctx: PassContext | None = None) -> bool:
-    if pass_ctx is None:
-        pass_ctx = tilelang.transform.get_pass_context()
-    enable_global_thread_sync = pass_ctx.config.get("tir.detect_global_barrier", False)
-    return enable_global_thread_sync
 
 
 def should_enable_aggressive_merge(pass_ctx: PassContext | None = None, target: Target | None = None) -> bool:

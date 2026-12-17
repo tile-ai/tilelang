@@ -1,5 +1,5 @@
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.layout import Layout
 
 
@@ -7,7 +7,7 @@ def _assert_linearized_indices_equal(lhs_layout, rhs_layout):
     coords = list(lhs_layout.get_forward_vars())
     lhs = lhs_layout.map_linearized_forward_index(coords)
     rhs = rhs_layout.map_linearized_forward_index(coords)
-    assert tvm.arith.Analyzer().can_prove_equal(lhs, rhs), f"{lhs} != {rhs}"
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(lhs, rhs), f"{lhs} != {rhs}"
 
 
 def test_linearized_forward_index_for_multi_dimensional_output():

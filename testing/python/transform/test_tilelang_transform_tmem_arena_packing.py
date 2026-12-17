@@ -3,19 +3,20 @@
 
 import pytest
 
-from tilelang import tvm as tvm
+import tvm_tirx
+from tvm_tirx import ir, prim
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
 from tilelang.testing.ir import collect_calls, collect_nodes
 
 
-TARGET = tvm.target.Target({"kind": "cuda", "arch": "sm_100"})
+TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"})
 
 
 def _apply(func):
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(TARGET)(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(TARGET)(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     return tl.cuda.transform.LowerSharedTmem()(mod)
 
@@ -34,18 +35,18 @@ def _tmem_addresses(body):
     """
     addresses = []
 
-    for node in collect_nodes(body, tvm.tirx.Evaluate):
+    for node in collect_nodes(body, ir.Evaluate):
         value = node.value
-        if isinstance(value, tvm.tirx.BufferLoad):
-            addresses.append((value.buffer.name, 0))
-        elif isinstance(value, tvm.tirx.Add) and isinstance(value.a, tvm.tirx.BufferLoad):
-            addresses.append((value.a.buffer.name, int(value.b)))
+        if isinstance(value, ir.TensorLoad):
+            addresses.append((value.source.name, 0))
+        elif isinstance(value, prim.Add) and isinstance(value.a, ir.TensorLoad):
+            addresses.append((value.a.source.name, int(value.b)))
 
     return addresses
 
 
 def _int_imms(expr):
-    return [int(node) for node in collect_nodes(expr, tvm.tirx.IntImm)]
+    return [int(node) for node in collect_nodes(expr, ir.IntImm)]
 
 
 @tilelang.testing.requires_cuda
@@ -214,7 +215,7 @@ def test_dynamic_coordinate_keeps_the_arena_offset():
     assert [int(call.args[1]) for call in addresses] == [512]
     assert len(addresses) == 1
 
-    dynamic_address = [node.value for node in collect_nodes(body, tvm.tirx.Evaluate) if not isinstance(node.value, tvm.tirx.Call)]
+    dynamic_address = [node.value for node in collect_nodes(body, ir.Evaluate) if not isinstance(node.value, ir.Call)]
     assert len(dynamic_address) == 1
     assert 384 in _int_imms(dynamic_address[0])
 
@@ -234,7 +235,7 @@ def test_block_over_the_column_budget_is_reported():
             T.evaluate(second_tmem[0, 0])
 
     with pytest.raises(
-        tvm.error.InternalError,
+        RuntimeError,
         match=r"allocates 1024 TMEM columns across 2 tcgen05.alloc calls, but a CTA only has 512",
     ):
         _apply(func)

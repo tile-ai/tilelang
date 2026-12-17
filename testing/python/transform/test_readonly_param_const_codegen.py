@@ -28,10 +28,10 @@ def test_codegen_emits_const_for_readonly_params():
     assert 'extern "C" __global__' in src
 
     # Extract kernel signature and check qualifiers
-    lparen = match_declare_kernel(src)
-    rparen = src.find(")", lparen)
-    assert rparen != -1
-    signature = src[lparen:rparen]
+    decl_start = match_declare_kernel(src)
+    decl_end = src.find(";", decl_start)
+    assert decl_end != -1
+    signature = src[decl_start:decl_end]
 
     # x is read-only: should be `const` and `__restrict__`
     assert "const float* __restrict__" in signature

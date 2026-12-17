@@ -15,21 +15,31 @@
  * byte-based addressing and are left untouched.
  */
 
+#include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/layout.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
+#include <unordered_map>
 #include <unordered_set>
 
+#include "ascend/transform/buffer_addresses.h"
+#include "ascend/transform/buffer_alias.h"
+#include "ascend/transform/storage_attr_remap.h"
 #include "op/builtin.h"
-#include "runtime/thread_storage_scope.h"
+#include "transform/common/access_ptr_utils.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
@@ -40,173 +50,480 @@ using namespace ffi;
 namespace {
 
 // A genuine (unpacked) fp4 scalar: type_code float4_e2m1fn, bits=4, lanes=1.
-inline bool IsFp4Scalar(const DataType &dt) {
-  return dt.is_float4_e2m1fn() && dt.lanes() == 1;
+inline bool IsFp4Scalar(const PrimType &dt) {
+  return dt.MatchesElementType(DLDataTypeCode::kDLFloat4_e2m1fn, 4) &&
+         dt.IsScalar();
 }
 
 // The 1-byte packed-pair form: same type_code, bits=4, lanes=2.
-inline DataType Fp4x2() { return DataType::Float4E2M1FN(2); }
+inline PrimType Fp4x2() {
+  return PrimType(DLDataTypeCode::kDLFloat4_e2m1fn, 4, 2);
+}
 
-// Collect the data Vars of buffers that are genuinely allocated / typed as fp4
-// scalar: AllocBuffer/DeclBuffer with fp4 dtype and PrimFunc params whose
-// pointer element type is fp4. These are the only vars whose accesses we halve.
+// Collect the Vars of tensors/pointers that are genuinely allocated / typed as
+// fp4 scalar: Function params whose TensorType/PtrType element is fp4,
+// alloc_tensor bindings with fp4 dtype, and decl_tensor views whose backing
+// pointer root is itself a genuine fp4 var. T.view aliases over int8/uint8
+// backing storage are deliberately excluded so their byte offsets stay intact.
 class Fp4StorageCollector : public StmtExprVisitor {
 public:
-  std::unordered_set<const VarNode *> fp4_vars;
+  std::unordered_set<const VarObj *> fp4_vars;
 
-  void Collect(const PrimFunc &f) {
+  static std::unordered_set<const VarObj *> Collect(const tirx::Function &f) {
+    auto collector = ffi::make_object<Fp4StorageCollector>();
     for (const Var &p : f->params) {
-      if (const auto *ptr = p->type_annotation.as<PointerTypeNode>()) {
-        if (const auto *prim = ptr->element_type.as<PrimTypeNode>()) {
-          if (IsFp4Scalar(prim->dtype))
-            fp4_vars.insert(p.get());
+      if (const auto *tt = p->ty.as<TensorTypeObj>()) {
+        if (IsFp4Scalar(tt->dtype)) {
+          collector->fp4_vars.insert(p.get());
+        }
+      } else if (const auto *pt = p->ty.as<PtrTypeObj>()) {
+        if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
+          if (IsFp4Scalar(GetRef<PrimType>(prim))) {
+            collector->fp4_vars.insert(p.get());
+          }
         }
       }
     }
-    for (const auto &kv : f->buffer_map) {
-      if (IsFp4Scalar(kv.second->dtype))
-        fp4_vars.insert(kv.second->data.get());
-    }
-    VisitStmt(f->body);
+    collector->Visit(f->body);
+    return std::move(collector->fp4_vars);
   }
 
 private:
-  void VisitStmt_(const AllocBufferNode *op) final {
-    if (IsFp4Scalar(op->buffer->dtype))
-      fp4_vars.insert(op->buffer->data.get());
-    StmtExprVisitor::VisitStmt_(op);
-  }
-  void VisitStmt_(const DeclBufferNode *op) final {
-    if (IsFp4Scalar(op->buffer->dtype))
-      fp4_vars.insert(op->buffer->data.get());
-    StmtExprVisitor::VisitStmt_(op);
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv = op->var.as<TensorVar>()) {
+          if (IsFp4Scalar(tv.value().dtype())) {
+            fp4_vars.insert(tv.value().get());
+          }
+        }
+      } else if (call->op.same_as(tirx::decl_tensor_op())) {
+        if (auto tv = op->var.as<TensorVar>()) {
+          if (IsFp4Scalar(tv.value().dtype()) && !call->args.empty()) {
+            if (auto root = ExtractPointerRootVar(call->args[0]);
+                root.has_value() && fp4_vars.count(root.value().get()) > 0) {
+              fp4_vars.insert(tv.value().get());
+            }
+          }
+        }
+      } else if (const auto *pt = op->var->ty.as<PtrTypeObj>()) {
+        if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
+          if (IsFp4Scalar(GetRef<PrimType>(prim))) {
+            if (auto root = ExtractPointerRootVar(op->value);
+                root.has_value() && fp4_vars.count(root.value().get()) > 0) {
+              fp4_vars.insert(op->var.get());
+            }
+          }
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 };
 
 class Fp4ToFp4x2Mutator : public StmtExprMutator {
 public:
-  explicit Fp4ToFp4x2Mutator(std::unordered_set<const VarNode *> fp4_vars)
-      : fp4_vars_(std::move(fp4_vars)) {}
+  explicit Fp4ToFp4x2Mutator(std::unordered_set<const VarObj *> fp4_vars,
+                             std::unordered_set<const VarObj *> param_vars)
+      : fp4_vars_(std::move(fp4_vars)), param_vars_(std::move(param_vars)) {}
+
+  std::unordered_map<const VarObj *, TensorVar> remapped_tensors;
+  ffi::Array<Stmt> pending_param_binds;
+
+  const std::unordered_set<const VarObj *> &param_vars() const {
+    return param_vars_;
+  }
+
+  ffi::Map<Var, Var> BuildVarRemap() const {
+    ffi::Map<Var, Var> vmap;
+    for (const auto &[old_ptr, new_tv] : remapped_tensors) {
+      vmap.Set(ffi::GetRef<Var>(old_ptr), new_tv);
+    }
+    return vmap;
+  }
 
 private:
-  std::unordered_set<const VarNode *> fp4_vars_;
+  using StmtExprMutator::Mutate_;
 
-  bool IsFp4Var(const VarNode *v) const { return fp4_vars_.count(v) > 0; }
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto base = MutateRegionStmtWithoutAttrs(this, op, mode);
+    const bool base_unchanged = base.IsUnchanged();
+    RegionStmt region = std::move(base)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
+    if (!remapped_tensors.empty() && region->attrs.defined()) {
+      ffi::Map<ffi::String, ffi::Any> dict = region->attrs->dict;
+      AscendStorageAttrRemapOptions opts;
+      opts.preserve_param_dtype_tags = &param_vars_;
+      if (RemapAscendStorageAttrs(&dict, BuildVarRemap(), opts)) {
+        region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+        return Stmt(std::move(region));
+      }
+    }
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(std::move(region));
+  }
+
+  std::unordered_set<const VarObj *> fp4_vars_;
+  std::unordered_set<const VarObj *> param_vars_;
+
+  bool IsFp4Var(const VarObj *v) const { return fp4_vars_.count(v) > 0; }
 
   // Halve an fp4 element count / offset, requiring it to be even (fp4 storage
   // on Ascend is always accessed in whole bytes = pairs of codes).
   static PrimExpr HalveEven(const PrimExpr &e, const char *what) {
-    if (const auto *imm = e.as<IntImmNode>()) {
-      ICHECK_EQ(imm->value % 2, 0)
+    if (const auto *imm = e.as<IntImmObj>()) {
+      int64_t val = IntImmVal(imm);
+      ICHECK_EQ(val % 2, 0)
           << "RewriteFp4ToFp4x2: " << what << " must be even (fp4 is packed 2 "
-          << "codes/byte), got " << imm->value;
+          << "codes/byte), got " << val;
     }
-    return FloorDiv(e, make_const(e.dtype(), 2));
+    return tvm::floordiv(e, MakeConst(e.ty(), 2));
   }
 
-  // Retype an fp4-scalar buffer to fp4x2, halving the innermost dim, strides,
-  // and elem_offset so the buffer now counts in packed-pair (byte) units.
-  Buffer RemapBuffer(const Buffer &buffer) {
-    if (!IsFp4Scalar(buffer->dtype))
-      return buffer;
-    Buffer buf = buffer;
-    auto *w = buf.CopyOnWrite();
-    w->dtype = Fp4x2();
-    if (!w->shape.empty()) {
-      Array<PrimExpr> shape = w->shape;
-      int last = static_cast<int>(shape.size()) - 1;
-      shape.Set(last, HalveEven(shape[last], "fp4 buffer last-dim shape"));
-      w->shape = shape;
+  // Retype an fp4-scalar TensorType to fp4x2, halving the innermost dim,
+  // strides, and offset so the tensor now counts in packed-pair (byte) units.
+  TensorType RemapTensorType(const TensorType &ty) {
+    if (!IsFp4Scalar(ty->dtype)) {
+      return ty;
     }
-    if (!w->strides.empty()) {
-      Array<PrimExpr> strides = w->strides;
-      for (int i = 0; i < static_cast<int>(strides.size()); ++i) {
-        if (!is_one(strides[i]))
-          strides.Set(i, HalveEven(strides[i], "fp4 buffer stride"));
+    ffi::Array<PrimExpr> new_shape = ty->shape;
+    if (!new_shape.empty()) {
+      int last = static_cast<int>(new_shape.size()) - 1;
+      new_shape.Set(last,
+                    HalveEven(new_shape[last], "fp4 buffer last-dim shape"));
+    }
+    ffi::Optional<tirx::Layout> new_layout = ty->layout;
+    if (new_layout.has_value()) {
+      auto matched = tirx::MatchShapeStridePattern(ty);
+      ICHECK(matched.has_value())
+          << "RewriteFp4ToFp4x2 expects flat or strided-tile fp4 tensors";
+      auto [_, strides, offset] = matched.value();
+      ffi::Array<tirx::Iter> new_shard;
+      new_shard.reserve(new_shape.size());
+      const tirx::Axis mem_axis = tirx::Axis::Get("m");
+      for (size_t i = 0; i < new_shape.size(); ++i) {
+        PrimExpr stride = strides[i];
+        if (!IsConstInt(stride, 1)) {
+          stride = HalveEven(stride, "fp4 buffer stride");
+        }
+        new_shard.push_back(tirx::Iter(new_shape[i], stride, mem_axis));
       }
-      w->strides = strides;
+      ffi::Map<tirx::Axis, PrimExpr> new_offset;
+      if (!IsConstInt(offset, 0)) {
+        new_offset.Set(mem_axis, HalveEven(offset, "fp4 buffer elem_offset"));
+      }
+      new_layout =
+          tirx::TileLayout(std::move(new_shard), {}, std::move(new_offset));
     }
-    if (w->elem_offset.defined() && !is_zero(w->elem_offset))
-      w->elem_offset = HalveEven(w->elem_offset, "fp4 buffer elem_offset");
-    return buf;
+    return TensorType(std::move(new_shape), Fp4x2(), ty->scope,
+                      ty->data_alignment, std::move(new_layout), ty->loc);
   }
 
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    auto node = Downcast<AllocBuffer>(StmtExprMutator::VisitStmt_(op));
-    Buffer nb = RemapBuffer(node->buffer);
-    if (!nb.same_as(node->buffer))
-      node.CopyOnWrite()->buffer = nb;
-    return std::move(node);
-  }
-
-  Stmt VisitStmt_(const DeclBufferNode *op) final {
-    auto node = Downcast<DeclBuffer>(StmtExprMutator::VisitStmt_(op));
-    Buffer nb = RemapBuffer(node->buffer);
-    if (!nb.same_as(node->buffer))
-      node.CopyOnWrite()->buffer = nb;
-    return std::move(node);
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto node = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    if (IsFp4Scalar(node->buffer->dtype)) {
-      ICHECK_EQ(node->indices.size(), 1U)
-          << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
-             "FlattenBuffer";
-      auto *w = node.CopyOnWrite();
-      w->buffer = RemapBuffer(node->buffer);
-      w->indices = {HalveEven(node->indices[0], "fp4 index")};
+  TensorVar GetOrCreateRemappedTensor(const TensorVar &tv) {
+    auto it = remapped_tensors.find(tv.get());
+    if (it != remapped_tensors.end()) {
+      return it->second;
     }
-    return std::move(node);
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto node = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    if (IsFp4Scalar(node->buffer->dtype)) {
-      ICHECK_EQ(node->indices.size(), 1U)
-          << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
-             "FlattenBuffer";
-      auto *w = node.CopyOnWrite();
-      w->buffer = RemapBuffer(node->buffer);
-      w->indices = {HalveEven(node->indices[0], "fp4 index")};
+    TensorType new_ty = RemapTensorType(tv.ty());
+    TensorVar new_tv(tv->name, std::move(new_ty), tv->loc);
+    remapped_tensors.emplace(tv.get(), new_tv);
+    if (param_vars_.count(tv.get()) > 0) {
+      // Param tensor accessed directly without FlattenBuffer's decl_tensor
+      // view.
+      Expr data_ptr = tv.data();
+      pending_param_binds.push_back(
+          Bind(new_tv,
+               Call(new_tv.ty(), tirx::decl_tensor_op(), {std::move(data_ptr)},
+                    std::nullopt, {new_tv.ty()}, tv->loc),
+               tv->loc));
     }
-    return std::move(node);
+    return new_tv;
   }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr())) {
-      // tvm_access_ptr(type_annotation, data_var, offset, extent, rw_mask)
-      ICHECK_EQ(op->args.size(), 5U);
-      const auto *data_var = op->args[1].as<VarNode>();
-      if (data_var && IsFp4Var(data_var) && IsFp4Scalar(op->args[0].dtype())) {
-        // Retype the annotation to the packed pair (fp4x2) and halve the
-        // offset/extent into packed-pair (byte) units. The Ascend override of
-        // tirx.tvm_access_ptr (intrin_rule_ascend.cc) addresses fp4x2 as a
-        // scalar byte, so this stays a plain byte pointer.
-        PrimExpr offset = VisitExpr(op->args[2]);
-        PrimExpr extent = VisitExpr(op->args[3]);
-        return Call(op->dtype, op->op,
-                    {tirx::TypeAnnotation(Fp4x2()), op->args[1],
-                     HalveEven(offset, "fp4 access_ptr offset"),
-                     HalveEven(extent, "fp4 access_ptr extent"), op->args[4]});
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode mode) final {
+    const auto *call = op->value.as<CallObj>();
+    if (call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
+                            call->op.same_as(tirx::decl_tensor_op()))) {
+      if (auto tv = op->var.as<TensorVar>()) {
+        if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+          TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+          ffi::Array<Expr> new_args;
+          new_args.reserve(call->args.size());
+          for (const Expr &arg : call->args) {
+            // Keep backing param.data() unremapped for param-backed decl_tensor
+            // views; remap if backed by an internal remapped tensor.
+            if (call->op.same_as(tirx::decl_tensor_op())) {
+              if (auto root = ExtractPointerRootVar(arg);
+                  root.has_value() &&
+                  param_vars_.count(root.value().get()) > 0 &&
+                  remapped_tensors.count(root.value().get()) == 0) {
+                new_args.push_back(arg);
+                continue;
+              }
+            }
+            new_args.push_back(Mutate(arg, mode).ValueOrUnchanged(arg));
+          }
+          return Stmt(Bind(new_tv,
+                           Call(new_tv.ty(), call->op, std::move(new_args),
+                                call->attrs, {new_tv.ty()}, call->loc),
+                           op->loc));
+        }
       }
     }
-    return StmtExprMutator::VisitExpr_(op);
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     ffi::InplaceMode mode) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+        ICHECK_EQ(op->indices.size(), 1U)
+            << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
+               "FlattenBuffer";
+        TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+        PrimExpr idx =
+            Mutate(op->indices[0], mode).ValueOrUnchanged(op->indices[0]);
+        return TensorLoad(new_tv, {HalveEven(idx, "fp4 index")}, op->loc);
+      }
+    }
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+        ICHECK_EQ(op->indices.size(), 1U)
+            << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
+               "FlattenBuffer";
+        TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+        PrimExpr idx =
+            Mutate(op->indices[0], mode).ValueOrUnchanged(op->indices[0]);
+        PrimExpr val = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+        return Stmt(
+            TensorStore(new_tv, {HalveEven(idx, "fp4 index")}, val, op->loc));
+      }
+    }
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    auto it = remapped_tensors.find(op);
+    if (it != remapped_tensors.end()) {
+      return Expr(it->second);
+    }
+    return ffi::Unchanged();
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      // Form 1: tl.access_ptr(TensorLoad(tv, {idx}), extent, rw_mask)
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+            // Mutate_(TensorLoadObj) remaps tv -> new_tv (fp4x2) and halves
+            // index.
+            Expr new_load =
+                Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+            PrimExpr extent =
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            Expr rw_mask =
+                Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+            Type ret_ty = op->ty;
+            if (const auto *new_load_obj = new_load.as<TensorLoadObj>()) {
+              if (auto new_tv = new_load_obj->source.as<TensorVar>()) {
+                ret_ty = new_tv.value().ty()->DataPtrType();
+              }
+            } else if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+              ret_ty = PtrType(Fp4x2(), pt->scope);
+            }
+            return Expr(Call(ret_ty, op->op,
+                             {std::move(new_load),
+                              HalveEven(extent, "fp4 access_ptr extent"),
+                              std::move(rw_mask)},
+                             op->attrs, op->ty_args, op->loc));
+          }
+        }
+      } else {
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent,
+        // rw_mask)
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+        ffi::Optional<Var> root_var = unpacked.var.has_value()
+                                          ? unpacked.var
+                                          : ExtractPointerRootVar(op->args[0]);
+        const VarObj *root =
+            root_var.has_value() ? root_var.value().get() : nullptr;
+        if (root != nullptr && IsFp4Var(root)) {
+          auto elem_ty = GetPtrElementPrimType(op->ty);
+          if (elem_ty.has_value() && IsFp4Scalar(elem_ty.value())) {
+            Type ret_ty = op->ty;
+            if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+              ret_ty = PtrType(Fp4x2(), pt->scope);
+            }
+            Expr base_ptr = op->args[0];
+            if (unpacked.var.has_value()) {
+              if (auto tv = unpacked.var.value().as<TensorVar>()) {
+                TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+                base_ptr = new_tv.data();
+              } else {
+                Expr orig_var = unpacked.var.value();
+                base_ptr = Mutate(orig_var, mode).ValueOrUnchanged(orig_var);
+              }
+              PrimExpr byte_off =
+                  unpacked.has_byte_offset
+                      ? Mutate(unpacked.byte_offset, mode)
+                            .ValueOrUnchanged(unpacked.byte_offset)
+                      : MakeConst(PrimType::Int(64), 0);
+              // Do NOT halve byte_off: Form 2 offsets are already in bytes.
+              base_ptr =
+                  MakePtrByteOffset(ret_ty, std::move(base_ptr),
+                                    std::move(byte_off), op->args[0]->loc);
+            } else {
+              base_ptr =
+                  Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+            }
+            PrimExpr extent =
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            Expr rw_mask =
+                Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+            return Expr(Call(ret_ty, op->op,
+                             {std::move(base_ptr),
+                              HalveEven(extent, "fp4 access_ptr extent"),
+                              std::move(rw_mask)},
+                             op->attrs, op->ty_args, op->loc));
+          }
+        }
+      }
+    } else if (op->op.same_as(tirx::address_of_op()) && op->args.size() == 1U) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+            Expr new_load =
+                Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+            Type ret_ty = op->ty;
+            if (const auto *new_load_obj = new_load.as<TensorLoadObj>()) {
+              if (auto new_tv = new_load_obj->source.as<TensorVar>()) {
+                ret_ty = new_tv.value().ty()->DataPtrType();
+              }
+            } else if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+              ret_ty = PtrType(Fp4x2(), pt->scope);
+            }
+            return Expr(Call(ret_ty, op->op, {std::move(new_load)}, op->attrs,
+                             op->ty_args, op->loc));
+          }
+        }
+      }
+    } else if (op->op.same_as(tirx::ptr_byte_offset_op()) &&
+               op->args.size() == 2U) {
+      if (auto root_var = ExtractPointerRootVar(op->args[0]);
+          root_var.has_value() && IsFp4Var(root_var.value().get())) {
+        auto elem_ty = GetPtrElementPrimType(op->ty);
+        if (elem_ty.has_value() && IsFp4Scalar(elem_ty.value())) {
+          Type ret_ty = op->ty;
+          if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+            ret_ty = PtrType(Fp4x2(), pt->scope);
+          }
+          Expr new_base =
+              Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+          PrimExpr byte_off =
+              Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                  .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+          return MakePtrByteOffset(ret_ty, std::move(new_base),
+                                   std::move(byte_off), op->loc);
+        }
+      }
+    } else if (op->op.same_as(tirx::tensor_data_ptr_op()) &&
+               op->args.size() == 1U) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        auto it = remapped_tensors.find(tv.value().get());
+        if (it != remapped_tensors.end()) {
+          return it->second.data();
+        }
+      }
+    } else if (op->op.same_as(tirx::masked_load_op()) &&
+               op->args.size() >= 3U) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+          ICHECK_EQ(op->args.size(), 3U)
+              << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers";
+          TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+          PrimExpr idx =
+              Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                  .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+          Expr mask = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+          return Expr(Call(Fp4x2(), op->op,
+                           {new_tv, HalveEven(idx, "fp4 index"), mask},
+                           op->attrs, op->ty_args, op->loc));
+        }
+      }
+    } else if (op->op.same_as(tirx::masked_store_op()) &&
+               op->args.size() >= 4U) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+          ICHECK_EQ(op->args.size(), 4U)
+              << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers";
+          TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+          Expr val = Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
+          PrimExpr idx =
+              Mutate(op->args[2].as_or_throw<PrimExpr>(), mode)
+                  .ValueOrUnchanged(op->args[2].as_or_throw<PrimExpr>());
+          Expr mask = Mutate(op->args[3], mode).ValueOrUnchanged(op->args[3]);
+          return Expr(Call(op->ty, op->op,
+                           {new_tv, val, HalveEven(idx, "fp4 index"), mask},
+                           op->attrs, op->ty_args, op->loc));
+        }
+      }
+    }
+    return StmtExprMutator::Mutate_(op, mode);
   }
 };
 
-PrimFunc RewriteFp4ToFp4x2PrimFunc(PrimFunc f) {
+tirx::Function RewriteFp4ToFp4x2PrimFunc(tirx::Function f) {
   if (!f.defined() || !f->body.defined())
     return f;
 
-  Fp4StorageCollector collector;
-  collector.Collect(f);
-  if (collector.fp4_vars.empty())
+  auto fp4_vars = Fp4StorageCollector::Collect(f);
+  if (fp4_vars.empty())
     return f;
 
-  Fp4ToFp4x2Mutator mutator(collector.fp4_vars);
-  auto *n = f.CopyOnWrite();
-  n->body = mutator(std::move(n->body));
+  std::unordered_set<const VarObj *> param_vars;
+  for (const Var &p : f->params) {
+    param_vars.insert(p.get());
+  }
+
+  auto mutator = ffi::make_object<Fp4ToFp4x2Mutator>(std::move(fp4_vars),
+                                                     std::move(param_vars));
+  auto res = mutator->Mutate(f->body, ffi::InplaceMode::kDisallow);
+  if (!res.UnchangedOrSameAs(f->body) ||
+      !mutator->pending_param_binds.empty()) {
+    SeqStmt new_body = std::move(res).ValueOrUnchanged(f->body);
+    if (!mutator->pending_param_binds.empty()) {
+      ffi::Array<Stmt> stmts = mutator->pending_param_binds;
+      for (const Stmt &s : new_body->seq) {
+        stmts.push_back(s);
+      }
+      new_body = SeqStmt(std::move(stmts), new_body->loc);
+    }
+    f.CopyOnWrite()->body = std::move(new_body);
+  }
+  if (!mutator->remapped_tensors.empty() && f->attrs.defined()) {
+    ffi::Map<ffi::String, ffi::Any> dict = f->attrs->dict;
+    AscendStorageAttrRemapOptions opts;
+    opts.preserve_param_dtype_tags = &mutator->param_vars();
+    if (RemapAscendStorageAttrs(&dict, mutator->BuildVarRemap(), opts)) {
+      f.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+    }
+  }
   return f;
 }
 
@@ -217,10 +534,12 @@ using namespace tirx::transform;
 namespace transform {
 
 tvm::transform::Pass RewriteFp4ToFp4x2() {
-  auto pass_func = [](PrimFunc f, const IRModule &m, PassContext ctx) {
+  auto pass_func = [](tirx::Function f, const IRModule &m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
     return RewriteFp4ToFp4x2PrimFunc(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.RewriteFp4ToFp4x2", {});
+  return CreateFunctionPass(pass_func, 0, "tl.RewriteFp4ToFp4x2");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

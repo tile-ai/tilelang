@@ -10,7 +10,8 @@ from typing import Any
 class PassConfigKey(StrEnum):
     """Pass configuration keys for TileLang compiler."""
 
-    ARITH_Z3_RLIMIT = "arith.z3_rlimit"
+    SYM_Z3_RLIMIT = "sym.z3_rlimit"
+    ARITH_Z3_RLIMIT = "sym.z3_rlimit"
     """Z3 resource budget for each solver check. Default: 100,000.
 
     Accepts integers from 0 to 2**32 - 1; 0 means unlimited. This is a
@@ -359,14 +360,8 @@ class PassConfigKey(StrEnum):
 
     # TIR related configs: TIR_XX
 
-    TIR_ENABLE_EQUIV_TERMS_IN_CSE = "tir.enable_equiv_terms_in_cse_tir"
-    """Enable equivalent terms in TIR Common Subexpression Elimination. Default: True"""
-
     TIR_DISABLE_CSE = "tirx.disable_cse_tir"
     """Disable TIR Common Subexpression Elimination. Default: False"""
-
-    TIR_SIMPLIFY = "tirx.Simplify"
-    """Enable/disable TIR simplification passes. Default: True"""
 
     TIR_DISABLE_STORAGE_REWRITE = "tirx.disable_storage_rewrite"
     """Disable storage rewrite optimization. Default: False"""
@@ -393,6 +388,9 @@ class PassConfigKey(StrEnum):
 
     CUDA_KERNELS_OUTPUT_DIR = "cuda.kernels_output_dir"
     """Output directory for generated CUDA kernels. Default: empty string"""
+
+    HIP_KERNELS_OUTPUT_DIR = "hip.kernels_output_dir"
+    """Output directory for generated HIP kernels. Default: empty string"""
 
     TL_DISABLE_OUT_OF_BOUND_WARNING = "tl.disable_out_of_bound_warning"
     """Disable out-of-bound access warnings in safe memory access legalization. Default: True"""
@@ -427,6 +425,8 @@ def normalize_pass_configs(pass_configs: dict[str | PassConfigKey, Any] | None) 
 
     for key, value in (pass_configs or {}).items():
         normalized_key = key.value if isinstance(key, PassConfigKey) else key
+        if normalized_key == "arith.z3_rlimit":
+            normalized_key = PassConfigKey.SYM_Z3_RLIMIT.value
 
         normalized[normalized_key] = value
 

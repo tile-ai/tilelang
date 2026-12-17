@@ -25,6 +25,13 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/op.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -32,6 +39,8 @@
 #include <utility>
 
 #include "op/builtin.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -45,11 +54,11 @@ constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 constexpr int kReadWriteAccessMask = 3;
 
-bool IsSimdMergingCall(const CallNode *call) {
+bool IsSimdMergingCall(const CallObj *call) {
   if (call->args.empty()) {
     return false;
   }
-  const auto *mode = call->args.back().as<StringImmNode>();
+  const auto *mode = call->args.back().as<StringImmObj>();
   if (mode == nullptr || mode->value != kModeMerging) {
     return false;
   }
@@ -62,82 +71,94 @@ bool IsSimdMergingCall(const CallNode *call) {
 
 class SimdMergingLegalizer : public StmtExprMutator {
 public:
-  static PrimFunc Rewrite(PrimFunc func) {
-    SimdMergingLegalizer legalizer;
-    func.CopyOnWrite()->body = legalizer(func->body);
+  static tirx::Function Rewrite(tirx::Function func) {
+    auto legalizer = ffi::make_object<SimdMergingLegalizer>();
+    auto res = legalizer->Mutate(func->body, ffi::InplaceMode::kDisallow);
+    if (!res.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+    }
     SimdMergingVerifier::Verify(func->body);
     return func;
   }
 
 private:
+  using StmtExprMutator::Mutate_;
+
   class SimdMergingVerifier : public StmtExprVisitor {
   public:
     static void Verify(const Stmt &stmt) {
-      SimdMergingVerifier verifier;
-      verifier(stmt);
+      auto verifier = ffi::make_object<SimdMergingVerifier>();
+      verifier->Visit(stmt);
     }
 
   private:
-    void VisitExpr_(const CallNode *call) final {
+    using StmtExprVisitor::Visit_;
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *call) final {
       if (IsSimdMergingCall(call)) {
-        ICHECK(call->dtype.is_void())
+        ICHECK(IsPrimVoidType(call->ty))
             << "MODE_MERGING is a read-modify-write operation and requires "
                "assignment to a mutable SIMD register, for example "
                "`dst[i] = T.simd.vadds(...)`.";
         ICHECK(!call->args.empty());
-        const auto *access_ptr = call->args[0].as<CallNode>();
+        const auto *access_ptr = call->args[0].as<CallObj>();
         ICHECK(access_ptr && access_ptr->op.same_as(tl::access_ptr()) &&
-               access_ptr->args.size() == 3)
+               access_ptr->args.size() == 3U)
             << "Legalized MODE_MERGING calls must carry an explicit "
                "tl.access_ptr destination.";
-        const auto *rw_mask = access_ptr->args[2].as<IntImmNode>();
-        ICHECK(rw_mask && rw_mask->value == kReadWriteAccessMask)
+        const auto *rw_mask = access_ptr->args[2].as<IntImmObj>();
+        ICHECK(rw_mask && IntImmVal(rw_mask) == kReadWriteAccessMask)
             << "MODE_MERGING destination must be marked read-write.";
       }
-      StmtExprVisitor::VisitExpr_(call);
+      return StmtExprVisitor::Visit_(call);
     }
   };
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    const auto *call = store->value.as<CallNode>();
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto base = StmtExprMutator::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
+    TensorStore store = std::move(base)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<TensorStore>();
+    const auto *call = store->value.as<CallObj>();
     if (call == nullptr || !IsSimdMergingCall(call)) {
-      return store;
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(std::move(store));
     }
 
+    TensorVar dst_tv = store->dest.as_or_throw<TensorVar>();
     // Inactive lanes read the old value from the assignment destination.
-    const BufferLoad destination(store->buffer, store->indices);
-    const DataType index_dtype =
-        store->indices.empty() ? DataType::Int(32) : store->indices[0].dtype();
-    const PrimExpr destination_ptr =
-        Call(DataType::Handle(), tl::access_ptr(),
+    const TensorLoad destination(dst_tv, store->indices, store->loc);
+    const PrimType index_dtype =
+        store->indices.empty() ? PrimType::Int(32) : store->indices[0].ty();
+    const Expr destination_ptr =
+        Call(dst_tv.ty()->DataPtrType(), tl::access_ptr(),
              {destination, IntImm(index_dtype, 1),
-              IntImm(DataType::Int(32), kReadWriteAccessMask)});
+              IntImm(PrimType::Int(32), kReadWriteAccessMask)},
+             std::nullopt, {}, store->loc);
 
-    ffi::Array<PrimExpr> args;
+    ffi::Array<Expr> args;
     args.reserve(call->args.size() + 1);
     args.push_back(destination_ptr);
-    for (const PrimExpr &arg : call->args) {
+    for (const Expr &arg : call->args) {
       args.push_back(arg);
     }
 
-    Stmt result = Evaluate(Call(DataType::Void(), call->op, std::move(args),
-                                call->annotations, call->span),
-                           store->span);
-    if (store->predicate.defined()) {
-      result = IfThenElse(store->predicate.value(), std::move(result));
-    }
-    return result;
+    return Stmt(Evaluate(Call(PrimType::Void(), call->op, std::move(args),
+                              call->attrs, call->ty_args, call->loc),
+                         store->loc));
   }
 };
 
 } // namespace
 
 tvm::transform::Pass LegalizeSimdMerging() {
-  auto pass_func = [](PrimFunc func, const IRModule &, const PassContext &) {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const PassContext &) {
     return SimdMergingLegalizer::Rewrite(std::move(func));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LegalizeSimdMerging", {});
+  return CreateFunctionPass(pass_func, 0, "tl.LegalizeSimdMerging");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -164,7 +164,7 @@ def test_cpu_logical_while_condition_is_reevaluated(target, execution_backend):
             count = T.alloc_local((1,), "int32")
             buf[0] = True
             count[0] = 0
-            with T.While(T.any_of(buf) and count[0] < 3):
+            with T.while_(T.any_of(buf) and count[0] < 3):
                 buf[0] = False
                 count[0] += 1
             B[0] = count[0]

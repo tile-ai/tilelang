@@ -26,23 +26,20 @@ import torch
 
 import tilelang
 import tilelang.cpu.language as T
-from tilelang import tvm
 
 
 def _compile_c(func, out_idx):
-    with tvm.target.Target("c"):
-        return tilelang.compile(
-            func,
-            out_idx=out_idx,
-            target="c",
-            target_host="c",
-            execution_backend="cython",
-        )
+    return tilelang.compile(
+        func,
+        out_idx=out_idx,
+        target="c",
+        target_host="c",
+        execution_backend="cython",
+    )
 
 
 def _source(func) -> str:
-    with tvm.target.Target("c"):
-        artifact = tilelang.lower(func)
+    artifact = tilelang.lower(func, target="c")
     return artifact.kernel_source
 
 

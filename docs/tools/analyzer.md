@@ -74,7 +74,7 @@ The main entry point is:
 result = Analyzer.analysis(fn, device=None)
 ```
 
-- `fn` is a `tvm.IRModule` or `tvm.tirx.PrimFunc` containing TileLang TIR.
+- `fn` is a `tvm_tirx.IRModule` or `tvm_tirx.tirx.Function` containing TileLang TIR.
 - `device` is an optional `tilelang.tools.DeviceInfo` (or any object exposing
   `compute_capability` and `bandwidth`); defaults to
   `DeviceInfo.from_current_device()`.

@@ -32,6 +32,10 @@ ROCM_ONLY_TIR_EXPORTS = frozenset(
 
 METAL_ONLY_TIR_EXPORTS = frozenset(
     {
+        "cooperative_tensor_fill",
+        "cooperative_tensor_load",
+        "cooperative_tensor_multiply_accumulate",
+        "cooperative_tensor_store",
         "make_filled_simdgroup_matrix",
         "simdgroup_load",
         "simdgroup_multiply_accumulate",

@@ -1,5 +1,5 @@
 /*!
- * \file Layout.h
+ * \file layout.h
  *
  */
 
@@ -11,12 +11,16 @@
 #include <exception>
 #include <string>
 #include <utility>
+#include <vector>
 
-#include <tvm/arith/analyzer.h>
-#include <tvm/arith/iter_affine_map.h>
-#include <tvm/tirx/buffer.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/iter_affine_map.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/type.h>
 
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/tl_export.h"
 #include "swizzle_mode.h"
 
 namespace tvm {
@@ -48,8 +52,7 @@ class PartialFragment;
 class LayoutNode : public ffi::Object {
 public:
   LayoutNode() = default;
-  LayoutNode(ffi::Array<PrimExpr> input_size,
-             ffi::Array<tirx::Var> forward_vars,
+  LayoutNode(ffi::Array<PrimExpr> input_size, ffi::Array<PrimVar> forward_vars,
              ffi::Array<PrimExpr> forward_index);
 
   size_t InputDim() const { return input_size_.size(); }
@@ -60,9 +63,9 @@ public:
 
   ffi::Array<PrimExpr> OutputShape() const;
 
-  const ffi::Array<tirx::Var> &InputVars() const { return forward_vars_; }
+  const ffi::Array<PrimVar> &InputVars() const { return forward_vars_; }
 
-  tirx::Var InputVar(size_t idx) const {
+  PrimVar InputVar(size_t idx) const {
     ICHECK_LT(idx, forward_vars_.size());
     return forward_vars_[idx];
   }
@@ -81,16 +84,16 @@ public:
 
   PrimExpr ForwardLinearized(const ffi::Array<PrimExpr> &vars) const;
 
-  virtual ffi::Array<PrimExpr> GetForwardVars() const;
+  virtual ffi::Array<PrimVar> GetForwardVars() const;
 
   virtual ffi::Array<PrimExpr> Forward(const ffi::Array<PrimExpr> &vars) const;
 
   /// Map a logical (input-space) sub-region to its physical (output-space)
   /// region.
   ///
-  /// Given a region [min_i, min_i + extent_i) for each input dimension, compute
-  /// the bounding box of forward_index_ when the input variables are bound to
-  /// those ranges.  The result is one Range per output dimension.
+  /// Given a region [begin_i, begin_i + extent_i) for each input dimension,
+  /// compute the bounding box of forward_index_ when the input variables are
+  /// bound to those ranges.  The result is one Range per output dimension.
   ///
   /// This is the region-aware generalization of OutputShape(), which is
   /// equivalent to MapRegionBounds with full-extent ranges [0, input_size_[i]).
@@ -132,11 +135,11 @@ public:
   // the output in the view dtype's element units; widening requires storage
   // to be contiguous and aligned at the new element width.
   virtual Layout Reshape(const ffi::Array<PrimExpr> &shape,
-                         arith::Analyzer *analyzer = nullptr,
-                         const PrimExpr rescale_num = Integer(1),
-                         const PrimExpr rescale_den = Integer(1)) const;
+                         AnalyzerContext *analyzer = nullptr,
+                         const PrimExpr rescale_num = IntImm::Int32(1),
+                         const PrimExpr rescale_den = IntImm::Int32(1)) const;
 
-  virtual std::pair<Layout, arith::IterMapLevel>
+  virtual std::pair<Layout, sym::IterMapLevel>
   InverseWithLevel(bool require_padding_guard = false) const;
 
   /*!
@@ -146,7 +149,7 @@ public:
    * The returned errors array is empty on success. Exact fallback checks may
    * succeed without populating the normalized iter-map indices.
    */
-  virtual arith::IterMapResult
+  virtual sym::IterMapResult
   DetectInjective(bool require_padding_guard = false) const;
 
   virtual std::string DebugOutput() const;
@@ -159,10 +162,10 @@ public:
       kTVMFFISEqHashKindTreeNode;
 
 protected:
-  virtual ffi::Map<tirx::Var, Range> GetVarMap() const;
-  void UpdateAnalyzer(arith::Analyzer *analyzer) const;
+  virtual ffi::Map<PrimVar, Range> GetVarMap() const;
+  void UpdateAnalyzer(AnalyzerContext *analyzer) const;
   ffi::Array<PrimExpr> input_size_;
-  ffi::Array<tirx::Var> forward_vars_;
+  ffi::Array<PrimVar> forward_vars_;
   ffi::Array<PrimExpr> forward_index_;
 };
 
@@ -171,11 +174,9 @@ protected:
  */
 class Layout : public ffi::ObjectRef {
 public:
-  TVM_DLL Layout(ffi::Array<tirx::IterVar> forward_var,
-                 ffi::Array<PrimExpr> forward_index);
-  TVM_DLL Layout(ffi::Array<PrimExpr> input_size,
-                 ffi::Array<tirx::Var> forward_vars,
-                 ffi::Array<PrimExpr> forward_index);
+  TL_DLL Layout(ffi::Array<PrimExpr> input_size,
+                ffi::Array<PrimVar> forward_vars,
+                ffi::Array<PrimExpr> forward_index);
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Layout, ffi::ObjectRef,
                                              LayoutNode);
@@ -183,32 +184,33 @@ public:
 
 class FragmentNode : public LayoutNode {
 public:
-  FragmentNode() = default;
+  explicit FragmentNode(ffi::UnsafeInit tag)
+      : replicate_var_(tag), forward_thread_(tag), replicate_size_(tag) {}
   FragmentNode(ffi::Array<PrimExpr> input_size,
-               ffi::Array<tirx::Var> forward_vars,
+               ffi::Array<PrimVar> forward_vars,
                ffi::Array<PrimExpr> forward_index, PrimExpr forward_thread,
                PrimExpr replicate_size,
-               ffi::Optional<tirx::Var> replicate_var = std::nullopt);
+               ffi::Optional<PrimVar> replicate_var = std::nullopt);
 
   PrimExpr GetForwardThread() const { return forward_thread_; }
 
-  tirx::Var ReplicateVar() const { return replicate_var_; }
+  PrimVar ReplicateVar() const { return replicate_var_; }
 
-  ffi::Array<PrimExpr> GetForwardVars() const final;
+  ffi::Array<PrimVar> GetForwardVars() const final;
 
   Layout Inverse() const final;
 
   Layout Reshape(const ffi::Array<PrimExpr> &shape,
-                 arith::Analyzer *analyzer = nullptr,
-                 const PrimExpr rescale_num = Integer(1),
-                 const PrimExpr rescale_den = Integer(1)) const;
+                 AnalyzerContext *analyzer = nullptr,
+                 const PrimExpr rescale_num = IntImm::Int32(1),
+                 const PrimExpr rescale_den = IntImm::Int32(1)) const override;
 
-  std::pair<Layout, arith::IterMapLevel>
+  std::pair<Layout, sym::IterMapLevel>
   InverseWithLevel(bool require_padding_guard = false) const final;
 
   PrimExpr ThreadExtent() const;
 
-  PrimExpr ReplicateExtent() const { return replicate_size_; };
+  PrimExpr ReplicateExtent() const { return replicate_size_; }
 
   PrimExpr ForwardThread(const ffi::Array<PrimExpr> &vars,
                          const ffi::Optional<PrimExpr> &rep_var) const;
@@ -224,9 +226,9 @@ public:
 
   std::string DebugOutput() const override;
 
-  Fragment BindThreadRange(Range thread_range) const;
+  Fragment BindThreadRange(ffi::Optional<Range> thread_range) const;
 
-  Range ThreadRange() const { return thread_range_; }
+  ffi::Optional<Range> ThreadRange() const { return thread_range_; }
 
   bool IsEqual(const FragmentNode *other, bool skip_index = false) const;
 
@@ -238,8 +240,8 @@ public:
 
   bool IsCompletedReplicated() const;
 
-  arith::IterMapResult
-  DetectInjective(bool require_padding_guard = false) const;
+  sym::IterMapResult
+  DetectInjective(bool require_padding_guard = false) const override;
 
   static void RegisterReflection();
 
@@ -248,9 +250,9 @@ public:
       kTVMFFISEqHashKindTreeNode;
 
 protected:
-  ffi::Map<tirx::Var, Range> GetVarMap() const final;
-  Range thread_range_;
-  tirx::Var replicate_var_;
+  ffi::Map<PrimVar, Range> GetVarMap() const final;
+  ffi::Optional<Range> thread_range_;
+  PrimVar replicate_var_;
   PrimExpr forward_thread_;
   PrimExpr replicate_size_;
 };
@@ -260,15 +262,11 @@ protected:
  */
 class Fragment : public Layout {
 public:
-  TVM_DLL Fragment(ffi::Array<tirx::IterVar> forward_var,
-                   ffi::Array<PrimExpr> forward_index, PrimExpr forward_thread,
-                   tirx::IterVar thread_replicate);
-
-  TVM_DLL Fragment(ffi::Array<PrimExpr> input_size,
-                   ffi::Array<tirx::Var> forward_vars,
-                   ffi::Array<PrimExpr> forward_index, PrimExpr forward_thread,
-                   PrimExpr replicate_size,
-                   ffi::Optional<tirx::Var> replicate_var);
+  TL_DLL Fragment(ffi::Array<PrimExpr> input_size,
+                  ffi::Array<PrimVar> forward_vars,
+                  ffi::Array<PrimExpr> forward_index, PrimExpr forward_thread,
+                  PrimExpr replicate_size,
+                  ffi::Optional<PrimVar> replicate_var = std::nullopt);
 
   /*!
    * \brief Create a fully replicated fragment layout.
@@ -281,8 +279,8 @@ public:
    * \param thread_extent The number of threads.
    * \return A Fragment where each thread has a complete copy of all elements.
    */
-  TVM_DLL static Fragment FullyReplicated(ffi::Array<PrimExpr> shape,
-                                          PrimExpr thread_extent);
+  TL_DLL static Fragment FullyReplicated(ffi::Array<PrimExpr> shape,
+                                         PrimExpr thread_extent);
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Fragment, Layout, FragmentNode);
 };
@@ -313,13 +311,14 @@ public:
  */
 class PartialFragmentNode : public FragmentNode {
 public:
-  PartialFragmentNode() = default;
+  explicit PartialFragmentNode(ffi::UnsafeInit tag)
+      : FragmentNode(tag), combine_size_(tag) {}
   PartialFragmentNode(ffi::Array<PrimExpr> input_size,
-                      ffi::Array<tirx::Var> forward_vars,
+                      ffi::Array<PrimVar> forward_vars,
                       ffi::Array<PrimExpr> forward_index,
                       PrimExpr forward_thread, PrimExpr replicate_size,
                       PrimExpr combine_size,
-                      ffi::Optional<tirx::Var> replicate_var,
+                      ffi::Optional<PrimVar> replicate_var,
                       ffi::Optional<Range> thread_range);
 
   /*! \brief Width of the combine coordinate: `_rep % CombineSize()` are
@@ -357,35 +356,35 @@ protected:
  */
 class PartialFragment : public Fragment {
 public:
-  TVM_DLL PartialFragment(ffi::Array<PrimExpr> input_size,
-                          ffi::Array<tirx::Var> forward_vars,
-                          ffi::Array<PrimExpr> forward_index,
-                          PrimExpr forward_thread, PrimExpr replicate_size,
-                          PrimExpr combine_size,
-                          ffi::Optional<tirx::Var> replicate_var,
-                          ffi::Optional<Range> thread_range = std::nullopt);
+  TL_DLL PartialFragment(ffi::Array<PrimExpr> input_size,
+                         ffi::Array<PrimVar> forward_vars,
+                         ffi::Array<PrimExpr> forward_index,
+                         PrimExpr forward_thread, PrimExpr replicate_size,
+                         PrimExpr combine_size,
+                         ffi::Optional<PrimVar> replicate_var,
+                         ffi::Optional<Range> thread_range = std::nullopt);
 
   /*! \brief Reinterpret a solved Fragment as per-thread partials whose
    *  ENTIRE replication coordinate is addend lanes (combine ==
    *  ReplicateExtent). This is the annotation semantics: the user declares
    *  W combine lanes, copy groups come only from loop replication. */
-  TVM_DLL static PartialFragment FromFragment(const Fragment &fragment);
+  TL_DLL static PartialFragment FromFragment(const Fragment &fragment);
 
   /*! \brief Reinterpret an induced projection (built under the low-bits
    *  convention) as per-thread partials with `combine_size` addend lanes in
    *  the low bits of the replication coordinate. */
-  TVM_DLL static PartialFragment FromInduced(const Fragment &fragment,
-                                             PrimExpr combine_size);
+  TL_DLL static PartialFragment FromInduced(const Fragment &fragment,
+                                            PrimExpr combine_size);
 
   /*! \brief The wide plan: every participant holds one full-shape partial
    *  (combine == thread_extent, no copy groups). */
-  TVM_DLL static PartialFragment
+  TL_DLL static PartialFragment
   FullyReplicated(ffi::Array<PrimExpr> shape, PrimExpr thread_extent,
                   ffi::Optional<Range> thread_range = std::nullopt);
 
   /*! \brief The same algebraic map read as a plain Fragment: after the
    *  finalize collective every replica holds the combined value. */
-  TVM_DLL Fragment AsPostCollective() const;
+  TL_DLL Fragment AsPostCollective() const;
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(PartialFragment, Fragment,
                                              PartialFragmentNode);
@@ -405,23 +404,22 @@ CondenseReplicateVarKeepingBoundary(const Fragment &fragment,
                                     const PrimExpr &combine_size);
 
 namespace detail {
-tirx::Var MakeLayoutVar(size_t index);
+PrimVar MakeLayoutVar(size_t index);
 
 template <size_t... Is>
-std::array<tirx::Var, sizeof...(Is)>
+std::array<PrimVar, sizeof...(Is)>
 MakeLayoutVarsImpl(std::index_sequence<Is...>) {
   return {MakeLayoutVar(Is)...};
 }
 } // namespace detail
 
-ffi::Array<tirx::Var> MakeLayoutVars(size_t ndim);
+ffi::Array<PrimVar> MakeLayoutVars(size_t ndim);
 
-template <size_t N> std::array<tirx::Var, N> MakeLayoutVars() {
+template <size_t N> std::array<PrimVar, N> MakeLayoutVars() {
   return detail::MakeLayoutVarsImpl(std::make_index_sequence<N>{});
 }
 
-tirx::Var MakeReplicateVar();
-tirx::IterVar MakeIterVar(std::string name, PrimExpr dom);
+PrimVar MakeReplicateVar();
 
 Fragment MakeGemmFragment8x8();
 Fragment MakeGemmFragment8x8Transposed();
@@ -477,34 +475,33 @@ Layout MakeTensorOpMultiplicand(int mat_stride, int mat_continuous,
 Layout MakeGemmSparseAmpereABLayout(int mat_stride, int mat_continuous,
                                     int elementsize);
 
-Layout MakeSwizzledLayout(const tirx::Buffer &buffer, bool k_inner = true,
+Layout MakeSwizzledLayout(const tirx::TensorVar &buffer, bool k_inner = true,
                           bool allow_pad = true);
-Layout MakeVoltaSwizzledLayout(const tirx::Buffer &buffer, bool is_a = true,
+Layout MakeVoltaSwizzledLayout(const tirx::TensorVar &buffer, bool is_a = true,
                                bool k_inner = true);
-Layout MakeWgmmaSwizzledLayout(const tirx::Buffer &buffer, int continuity = -1,
-                               bool k_inner = true);
-Layout MakeTcgen05MmaSwizzledLayout(const tirx::Buffer &buffer,
+Layout MakeWgmmaSwizzledLayout(const tirx::TensorVar &buffer,
+                               int continuity = -1, bool k_inner = true);
+Layout MakeTcgen05MmaSwizzledLayout(const tirx::TensorVar &buffer,
                                     int continuity = -1, bool k_inner = true);
-Layout MakeFullBankSwizzleLayout(const tirx::Buffer &buffer);
-Layout MakeHalfBankSwizzleLayout(const tirx::Buffer &buffer);
-Layout MakeQuarterBankSwizzleLayout(const tirx::Buffer &buffer);
+Layout MakeFullBankSwizzleLayout(const tirx::TensorVar &buffer);
+Layout MakeHalfBankSwizzleLayout(const tirx::TensorVar &buffer);
+Layout MakeQuarterBankSwizzleLayout(const tirx::TensorVar &buffer);
 
 // Detect which swizzle mode a layout uses
-SwizzleMode DetectSwizzleMode(const Layout &layout, const tirx::Buffer &buffer);
+SwizzleMode DetectSwizzleMode(const Layout &layout,
+                              const tirx::TensorVar &buffer);
 
 // Merge two swizzle layouts by taking the smaller granularity
 // Returns NullOpt if either layout is not a swizzle layout
 ffi::Optional<Layout> MergeSwizzleLayouts(const Layout &layout1,
                                           const Layout &layout2,
-                                          const tirx::Buffer &buffer);
+                                          const tirx::TensorVar &buffer);
 
 namespace attr {
 // BlockAttr, Containing the layout for all the buffers in the block
 constexpr const char *kLayoutMap = "layout_map";
 // ForAttr, Containing the parallel loop layout for a parallel for loop
 constexpr const char *kParallelLoopLayout = "parallel_loop_layout";
-// ForAttr, Containing the predicate for a parallel for loop
-constexpr const char *kParallelLoopPredicate = "parallel_loop_predicate";
 // ForAttr, Marks a ragged SIMT loop layout that needs guarded inverse lowering
 constexpr const char *kParallelLoopRequiresPaddingGuard =
     "parallel_loop_requires_padding_guard";

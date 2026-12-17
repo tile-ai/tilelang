@@ -4,28 +4,18 @@ from __future__ import annotations
 from collections import deque
 import os
 import re
+import threading
 from typing import Any
-from tvm import tirx
-from tvm.tirx import Var
-from tvm.tirx.script.builder import evaluate as T_evaluate
-from tvm.tirx.script.builder.frame import TIRFrame
-from tvm.tirx.script.builder.frame import SBlockFrame
-from tvm.ffi import register_object
+
+from tvm_ffi import register_object
+from tvm_tirx import prim
+from tvm_tirx.ir import Expr, IntImm, Var
+from tvm_tirx.script.ir_builder import frame as ib_frame, tirx as T_ib
+
 from tilelang import _ffi_api
 from tilelang.jit.exceptions import JITNoBuilderError
-import threading
-
-# Ensure single-dimension kernel bindings can be unpacked like iterables.
-# especially for issue https://github.com/tile-ai/tilelang/issues/830
-if not hasattr(Var, "__iter__"):
-
-    def _var_iter(self):
-        yield self
-
-    Var.__iter__ = _var_iter  # type: ignore[attr-defined]
-
-if not hasattr(Var, "__len__"):
-    Var.__len__ = lambda self: 1  # type: ignore[attr-defined]
+from .dtypes import expr_dtype
+from .tir.op import call_extern
 
 
 class FrameStack:
@@ -43,7 +33,7 @@ class FrameStack:
 
     def pop(self):
         """
-        Pops and returns the top of the stack, or returns None
+        Pops and returns the top of the stack, or raises IndexError
         if the stack is empty.
         """
         if self._stack:
@@ -53,7 +43,7 @@ class FrameStack:
     def top(self):
         """
         Returns the item on the top of the stack without removing it,
-        or None if the stack is empty.
+        or raises IndexError if the stack is empty.
         """
         if self._stack:
             return self._stack[-1]
@@ -76,7 +66,7 @@ class FrameStack:
 
 
 # Use thread local to store the stack
-# This is to avoid the cross-thread interference
+# This is to avoid cross-thread interference
 _local = threading.local()
 
 
@@ -153,9 +143,9 @@ def _normalize_cluster_dims(
 
 
 @register_object("tl.KernelLaunchFrame")
-class KernelLaunchFrame(TIRFrame):
+class KernelLaunchFrame(ib_frame.StmtFrame):
     """
-    KernelLaunchFrame is a custom TIRFrame that manages block/thread indices
+    KernelLaunchFrame is a custom StmtFrame that manages block/thread indices
     and handles the entry and exit of the kernel launch scope.
 
     Grid (program index) vars are bound by the frame itself. Thread vars are
@@ -174,7 +164,13 @@ class KernelLaunchFrame(TIRFrame):
         _get_current_stack().push(self)
 
         last_block_frame = self.frames[-1]
-        assert isinstance(last_block_frame, SBlockFrame), f"Last frame must be a block frame, got {last_block_frame}"
+        assert isinstance(last_block_frame, ib_frame.RegionFrame), f"Last frame must be a RegionFrame, got {last_block_frame}"
+
+        from tilelang.language.eager.builder import Builder
+
+        builder = Builder.current()
+        if builder is not None:
+            builder.register_kernel_root(last_block_frame)
 
         return _normalize_bindings(list(self.grid_vars))
 
@@ -184,7 +180,7 @@ class KernelLaunchFrame(TIRFrame):
         but only if it's indeed the topmost frame.
         """
         stack = _get_current_stack()
-        if stack.top() is self:
+        if stack and stack.top() is self:
             stack.pop()
         super().__exit__(ptype, value, trace)
 
@@ -244,14 +240,13 @@ class KernelLaunchFrame(TIRFrame):
 
     def get_thread_bindings(self) -> list[Var]:
         """
-        Returns the thread binding for the given dimension.
-        dim=0 corresponds to threadIdx.x, dim=1 to threadIdx.y, and dim=2 to threadIdx.z.
+        Returns the thread bindings for all three dimensions.
         """
         return list(self.thread_vars)
 
     def get_num_threads(self) -> int:
         """
-        Returns the thread indices from the topmost frame.
+        Returns the total thread count from the topmost frame.
         """
         num_threads: int = 1
         for thread_dim in range(3):
@@ -267,7 +262,7 @@ class KernelLaunchFrame(TIRFrame):
 
     def get_block_bindings(self) -> list[Var]:
         """
-        Returns all three block bindings.
+        Returns all block bindings.
         """
         return list(self.grid_vars)
 
@@ -276,8 +271,11 @@ class KernelLaunchFrame(TIRFrame):
         Returns the launch annotation ``key`` recorded by T.Kernel (e.g. ``cluster_dims``),
         or ``default`` when it was not given.
         """
-        annotations = self.frames[-1].annotations
-        if annotations is None or key not in annotations:
+        attrs = self.frames[-1].attrs
+        if attrs is None:
+            return default
+        annotations = attrs.dict
+        if key not in annotations:
             return default
         return annotations[key]
 
@@ -301,7 +299,7 @@ class KernelLaunchFrame(TIRFrame):
             size *= dim
         return size
 
-    def get_cluster_id(self, dim: int = 0) -> Var | tirx.PrimExpr:
+    def get_cluster_id(self, dim: int = 0) -> Var | Expr:
         """
         Returns the index of the cluster the current program belongs to along
         ``dim``, in program-space arithmetic: ``block_id // cluster_dims[dim]``.
@@ -312,14 +310,14 @@ class KernelLaunchFrame(TIRFrame):
         which permutes the grid at cluster granularity.
         """
         if dim >= len(self.grid_vars):
-            return tirx.IntImm("int32", 0)
+            return IntImm("int32", 0)
         block = self.grid_vars[dim]
         cluster_dim = self.get_cluster_dims()[dim]
         if cluster_dim == 1:
             return block
-        return tirx.floordiv(block, tirx.IntImm(block.dtype, cluster_dim))
+        return prim.floordiv(block, IntImm(expr_dtype(block), cluster_dim))
 
-    def get_cluster_ids(self) -> list[Var | tirx.PrimExpr]:
+    def get_cluster_ids(self) -> list[Var | Expr]:
         """
         Returns the cluster index along every launched grid axis.
         """
@@ -391,7 +389,7 @@ def is_kernel_launch_factory(obj) -> bool:
 
 
 def launch_kernel(
-    blocks: tuple[int | tirx.PrimExpr, ...],
+    blocks: tuple[int | Expr, ...],
     *,
     threads: int | list[int] | tuple[int, ...] | None = None,
     prelude: str | None = None,
@@ -436,7 +434,7 @@ def launch_kernel(
 
 
 @kernel_launch_factory
-def Kernel(*blocks: int | tirx.PrimExpr) -> KernelLaunchFrame:
+def Kernel(*blocks: int | Expr) -> KernelLaunchFrame:
     """Construct a kernel launch frame: a grid of tile programs.
 
     This is the target-neutral launch: the part every backend shares. Backend
@@ -446,7 +444,7 @@ def Kernel(*blocks: int | tirx.PrimExpr) -> KernelLaunchFrame:
 
     Parameters
     ----------
-    *blocks : int | PrimExpr
+    *blocks : int | Expr
         Extent of the grid along each axis (1-3 dimensions). The launch yields
         one program index per axis (``blockIdx`` on CUDA, the outer loop on
         CPU, the core index on an NPU).
@@ -464,7 +462,7 @@ def Kernel(*blocks: int | tirx.PrimExpr) -> KernelLaunchFrame:
 
 @kernel_launch_factory
 def ClusterKernel(
-    *blocks: int | tirx.PrimExpr,
+    *blocks: int | Expr,
     cluster_dims: int | tuple[int, int, int] | list[int],
     threads: int | list[int] | tuple | None = None,
     prelude: str | None = None,
@@ -530,7 +528,7 @@ def _load_cuda_source(source_code_or_path: str | os.PathLike[str]) -> str:
 
 
 def CUDASourceCodeKernel(
-    *blocks: int | tirx.PrimExpr,
+    *blocks: int | Expr,
     threads: int | list[int] | tuple | None = None,
     source_code_or_path: str | os.PathLike[str],
     entry_name: str = "main_kernel",
@@ -539,9 +537,9 @@ def CUDASourceCodeKernel(
 ) -> None:
     """Launch a kernel from CUDA source code or a CUDA source file.
 
-    The code must follows the following rules:
+    The code must follow these rules:
     1. The kernel source must be a valid CUDA kernel which can be correctly compiled under TileLang's context.
-    2. The kernel source must either contains only one `__global__` function as an entry, or have a `__global__` entry function named `main_kernel`.
+    2. The kernel source must either contain only one `__global__` function as an entry, or have a `__global__` entry function named `main_kernel`.
 
     Parameters
     ----------
@@ -592,8 +590,8 @@ def CUDASourceCodeKernel(
 
     with _ffi_api.KernelLaunch(blocks, threads, attrs):
         # Keep the launch frame alive until SplitHostDevice can lift the
-        # external CUDA source pragma onto the device PrimFunc.
-        T_evaluate(tirx.call_extern("int32", entry_name))
+        # external CUDA source pragma onto the device Function.
+        T_ib.evaluate(call_extern("int32", entry_name))
 
 
 def get_thread_binding(dim: int = 0) -> Var:
@@ -656,14 +654,14 @@ def get_cluster_size() -> int:
     return KernelLaunchFrame.Current().get_cluster_size()
 
 
-def get_cluster_id(dim: int = 0) -> Var | tirx.PrimExpr:
+def get_cluster_id(dim: int = 0) -> Var | Expr:
     """Returns the cluster index of the current program along ``dim``
     (``block_id // cluster_dims[dim]``). See :meth:`KernelLaunchFrame.get_cluster_id`."""
     assert KernelLaunchFrame.Current() is not None, "KernelLaunchFrame is not initialized"
     return KernelLaunchFrame.Current().get_cluster_id(dim)
 
 
-def get_cluster_ids() -> list[Var | tirx.PrimExpr]:
+def get_cluster_ids() -> list[Var | Expr]:
     """Returns the cluster index along every launched grid axis."""
     assert KernelLaunchFrame.Current() is not None, "KernelLaunchFrame is not initialized"
     return KernelLaunchFrame.Current().get_cluster_ids()

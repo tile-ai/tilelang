@@ -24,8 +24,7 @@ def test_postproc_callback():
             seen_targets.append(target.kind.name)
             return marker + "\n" + code
 
-        with tilelang.tvm.target.Target("ascend"):
-            source = tilelang.lower(kernel, target="ascend").kernel_source
+        source = tilelang.lower(kernel, target="ascend").kernel_source
         assert marker in source
         assert seen_targets == ["ascend"]
     finally:

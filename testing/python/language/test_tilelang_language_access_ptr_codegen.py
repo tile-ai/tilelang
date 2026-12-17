@@ -2,12 +2,11 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import pytest
-from tilelang import tvm
 
 
 @tilelang.testing.requires_cuda
 def test_access_ptr_cp_async_codegen():
-    """Smoke-test codegen for T.access_ptr -> tl.access_ptr -> tvm_access_ptr -> cp.async."""
+    """Smoke-test codegen for T.access_ptr -> tl.access_ptr -> tirx.address_of -> cp.async."""
 
     @T.prim_func
     def main(
@@ -129,7 +128,7 @@ def test_async_copy_tileop_rejects_invalid_cp_async_scope():
             T.copy(S1, B[0:4])
 
     with pytest.raises(
-        tvm.error.InternalError,
+        RuntimeError,
         match="T\\.async_copy only supports global->shared/shared\\.dyn copies",
     ):
         tilelang.compile(main, out_idx=[1], target="cuda")

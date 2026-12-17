@@ -5,7 +5,6 @@ import torch
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang.backend.target import determine_target
 
 DTYPE_MAP = {"float32": torch.float32, "int32": torch.int32, "int64": torch.int64}
 
@@ -61,6 +60,7 @@ def _test_one(extent, scale, dtype, op):
     torch.testing.assert_close(b, ref_program(a, op).to(b.dtype), rtol=0, atol=1e-3)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "extent,scale,dtype,op",
     [
@@ -109,6 +109,7 @@ def make_default_layout_reduce_kernel(rows, extent, dtype, op):
     return kernel
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "rows,extent,dtype,op",
     [
@@ -166,6 +167,7 @@ def make_multigroup_scale_kernel(rows, group_rows, extent, dtype, op):
     return kernel
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "rows,group_rows,extent",
     [
@@ -192,6 +194,7 @@ def test_reduce_multiple_groups_scale_greater_than_one(target, rows, group_rows,
     torch.testing.assert_close(b, ref_program(a, "sum").to(b.dtype), rtol=0, atol=1e-3)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("coalesced_width", [None, 2])
 def test_reducer_v2_multidim_narrow_plan(coalesced_width):
     width = None if coalesced_width is None else T.int32(coalesced_width)
@@ -234,12 +237,11 @@ def test_reducer_v2_rejects_unsupported_bitwise_collectives(op, target):
             T.finalize_reducer(partial, result)
             T.copy(result, B)
 
-    # tilelang.lower expects the caller to hold the target scope; the
-    # vectorize planner consults Target.current().
-    with determine_target(target, return_object=True), pytest.raises(Exception, match="bitand, bitor, and bitxor are not supported"):
+    with pytest.raises(Exception, match="bitand, bitor, and bitxor are not supported"):
         tilelang.lower(kernel, target=target)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "op,extent",
     [
@@ -289,7 +291,7 @@ def test_pto_reducer_v2_rejects_bfloat16_allreduce():
             T.finalize_reducer(partial, result)
             T.copy(result, B)
 
-    with determine_target("pto", return_object=True), pytest.raises(Exception, match="PTO cross-thread allreduce.*got bfloat16"):
+    with pytest.raises(Exception, match=r"PTO cross-thread allreduce.*got (?:T\.)?bfloat16"):
         tilelang.lower(kernel, target="pto")
 
 

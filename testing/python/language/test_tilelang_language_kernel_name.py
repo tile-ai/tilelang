@@ -8,7 +8,8 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_ffi
+import tvm_tirx
 from tilelang.jit.adapter.nvrtc import is_nvrtc_available
 
 
@@ -43,20 +44,19 @@ def _two_stage(first_name=None, second_name=None):
     ],
 )
 def test_kernel_names_and_host_calls(requested, expected):
-    mod = tvm.IRModule.from_expr(_two_stage(*requested))
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda", "c"))(mod)
+    mod = tvm_tirx.IRModule.from_expr(_two_stage(*requested))
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda", "c"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.transform.LowerOpaqueBlock()(mod)
-    mod = tilelang.transform.AnnotateDeviceRegions()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
 
     calls = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Call) and isinstance(node.op, tvm.ir.GlobalVar):
+        if isinstance(node.op, tvm_tirx.ir.GlobalVar):
             calls.append(node.op)
 
-    tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, visit)
+    tvm_ffi.structural_walk(mod["main"].body, (tvm_tirx.ir.Call, visit))
     assert [call.name_hint for call in calls] == list(expected)
     assert {var.name_hint for var in mod.functions} == {"main", *expected}
     for call in calls:
@@ -142,8 +142,8 @@ def test_named_cluster_kernel_codegen():
             for i in T.Parallel(128):
                 A[bx * 128 + i] = 1.0
 
-    with tvm.target.Target({"kind": "cuda", "arch": "sm_90"}) as target:
-        artifact = tilelang.lower(main, target=target)
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
+    artifact = tilelang.lower(main, target=target)
     assert {var.name_hint for var in artifact.device_mod.functions} == {"cluster_stage"}
     assert "cluster_stage(" in artifact.kernel_source
 

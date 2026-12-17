@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from tvm.contrib import utils
+from tvm_tirx.support import utils
 
 from tilelang.contrib import bisheng
 from tilelang.env import env

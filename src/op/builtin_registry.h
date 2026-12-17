@@ -6,15 +6,23 @@
 #ifndef TVM_TL_OP_BUILTIN_REGISTRY_H_
 #define TVM_TL_OP_BUILTIN_REGISTRY_H_
 
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
 
-#define TIR_DEFINE_TL_BUILTIN(OpName)                                          \
+#define TL_DEFINE_BUILTIN_ACCESSOR(OpName)                                     \
   const Op &OpName() {                                                         \
-    static const Op &op = Op::Get("tl." #OpName);                              \
+    static const Op op = Op::Get("tl." #OpName);                               \
     return op;                                                                 \
-  }                                                                            \
-  TVM_REGISTER_OP("tl." #OpName)                                               \
-      .set_attr<tirx::TScriptPrinterName>("TScriptPrinterName", #OpName)
+  }
+
+#define TIR_DEFINE_TL_BUILTIN(OpName, EffectKind)                              \
+  TL_DEFINE_BUILTIN_ACCESSOR(OpName)                                           \
+  TVM_FFI_STATIC_INIT_BLOCK() {                                                \
+    OpDef("tl." #OpName)                                                       \
+        .set_attr(tvm::op_attr::kCallEffectKind, (EffectKind),                 \
+                  /*override=*/true)                                           \
+        .expose();                                                             \
+  }
 
 #endif // TVM_TL_OP_BUILTIN_REGISTRY_H_

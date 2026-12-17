@@ -19,379 +19,557 @@
 
 /*!
  * \file lower_opaque_block.cc
+ * \brief Unwrap TileLang structural region blocks, hoist kernel-level metadata
+ *        onto tirx::Function attributes, attach per-allocation annotations onto
+ *        tirx.alloc_tensor calls, and eliminate trivial unit loops.
  */
 
-#include "support/check.h"
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/attrs.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/stmt.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "../op/builtin.h"
 #include "common/attr.h"
-#include "tir/transforms/ir_utils.h"
+#include "op/tl_ops.h"
+#include "support/check.h"
+#include "support/memory_scope.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using namespace tirx::attr;
+
+namespace {
+
+Array<TensorVar> CollectDirectAllocTensors(const SeqStmt &body) {
+  Array<TensorVar> allocs;
+  for (const Stmt &stmt : body->seq) {
+    if (const auto *bind = stmt.as<BindObj>()) {
+      if (const auto *call = bind->value.as<CallObj>();
+          call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv = bind->var.as<TensorVar>()) {
+          allocs.push_back(tv.value());
+        }
+      }
+    }
+  }
+  return allocs;
+}
+
+bool IsPragmaKey(const std::string &key) {
+  return key.compare(0, 7, "pragma_") == 0;
+}
+
+bool IsPreservedCodeBlockAttr(const std::string &key, bool is_code_block) {
+  if (IsPragmaKey(key) || tl::attr::IsCodeBlockKey(key) ||
+      key == "metal_context" || key == "tl.simtvf_scope" ||
+      key == "tl.simdvf_scope" || key == "threadblock_swizzle_pattern") {
+    return true;
+  }
+  if (is_code_block) {
+    return key == tl::kBlockNameAttr || key == "vector_count" ||
+           key == "tl.vf_source_index" || key == "tl.simdvf_lanes" ||
+           key == "tl.vf_latency";
+  }
+  return false;
+}
+
+void MergeBufferAliasMap(Map<Var, Array<Var>> *dst,
+                         const Map<Var, Array<Var>> &src) {
+  for (const auto &[k, arr] : src) {
+    Array<Var> merged = dst->Get(k).value_or(Array<Var>());
+    for (const Var &v : arr) {
+      bool exists = false;
+      for (const Var &cur : merged) {
+        if (cur.same_as(v)) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        merged.push_back(v);
+      }
+    }
+    dst->Set(k, std::move(merged));
+  }
+}
+
+Array<IntImm> ExtractClusterDims(const Any &raw) {
+  if (auto arr = raw.try_cast<Array<IntImm>>()) {
+    return arr.value();
+  }
+  if (auto arr = raw.try_cast<Array<Any>>()) {
+    Array<IntImm> result;
+    result.reserve(arr.value().size());
+    for (const Any &elem : arr.value()) {
+      if (const auto *imm = elem.as<IntImmObj>()) {
+        result.push_back(GetRef<IntImm>(imm));
+      } else if (auto v = elem.try_cast<int64_t>()) {
+        result.push_back(IntImm::Int32(v.value()));
+      } else {
+        LOG(FATAL) << "Expected `cluster_dims` entries to be integers, but got "
+                   << elem.GetTypeKey();
+      }
+    }
+    return result;
+  }
+  LOG(FATAL) << "Expected `cluster_dims` to be an Array<IntImm>, but got "
+             << raw.GetTypeKey();
+  return {};
+}
+
 /*!
- * \brief Remove Block to ensure that the TIR can not be scheduled again.
+ * \brief Lower TileLang opaque region blocks and unit loops.
  */
 class OpaqueBlockLower : public StmtExprMutator {
 public:
-  static PrimFunc Rewrite(PrimFunc f) {
-    auto fptr = f.CopyOnWrite();
-    OpaqueBlockLower lower;
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Rewrite(tirx::Function f) {
+    auto lower = make_object<OpaqueBlockLower>();
     if (auto existing =
-            fptr->attrs.GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
-      lower.local_var_init_map_ = existing.value();
+            f->GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+      lower->local_var_init_map_ = existing.value();
     }
-    lower.storage_align_ = CollectStorageAlignAnnotation(fptr->body);
-    fptr->body = lower(std::move(fptr->body));
-    if (!lower.local_var_init_map_.empty()) {
+    if (auto existing_tags = f->GetAttr<Map<Var, String>>(tl::kDtypeTagsAttr)) {
+      lower->dtype_tags_ = existing_tags.value();
+    }
+    if (f->attrs.defined()) {
+      if (auto existing_cluster = f->attrs->dict.Get("cluster_dims")) {
+        lower->cluster_dims_ = ExtractClusterDims(existing_cluster.value());
+      }
+      if (auto existing_min_blocks =
+              f->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
+        lower->min_blocks_per_sm_ = existing_min_blocks.value();
+      }
+      if (auto existing_non_restrict =
+              f->GetAttr<Array<Var>>(tl::attr::kNonRestrictParams)) {
+        for (const Var &v : existing_non_restrict.value()) {
+          if (lower->non_restrict_seen_.insert(v.get()).second) {
+            lower->non_restrict_params_.push_back(v);
+          }
+        }
+      }
+      if (auto existing_addrs =
+              f->GetAttr<Map<Var, IntImm>>(tl::attr::kAscendBufferAddresses)) {
+        lower->ascend_buffer_addresses_ = existing_addrs.value();
+      }
+      if (auto existing_aiv =
+              f->GetAttr<Map<Var, IntImm>>(tl::attr::kAivStorageMap)) {
+        lower->aiv_storage_map_ = existing_aiv.value();
+        lower->has_aiv_storage_map_ = true;
+      }
+      if (auto existing_aliases =
+              f->GetAttr<Map<Var, Array<Var>>>(tl::attr::kBufferAliasMap)) {
+        lower->buffer_alias_map_ = existing_aliases.value();
+        lower->has_buffer_alias_map_ = true;
+      }
+      if (auto existing_versions =
+              f->GetAttr<Map<Var, int>>(tl::attr::kBufferVersion)) {
+        lower->buffer_version_map_ = existing_versions.value();
+      }
+    }
+
+    auto body_res = lower->Mutate(f->body, InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
+
+    if (!lower->local_var_init_map_.empty()) {
       f = WithAttr(std::move(f), tl::attr::kLocalVarInit,
-                   lower.local_var_init_map_);
+                   lower->local_var_init_map_);
     }
-    if (lower.cluster_dims_.has_value()) {
-      f = WithAttr(std::move(f), "cluster_dims", lower.cluster_dims_.value());
+    if (lower->cluster_dims_.has_value()) {
+      f = WithAttr(std::move(f), "cluster_dims", lower->cluster_dims_.value());
+    }
+    if (!lower->dtype_tags_.empty()) {
+      f = WithAttr(std::move(f), tl::kDtypeTagsAttr, lower->dtype_tags_);
+    }
+    if (lower->min_blocks_per_sm_.has_value()) {
+      f = WithAttr(std::move(f), tl::attr::kMinBlocksPerSM,
+                   lower->min_blocks_per_sm_.value());
+    }
+    if (!lower->non_restrict_params_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kNonRestrictParams,
+                   lower->non_restrict_params_);
+    }
+    if (!lower->ascend_buffer_addresses_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kAscendBufferAddresses,
+                   lower->ascend_buffer_addresses_);
+    }
+    if (lower->has_aiv_storage_map_ || !lower->aiv_storage_map_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kAivStorageMap,
+                   lower->aiv_storage_map_);
+    }
+    if (lower->has_buffer_alias_map_ || !lower->buffer_alias_map_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kBufferAliasMap,
+                   lower->buffer_alias_map_);
+    }
+    if (!lower->buffer_version_map_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kBufferVersion,
+                   lower->buffer_version_map_);
     }
     return f;
   }
 
 private:
-  Stmt MaterializeAllocations(const Array<Buffer> &alloc_buffers, Stmt body) {
-    for (size_t i = alloc_buffers.size(); i > 0; --i) {
-      const Buffer &buffer = alloc_buffers[i - 1];
-      Array<PrimExpr> allocation_shape = GetBufferAllocationShape(buffer);
-      body = SeqStmt({DeclBuffer(buffer), std::move(body)});
-      Map<String, Any> allocate_annotations;
-      auto it = storage_align_.find(buffer->data);
-      if (it != storage_align_.end()) {
-        StorageAlignAnnotation allocate_aligns;
-        for (auto tuple : it->second) {
-          tuple.Set<0>(-1);
-          allocate_aligns.push_back(tuple);
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
+    const bool is_kernel_root = op->op.same_as(tl::region_op::kernel_root());
+    const bool is_code_block = op->op.same_as(tl::region_op::code_block());
+    if (!is_kernel_root && !is_code_block) {
+      // Preserve tl.lexical_alloc_scope, tirx.launch_thread, tl.grid_launch,
+      // etc., while mutating their children.
+      return StmtExprMutator::Mutate_(op, mode);
+    }
+
+    // Extract region-level metadata before recursing into `op->body` so
+    // `local_var_init_map_` is populated before visiting inner `alloc_tensor`
+    // Bind statements.
+    bool has_lexical_alloc_scope = false;
+    bool is_stmt_group = false;
+    Map<String, Any> preserved_code_block_attrs;
+    Array<TensorVar> local_allocs;
+    bool collected_local_allocs = false;
+    auto get_local_allocs = [&]() -> const Array<TensorVar> & {
+      if (!collected_local_allocs) {
+        local_allocs = CollectDirectAllocTensors(op->body);
+        collected_local_allocs = true;
+      }
+      return local_allocs;
+    };
+
+    if (op->attrs.defined()) {
+      for (const auto &[key, val] : op->attrs->dict) {
+        std::string key_str(key);
+        if (key_str == "stmt_group") {
+          is_stmt_group = true;
+        } else if (key_str == tl::attr::kLexicalAllocScope) {
+          has_lexical_alloc_scope = true;
+        } else if (key_str == tl::attr::kLocalVarInit) {
+          if (auto local_init_map = val.try_cast<Map<Var, PrimExpr>>()) {
+            for (const auto &pair : local_init_map.value()) {
+              local_var_init_map_.Set(pair.first, pair.second);
+            }
+          } else if (auto init_expr = val.try_cast<PrimExpr>()) {
+            Optional<TensorVar> target =
+                ResolveLocalVarTensor(get_local_allocs());
+            if (!target.has_value()) {
+              LOG(WARNING) << "Failed to resolve tensor for `"
+                           << tl::attr::kLocalVarInit << "` annotation";
+            } else {
+              local_var_init_map_.Set(target.value(), init_expr.value());
+            }
+          } else {
+            LOG(FATAL) << "Expected `" << tl::attr::kLocalVarInit
+                       << "` to be a PrimExpr or Map<Var, PrimExpr>, but got "
+                       << val.GetTypeKey();
+          }
+        } else if (key_str == "cluster_dims") {
+          cluster_dims_ = ExtractClusterDims(val);
+        } else if (key_str == tl::kDtypeTagsAttr) {
+          if (auto tag_map = val.try_cast<Map<Var, String>>()) {
+            for (const auto &pair : tag_map.value()) {
+              dtype_tags_.Set(pair.first, pair.second);
+            }
+          } else {
+            LOG(FATAL) << "Expected `" << tl::kDtypeTagsAttr
+                       << "` to be a Map<Var, String>, but got "
+                       << val.GetTypeKey();
+          }
+        } else if (key_str == tl::attr::kMinBlocksPerSM) {
+          min_blocks_per_sm_ = val;
+        } else if (key_str == tl::attr::kNonRestrictParams) {
+          if (auto arr = val.try_cast<Array<Var>>()) {
+            for (const Var &v : arr.value()) {
+              if (non_restrict_seen_.insert(v.get()).second) {
+                non_restrict_params_.push_back(v);
+              }
+            }
+          }
+        } else if (key_str == tl::attr::kKernelName) {
+          preserved_code_block_attrs.Set(key, val);
+        } else if (key_str == tl::attr::kAscendBufferAddresses) {
+          if (auto addr_map = val.try_cast<Map<Var, IntImm>>()) {
+            for (const auto &pair : addr_map.value()) {
+              ascend_buffer_addresses_.Set(pair.first, pair.second);
+            }
+          }
+        } else if (key_str == tl::attr::kAivStorageMap) {
+          if (auto aiv_map = val.try_cast<Map<Var, IntImm>>()) {
+            has_aiv_storage_map_ = true;
+            for (const auto &pair : aiv_map.value()) {
+              aiv_storage_map_.Set(pair.first, pair.second);
+            }
+          }
+        } else if (key_str == tl::attr::kBufferAliasMap) {
+          if (auto alias_map = val.try_cast<Map<Var, Array<Var>>>()) {
+            has_buffer_alias_map_ = true;
+            MergeBufferAliasMap(&buffer_alias_map_, alias_map.value());
+          }
+        } else if (key_str == tl::attr::kBufferVersion) {
+          if (auto version_map = val.try_cast<Map<Var, int>>()) {
+            for (const auto &pair : version_map.value()) {
+              buffer_version_map_.Set(pair.first, pair.second);
+            }
+          }
+        } else if (IsPreservedCodeBlockAttr(key_str, is_code_block)) {
+          preserved_code_block_attrs.Set(key, val);
         }
-        allocate_annotations.Set(s_tir::attr::buffer_dim_align,
-                                 allocate_aligns);
       }
-      auto init_it = local_var_init_map_.find(buffer->data);
-      if (init_it != local_var_init_map_.end()) {
-        const PrimExpr &init = (*init_it).second;
-        allocate_annotations.Set(tl::attr::kLocalVarInit, init);
+    }
+
+    SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+    if (is_code_block && is_stmt_group) {
+      return Stmt(std::move(body));
+    }
+
+    Stmt result = std::move(body);
+    if (has_lexical_alloc_scope) {
+      result = RegionStmt(
+          tl::region_op::lexical_alloc_scope(), {}, {},
+          DictAttrs({{tl::attr::kLexicalAllocScope, IntImm::Int32(1)}}),
+          SeqStmt(std::move(result)), {}, op->loc);
+    }
+    // Preserve code_block wrappers only when they carry
+    // codegen/split-host-device load-bearing attributes (e.g. tl.kernel_name,
+    // pragma_import_c, code_block_source, code_block_entry_name, metal_context,
+    // Ascend VF args).
+    if (!preserved_code_block_attrs.empty() ||
+        (is_code_block && !op->args.empty())) {
+      Array<Expr> new_args;
+      new_args.reserve(op->args.size());
+      for (const Expr &arg : op->args) {
+        new_args.push_back(
+            Mutate(arg, InplaceMode::kDisallow).ValueOrUnchanged(arg));
       }
-      // Use AllocBuffer with annotations; buffer already carries shape info
-      Buffer alloc_buf(buffer->data, buffer->dtype, allocation_shape,
-                       buffer->strides, buffer->elem_offset, buffer->name,
-                       buffer->data_alignment, buffer->offset_factor,
-                       buffer->buffer_type);
-      body = SeqStmt(
-          {AllocBuffer(alloc_buf, allocate_annotations), std::move(body)});
+      result = RegionStmt(tl::region_op::code_block(), std::move(new_args),
+                          op->body_params,
+                          DictAttrs(std::move(preserved_code_block_attrs)),
+                          SeqStmt(std::move(result)), op->result_vars, op->loc);
     }
-    return body;
+    return result;
   }
 
-  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
-    // We have convert blocks into opaque blocks in previous passes.
-    ICHECK(op->iter_values.empty())
-        << "Non-opaque blocks are not allowed in FlattenBuffer. Please "
-           "call pass ConvertBlocksToOpaque before.";
-    // Step 1. Visit the body. The SBlock handler skips lowering alloc_buffers
-    // while this realized block is consuming them.
-    bool prev_inside_realize = inside_realize_;
-    inside_realize_ = true;
-    SBlock new_block = Downcast<SBlock>(this->VisitStmt(op->block));
-    inside_realize_ = prev_inside_realize;
-    PrimExpr predicate = this->VisitExpr(op->predicate);
-    // Step 2. Transform the `predicate` to if-then-else
-    Stmt body = new_block->body;
-    if (!is_one(predicate)) {
-      body = IfThenElse(predicate, std::move(body));
-    }
-    // Step 3. Handle annotations, block annotations are not preserved by
-    // default.
-    std::vector<std::pair<std::string, PrimExpr>> pragma_attrs;
-    HandleAnnotations(new_block->annotations, &pragma_attrs, /*is_block=*/true,
-                      new_block->alloc_buffers);
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode mode) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
+      Map<String, Any> annos =
+          (call->attrs.has_value() &&
+           call->attrs.value().as<DictAttrsObj>() != nullptr)
+              ? call->attrs.value().as<DictAttrsObj>()->dict
+              : Map<String, Any>();
+      bool attrs_changed = false;
 
-    // Step 4. Lower allocations
-    body = MaterializeAllocations(new_block->alloc_buffers, std::move(body));
-    // Step 5. Materialize a lexical scope boundary only for blocks that were
-    // explicitly marked by an earlier semantic lowering pass (for example
-    // gemm/gemm_sp). We intentionally avoid re-inferring this from the
-    // lowered alloc_buffers here because provenance has already been blurred by
-    // earlier allocation planning/hoisting passes.
-    if (HasLexicalAllocScopeAnnotation(new_block->annotations)) {
-      body = AttrStmt(Integer(0), tl::attr::kLexicalAllocScope, Integer(1),
-                      std::move(body));
+      if (auto init_opt = local_var_init_map_.Get(op->var)) {
+        PrimExpr init = Mutate(init_opt.value(), InplaceMode::kDisallow)
+                            .ValueOrUnchanged(init_opt.value());
+        annos.Set(tl::attr::kLocalVarInit, std::move(init));
+        attrs_changed = true;
+      }
+
+      auto base_res = StmtExprMutator::Mutate_(op, mode);
+      if (!attrs_changed) {
+        return base_res;
+      }
+      Stmt base_stmt = std::move(base_res).ValueOrUnchanged(GetRef<Stmt>(op));
+      const auto *new_bind = base_stmt.as<BindObj>();
+      ICHECK(new_bind != nullptr);
+      const auto *new_call = new_bind->value.as<CallObj>();
+      ICHECK(new_call != nullptr);
+      Call updated_call(new_call->ty, new_call->op, new_call->args,
+                        DictAttrs(std::move(annos)), new_call->ty_args,
+                        new_call->loc);
+      return Bind(new_bind->var, std::move(updated_call), new_bind->loc);
     }
-    // Step 6. Insert attribute statements converted from pragmas
-    for (auto it = pragma_attrs.rbegin(); it != pragma_attrs.rend(); ++it) {
-      body = AttrStmt(Integer(0), it->first, it->second, std::move(body));
-    }
-    return body;
+    return StmtExprMutator::Mutate_(op, mode);
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    bool was_inside_realize = inside_realize_;
-    inside_realize_ = false;
-    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
-    inside_realize_ = was_inside_realize;
-    if (block->annotations.count("stmt_group")) {
-      return block->body;
-    }
-    if (!inside_realize_ && !block->alloc_buffers.empty()) {
-      Stmt new_body = MaterializeAllocations(block->alloc_buffers, block->body);
-      auto n = block.CopyOnWrite();
-      n->body = std::move(new_body);
-      n->alloc_buffers = ffi::Array<Buffer>();
-      return block;
-    }
-    return block;
-  }
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
+    PrimExpr begin =
+        Mutate(op->begin, InplaceMode::kDisallow).ValueOrUnchanged(op->begin);
+    PrimExpr end =
+        Mutate(op->end, InplaceMode::kDisallow).ValueOrUnchanged(op->end);
+    PrimExpr step =
+        Mutate(op->step, InplaceMode::kDisallow).ValueOrUnchanged(op->step);
+    PrimExpr extent = Range::GetExtentFromBeginEnd(begin, end);
 
-  Stmt VisitStmt_(const ForNode *op) final {
-    // Step 1. Update unit loop info.
-    PrimExpr min = this->VisitExpr(op->min);
-    PrimExpr extent = this->VisitExpr(op->extent);
-    bool is_unit_loop = is_one(extent) &&
+    bool is_unit_loop = op->HasTrivialStep() &&
+                        (prim::IsOne(extent) || IsConstInt(extent, 1)) &&
                         IsEffectivelyEmptyAnnotation(op->annotations) &&
                         !ContainsLoopBreak(op->body);
     if (is_unit_loop) {
-      // handling unit loop
-      unit_loop_vars_[op->loop_var] = min;
+      unit_loop_vars_.insert_or_assign(op->var.get(), begin);
+      SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+      unit_loop_vars_.erase(op->var.get());
+      return Stmt(std::move(body));
     }
-    // Step 2. Visit recursively
-    Stmt body = this->VisitStmt(op->body);
-    // Step 3. Handle annotations
-    std::vector<std::pair<std::string, PrimExpr>> pragma_attrs;
-    Map<String, Any> new_annotations =
-        HandleAnnotations(op->annotations, &pragma_attrs, /*is_block=*/false);
-    // Step 4. Create new For loop accordingly
-    if (op->kind == ForKind::kThreadBinding) {
-      // Case 1. Thread binding
-      ICHECK(op->thread_binding.defined());
-      String thread_tag = op->thread_binding.value()->thread_tag;
-      body = MakeLaunchThread(min, extent, op->loop_var, thread_tag, body);
-    } else if (is_unit_loop) {
-      // Case 2. Unit loop
-      return body;
-    } else {
-      // Case 3. An ordinary loop
-      body = For(op->loop_var, std::move(min), std::move(extent), op->kind,
-                 std::move(body), std::nullopt, new_annotations, op->step,
-                 op->span);
+
+    SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+    if (begin.same_as(op->begin) && end.same_as(op->end) &&
+        step.same_as(op->step) && body.same_as(op->body)) {
+      return Unchanged();
     }
-    // Step 5. Insert nested attrs
-    for (auto it = pragma_attrs.rbegin(); it != pragma_attrs.rend(); ++it) {
-      body = AttrStmt(op->loop_var, it->first, it->second, std::move(body));
-    }
-    return body;
+    return For(op->var, std::move(begin), std::move(end), std::move(step),
+               op->kind, std::move(body), op->annotations, op->loc);
   }
 
   // Treat annotations as empty if they are truly empty or contain only
-  // the unroll hint `pragma_unroll_explicit`. This allows unit-length
-  // loops produced by unroll pragmas to be simplified away.
-  bool IsEffectivelyEmptyAnnotation(const Map<String, Any> &annotations) const {
+  // the unroll hint `tirx.unroll_explicit`.
+  static bool
+  IsEffectivelyEmptyAnnotation(const Map<String, Any> &annotations) {
     if (annotations.empty()) {
       return true;
     }
-    if (annotations.size() == 1) {
-      auto it = annotations.find(tirx::attr::pragma_unroll_explicit);
-      if (it != annotations.end()) {
+    if (annotations.size() == 1U) {
+      if (annotations.count(tirx::attr::kUnrollExplicit.name)) {
         return true;
       }
     }
     return false;
   }
 
-  // Whether `stmt` contains a `tl.loop_break` call. Used to prevent unit-loop
+  // Whether `stmt` contains a native `Break`. Used to prevent unit-loop
   // flattening from orphaning a `break;`.
-  static bool ContainsLoopBreak(const Stmt &stmt) {
-    bool found = false;
-    PostOrderVisit(stmt, [&found](const ObjectRef &node) {
-      if (found)
-        return;
-      if (const auto *call = node.as<CallNode>()) {
-        if (call->op.same_as(tl::loop_break())) {
-          found = true;
-        }
-      }
-    });
-    return found;
+  static bool ContainsLoopBreak(const SeqStmt &stmt) {
+    return tirx::ContainsNode<BreakObj>(stmt);
   }
 
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    Var var = GetRef<Var>(op);
-    auto it = unit_loop_vars_.find(var);
-    if (it == unit_loop_vars_.end()) {
-      return var;
-
-    } else {
-      PrimExpr expr = it->second;
-      if (expr.dtype() != var.dtype()) {
-        expr = tvm::cast(var.dtype(), std::move(expr));
-      }
-      return expr;
-    }
-  }
-
-  static Stmt MakeLaunchThread(PrimExpr min, PrimExpr extent, Var var,
-                               const String &thread_tag, Stmt body) {
-    IterVar iter_var(/*dom=*/Range::FromMinExtent(std::move(min), extent),
-                     /*var=*/std::move(var),
-                     /*iter_type=*/IterVarType::kThreadIndex,
-                     /*thread_tag=*/thread_tag);
-    String attr_key = (thread_tag == "vthread" || thread_tag == "vthread.x" ||
-                       thread_tag == "vthread.y" || thread_tag == "vthread.z")
-                          ? s_tir::attr::virtual_thread
-                          : tirx::attr::thread_extent;
-    return AttrStmt(/*node=*/std::move(iter_var),
-                    /*attr_key=*/std::move(attr_key),
-                    /*value=*/std::move(extent),
-                    /*body=*/std::move(body));
-  }
-
-  /*! \brief Convert attr value from annotation map into PrimExpr. */
-  PrimExpr ConvertAttrValue(const String &key, const Any &obj) {
-    if (obj == nullptr) {
-      return PrimExpr();
-    } else if (auto expr = obj.try_cast<PrimExpr>()) {
-      return expr.value();
-    } else if (auto str = obj.try_cast<String>()) {
-      return std::move(StringImm(str.value()));
-    } else {
-      LOG(FATAL) << "Illegal attribute of key " << key << ", value type "
-                 << obj.GetTypeKey() << " not supported";
-      return PrimExpr();
-    }
-  }
-
-  /*!
-   * \brief Helper to handle annotation dict.
-   * (1) if the attr key is prefixed by `pragma_`, move to ordered kv list. They
-   * are lowered to `AttrStmt` by legacy TE schedule convention.
-   * (2) the non-pragma loop annotations are preserved
-   * (3) the non-pragma block annotations are dropped
-   * \return New annotation dict with preserved keys. Also update pragma attr
-   * pairs ordered by key.
-   */
-  Map<String, Any>
-  HandleAnnotations(const Map<String, Any> &annotations,
-                    std::vector<std::pair<std::string, PrimExpr>> *pragma_attrs,
-                    bool is_block,
-                    const Array<Buffer> &alloc_buffers = Array<Buffer>()) {
-    Map<String, Any> preserved_annotations;
-    pragma_attrs->clear();
-    for (const auto &kv : annotations) {
-      const String &key = kv.first;
-      if (tirx::attr::IsPragmaKey(key) || tl::attr::IsCodeBlockKey(key) ||
-          key == tl::attr::kKernelName) {
-        pragma_attrs->emplace_back(key, ConvertAttrValue(key, kv.second));
-      } else if (key == tl::attr::kLocalVarInit) {
-        if (auto local_init_map = kv.second.try_cast<Map<Var, PrimExpr>>()) {
-          for (const auto &pair : local_init_map.value()) {
-            local_var_init_map_.Set(pair.first, pair.second);
+  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode mode) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone) {
+      auto it = unit_loop_vars_.find(op);
+      if (it != unit_loop_vars_.end()) {
+        PrimExpr expr = it->second;
+        if (auto var_ty = op->ty.as<PrimType>()) {
+          if (expr.ty() != var_ty.value()) {
+            expr = prim::cast(expr, var_ty.value());
           }
-        } else if (auto init_expr = kv.second.try_cast<PrimExpr>()) {
-          ICHECK(is_block) << "`" << tl::attr::kLocalVarInit
-                           << "` on non-block annotations is not supported";
-          Buffer target = ResolveLocalVarBuffer(alloc_buffers);
-          if (!target.defined()) {
-            LOG(WARNING) << "Failed to resolve buffer for `"
-                         << tl::attr::kLocalVarInit << "` annotation";
-            continue;
-          }
-          local_var_init_map_.Set(target->data, init_expr.value());
-        } else {
-          LOG(FATAL) << "Expected `" << tl::attr::kLocalVarInit
-                     << "` to be a PrimExpr or Map<Var, PrimExpr>, but got "
-                     << kv.second.GetTypeKey();
         }
-      } else if (key == "cluster_dims") {
-        if (auto arr = kv.second.try_cast<Array<Integer>>()) {
-          cluster_dims_ = arr.value();
-        } else {
-          LOG(FATAL) << "Expected `" << "cluster_dims"
-                     << "` to be an Array<Integer>, but got "
-                     << kv.second.GetTypeKey();
-        }
-      } else if (!is_block) {
-        // the loop annotation is preserved
-        preserved_annotations.Set(key, kv.second);
+        return Expr(std::move(expr));
       }
     }
-    std::sort(
-        pragma_attrs->begin(), pragma_attrs->end(),
-        [](const auto &p1, const auto &p2) { return p1.first < p2.first; });
-    return preserved_annotations;
+    return StmtExprMutator::Mutate_(op, mode);
   }
 
-  static bool
-  HasLexicalAllocScopeAnnotation(const Map<String, Any> &annotations) {
-    return annotations.find(tl::attr::kLexicalAllocScope) != annotations.end();
-  }
-
-  Buffer ResolveLocalVarBuffer(const Array<Buffer> &alloc_buffers) const {
-    for (const Buffer &buffer : alloc_buffers) {
-      std::string scope = buffer.scope();
-      if (scope.find("local.var") != std::string::npos) {
-        return buffer;
+  static Optional<TensorVar>
+  ResolveLocalVarTensor(const Array<TensorVar> &allocs) {
+    for (const TensorVar &tv : allocs) {
+      if (tv.scope() == memory_scope::LocalVar()) {
+        return tv;
       }
     }
-    if (!alloc_buffers.empty()) {
-      return alloc_buffers.back();
+    if (!allocs.empty()) {
+      return allocs.back();
     }
-    return Buffer();
+    return std::nullopt;
   }
 
-  /*! \brief Record the loop_var and loop start value of unit loops, whose
-   * extent is one. */
-  std::unordered_map<Var, PrimExpr> unit_loop_vars_;
+  /*! \brief Record the loop_var and loop start value of unit loops. */
+  std::unordered_map<const VarObj *, PrimExpr> unit_loop_vars_;
 
-  /*! \brief Attr keys to preserve into loop annotations. */
-  std::unordered_set<std::string> preserved_annotations_;
-
-  /*! \brief The map from buffer var to its storage alignment information. */
-  std::unordered_map<Var, StorageAlignAnnotation> storage_align_;
-
-  /*! \brief Local var initializers collected from block annotations. */
+  /*! \brief Local var initializers collected from region annotations. */
   Map<Var, PrimExpr> local_var_init_map_;
 
-  /*! \brief Cluster dims collected from tilelang.cluster_dims block annotation.
-   */
-  Optional<Array<Integer>> cluster_dims_{std::nullopt};
+  /*! \brief Logical dtype tags collected from region annotations. */
+  Map<Var, String> dtype_tags_;
 
-  /*! \brief True while we are visiting the inner Block of a BlockRealize.
-   * Used so that the SBlockNode handler does not double-lower alloc_buffers
-   * when the enclosing SBlockRealize handler is about to do it itself. */
-  bool inside_realize_ = false;
+  /*! \brief Cluster dims collected from kernel_root annotations. */
+  Optional<Array<IntImm>> cluster_dims_{std::nullopt};
+
+  /*! \brief Minimum blocks per SM hint collected from kernel_root annotations.
+   */
+  Optional<Any> min_blocks_per_sm_{std::nullopt};
+
+  /*! \brief Non-restrict tensor parameters collected from region annotations.
+   */
+  Array<Var> non_restrict_params_;
+  std::unordered_set<const VarObj *> non_restrict_seen_;
+
+  /*! \brief Ascend buffer contracts hoisted onto Function attrs. */
+  Map<Var, IntImm> ascend_buffer_addresses_;
+  Map<Var, IntImm> aiv_storage_map_;
+  bool has_aiv_storage_map_{false};
+  Map<Var, Array<Var>> buffer_alias_map_;
+  bool has_buffer_alias_map_{false};
+  Map<Var, int> buffer_version_map_;
 };
 
-PrimFunc TLLowerOpaqueBlock(PrimFunc f) {
+class LexicalAllocScopeUnwrapper : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Rewrite(tirx::Function f) {
+    auto unwrapper = make_object<LexicalAllocScopeUnwrapper>();
+    auto body_res = unwrapper->Mutate(f->body, InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
+    return f;
+  }
+
+private:
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
+    if (op->op.same_as(tl::region_op::lexical_alloc_scope())) {
+      SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+      return Stmt(std::move(body));
+    }
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+};
+
+} // namespace
+
+tirx::Function TLLowerOpaqueBlock(tirx::Function f) {
   return OpaqueBlockLower::Rewrite(std::move(f));
 }
 
-tirx::transform::Pass LowerOpaqueBlock() {
+tvm::transform::Pass LowerOpaqueBlock() {
   using namespace tirx::transform;
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
     return TLLowerOpaqueBlock(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LowerOpaqueBlock", {});
+  return CreateFunctionPass(pass_func, 0, "tl.LowerOpaqueBlock");
+}
+
+tvm::transform::Pass UnwrapLexicalAllocScope() {
+  using namespace tirx::transform;
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    return LexicalAllocScopeUnwrapper::Rewrite(std::move(f));
+  };
+  return CreateFunctionPass(pass_func, 0, "tl.UnwrapLexicalAllocScope");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
-  refl::GlobalDef().def("tl.transform.LowerOpaqueBlock", LowerOpaqueBlock);
+  refl::GlobalDef()
+      .def("tl.transform.LowerOpaqueBlock", LowerOpaqueBlock)
+      .def("tl.transform.UnwrapLexicalAllocScope", UnwrapLexicalAllocScope);
 }
 
 } // namespace tl

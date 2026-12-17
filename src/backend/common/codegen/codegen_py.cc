@@ -1,23 +1,28 @@
 /*!
  * \file codegen_py.cc
  */
-#include "codegen_py.h"
-#include "backend/common/codegen/codegen_utils.h"
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
+#include "backend/common/codegen/codegen_py.h"
 
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/name_supply.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/unique_name_supply.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/annotation.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/type.h>
 
 #include <cctype>
+
+#include "backend/common/codegen/codegen_utils.h"
+#include "op/tl_ops.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace codegen {
 
-using namespace ffi;
-
-void CodeGenTileLangPY::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
+void CodeGenTileLangPY::AddFunction(const GlobalVar &gvar,
+                                    const tirx::Function &f) {
   RegisterFunction_(gvar, f);
   auto function_name = GetFunctionName_(gvar);
 
@@ -41,7 +46,7 @@ std::string CodeGenTileLangPY::Finish() {
   return code.str();
 }
 
-String CodeGenTileLangPY::GetFunctionName_(const GlobalVar &gvar) {
+ffi::String CodeGenTileLangPY::GetFunctionName_(const GlobalVar &gvar) {
   auto it = internal_functions_.find(gvar);
   ICHECK(it != internal_functions_.end())
       << "Attempted to find name of " << gvar
@@ -50,13 +55,13 @@ String CodeGenTileLangPY::GetFunctionName_(const GlobalVar &gvar) {
 }
 
 void CodeGenTileLangPY::RegisterFunction_(const GlobalVar &gvar,
-                                          const PrimFunc &func) {
+                                          const tirx::Function &func) {
   if (internal_functions_.count(gvar)) {
     return;
   }
 
-  auto function_name = [&]() -> String {
-    if (auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol)) {
+  auto function_name = [&]() -> ffi::String {
+    if (auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol)) {
       auto name = global_symbol.value();
       ICHECK(!func_name_supply_->ContainsName(name))
           << "Function " << gvar << " must use global symbol " << name
@@ -74,19 +79,23 @@ void CodeGenTileLangPY::RegisterFunction_(const GlobalVar &gvar,
   internal_functions_.insert({gvar, function_name});
 }
 
-void CodeGenTileLangPY::InitFuncState_(const PrimFunc &f) {
-  alloc_storage_scope_.clear();
+void CodeGenTileLangPY::InitFuncState_(const tirx::Function &f) {
   handle_data_type_.clear();
   CodeGenSourceBase::ClearFuncState();
+  for (const auto &param : f->params) {
+    if (auto scope = tl::GetVarMemoryScope(param.get())) {
+      alloc_storage_scope_[param.get()] = scope.value();
+    }
+  }
   ReserveKeywordsAsUnique_();
 }
 
-void CodeGenTileLangPY::PrintFunctionSignature_(const String &function_name,
-                                                const PrimFunc &func,
-                                                std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::PrintFunctionSignature_(
+    const ffi::String &function_name, const tirx::Function &func,
+    std::ostream &os) { // NOLINT(*)
   os << "def " << function_name << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
-    tirx::Var v = func->params[i];
+    tvm::Var v = func->params[i];
     if (i > 0) {
       os << ", ";
     }
@@ -96,9 +105,11 @@ void CodeGenTileLangPY::PrintFunctionSignature_(const String &function_name,
 
   // Register handle data type
   for (const auto &param : func->params) {
-    if (auto *ptr = param->type_annotation.as<PointerTypeNode>()) {
-      if (auto *prim = ptr->element_type.as<PrimTypeNode>()) {
-        RegisterHandleType_(param.get(), prim->dtype);
+    if (const auto *tensor_ty = param->ty.as<TensorTypeObj>()) {
+      RegisterHandleType_(param.get(), tensor_ty->dtype);
+    } else if (const auto *ptr = param->ty.as<PtrTypeObj>()) {
+      if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
+        RegisterHandleType_(param.get(), ffi::GetRef<PrimType>(prim));
       }
     }
   }
@@ -158,63 +169,68 @@ void CodeGenTileLangPY::ReserveKeywordsAsUnique_() {
 }
 
 void CodeGenTileLangPY::PrintSSAAssign(const std::string &target,
-                                       const std::string &src, DataType t) {
-  PrintIndent();
+                                       const std::string &src, const Type &t) {
+  (void)t;
   stream << target << " = " << RemoveOutermostParentheses(src) << "\n";
 }
 
-void CodeGenTileLangPY::PrintType(DataType type,
+void CodeGenTileLangPY::PrintType(const PrimType &type,
                                   std::ostream &os) { // NOLINT(*)
-  if (type.is_float()) {
+  if (type.MatchesCode(DLDataTypeCode::kDLBool)) {
+    os << "bool";
+  } else if (type.MatchesCode(DLDataTypeCode::kDLFloat)) {
     if (type.bits() == 16 || type.bits() == 32 || type.bits() == 64) {
       os << "float";
     } else {
-      LOG(FATAL) << "Cannot convert float" << type.bits() << " to Python type";
+      TVM_FFI_THROW(InternalError)
+          << "Cannot convert float" << type.bits() << " to Python type";
     }
-  } else if (type.is_uint()) {
+  } else if (type.MatchesCode(DLDataTypeCode::kDLUInt)) {
     switch (type.bits()) {
     case 8:
     case 16:
     case 32:
-    case 64: {
+    case 64:
       os << "int";
       break;
-    }
     case 1:
       os << "bool";
       break;
     default:
-      LOG(FATAL) << "Cannot convert uint" << type.bits() << " to Python type";
+      TVM_FFI_THROW(InternalError)
+          << "Cannot convert uint" << type.bits() << " to Python type";
     }
-  } else if (type.is_int()) {
+  } else if (type.MatchesCode(DLDataTypeCode::kDLInt)) {
     switch (type.bits()) {
     case 8:
     case 16:
     case 32:
-    case 64: {
+    case 64:
       os << "int";
       break;
-    }
     case 1:
       os << "bool";
       break;
     default:
-      LOG(FATAL) << "Cannot convert int" << type.bits() << " to Python type";
+      TVM_FFI_THROW(InternalError)
+          << "Cannot convert int" << type.bits() << " to Python type";
     }
   } else {
-    LOG(FATAL) << "Cannot convert type " << type << " to Python type";
+    TVM_FFI_THROW(InternalError)
+        << "Cannot convert type " << type << " to Python type";
   }
 }
 
-void CodeGenTileLangPY::VisitExpr_(const VarNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const VarObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << GetVarID(op);
 }
 
-void CodeGenTileLangPY::VisitExpr_(const IntImmNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  if (op->dtype == DataType::Bool()) {
-    os << (op->value ? "True" : "False");
+void CodeGenTileLangPY::Dispatch_(const IntImmObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
+  if (dtype.MatchesCode(DLDataTypeCode::kDLBool)) {
+    os << (op->value != 0 ? "True" : "False");
   } else {
     std::ostringstream temp;
     temp << op->value;
@@ -223,9 +239,10 @@ void CodeGenTileLangPY::VisitExpr_(const IntImmNode *op,
   }
 }
 
-void CodeGenTileLangPY::VisitExpr_(const FloatImmNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  switch (op->dtype.bits()) {
+void CodeGenTileLangPY::Dispatch_(const FloatImmObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
+  switch (dtype.bits()) {
   case 64:
   case 32: {
     std::ostringstream temp;
@@ -235,104 +252,133 @@ void CodeGenTileLangPY::VisitExpr_(const FloatImmNode *op,
     break;
   }
   case 16: {
-    PrintType(op->dtype, os);
+    PrintType(dtype, os);
     os << "(float.fromhex('" << FlexibleHexFormat(op->value) << "'))";
     break;
   }
   default:
-    LOG(FATAL) << "Bad bit-width for float: " << op->dtype << "\n";
+    TVM_FFI_THROW(InternalError)
+        << "Bad bit-width for float: " << dtype << "\n";
   }
 }
 
-void CodeGenTileLangPY::VisitExpr_(const StringImmNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const StringImmObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   EscapeStringLiteral_(op->value, os);
 }
 
-void CodeGenTileLangPY::VisitExpr_(const CastNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::CastObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   std::stringstream value;
   PrintExpr_(op->value, value);
-  os << CastFromTo_(value.str(), op->value.dtype(), op->dtype);
+  os << CastFromTo_(value.str(), op->value.ty(),
+                    op->ty.as_or_throw<PrimType>());
 }
 
-void CodeGenTileLangPY::VisitExpr_(const AddNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("+", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::AddObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("+", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const SubNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("-", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::SubObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("-", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const MulNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("*", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::MulObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("*", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const DivNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  if (op->dtype.is_int() || op->dtype.is_uint()) {
-    PrintBinaryExpr_("//", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::DivObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
+  if (dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+    PrintBinaryExpr_("//", dtype, op->a, op->b, os);
   } else {
-    PrintBinaryExpr_("/", op->dtype, op->a, op->b, os);
+    PrintBinaryExpr_("/", dtype, op->a, op->b, os);
   }
 }
-void CodeGenTileLangPY::VisitExpr_(const ModNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  ICHECK(op->dtype.is_int() || op->dtype.is_uint() || op->dtype.is_float())
-      << "Expected floating point or integer dtype in Mod, but got "
-      << op->dtype;
-  PrintBinaryExpr_("%", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::ModObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
+  ICHECK(dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt,
+                           DLDataTypeCode::kDLFloat))
+      << "Expected floating point or integer dtype in Mod, but got " << dtype;
+  PrintBinaryExpr_("%", dtype, op->a, op->b, os);
 }
 
-void CodeGenTileLangPY::VisitExpr_(const MinNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("min", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::MinObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("min", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const MaxNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("max", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::MaxObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("max", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const EQNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("==", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::EQObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("==", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const NENode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("!=", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::NEObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("!=", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const LTNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("<", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::LTObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("<", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const LENode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("<=", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::LEObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("<=", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const GTNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_(">", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::GTObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_(">", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const GENode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_(">=", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::GEObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_(">=", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const AndNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("and", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::AndObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("and", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const OrNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("or", op->dtype, op->a, op->b, os);
+void CodeGenTileLangPY::Dispatch_(const prim::OrObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("or", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::VisitExpr_(const NotNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::NotObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << "(not ";
   PrintExpr_(op->a, os);
   os << ")";
 }
+void CodeGenTileLangPY::Dispatch_(const prim::LShiftObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("<<", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
+}
+void CodeGenTileLangPY::Dispatch_(const prim::RShiftObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_(">>", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
+}
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseAndObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("&", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
+}
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseOrObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("|", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
+}
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseXorObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  PrintBinaryExpr_("^", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
+}
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseNotObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  os << "~";
+  PrintExpr_(op->a, os);
+}
 
-void CodeGenTileLangPY::VisitExpr_(const SelectNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::SelectObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << "(";
   PrintExpr_(op->true_value, os);
   os << " if ";
@@ -342,9 +388,9 @@ void CodeGenTileLangPY::VisitExpr_(const SelectNode *op,
   os << ")";
 }
 
-void CodeGenTileLangPY::VisitExpr_(const RampNode *op,
-                                   std::ostream &os) { // NOLINT(*)
-  int lanes = op->dtype.lanes();
+void CodeGenTileLangPY::Dispatch_(const prim::RampObj *op,
+                                  std::ostream &os) { // NOLINT(*)
+  int lanes = op->ty.as_or_throw<PrimType>().lanes();
   os << "(";
   for (int i = 0; i < lanes; i++) {
     os << "(" << PrintExpr_(op->base) << ")"
@@ -355,171 +401,183 @@ void CodeGenTileLangPY::VisitExpr_(const RampNode *op,
   os << ")";
 }
 
-void CodeGenTileLangPY::VisitExpr_(const CallNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const CallObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   if (auto opt_call_op = op->op.as<Op>()) {
     const auto &call_op = opt_call_op.value();
 
-    if (op->op.same_as(builtin::ret())) {
-      os << "return " << RemoveOutermostParentheses(PrintExpr_(op->args[0]));
-    } else if (op->op.same_as(builtin::continue_loop())) {
-      os << "continue";
-    } else if (op->op.same_as(builtin::break_loop())) {
-      os << "break";
+    if (op->op.same_as(tirx::tensor_data_ptr_op())) {
+      ICHECK_EQ(op->args.size(), 1U);
+      const auto *buffer = op->args[0].as<VarObj>();
+      ICHECK(buffer && buffer->ty.as<TensorTypeObj>())
+          << "tensor_data_ptr expects a Var with TensorType";
+      os << GetVarID(buffer);
+    } else if (op->op.same_as(tl::tl_cast_op())) {
+      ICHECK_GE(op->args.size(), 1U);
+      PrimType target_ty = op->ty.as_or_throw<PrimType>();
+      PrimType src_ty = op->args[0].as_or_throw<PrimExpr>().ty();
+      std::string val = PrintExpr_(op->args[0]);
+      os << CastFromTo_(val, src_ty, target_ty);
     } else if (op->op.same_as(builtin_call_extern_) ||
                op->op.same_as(builtin_call_pure_extern_)) {
       ICHECK_GE(op->args.size(), 1U);
-      auto func = Downcast<StringImm>(op->args[0]);
-      PrintCallExtern_(GetType(GetRef<PrimExpr>(op)), func->value, op->args,
-                       true, os);
+      auto func = op->args[0].as_or_throw<StringImm>();
+      PrintCallExtern_(op->ty, func->value, op->args, true, os);
     } else if (op_attr_global_symbol_.count(call_op)) {
-      // call extern if the op itself have a global symbol.
-      PrintCallExtern_(GetType(GetRef<PrimExpr>(op)),
-                       op_attr_global_symbol_[call_op], op->args, false, os);
-    } else if (op->op.same_as(builtin::large_uint_imm())) {
-      ICHECK_EQ(op->args.size(), 2U);
-      uint64_t low =
-          static_cast<uint64_t>(Downcast<IntImm>(op->args[0])->value);
-      uint64_t high =
-          static_cast<uint64_t>(Downcast<IntImm>(op->args[1])->value);
-      uint64_t val = (high << 32U) | low;
-
-      if (op->dtype == DataType::UInt(32)) {
-        std::ostringstream temp;
-        temp << val;
-        MarkConst(temp.str());
-        os << temp.str();
-      } else {
-        PrintType(op->dtype, os);
-        os << "(" << val << ")";
-      }
-    } else if (op->op.same_as(builtin::bitwise_and())) {
-      PrintBinaryIntrinsic_(op, "&", os);
-    } else if (op->op.same_as(builtin::bitwise_or())) {
-      PrintBinaryIntrinsic_(op, "|", os);
-    } else if (op->op.same_as(builtin::bitwise_xor())) {
-      PrintBinaryIntrinsic_(op, "^", os);
-    } else if (op->op.same_as(builtin::bitwise_not())) {
-      ICHECK_EQ(op->args.size(), 1U);
-      os << "~";
-      PrintExpr_(op->args[0], os);
-    } else if (op->op.same_as(builtin::shift_left())) {
-      PrintBinaryIntrinsic_(op, "<<", os);
-    } else if (op->op.same_as(builtin::shift_right())) {
-      PrintBinaryIntrinsic_(op, ">>", os);
-    } else if (op->op.same_as(builtin::if_then_else())) {
-
+      // call extern if the op itself has a global symbol.
+      PrintCallExtern_(op->ty, op_attr_global_symbol_[call_op], op->args, false,
+                       os);
+    } else if (op->op.same_as(prim::if_then_else_op())) {
       std::string cond = PrintExpr_(op->args[0]);
       std::string true_val = PrintExpr_(op->args[1]);
       std::string false_val = PrintExpr_(op->args[2]);
       os << "(" << true_val << " if " << cond << " else " << false_val << ")";
-    } else if (op->op.same_as(builtin::isnullptr())) {
+    } else if (op->op.same_as(tirx::isnullptr_op())) {
       ICHECK_EQ(op->args.size(), 1U);
       os << "(";
       PrintExpr_(op->args[0], os);
       os << " is None)";
-    } else if (op->op.same_as(builtin::isnan())) {
+    } else if (op->op.same_as(prim::isnan_op())) {
       os << "(";
       PrintExpr_(op->args[0], os);
       os << " != ";
       PrintExpr_(op->args[0], os);
       os << ")";
     } else {
-      LOG(FATAL) << "Unresolved call " << op->op;
+      TVM_FFI_THROW(InternalError) << "Unresolved call " << op->op;
     }
   } else if (auto opt = op->op.as<GlobalVar>()) {
     const auto &gvar = opt.value();
     auto callee_name = GetFunctionName_(gvar);
-    PrintCallExtern_(GetType(GetRef<PrimExpr>(op)), callee_name, op->args,
-                     false, os);
+    PrintCallExtern_(op->ty, callee_name, op->args, false, os);
   } else {
-    LOG(FATAL)
+    TVM_FFI_THROW(InternalError)
         << "CodeGenTileLangPY: Unknown operation " << op->op
         << " is neither a recognized built-in, "
         << "nor a GlobalVar reference to another function in the IRModule";
   }
 }
 
-void CodeGenTileLangPY::VisitExpr_(const BufferLoadNode *op,
-                                   std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const TensorLoadObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   ICHECK_EQ(op->indices.size(), 1)
       << "Load from non-flat memory not supported.";
-  ICHECK(!op->predicate.defined())
-      << "Predicated buffer load is not supported.";
 
-  DataType value_dtype = op->dtype;
+  PrimType value_dtype = op->ty.as_or_throw<PrimType>();
   PrimExpr index = op->indices[0];
-  Var buffer_var = op->buffer->data;
-  DataType element_dtype = op->buffer->dtype;
+  TensorVar tensor = op->source.as_or_throw<TensorVar>();
+  PrimType element_dtype = tensor.dtype();
 
   ICHECK_EQ(value_dtype, element_dtype)
-      << "value_dtype and element_dtype must be same for a BufferLoadNode";
-  std::string ref = GetBufferRef_(op->dtype, op->buffer.get(), index);
+      << "value_dtype and element_dtype must be same for a TensorLoadObj";
+  std::string ref = GetBufferRef_(value_dtype, tensor.get(), index);
   os << ref;
 }
 
-void CodeGenTileLangPY::VisitStmt_(const BufferStoreNode *op) {
+void CodeGenTileLangPY::Dispatch_(const TensorStoreObj *op) {
   ICHECK_EQ(op->indices.size(), 1) << "Store to non-flat memory not supported.";
-  ICHECK(!op->predicate.defined())
-      << "Predicated buffer store is not supported.";
 
-  DataType value_dtype = op->value.dtype();
-  DataType element_dtype = op->buffer->dtype;
+  PrimType value_dtype = op->value.ty();
+  TensorVar tensor = op->dest.as_or_throw<TensorVar>();
+  PrimType element_dtype = tensor.dtype();
   PrimExpr index_expr = op->indices[0];
-  Var buffer_var = op->buffer->data;
 
   ICHECK_EQ(value_dtype, element_dtype)
-      << "value_dtype and element_dtype must be same for a BufferStoreNode";
+      << "value_dtype and element_dtype must be same for a TensorStoreObj";
   std::string value = PrintExpr_(op->value);
-  std::string ref = GetBufferRef_(value_dtype, op->buffer.get(), index_expr);
+  std::string ref = GetBufferRef_(value_dtype, tensor.get(), index_expr);
   PrintIndent();
   stream << ref << " = " << RemoveOutermostParentheses(value) << "\n";
 }
 
-void CodeGenTileLangPY::VisitStmt_(const DeclBufferNode *op) {
-  // In the flat IR model, DeclBuffer is a leaf statement with no body.
-  // The body is a sibling handled by the SeqStmt printer.
-}
-
-void CodeGenTileLangPY::VisitStmt_(const BindNode *op) {
+void CodeGenTileLangPY::Dispatch_(const BindObj *op) {
+  if (const auto *call = op->value.as<CallObj>()) {
+    if (call->op.same_as(tirx::alloc_tensor_op())) {
+      DispatchAllocTensor_(op, call);
+      return;
+    }
+    if (call->op.same_as(tirx::decl_tensor_op())) {
+      DispatchDeclTensor_(op, call);
+      return;
+    }
+  }
+  if (const auto *ptr_ty = op->var->ty.as<PtrTypeObj>()) {
+    alloc_storage_scope_[op->var.get()] = ptr_ty->scope;
+  }
   std::string value = PrintExpr_(op->value);
   PrintIndent();
   stream << AllocVarID(op->var.get()) << " = " << value << "\n";
 }
 
-void CodeGenTileLangPY::VisitStmt_(const AllocBufferNode *op) {
-  std::string vid = AllocVarID(op->buffer->data.get());
+void CodeGenTileLangPY::DispatchAllocTensor_(const BindObj *op,
+                                             const CallObj *buffer_call) {
+  TensorType tensor_ty = buffer_call->ty_args[0].as_or_throw<TensorType>();
+  TensorVar buffer = op->var.as_or_throw<TensorVar>();
+  std::string vid = AllocVarID(buffer.get());
 
-  PrintIndent();
-  auto alloc_ref = GetRef<AllocBuffer>(op);
-  auto opt_size = alloc_ref.ConstantAllocationSize();
+  auto opt_size = tensor_ty->ConstantAllocationSize();
   ICHECK(opt_size.has_value())
       << "Can only handle constant size stack allocation for now";
   size_t constant_size = static_cast<size_t>(opt_size.value());
 
-  auto scope = GetPtrStorageScope(op->buffer->data);
-  alloc_storage_scope_[op->buffer->data.get()] = scope;
+  alloc_storage_scope_[buffer.get()] = tensor_ty->scope;
 
+  PrintIndent();
   stream << vid << " = [None] * " << constant_size << "\n";
 
-  RegisterHandleType_(op->buffer->data.get(), op->buffer->dtype);
+  RegisterHandleType_(buffer.get(), tensor_ty->dtype);
 }
 
-void CodeGenTileLangPY::VisitStmt_(const AttrStmtNode *op) {
+void CodeGenTileLangPY::DispatchDeclTensor_(const BindObj *op,
+                                            const CallObj *buffer_call) {
+  Expr data = buffer_call->args[0];
+  TensorType tensor_ty = buffer_call->ty_args[0].as_or_throw<TensorType>();
+  TensorVar buffer = op->var.as_or_throw<TensorVar>();
+  runtime::MemoryScope scope = tensor_ty->scope;
+
+  const VarObj *source = data.as<VarObj>();
+  if (const auto *call = data.as<CallObj>();
+      call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+      call->args.size() == 1) {
+    source = call->args[0].as<VarObj>();
+  }
+  if (source && var_idmap_.count(source)) {
+    ICHECK(!var_idmap_.count(buffer.get()));
+    if (auto it = alloc_storage_scope_.find(source);
+        it != alloc_storage_scope_.end()) {
+      scope = it->second;
+    }
+    var_idmap_[buffer.get()] = GetVarID(source);
+    alloc_storage_scope_[buffer.get()] = scope;
+    RegisterHandleType_(buffer.get(), tensor_ty->dtype);
+    return;
+  }
+
+  std::string value = PrintExpr_(data);
+  PrintIndent();
+  stream << AllocVarID(buffer.get()) << " = " << value << "\n";
+  alloc_storage_scope_[buffer.get()] = scope;
+  RegisterHandleType_(buffer.get(), tensor_ty->dtype);
+}
+
+void CodeGenTileLangPY::Dispatch_(const RegionStmtObj *op) {
   PrintStmt_(op->body);
 }
 
-void CodeGenTileLangPY::VisitStmt_(const ForNode *op) {
+void CodeGenTileLangPY::Dispatch_(const ForObj *op) {
   PrintIndent();
-  std::string vid = AllocVarID(op->loop_var.get());
+  std::string vid = AllocVarID(op->var.get());
   stream << "for " << vid << " in range(";
-  if (is_zero(op->min)) {
-    PrintExpr_(op->extent, stream);
+  if (tl::IsConstInt(op->begin, 0) && op->HasTrivialStep()) {
+    PrintExpr_(op->end, stream);
   } else {
-    PrintExpr_(op->min, stream);
+    PrintExpr_(op->begin, stream);
     stream << ", ";
-    PrimExpr upper_bound = arith::Analyzer().Simplify(op->extent + op->min);
-    PrintExpr_(upper_bound, stream);
+    PrintExpr_(op->end, stream);
+    if (!op->HasTrivialStep()) {
+      stream << ", ";
+      PrintExpr_(op->step, stream);
+    }
   }
   stream << "):\n";
   int for_scope = BeginScope();
@@ -527,7 +585,7 @@ void CodeGenTileLangPY::VisitStmt_(const ForNode *op) {
   EndScope(for_scope);
 }
 
-void CodeGenTileLangPY::VisitStmt_(const WhileNode *op) {
+void CodeGenTileLangPY::Dispatch_(const WhileObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   stream << "while " << RemoveOutermostParentheses(cond) << ":\n";
@@ -536,7 +594,25 @@ void CodeGenTileLangPY::VisitStmt_(const WhileNode *op) {
   EndScope(while_scope);
 }
 
-void CodeGenTileLangPY::VisitStmt_(const IfThenElseNode *op) {
+void CodeGenTileLangPY::Dispatch_(const ReturnObj *op) {
+  PrintIndent();
+  stream << "return " << RemoveOutermostParentheses(PrintExpr_(op->value))
+         << "\n";
+}
+
+void CodeGenTileLangPY::Dispatch_(const BreakObj *op) {
+  (void)op;
+  PrintIndent();
+  stream << "break\n";
+}
+
+void CodeGenTileLangPY::Dispatch_(const ContinueObj *op) {
+  (void)op;
+  PrintIndent();
+  stream << "continue\n";
+}
+
+void CodeGenTileLangPY::Dispatch_(const IfObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   stream << "if " << RemoveOutermostParentheses(cond) << ":\n";
@@ -553,15 +629,22 @@ void CodeGenTileLangPY::VisitStmt_(const IfThenElseNode *op) {
   }
 }
 
-void CodeGenTileLangPY::VisitStmt_(const SeqStmtNode *op) {
-  for (Stmt stmt : op->seq) {
+void CodeGenTileLangPY::Dispatch_(const SeqStmtObj *op) {
+  for (const Stmt &stmt : op->seq) {
     PrintStmt_(stmt);
   }
 }
 
-void CodeGenTileLangPY::VisitStmt_(const EvaluateNode *op) {
-  if (is_const_int(op->value))
+void CodeGenTileLangPY::Dispatch_(const EvaluateObj *op) {
+  if (auto prim = op->value.as<PrimExpr>();
+      prim && prim::IsConstInt(prim.value())) {
     return;
+  }
+  if (const auto *call = op->value.as<CallObj>();
+      call != nullptr && (call->op.same_as(tirx::assume_aligned_op()) ||
+                          call->op.same_as(tirx::assume_always_op()))) {
+    return;
+  }
 
   std::string vid = PrintExpr_(op->value);
   if (!vid.empty()) {
@@ -570,13 +653,13 @@ void CodeGenTileLangPY::VisitStmt_(const EvaluateNode *op) {
   }
 }
 
-void CodeGenTileLangPY::VisitStmt_(const AssertStmtNode *op) {
+void CodeGenTileLangPY::Dispatch_(const AssertStmtObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   if (!op->message_parts.empty()) {
     std::string joined_msg;
     for (const auto &part : op->message_parts) {
-      joined_msg += part->value;
+      joined_msg += static_cast<std::string>(part->value);
     }
     stream << "assert " << cond << ", ";
     EscapeStringLiteral_(joined_msg, stream);
@@ -587,7 +670,8 @@ void CodeGenTileLangPY::VisitStmt_(const AssertStmtNode *op) {
 }
 
 std::string CodeGenTileLangPY::CastFromTo_(const std::string &value,
-                                           DataType from, DataType target) {
+                                           const PrimType &from,
+                                           const PrimType &target) {
   if (from == target)
     return value;
   std::ostringstream os;
@@ -597,7 +681,7 @@ std::string CodeGenTileLangPY::CastFromTo_(const std::string &value,
 }
 
 void CodeGenTileLangPY::PrintBinaryExpr_(const std::string &opstr,
-                                         DataType dtype, PrimExpr lhs,
+                                         const PrimType &dtype, PrimExpr lhs,
                                          PrimExpr rhs,
                                          std::ostream &os) { // NOLINT(*)
   ICHECK_EQ(dtype.lanes(), 1);
@@ -616,10 +700,10 @@ void CodeGenTileLangPY::PrintBinaryExpr_(const std::string &opstr,
   }
 }
 
-void CodeGenTileLangPY::PrintBinaryIntrinsic_(const CallNode *op,
+void CodeGenTileLangPY::PrintBinaryIntrinsic_(const CallObj *op,
                                               const char *opstr,
                                               std::ostream &os) { // NOLINT(*)
-  ICHECK_EQ(op->dtype.lanes(), 1);
+  ICHECK_EQ(op->ty.as_or_throw<PrimType>().lanes(), 1);
   ICHECK_EQ(op->args.size(), 2U);
   os << '(';
   PrintExpr_(op->args[0], os);
@@ -628,10 +712,12 @@ void CodeGenTileLangPY::PrintBinaryIntrinsic_(const CallNode *op,
   os << ')';
 }
 
-void CodeGenTileLangPY::PrintCallExtern_(Type ret_type, String global_symbol,
-                                         const Array<PrimExpr> &args,
+void CodeGenTileLangPY::PrintCallExtern_(Type ret_type,
+                                         ffi::String global_symbol,
+                                         const ffi::Array<Expr> &args,
                                          bool skip_first_arg,
                                          std::ostream &os) { // NOLINT(*)
+  (void)ret_type;
   os << global_symbol << "(";
   for (size_t i = static_cast<size_t>(skip_first_arg); i < args.size(); ++i) {
     PrintExpr_(args[i], os);
@@ -642,33 +728,33 @@ void CodeGenTileLangPY::PrintCallExtern_(Type ret_type, String global_symbol,
   os << ")";
 }
 
-// Print a reference expression to a buffer.
-std::string CodeGenTileLangPY::GetBufferRef_(DataType t,
-                                             const BufferNode *buffer,
+// Print a reference expression to a tensor buffer.
+std::string CodeGenTileLangPY::GetBufferRef_(const PrimType &t,
+                                             const VarObj *buffer,
                                              PrimExpr index) {
-  const VarNode *buffer_var = buffer->data.get();
-  std::string vid = GetVarID(buffer_var);
-  DataType buffer_element_dtype = buffer->dtype;
+  std::string vid = GetVarID(buffer);
+  PrimType buffer_element_dtype =
+      ffi::GetRef<Var>(buffer).as_or_throw<TensorVar>().dtype();
 
-  ICHECK(HandleTypeMatch_(buffer_var, buffer_element_dtype));
+  ICHECK(HandleTypeMatch_(buffer, buffer_element_dtype));
   ICHECK_EQ(t, buffer_element_dtype);
 
   std::string index_str = PrintExpr_(index);
   return vid + "[" + index_str + "]";
 }
 
-void CodeGenTileLangPY::RegisterHandleType_(const VarNode *buf_var,
-                                            DataType t) {
+void CodeGenTileLangPY::RegisterHandleType_(const VarObj *buf_var,
+                                            const PrimType &t) {
   auto it = handle_data_type_.find(buf_var);
   if (it == handle_data_type_.end()) {
-    handle_data_type_[buf_var] = t;
+    handle_data_type_.emplace(buf_var, t);
   } else {
     ICHECK(it->second == t) << "conflicting buf var type";
   }
 }
 
-bool CodeGenTileLangPY::HandleTypeMatch_(const VarNode *buf_var,
-                                         DataType t) const {
+bool CodeGenTileLangPY::HandleTypeMatch_(const VarObj *buf_var,
+                                         const PrimType &t) const {
   auto it = handle_data_type_.find(buf_var);
   if (it == handle_data_type_.end())
     return false;

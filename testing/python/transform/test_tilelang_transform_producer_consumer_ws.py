@@ -2,12 +2,15 @@
 
 import re
 
+import tvm_ffi
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm as tvm
+import tvm_tirx
 from tilelang.layout import make_swizzled_layout
 from tilelang.backend.target import determine_target
+from tvm_tirx import ir
 
 
 def matmul_pipelined(M, N, K, block_M, block_K, block_N, num_stages, dtype="float16", threads=128):
@@ -15,9 +18,9 @@ def matmul_pipelined(M, N, K, block_M, block_K, block_N, num_stages, dtype="floa
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (
             bx,
@@ -128,9 +131,9 @@ def matmul_windowed_pipelined(
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (
             bx,
@@ -159,10 +162,10 @@ def prelude_tma_wait_sink(block=64, iters=2, dtype="float16", threads=128):
 
     @T.prim_func
     def main(
-        Q: T.Buffer((iters * block, block), dtype),
-        K_in: T.Buffer((block, block), dtype),
-        V_in: T.Buffer((block, block), dtype),
-        O: T.Buffer((block, block), dtype),
+        Q: T.Tensor((iters * block, block), dtype),
+        K_in: T.Tensor((block, block), dtype),
+        V_in: T.Tensor((block, block), dtype),
+        O: T.Tensor((block, block), dtype),
     ):
         with T.Kernel(1, threads=threads) as _:
             K_shared = T.alloc_shared((block, block), dtype)
@@ -194,10 +197,10 @@ def prelude_tma_bound_index(block=64, iters=2, dtype="float16", threads=128):
 
     @T.prim_func
     def main(
-        Q: T.Buffer((iters * block, block), dtype),
-        K_in: T.Buffer((iters * block, block), dtype),
-        idx: T.Buffer((1,), "int32"),
-        O: T.Buffer((block, block), dtype),
+        Q: T.Tensor((iters * block, block), dtype),
+        K_in: T.Tensor((iters * block, block), dtype),
+        idx: T.Tensor((1,), "int32"),
+        O: T.Tensor((block, block), dtype),
     ):
         with T.Kernel(1, threads=threads) as _:
             K_shared = T.alloc_shared((block, block), dtype)
@@ -225,11 +228,11 @@ def guarded_prelude_tma_postloop_scalar(block=64, iters=2, dtype="float16", thre
 
     @T.prim_func
     def main(
-        Q: T.Buffer((iters * block * 2, block), dtype),
-        K: T.Buffer((iters * block * 2, block), dtype),
-        LSE: T.Buffer((block * 2, block), dtype),
-        idx: T.Buffer((1,), "int32"),
-        O: T.Buffer((block, block), dtype),
+        Q: T.Tensor((iters * block * 2, block), dtype),
+        K: T.Tensor((iters * block * 2, block), dtype),
+        LSE: T.Tensor((block * 2, block), dtype),
+        idx: T.Tensor((1,), "int32"),
+        O: T.Tensor((block, block), dtype),
     ):
         with T.Kernel(1, threads=threads) as _:
             Q_shared = T.alloc_shared((block, block), dtype)
@@ -256,10 +259,10 @@ def explicit_cp_async_wait_position(iters=4, block=16, cp_elems=8, dtype="float1
 
     @T.prim_func
     def main(
-        A: T.Buffer((iters, block), dtype),
-        B: T.Buffer((iters, cp_elems), dtype),
-        B_out: T.Buffer((iters,), dtype),
-        A_out: T.Buffer((iters, block), dtype),
+        A: T.Tensor((iters, block), dtype),
+        B: T.Tensor((iters, cp_elems), dtype),
+        B_out: T.Tensor((iters,), dtype),
+        A_out: T.Tensor((iters, block), dtype),
     ):
         with T.Kernel(1, threads=threads) as _:
             A_shared = T.alloc_shared((block,), dtype)
@@ -299,12 +302,12 @@ def grouped_gemm_padded_pipelined(
 
     @T.prim_func
     def main(
-        A: T.Buffer((batch_sum, K), dtype),
-        B: T.Buffer((batch_count, K, N), dtype),
-        C: T.Buffer((batch_sum, N), dtype),
-        batch_sizes_buf: T.Buffer((batch_count,), "int32"),
-        batch_offsets: T.Buffer((batch_count,), "int32"),
-        batch_padded_offsets: T.Buffer((batch_count,), "int32"),
+        A: T.Tensor((batch_sum, K), dtype),
+        B: T.Tensor((batch_count, K, N), dtype),
+        C: T.Tensor((batch_sum, N), dtype),
+        batch_sizes_buf: T.Tensor((batch_count,), "int32"),
+        batch_offsets: T.Tensor((batch_count,), "int32"),
+        batch_padded_offsets: T.Tensor((batch_count,), "int32"),
     ):
         with T.Kernel(total_m_blocks, T.ceildiv(N, block_N), threads=threads) as (bx, by):
             A_shared = T.alloc_shared((block_M, block_K), dtype)
@@ -381,7 +384,7 @@ def _count_device_bound_copy_annotations(func):
 
     def _visit(node):
         nonlocal annotated, total
-        if not isinstance(node, tvm.tirx.Call) or not isinstance(node.op, tvm.ir.Op):
+        if not isinstance(node, ir.Call) or not isinstance(node.op, ir.Op):
             return
         if str(node.op.name) not in {
             "tl.tileop.copy",
@@ -390,11 +393,11 @@ def _count_device_bound_copy_annotations(func):
         }:
             return
         total += 1
-        value = node.annotations.get("tma_descriptor_base_is_device_bound") if node.annotations else None
-        if isinstance(value, tvm.tirx.IntImm) and int(value.value) != 0:
+        value = node.attrs.dict.get("tma_descriptor_base_is_device_bound") if node.attrs else None
+        if value is not None and int(value) != 0:
             annotated += 1
 
-    tvm.tirx.stmt_functor.post_order_visit(func.body, _visit)
+    tvm_ffi.structural_walk(func.body, _visit, order="post")
     return annotated, total
 
 
@@ -408,9 +411,9 @@ def _compile_grouped_gemm_ws(batch_sizes=(63, 77), K=128, N=128, block_M=64, blo
 @tilelang.testing.requires_cuda
 def test_tiled_ws_skips_device_bound_tma_descriptor_base():
     func = device_bound_copy_pipelined().with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.cuda.transform.AnnotateDeviceBoundTmaCopies()(mod)
     mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
@@ -420,7 +423,7 @@ def test_tiled_ws_skips_device_bound_tma_descriptor_base():
 
     script = mod["main"].script()
     assert "tl_tiled_ws_applied" not in script
-    assert "T.tma_copy" not in script
+    assert "tl.tileop.tma_copy" not in script
 
 
 @tilelang.testing.requires_cuda
@@ -428,18 +431,18 @@ def test_tiled_ws_places_producer_in_first_warp_group():
     """Auto-WS should put the producer in the low threadIdx.x partition."""
 
     func = matmul_pipelined(64, 64, 64, 64, 32, 64, num_stages=2).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
     script = mod["main"].script()
 
     assert "tl_tiled_ws_applied" in script
     branch = _find_after(script, "if tx < 128:")
-    producer_tma = _find_after(script, "T.tma_copy", branch)
+    producer_tma = _find_after(script, "tl.tileop.tma_copy", branch)
     consumer_branch = _find_after(script, "else:", producer_tma)
-    consumer_gemm = _find_after(script, "T.gemm", consumer_branch)
+    consumer_gemm = _find_after(script, "tl.tileop.gemm", consumer_branch)
 
     assert branch < producer_tma < consumer_branch < consumer_gemm
     assert "if 128 <= tx:" not in script
@@ -459,15 +462,15 @@ def test_tiled_ws_accepts_int64_pipeline_indices():
         num_stages=4,
         dtype="bfloat16",
     ).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
     script = mod["main"].script()
 
     assert "tl_tiled_ws_applied" in script
-    assert "T.tma_copy" in script
+    assert "tl.tileop.tma_copy" in script
 
 
 def _run_grouped_gemm_ws(kernel, batch_sizes, K=128, N=128, block_M=64, dtype="float16"):
@@ -653,9 +656,9 @@ def test_tiled_ws_swizzled_layout_allows_ws():
 
     @T.prim_func
     def gemm_swizzled(
-        A: T.Buffer((M, K), "float16"),
-        B: T.Buffer((K, N), "float16"),
-        C: T.Buffer((M, N), "float16"),
+        A: T.Tensor((M, K), "float16"),
+        B: T.Tensor((K, N), "float16"),
+        C: T.Tensor((M, N), "float16"),
     ):
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
             A_shared = T.alloc_shared((block_M, block_K), "float16")
@@ -751,21 +754,21 @@ def test_tiled_ws_explicit_cp_async_wait_precedes_first_consumer_read():
     """Explicit cp.async destinations must pull the consumer wait earlier."""
 
     func = explicit_cp_async_wait_position().with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
     script = mod["main"].script()
 
     assert "tl_tiled_ws_applied" in script
-    assert "T.ptx_cp_async" in script
-    assert "T.tma_copy" in script
+    assert "tl.ptx_cp_async" in script
+    assert "tl.tileop.tma_copy" in script
 
     consumer_branch = _find_after(script, "else:")
-    wait = _find_after(script, "T.mbarrier_wait_parity", consumer_branch)
-    cp_async_read = _find_after(script, "B_out[ko] = B_shared[0]", consumer_branch)
-    tma_read = _find_after(script, "A_out[ko, i] = A_shared", consumer_branch)
+    wait = _find_after(script, "tl.mbarrier_wait_parity", consumer_branch)
+    cp_async_read = _find_after(script, "B_out[ko_1] = B_shared[ko_1 % 2, 0]", consumer_branch)
+    tma_read = _find_after(script, "A_out[ko_1, i] = A_shared[ko_1 % 2, i]", consumer_branch)
 
     assert wait < cp_async_read < tma_read
 
@@ -791,21 +794,22 @@ def test_tiled_ws_propagates_nested_postloop_liveness_to_outer_prelude():
     """Outer scalar binds used by nested post-loop consumers must stay shared."""
 
     func = guarded_prelude_tma_postloop_scalar().with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
     script = mod["main"].script()
 
     assert "tl_tiled_ws_applied" in script
-    shared_base = _find_after(script, "base: T.int32 = idx[0]")
+    shared_base = _find_after(script, "base: T.let[T.int32] = idx[0]")
     guard = _find_after(script, "if base < 64:")
-    branch = _find_after(script, 'T.attr([128, 128], "kWarpSpecializationScope", 0)')
-    producer_base = script.find("base = idx[0]", branch)
+    branch = _find_after(script, 'tl.warp_specialize(attrs={"kWarpSpecializationScope": T.int32(0)')
+    producer_base = script.find("base: T.let[T.int32] = idx[0]", branch)
 
     assert shared_base < guard < branch
     assert producer_base < 0
+    assert script.find("idx[0]", branch) < 0
 
 
 @tilelang.testing.requires_cuda

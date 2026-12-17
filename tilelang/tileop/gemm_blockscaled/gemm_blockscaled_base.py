@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from tvm import tirx
-from tvm.ir import PrimExpr
+from tvm_tirx.ir import Expr, StringImm, TensorRegion
 
 
 class GemmBlockScaledMixin:
@@ -19,15 +18,15 @@ class GemmBlockScaledMixin:
     gemm_node: object
 
     @property
-    def SFARegion(self) -> tirx.BufferRegion:
+    def SFARegion(self) -> TensorRegion:
         return self.gemm_node.sfaRegion
 
     @property
-    def SFBRegion(self) -> tirx.BufferRegion:
+    def SFBRegion(self) -> TensorRegion:
         return self.gemm_node.sfbRegion
 
     @property
-    def sf_k_start(self) -> PrimExpr:
+    def sf_k_start(self) -> Expr:
         return self.gemm_node.sfKStart
 
     @property
@@ -42,7 +41,7 @@ class GemmBlockScaledMixin:
     def sf_layout(self) -> str:
         """Scale-factor layout name from the annotations; ``"rowmajor"`` by default."""
         layout = self.gemm_node.annotations.get("sf_layout", "rowmajor")
-        if isinstance(layout, tirx.StringImm):
+        if isinstance(layout, StringImm):
             layout = layout.value
         return str(layout)
 

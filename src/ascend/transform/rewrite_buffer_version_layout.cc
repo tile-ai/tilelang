@@ -24,21 +24,37 @@
 
 #include "buffer_version.h"
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
-#include "arith/ir_mutator_with_analyzer.h"
+#include "ascend/transform/storage_attr_remap.h"
+#include "buffer_addresses.h"
+#include "buffer_alias.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "support/check.h"
-#include "tir/transforms/ir_utils.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
@@ -51,28 +67,70 @@ namespace {
 constexpr int kVersionAlignmentBits = 256;
 
 bool IsUnifiedBuffer(const Var &data) {
-  String scope = GetPtrStorageScope(data);
-  return scope == "shared" || scope == "shared.dyn";
+  auto scope = GetVarMemoryScope(data.get());
+  if (!scope.has_value()) {
+    return false;
+  }
+  const ffi::String name = scope.value().name();
+  return name == "shared" || name == "shared.dyn";
+}
+
+ffi::Optional<Var> ExtractRootTensorVar(
+    const Expr &expr,
+    const std::unordered_map<const VarObj *, const VarObj *> &alias_parent) {
+  auto var = ExtractPointerRootVar(expr);
+  if (!var.has_value()) {
+    return std::nullopt;
+  }
+  const VarObj *cur = var.value().get();
+  std::unordered_set<const VarObj *> visited;
+  while (cur != nullptr && visited.insert(cur).second) {
+    auto it = alias_parent.find(cur);
+    if (it == alias_parent.end()) {
+      break;
+    }
+    cur = it->second;
+  }
+  return ffi::GetRef<Var>(cur);
 }
 
 class BufferVersionCollector : public StmtExprVisitor {
 public:
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tl::attr::kBufferVersion) {
-      auto versions = op->node.try_cast<BufferVersionMap>();
-      ICHECK(versions.has_value())
-          << "'" << tl::attr::kBufferVersion
-          << "' AttrStmt node must be a buffer version map";
-      for (const auto &[data, version] : versions.value()) {
-        ICHECK_GT(version, 0) << "'" << tl::attr::kBufferVersion
-                              << "' values must be positive version counts";
-        auto existing = versions_.find(data);
-        ICHECK(existing == versions_.end() || (*existing).second == version)
-            << "Conflicting buffer version counts for storage " << data;
-        versions_.Set(data, version);
+  static BufferVersionMap Collect(const tirx::Function &func) {
+    auto collector = ffi::make_object<BufferVersionCollector>();
+    if (func->attrs.defined()) {
+      if (auto val = func->attrs->dict.Get(tl::attr::kBufferVersion)) {
+        collector->MergeMap(val.value());
       }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    collector->Visit(func->body);
+    return std::move(collector->versions_);
+  }
+
+private:
+  using StmtExprVisitor::Visit_;
+
+  void MergeMap(const ffi::Any &val) {
+    auto versions = val.try_cast<BufferVersionMap>();
+    ICHECK(versions.has_value()) << "'" << tl::attr::kBufferVersion
+                                 << "' attribute must be a buffer version map";
+    for (const auto &[data, version] : versions.value()) {
+      ICHECK_GT(version, 0) << "'" << tl::attr::kBufferVersion
+                            << "' values must be positive version counts";
+      auto existing = versions_.find(data);
+      ICHECK(existing == versions_.end() || (*existing).second == version)
+          << "Conflicting buffer version counts for storage " << data;
+      versions_.Set(data, version);
+    }
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->attrs.defined()) {
+      if (auto val = op->attrs->dict.Get(tl::attr::kBufferVersion)) {
+        MergeMap(val.value());
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
   BufferVersionMap versions_;
@@ -80,39 +138,69 @@ public:
 
 struct StorageAllocationInfo {
   bool has_allocation{false};
-  Optional<Buffer> version_carrier;
+  ffi::Optional<TensorVar> version_carrier;
 };
 
 using StorageAllocationTable =
-    std::unordered_map<Var, StorageAllocationInfo, ObjectPtrHash,
-                       ObjectPtrEqual>;
+    std::unordered_map<Var, StorageAllocationInfo, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
 class VersionedStorageAllocationCollector : public StmtExprVisitor {
 public:
   explicit VersionedStorageAllocationCollector(BufferVersionMap versions)
       : versions_(std::move(versions)) {}
 
-  void VisitStmt_(const AllocBufferNode *op) final {
-    const Buffer &buffer = op->buffer;
-    auto version = versions_.find(buffer->data);
-    if (version != versions_.end()) {
-      StorageAllocationInfo &info = allocations_[buffer->data];
-      info.has_allocation = true;
-      if (!info.version_carrier.has_value() && !buffer->shape.empty()) {
-        arith::Analyzer analyzer;
-        if (analyzer.CanProveEqual(
-                buffer->shape[0],
-                make_const(buffer->shape[0].dtype(), (*version).second))) {
-          info.version_carrier = buffer;
+  StorageAllocationTable allocations_;
+  std::unordered_map<const VarObj *, const VarObj *> alias_parent_;
+
+private:
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv_opt = op->var.as<TensorVar>()) {
+          const TensorVar &buffer = tv_opt.value();
+          auto version = versions_.find(buffer);
+          if (version != versions_.end()) {
+            StorageAllocationInfo &info = allocations_[buffer];
+            info.has_allocation = true;
+            if (!info.version_carrier.has_value() && !buffer.shape().empty()) {
+              sym::Analyzer analyzer;
+              if (analyzer->CanProveEqual(
+                      buffer.shape()[0],
+                      MakeConst(buffer.shape()[0].ty(), (*version).second))) {
+                info.version_carrier = buffer;
+              }
+            }
+          }
+        }
+      } else if (call->op.same_as(tirx::decl_tensor_op()) &&
+                 !call->args.empty()) {
+        if (auto tv_opt = op->var.as<TensorVar>()) {
+          if (auto root = ExtractRootTensorVar(call->args[0], alias_parent_)) {
+            alias_parent_[tv_opt.value().get()] = root.value().get();
+            const TensorVar &buffer = tv_opt.value();
+            auto version = versions_.find(root.value());
+            if (version != versions_.end()) {
+              StorageAllocationInfo &info = allocations_[root.value()];
+              if (!info.version_carrier.has_value() &&
+                  !buffer.shape().empty()) {
+                sym::Analyzer analyzer;
+                if (analyzer->CanProveEqual(
+                        buffer.shape()[0],
+                        MakeConst(buffer.shape()[0].ty(), (*version).second))) {
+                  info.version_carrier = buffer;
+                }
+              }
+            }
+          }
         }
       }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  StorageAllocationTable allocations_;
-
-private:
   BufferVersionMap versions_;
 };
 
@@ -129,271 +217,445 @@ struct StorageLayout {
 };
 
 using StorageLayoutTable =
-    std::unordered_map<Var, StorageLayout, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Var, StorageLayout, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
 // Rewrite to a physical one-dimensional view before the generic FlattenBuffer
 // pass. Merely changing a leading-axis stride would handle [versions, ...],
 // but not manually versioned flat buffers or aliases that hide that axis.
-class BufferVersionLayoutRewriter : public arith::IRMutatorWithAnalyzer {
+class BufferVersionLayoutRewriter
+    : public StmtExprMutatorWithConstraintContext {
 public:
-  static PrimFunc Rewrite(PrimFunc func) {
-    BufferVersionCollector version_collector;
-    version_collector(func->body);
-    if (version_collector.versions_.empty()) {
+  using Parent = StmtExprMutatorWithConstraintContext;
+  using Parent::Mutate;
+  using Parent::Mutate_;
+
+  BufferVersionLayoutRewriter(
+      StorageLayoutTable layouts,
+      std::unordered_map<const VarObj *, const VarObj *> alias_parent)
+      : Parent(), layouts_(std::move(layouts)),
+        alias_parent_(std::move(alias_parent)) {}
+
+  static tirx::Function Rewrite(tirx::Function func) {
+    BufferVersionMap versions = BufferVersionCollector::Collect(func);
+    if (versions.empty()) {
       return func;
     }
-    VersionedStorageAllocationCollector allocation_collector(
-        version_collector.versions_);
-    allocation_collector(func->body);
+    auto allocation_collector =
+        ffi::make_object<VersionedStorageAllocationCollector>(versions);
+    allocation_collector->Visit(func->body);
 
-    arith::Analyzer layout_analyzer;
+    sym::Analyzer layout_analyzer;
     StorageLayoutTable layouts;
-    for (const auto &[data, num_versions] : version_collector.versions_) {
-      // This pass only realigns Unified Buffer versions; L1/L0 versioned
-      // storages keep their own layout. Skip before looking up the allocation
-      // so that non-UB versioned buffers (which need no UB alloc here) do not
-      // trip the owner-present check below.
+    for (const auto &[data, num_versions] : versions) {
       if (num_versions == 1 || !IsUnifiedBuffer(data)) {
         continue;
       }
 
-      auto allocation = allocation_collector.allocations_.find(data);
-      ICHECK(allocation != allocation_collector.allocations_.end() &&
+      auto allocation = allocation_collector->allocations_.find(data);
+      ICHECK(allocation != allocation_collector->allocations_.end() &&
              allocation->second.has_allocation)
           << "No allocation owner found for versioned storage " << data;
 
-      // The pass only owns the layout of a storage whose accesses lay out the
-      // versions as N equal slots along a leading axis (auto-versioned buffers
-      // and the bare-buffer form of `annotate_manual_multi_buffer`, where the
-      // allocation has a leading version dim equal to `num_versions`). A
-      // count-only manual annotation (`{buf: N}`) on a flat buffer
-      // intentionally decouples the ring size from the shape and hand-lays-out
-      // disjoint slots plus padding/workspace; it has no such version-carrying
-      // alias, so leave its layout untouched.
-      Optional<Buffer> version_alias = allocation->second.version_carrier;
+      ffi::Optional<TensorVar> version_alias =
+          allocation->second.version_carrier;
       if (!version_alias.has_value()) {
         continue;
       }
-      const Buffer &owner = version_alias.value();
+      const TensorVar &owner = version_alias.value();
 
-      DataType index_dtype = owner->DefaultIndexType();
-      ICHECK(index_dtype.is_int() || index_dtype.is_uint())
+      PrimType index_dtype = owner.ty()->DefaultIndexType();
+      ICHECK(IsIntType(index_dtype) || IsUIntType(index_dtype))
           << "Versioned buffer " << owner->name
           << " must use an integer index dtype";
-      // The leading axis carries the versions; the trailing axes are one
-      // logical slot. Compute the slot size in bits so aliases of a different
-      // dtype resolve against the same shared storage.
-      int elem_bits = owner->dtype.bits() * owner->dtype.lanes();
+      int elem_bits = owner.dtype().bits() * owner.dtype().lanes();
       ICHECK_EQ(kVersionAlignmentBits % elem_bits, 0)
           << "32-byte version alignment cannot be represented in "
-          << owner->dtype << " elements";
-      PrimExpr slot_elems = make_const(index_dtype, 1);
-      for (size_t i = 1; i < owner->shape.size(); ++i) {
-        PrimExpr axis = owner->shape[i];
-        if (axis.dtype() != index_dtype) {
-          axis = cast(index_dtype, axis);
+          << owner.dtype() << " elements";
+      PrimExpr slot_elems = MakeConst(index_dtype, 1);
+      for (size_t i = 1; i < owner.shape().size(); ++i) {
+        PrimExpr axis = owner.shape()[i];
+        if (axis.ty() != index_dtype) {
+          axis = prim::cast(axis, index_dtype);
         }
         slot_elems = slot_elems * axis;
       }
-      slot_elems = layout_analyzer.Simplify(slot_elems);
+      slot_elems = layout_analyzer->Simplify(slot_elems);
       PrimExpr compact_slot_bits =
-          slot_elems * make_const(index_dtype, elem_bits);
-      PrimExpr aligned_slot_bits = layout_analyzer.Simplify(
-          indexdiv(compact_slot_bits +
-                       make_const(index_dtype, kVersionAlignmentBits - 1),
-                   make_const(index_dtype, kVersionAlignmentBits)) *
-          make_const(index_dtype, kVersionAlignmentBits));
-      if (layout_analyzer.CanProveEqual(aligned_slot_bits, compact_slot_bits)) {
+          slot_elems * MakeConst(index_dtype, elem_bits);
+      PrimExpr aligned_slot_bits = layout_analyzer->Simplify(
+          tvm::indexdiv(compact_slot_bits +
+                            MakeConst(index_dtype, kVersionAlignmentBits - 1),
+                        MakeConst(index_dtype, kVersionAlignmentBits)) *
+          MakeConst(index_dtype, kVersionAlignmentBits));
+      if (layout_analyzer->CanProveEqual(aligned_slot_bits,
+                                         compact_slot_bits)) {
         continue;
       }
-      // AutoSchedule accounts for the compact slot size when checking UB
-      // capacity. We intentionally do not feed this per-version padding back
-      // into that check: unaligned version slots are expected only in small
-      // kernels where the extra allocation cannot approach the UB limit.
-      PrimExpr physical_extent_bits = layout_analyzer.Simplify(
-          aligned_slot_bits * make_const(index_dtype, num_versions));
-      PrimExpr storage_base = owner->elem_offset.defined()
-                                  ? owner->elem_offset
-                                  : make_const(index_dtype, 0);
-      if (storage_base.dtype() != index_dtype) {
-        storage_base = cast(index_dtype, storage_base);
+      PrimExpr physical_extent_bits = layout_analyzer->Simplify(
+          aligned_slot_bits * MakeConst(index_dtype, num_versions));
+      PrimExpr storage_base = MakeConst(index_dtype, 0);
+      if (auto matched = tirx::MatchShapeStridePattern(owner.ty())) {
+        auto [_, __, offset] = matched.value();
+        (void)_;
+        (void)__;
+        storage_base = offset;
       }
-      PrimExpr storage_base_bits = layout_analyzer.Simplify(
-          storage_base * make_const(index_dtype, elem_bits));
+      if (storage_base.ty() != index_dtype) {
+        storage_base = prim::cast(storage_base, index_dtype);
+      }
+      PrimExpr storage_base_bits = layout_analyzer->Simplify(
+          storage_base * MakeConst(index_dtype, elem_bits));
 
-      layouts.emplace(data,
-                      StorageLayout{storage_base_bits,
-                                    layout_analyzer.Simplify(compact_slot_bits),
-                                    aligned_slot_bits, physical_extent_bits});
+      layouts.emplace(
+          data, StorageLayout{storage_base_bits,
+                              layout_analyzer->Simplify(compact_slot_bits),
+                              aligned_slot_bits, physical_extent_bits});
     }
 
-    arith::Analyzer analyzer;
-    BufferVersionLayoutRewriter rewriter(&analyzer, std::move(layouts));
-    PrimFuncNode *writer = func.CopyOnWrite();
-    writer->body = rewriter(std::move(writer->body));
+    auto rewriter = ffi::make_object<BufferVersionLayoutRewriter>(
+        std::move(layouts), std::move(allocation_collector->alias_parent_));
+    rewriter->AddParamConstraints(func);
+    auto res = rewriter->Mutate(func->body, ffi::InplaceMode::kDisallow);
+    if (!res.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+    }
+    if (func->attrs.defined() &&
+        func->attrs->dict.count(tl::attr::kBufferVersion)) {
+      func = WithoutAttr(std::move(func), tl::attr::kBufferVersion);
+    }
+    if (!rewriter->var_remap_.empty() && func->attrs.defined()) {
+      func = rewriter->RemapFunctionAttrs(std::move(func));
+    }
     return func;
   }
 
 private:
-  using IRMutatorWithAnalyzer::VisitExpr;
-  using IRMutatorWithAnalyzer::VisitExpr_;
-  using IRMutatorWithAnalyzer::VisitStmt;
-  using IRMutatorWithAnalyzer::VisitStmt_;
-
-  BufferVersionLayoutRewriter(arith::Analyzer *analyzer,
-                              StorageLayoutTable layouts)
-      : IRMutatorWithAnalyzer(analyzer), layouts_(std::move(layouts)) {}
-
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tl::attr::kBufferVersion) {
-      return VisitStmt(op->body);
+  ffi::Map<Var, Var> BuildVarRemap() const {
+    ffi::Map<Var, Var> vmap;
+    for (const auto &[old_tv, new_tv] : tensor_remap_) {
+      vmap.Set(old_tv, new_tv);
     }
-    return IRMutatorWithAnalyzer::VisitStmt_(op);
+    return vmap;
   }
 
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    auto node = Downcast<AllocBuffer>(StmtExprMutator::VisitStmt_(op));
-    node.CopyOnWrite()->buffer = GetPhysicalBuffer(node->buffer);
-    return node;
+  tirx::Function RemapFunctionAttrs(tirx::Function func) const {
+    if (!func->attrs.defined() || tensor_remap_.empty()) {
+      return func;
+    }
+    ffi::Map<ffi::String, ffi::Any> dict = func->attrs->dict;
+    if (RemapAscendStorageAttrs(&dict, BuildVarRemap())) {
+      func.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+    }
+    return func;
   }
 
-  Stmt VisitStmt_(const DeclBufferNode *op) final {
-    auto node = Downcast<DeclBuffer>(StmtExprMutator::VisitStmt_(op));
-    node.CopyOnWrite()->buffer = GetPhysicalBuffer(node->buffer);
-    return node;
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto node = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    return RewriteBufferAccess(std::move(node));
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto node = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    return RewriteBufferAccess(std::move(node));
-  }
-
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5U) {
-      Var data = Downcast<Var>(op->args[1]);
-      if (layouts_.count(data)) {
-        Array<PrimExpr> args = op->args;
-        int elem_bits = ElementBits(op->args[0].dtype());
-        PrimExpr old_offset = VisitExpr(op->args[2]);
-        PrimExpr extent = VisitExpr(op->args[3]);
-        PrimExpr new_offset = RewriteCompactOffset(data, old_offset, elem_bits);
-        ValidatePointerSpan(data, old_offset, extent, elem_bits);
-        args.Set(2, std::move(new_offset));
-        args.Set(3, std::move(extent));
-        args.Set(4, VisitExpr(op->args[4]));
-        return Call(op->dtype, op->op, std::move(args), op->span);
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto base = MutateRegionStmtWithoutAttrs(this, op, mode);
+    const bool base_unchanged = base.IsUnchanged();
+    RegionStmt region = std::move(base)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
+    if (region->attrs.defined()) {
+      ffi::Map<ffi::String, ffi::Any> dict = region->attrs->dict;
+      bool changed = false;
+      if (dict.count(tl::attr::kBufferVersion)) {
+        dict.erase(tl::attr::kBufferVersion);
+        changed = true;
+      }
+      if (!tensor_remap_.empty()) {
+        changed |= RemapAscendStorageAttrs(&dict, BuildVarRemap());
+      }
+      if (changed) {
+        region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+        return Stmt(std::move(region));
       }
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(std::move(region));
   }
 
-  template <typename Node> Node RewriteBufferAccess(Node node) {
-    const Var &data = node->buffer->data;
-    if (!layouts_.count(data)) {
-      return node;
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op()) ||
+          call->op.same_as(tirx::decl_tensor_op())) {
+        if (auto tv_opt = op->var.as<TensorVar>()) {
+          TensorVar old_tv = tv_opt.value();
+          TensorVar new_tv = GetPhysicalTensorVar(old_tv);
+          if (!new_tv.same_as(old_tv)) {
+            ffi::Array<Expr> new_args;
+            new_args.reserve(call->args.size());
+            for (const Expr &arg : call->args) {
+              new_args.push_back(Mutate(arg, mode).ValueOrUnchanged(arg));
+            }
+            return Stmt(Bind(new_tv,
+                             Call(new_tv.ty(), call->op, std::move(new_args),
+                                  call->attrs, {new_tv.ty()}, call->loc),
+                             op->loc));
+          }
+        }
+      }
     }
-
-    Array<PrimExpr> compact_offsets = node->buffer->ElemOffset(node->indices);
-    ICHECK_EQ(compact_offsets.size(), 1U)
-        << "Versioned UB aliases must have one compact storage offset, but "
-        << node->buffer << " produced " << compact_offsets;
-    int elem_bits = ElementBits(node->buffer->dtype);
-    PrimExpr new_offset =
-        RewriteCompactOffset(data, compact_offsets[0], elem_bits);
-    auto *writer = node.CopyOnWrite();
-    writer->buffer = GetPhysicalBuffer(node->buffer);
-    writer->indices = {std::move(new_offset)};
-    return node;
+    return Parent::Mutate_(op, mode);
   }
 
-  // Remap a compact element offset (in `elem_bits`-wide elements of the
-  // accessing buffer) so that version `v` starts at its 32-byte-aligned slot.
-  // The stored layout is in bits, so aliases of any dtype resolve consistently.
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     ffi::InplaceMode mode) final {
+    auto base = Parent::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
+    TensorLoad load = std::move(base)
+                          .ValueOrUnchanged(ffi::GetRef<PrimExpr>(op))
+                          .as_or_throw<TensorLoad>();
+    if (auto tv = load->source.as<TensorVar>()) {
+      if (auto orig_tv = ResolveOrigTensorVar(tv.value())) {
+        if (auto root = ResolveLayoutRoot(orig_tv.value())) {
+          ffi::Array<PrimExpr> compact_offsets =
+              orig_tv.value().ty()->ElemOffset(load->indices);
+          ICHECK_EQ(compact_offsets.size(), 1U)
+              << "Versioned UB aliases must have one compact storage offset, "
+                 "but "
+              << orig_tv.value() << " produced " << compact_offsets;
+          int elem_bits = ElementBits(orig_tv.value().dtype());
+          PrimExpr new_offset =
+              RewriteCompactOffset(root.value(), compact_offsets[0], elem_bits);
+          TensorVar phys = GetPhysicalTensorVar(orig_tv.value());
+          return TensorLoad(phys, {std::move(new_offset)}, load->loc);
+        }
+      }
+    }
+    return base_unchanged ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
+                          : ffi::UnchangedOr<PrimExpr>(std::move(load));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto base = Parent::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
+    TensorStore store = std::move(base)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<TensorStore>();
+    if (auto tv = store->dest.as<TensorVar>()) {
+      if (auto orig_tv = ResolveOrigTensorVar(tv.value())) {
+        if (auto root = ResolveLayoutRoot(orig_tv.value())) {
+          ffi::Array<PrimExpr> compact_offsets =
+              orig_tv.value().ty()->ElemOffset(store->indices);
+          ICHECK_EQ(compact_offsets.size(), 1U)
+              << "Versioned UB aliases must have one compact storage offset, "
+                 "but "
+              << orig_tv.value() << " produced " << compact_offsets;
+          int elem_bits = ElementBits(orig_tv.value().dtype());
+          PrimExpr new_offset =
+              RewriteCompactOffset(root.value(), compact_offsets[0], elem_bits);
+          TensorVar phys = GetPhysicalTensorVar(orig_tv.value());
+          return Stmt(TensorStore(phys, {std::move(new_offset)}, store->value,
+                                  store->loc));
+        }
+      }
+    }
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(std::move(store));
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    auto it = var_remap_.find(op);
+    if (it != var_remap_.end()) {
+      return Expr(it->second);
+    }
+    return ffi::Unchanged();
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (auto root = ResolveLayoutRoot(tv.value())) {
+            ffi::Array<PrimExpr> compact_offsets =
+                tv.value().ty()->ElemOffset(load->indices);
+            ICHECK_EQ(compact_offsets.size(), 1U);
+            int elem_bits = ElementBits(tv.value().dtype());
+            PrimExpr old_offset = Mutate(compact_offsets[0], mode)
+                                      .ValueOrUnchanged(compact_offsets[0]);
+            PrimExpr extent =
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            PrimExpr new_offset =
+                RewriteCompactOffset(root.value(), old_offset, elem_bits);
+            ValidatePointerSpan(root.value(), old_offset, extent, elem_bits,
+                                elem_bits);
+            TensorVar phys = GetPhysicalTensorVar(tv.value());
+            return Expr(
+                Call(phys.ty()->DataPtrType(), op->op,
+                     {TensorLoad(phys, {std::move(new_offset)}, load->loc),
+                      std::move(extent),
+                      Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
+                     op->attrs, op->ty_args, op->loc));
+          }
+        }
+      } else {
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent,
+        // rw_mask)
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+        if (unpacked.var.has_value()) {
+          if (auto root =
+                  ExtractRootTensorVar(unpacked.var.value(), alias_parent_);
+              root.has_value() && layouts_.count(root.value())) {
+            PrimExpr old_byte_off =
+                unpacked.has_byte_offset
+                    ? Mutate(unpacked.byte_offset, mode)
+                          .ValueOrUnchanged(unpacked.byte_offset)
+                    : MakeConst(PrimType::Int(32), 0);
+            PrimExpr extent =
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            PrimExpr new_byte_off =
+                RewriteCompactOffset(root.value(), old_byte_off, 8);
+            PrimType elem_ty = GetPtrElementPrimType(op->ty).value_or(
+                unpacked.var.value().as<TensorVar>().has_value()
+                    ? unpacked.var.value().as_or_throw<TensorVar>().dtype()
+                    : PrimType::Int(8));
+            ValidatePointerSpan(root.value(), old_byte_off, extent, 8,
+                                ElementBits(elem_ty));
+            Expr phys_base = op->args[0];
+            if (auto tv = unpacked.var.value().as<TensorVar>()) {
+              TensorVar phys = GetPhysicalTensorVar(tv.value());
+              phys_base = phys.data();
+            } else {
+              Expr orig_var = unpacked.var.value();
+              Expr mutated_var =
+                  Mutate(orig_var, mode).ValueOrUnchanged(orig_var);
+              if (auto tv = mutated_var.as<TensorVar>()) {
+                phys_base = tv.value().data();
+              } else {
+                phys_base = std::move(mutated_var);
+              }
+            }
+            Expr new_base =
+                MakePtrByteOffset(op->ty, std::move(phys_base),
+                                  std::move(new_byte_off), op->args[0]->loc);
+            return Expr(
+                Call(op->ty, op->op,
+                     {std::move(new_base), std::move(extent),
+                      Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
+                     op->attrs, op->ty_args, op->loc));
+          }
+        }
+      }
+    }
+    return Parent::Mutate_(op, mode);
+  }
+
+  ffi::Optional<Var> ResolveLayoutRoot(const TensorVar &tv) const {
+    const VarObj *cur = tv.get();
+    std::unordered_set<const VarObj *> visited;
+    while (cur != nullptr && visited.insert(cur).second) {
+      if (layouts_.count(ffi::GetRef<Var>(cur))) {
+        return ffi::GetRef<Var>(cur);
+      }
+      auto it = alias_parent_.find(cur);
+      if (it == alias_parent_.end()) {
+        break;
+      }
+      cur = it->second;
+    }
+    return std::nullopt;
+  }
+
+  ffi::Optional<TensorVar> ResolveOrigTensorVar(const TensorVar &tv) const {
+    auto it = phys_to_orig_.find(tv.get());
+    if (it != phys_to_orig_.end()) {
+      return it->second;
+    }
+    return tv;
+  }
+
   PrimExpr RewriteCompactOffset(const Var &data, PrimExpr compact_offset,
                                 int elem_bits) {
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
     const StorageLayout &info = layout->second;
-    DataType dtype = compact_offset.dtype();
-    PrimExpr elem_bits_c = make_const(dtype, elem_bits);
+    PrimType dtype = compact_offset.ty();
+    PrimExpr elem_bits_c = MakeConst(dtype, elem_bits);
     PrimExpr storage_base = CastIndex(info.storage_base_bits, dtype);
     PrimExpr compact_slot = CastIndex(info.compact_slot_bits, dtype);
     PrimExpr aligned_slot = CastIndex(info.aligned_slot_bits, dtype);
     PrimExpr relative = compact_offset * elem_bits_c - storage_base;
-    PrimExpr version = indexdiv(relative, compact_slot);
-    PrimExpr inner = indexmod(relative, compact_slot);
+    PrimExpr version = tvm::indexdiv(relative, compact_slot);
+    PrimExpr inner = tvm::indexmod(relative, compact_slot);
     PrimExpr new_bits = storage_base + version * aligned_slot + inner;
-    return analyzer_->Simplify(indexdiv(new_bits, elem_bits_c));
+    return GetSyncedAnalyzer()->Simplify(tvm::indexdiv(new_bits, elem_bits_c));
   }
 
   void ValidatePointerSpan(const Var &data, PrimExpr compact_offset,
-                           PrimExpr extent, int elem_bits) {
+                           PrimExpr extent, int offset_elem_bits,
+                           int extent_elem_bits) {
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
-    DataType dtype = compact_offset.dtype();
-    PrimExpr elem_bits_c = make_const(dtype, elem_bits);
+    PrimType dtype = compact_offset.ty();
+    PrimExpr offset_bits_c = MakeConst(dtype, offset_elem_bits);
+    PrimExpr extent_bits_c = MakeConst(dtype, extent_elem_bits);
     PrimExpr storage_base = CastIndex(layout->second.storage_base_bits, dtype);
     PrimExpr compact_slot = CastIndex(layout->second.compact_slot_bits, dtype);
-    if (extent.dtype() != dtype) {
-      extent = cast(dtype, extent);
+    if (extent.ty() != dtype) {
+      extent = prim::cast(extent, dtype);
     }
-    PrimExpr inner =
-        indexmod(compact_offset * elem_bits_c - storage_base, compact_slot);
-    if (analyzer_->CanProve(inner + extent * elem_bits_c > compact_slot)) {
-      LOG(FATAL) << "tvm_access_ptr for versioned buffer " << data->name_hint
+    PrimExpr inner = tvm::indexmod(
+        compact_offset * offset_bits_c - storage_base, compact_slot);
+    if (GetSyncedAnalyzer()->CanProve(inner + extent * extent_bits_c >
+                                      compact_slot)) {
+      LOG(FATAL) << "tl.access_ptr for versioned buffer " << data->name
                  << " crosses a 32-byte-aligned version slot: offset="
                  << compact_offset << ", extent=" << extent
                  << ", compact_slot_bits=" << compact_slot;
     }
   }
 
-  static int ElementBits(DataType dtype) {
+  static int ElementBits(const PrimType &dtype) {
     return dtype.bits() * dtype.lanes();
   }
 
-  PrimExpr CastIndex(PrimExpr value, DataType dtype) const {
-    if (value.dtype() != dtype) {
-      value = cast(dtype, value);
+  PrimExpr CastIndex(PrimExpr value, const PrimType &dtype) const {
+    if (value.ty() != dtype) {
+      value = prim::cast(value, dtype);
     }
     return value;
   }
 
-  Buffer GetPhysicalBuffer(Buffer buffer) {
-    auto cached = buffer_remap_.find(buffer);
-    if (cached != buffer_remap_.end()) {
+  TensorVar GetPhysicalTensorVar(const TensorVar &tv) {
+    auto cached = var_remap_.find(tv.get());
+    if (cached != var_remap_.end()) {
       return cached->second;
     }
-    Buffer original = buffer;
-    auto layout = layouts_.find(buffer->data);
-    if (layout != layouts_.end()) {
-      const StorageLayout &info = layout->second;
-      // The physical extent is dtype-agnostic (kept in bits); express it in
-      // this alias's own element count so a dtype-changing view resolves
-      // against the same shared storage.
-      int elem_bits = ElementBits(buffer->dtype);
-      DataType extent_dtype = info.physical_extent_bits.dtype();
-      PrimExpr extent_elems = analyzer_->Simplify(indexdiv(
-          info.physical_extent_bits, make_const(extent_dtype, elem_bits)));
-      buffer = Buffer(buffer->data, buffer->dtype, {extent_elems}, {},
-                      make_const(extent_dtype, 0), buffer->name,
-                      buffer->data_alignment, buffer->offset_factor,
-                      buffer->buffer_type, {}, buffer->span);
+    auto root_opt = ResolveLayoutRoot(tv);
+    if (!root_opt.has_value()) {
+      return tv;
     }
-    buffer_remap_.emplace(std::move(original), buffer);
-    return buffer;
+    const StorageLayout &info = layouts_.at(root_opt.value());
+    int elem_bits = ElementBits(tv.dtype());
+    PrimType extent_dtype = info.physical_extent_bits.ty();
+    PrimExpr extent_elems = GetSyncedAnalyzer()->Simplify(tvm::indexdiv(
+        info.physical_extent_bits, MakeConst(extent_dtype, elem_bits)));
+    TensorType phys_ty({extent_elems}, tv.dtype(), tv.scope(),
+                       tv.ty()->data_alignment, std::nullopt, tv->loc);
+    TensorVar phys(tv->name, std::move(phys_ty), tv->loc);
+    var_remap_.emplace(tv.get(), phys);
+    phys_to_orig_.emplace(phys.get(), tv);
+    tensor_remap_.emplace_back(tv, phys);
+    return phys;
   }
 
   StorageLayoutTable layouts_;
-  std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>
-      buffer_remap_;
+  std::unordered_map<const VarObj *, const VarObj *> alias_parent_;
+  std::unordered_map<const VarObj *, TensorVar> var_remap_;
+  std::unordered_map<const VarObj *, TensorVar> phys_to_orig_;
+  std::vector<std::pair<TensorVar, TensorVar>> tensor_remap_;
 };
 
-PrimFunc RewriteBufferVersionLayout(PrimFunc func) {
+tirx::Function RewriteBufferVersionLayout(tirx::Function func) {
   return BufferVersionLayoutRewriter::Rewrite(std::move(func));
 }
 
@@ -402,12 +664,14 @@ PrimFunc RewriteBufferVersionLayout(PrimFunc func) {
 namespace transform {
 
 tirx::transform::Pass RewriteAscendBufferVersionLayout() {
-  auto pass_func = [](PrimFunc func, const IRModule &mod,
+  auto pass_func = [](tirx::Function func, const IRModule &mod,
                       const tirx::transform::PassContext &ctx) {
+    (void)mod;
+    (void)ctx;
     return RewriteBufferVersionLayout(std::move(func));
   };
-  return tirx::transform::CreatePrimFuncPass(
-      pass_func, 0, "tl.RewriteAscendBufferVersionLayout", {});
+  return tirx::transform::CreateFunctionPass(
+      pass_func, 0, "tl.RewriteAscendBufferVersionLayout");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

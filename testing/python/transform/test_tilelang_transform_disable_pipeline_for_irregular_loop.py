@@ -7,16 +7,18 @@ producing CUDA that nvcc rejects. The pass strips the pipeline annotations
 from such loops so they lower as plain sequential loops.
 """
 
-from tilelang import tvm as tvm
+import tvm_ffi
+
+import tvm_tirx
 import tilelang as tl
 import tilelang.testing
 import tilelang.language as T
-from tvm import tirx
-from tvm.tirx import Evaluate, For, PyStmtExprVisitor
 
-sm89_target = tvm.target.Target({"kind": "cuda", "arch": "sm_89"})
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
+
+sm89_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_89"})
 # Warp specialization needs TMA (sm_90+); used for the ordering tests below.
-sm90_target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+sm90_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
 _AUTO_WS_CONFIG = {tl.PassConfigKey.TL_ENABLE_AUTO_WARP_SPECIALIZATION.value: "role_based"}
 
 
@@ -25,8 +27,8 @@ def _run_prologue(func, target=sm90_target, pass_config=None):
     # pipeline planning) and returns the lowered function as a string.
     from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    with target, tvm.transform.PassContext(config=pass_config or {}):
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    with tvm_tirx.transform.PassContext(config=pass_config or {}):
         mod = CUDAPassPipelineBodyPrologue(mod, target)
     return str(mod["main"])
 
@@ -98,37 +100,8 @@ def _make_nested_break():
     return main
 
 
-@tirx.functor.visitor
-class _StrayExitChecker(PyStmtExprVisitor):
-    """Records continue_loop/break_loop Evaluates outside any For."""
-
-    def __init__(self):
-        super().__init__()
-        self.depth = 0
-        self.stray = []
-
-    def visit_for_(self, op: For) -> None:
-        self.depth += 1
-        self.visit_stmt(op.body)
-        self.depth -= 1
-
-    def visit_evaluate_(self, op: Evaluate) -> None:
-        if (
-            isinstance(op.value, tirx.Call)
-            and op.value.op.name
-            in (
-                "tir.continue_loop",
-                "tir.break_loop",
-                "tirx.continue_loop",
-                "tirx.break_loop",
-            )
-            and self.depth == 0
-        ):
-            self.stray.append(op.value.op.name)
-
-
 def _run(func, target=sm89_target):
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.IfStmtBinding()(mod)
     mod = tl.transform.DisablePipelineForIrregularLoop()(mod)
@@ -148,9 +121,44 @@ def _is_pipelined(func) -> bool:
 
 
 def _stray_exits(func) -> list[str]:
-    checker = _StrayExitChecker()
-    checker.visit_stmt(func.body)
-    return checker.stray
+    depth = 0
+    stray: list[str] = []
+
+    def on_for(node, visitor):
+        nonlocal depth
+        depth += 1
+        visitor.default_visit(node)
+        depth -= 1
+
+    def on_break(node, visitor):
+        if depth == 0:
+            stray.append("ir.Break")
+        return visitor.default_visit(node)
+
+    def on_continue(node, visitor):
+        if depth == 0:
+            stray.append("ir.Continue")
+        return visitor.default_visit(node)
+
+    def on_call(node, visitor):
+        if (
+            isinstance(node.op, ir.Op)
+            and node.op.name in ("tir.continue_loop", "tir.break_loop", "tirx.continue_loop", "tirx.break_loop")
+            and depth == 0
+        ):
+            stray.append(node.op.name)
+        return visitor.default_visit(node)
+
+    tvm_ffi.structural_visit(
+        func.body,
+        [
+            (ir.For, on_for),
+            (ir.Break, on_break),
+            (ir.Continue, on_continue),
+            (ir.Call, on_call),
+        ],
+    )
+    return stray
 
 
 def test_continue_in_pipelined_loop_is_not_pipelined():

@@ -3,7 +3,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.engine.host_mapped import get_host_mapped_params
 from tilelang.jit.exceptions import JITNoBuilderError
 
@@ -18,14 +18,14 @@ def test_annotation_is_function_metadata_and_round_trips():
                 dst[i] = src[i]
 
     assert get_host_mapped_params(kernel) == (0, 1)
-    assert all(buf.scope() == "global" for buf in kernel.buffer_map.values())
-    restored = tvm.ir.load_json(tvm.ir.save_json(kernel))
+    assert all(tvm_tirx.tirx.is_tensor_var(p) and str(p.scope()) == "global" for p in kernel.params)
+    restored = tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(kernel))
     assert get_host_mapped_params(restored) == (0, 1)
-    tvm.ir.assert_structural_equal(kernel, restored)
+    tvm_tirx.ir.assert_structural_equal(kernel, restored)
 
 
 def test_annotation_requires_buffer():
-    with pytest.raises(TypeError, match="expects Buffer"):
+    with pytest.raises(TypeError, match="expects tensor arguments"):
 
         @T.prim_func
         def kernel(dst: T.Tensor((16,), T.float32)):
@@ -55,7 +55,7 @@ def test_unsupported_launcher_rejects_annotation(backend):
         T.evaluate(0)
 
     with pytest.raises(ValueError, match="currently require"):
-        validate_host_mapped_params(kernel, tvm.target.Target("cuda"), backend)
+        validate_host_mapped_params(kernel, tvm_tirx.target.Target("cuda"), backend)
 
 
 def test_host_mapped_output_must_be_explicit():

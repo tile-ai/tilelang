@@ -6,18 +6,15 @@ from itertools import chain
 from typing import Union
 from collections.abc import Sequence
 
-import tvm
 import tvm_ffi
-from tvm.ir import PrimExpr, Range
-from tvm.ir.base import Node
-from tvm.runtime import Scriptable
+from tvm_tirx.ir import Expr, Node, Range, Scriptable
 
 from tilelang._typing import BufferLikeType
 from . import _cute_ffi_api
 from .swizzle_mode import SwizzleMode
 
-PyIntTuple = Union[int, PrimExpr, "ScaledBasis", tuple]
-IntTupleLike = Union[int, PrimExpr, "ScaledBasis", Sequence, "IntTuple"]
+PyIntTuple = Union[int, Expr, "ScaledBasis", tuple]
+IntTupleLike = Union[int, Expr, "ScaledBasis", Sequence, "IntTuple"]
 ModeLike = int | Sequence[int]
 
 
@@ -42,7 +39,7 @@ def from_python(value: IntTupleLike) -> IntTuple:
         return _cute_ffi_api.make_int_tuple_tuple([from_python(v) for v in value])
     if isinstance(value, int):
         return _cute_ffi_api.make_int_const(int(value))
-    if isinstance(value, PrimExpr):
+    if isinstance(value, Expr):
         return _cute_ffi_api.make_int_expr(value)
     if isinstance(value, ScaledBasis):
         return _cute_ffi_api.make_scaled_basis(from_python(value.value), list(value.mode))
@@ -69,6 +66,9 @@ class Swizzle(Node, Scriptable):
     def parse(text: str) -> Swizzle:
         return _cute_ffi_api.swizzle_parse(text)
 
+    def __repr__(self) -> str:
+        return tvm_ffi.Object.__repr__(self)
+
 
 @tvm_ffi.register_object("tl.cute.IntTuple")
 class IntTuple(Node, Scriptable):
@@ -88,6 +88,9 @@ class IntTuple(Node, Scriptable):
     def parse(text: str) -> IntTuple:
         return _cute_ffi_api.int_tuple_parse(text)
 
+    def __repr__(self) -> str:
+        return tvm_ffi.Object.__repr__(self)
+
 
 @tvm_ffi.register_object("tl.cute.IntTupleConst")
 class IntTupleConst(IntTuple):
@@ -96,7 +99,7 @@ class IntTupleConst(IntTuple):
 
 @tvm_ffi.register_object("tl.cute.IntTuplePrimExpr")
 class IntTuplePrimExpr(IntTuple):
-    value: PrimExpr
+    value: Expr
 
 
 @tvm_ffi.register_object("tl.cute.IntTupleScaledBasis")
@@ -192,6 +195,9 @@ class Layout(Node, Scriptable):
             return list(result) if isinstance(result, tuple) else [result]
 
         return TileLangLayout(shape, forward)
+
+    def __repr__(self) -> str:
+        return tvm_ffi.Object.__repr__(self)
 
 
 def rank(layout: Layout) -> int:
@@ -301,10 +307,14 @@ class ComposedLayout(Node, Scriptable):
         mode = _cute_ffi_api.composed_layout_from_tilelang(layout, least_b_bits)
         if buffer is None or mode is None:
             return mode
+        from tilelang.language.dtypes import get_storage_dtype
         from tilelang.layout.swizzle import _get_buffer_info
 
         _, _, dtype = _get_buffer_info(buffer)
-        return mode.recast(int(tvm.DataType(dtype).bits), 8)
+        return mode.recast(int(get_storage_dtype(dtype).bits), 8)
+
+    def __repr__(self) -> str:
+        return tvm_ffi.Object.__repr__(self)
 
 
 def restrict(layout: Layout, region: Sequence[Range]) -> tuple[PyIntTuple, Layout]:

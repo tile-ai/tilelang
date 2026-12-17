@@ -8,12 +8,14 @@
 
 #include <tvm/target/target.h>
 
+#include "support/tl_export.h"
+
 namespace tvm {
 namespace tl {
 
-bool TargetIsMetal(Target target);
-int TargetMetalGetWarpSize(Target target);
-bool TargetMetalSupportsMetal4(Target target);
+TL_DLL bool TargetIsMetal(Target target);
+TL_DLL int TargetMetalGetWarpSize(Target target);
+TL_DLL bool TargetMetalSupportsMetal4(Target target);
 
 } // namespace tl
 } // namespace tvm

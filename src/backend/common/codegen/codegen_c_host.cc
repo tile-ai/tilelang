@@ -1,46 +1,100 @@
 /*!
  * \file codegen_c_host.cc
  */
-#include "codegen_c_host.h"
-#include "config.h"
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
+#include "backend/common/codegen/codegen_c_host.h"
 
+#include <tvm/codegen/codegen.h>
+#include <tvm/ffi/container/shape.h>
 #include <tvm/ffi/extra/module.h>
-#include <tvm/target/codegen.h>
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/module.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "op/builtin.h"
-
-// For escaping strings embedded into generated C sources
-#include "support/str_escape.h"
+#include "config.h"
+#include "op/tl_ops.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
 
-using namespace ffi;
+namespace {
+
+enum class FloatNaNStatus {
+  kUnknown,
+  kKnownNaN,
+  kKnownNotNaN,
+};
+
+inline FloatNaNStatus GetFloatNaNStatus(const PrimExpr &expr) {
+  const FloatImmObj *value = expr.as<FloatImmObj>();
+  if (const auto *broadcast = expr.as<prim::BroadcastObj>()) {
+    value = broadcast->value.as<FloatImmObj>();
+  }
+  if (value == nullptr) {
+    return FloatNaNStatus::kUnknown;
+  }
+  return std::isnan(value->value) ? FloatNaNStatus::kKnownNaN
+                                  : FloatNaNStatus::kKnownNotNaN;
+}
+
+inline bool IsOpaqueHostPtr(const PtrTypeObj *ptr) {
+  if (ptr == nullptr) {
+    return false;
+  }
+  if (ptr->element_type.as<tirx::TensorMapTypeObj>() != nullptr) {
+    return true;
+  }
+  if (const auto *elem = ptr->element_type.as<PrimTypeObj>()) {
+    const DLDataType dt = elem->dtype;
+    if (dt.lanes != 1) {
+      return true;
+    }
+    if (dt.code == DLDataTypeCode::kDLFloat) {
+      return dt.bits != 32 && dt.bits != 64;
+    }
+    if (dt.code == DLDataTypeCode::kDLInt ||
+        dt.code == DLDataTypeCode::kDLUInt) {
+      return dt.bits != 8 && dt.bits != 16 && dt.bits != 32 && dt.bits != 64;
+    }
+    if (dt.code == DLDataTypeCode::kDLBool) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+} // namespace
 
 CodeGenCHost::CodeGenCHost() {
-  module_name_ = name_supply_->FreshName(symbol::tvm_ffi_library_ctx);
+  module_name_ = name_supply_->FreshName(ffi::symbol::tvm_ffi_library_ctx);
 }
 
 void CodeGenCHost::Init(bool output_ssa, bool emit_asserts,
-                        bool emit_fwd_func_decl, std::string target_str,
-                        const std::unordered_set<std::string> &devices) {
+                        bool emit_fwd_func_decl, std::string target_str) {
   emit_asserts_ = emit_asserts;
   emit_fwd_func_decl_ = emit_fwd_func_decl;
-  declared_globals_.clear();
+  packed_globals_.clear();
   preamble_stream_ << "// tilelang target: " << target_str << "\n";
   preamble_stream_ << "#define TVM_EXPORTS\n";
+  preamble_stream_ << "#include \"tvm/ffi/extra/c_env_api.h\"\n";
   preamble_stream_ << "#include \"tvm/runtime/base.h\"\n";
   preamble_stream_ << "#include \"tvm/runtime/c_backend_api.h\"\n";
   preamble_stream_ << "#include \"tvm/ffi/c_api.h\"\n";
+  preamble_stream_ << "#define TVM_DLL TVM_FFI_DLL_EXPORT\n";
   preamble_stream_ << "#include <math.h>\n";
   // snprintf for richer assert messages with actual values
   preamble_stream_ << "#include <stdio.h>\n";
@@ -53,67 +107,72 @@ void CodeGenCHost::Init(bool output_ssa, bool emit_asserts,
   preamble_stream_ << "#define TL_ALIGN(N) __attribute__((aligned(N)))\n";
   preamble_stream_ << "#endif\n";
 
-  preamble_stream_ << "#ifdef __OBJC__\n";
-  preamble_stream_ << "#include \"tvm/runtime/device_api.h\"\n";
-  preamble_stream_ << "#include \"tvm/ffi/function.h\"\n";
-
-  preamble_stream_ << "#include <Metal/Metal.h>\n";
-  preamble_stream_ << "#include <Foundation/Foundation.h>\n";
-
-  preamble_stream_ << "#include <torch/mps.h>\n";
-  preamble_stream_ << "#endif\n";
-
   CodeGenCHost::InitGlobalContext();
-  tvm::codegen::CodeGenC::Init(output_ssa);
+  tvm::tl::codegen::CodeGenC::Init(output_ssa);
+}
+
+void CodeGenCHost::InitFuncState(const tirx::Function &func) {
+  tvm::tl::codegen::CodeGenTileLangCBase::InitFuncState(func);
+  object_frame_ = any_frame_ = "NULL";
+  object_frame_count_ = any_frame_count_ = 0;
+  // Keep parameters and locals from shadowing a handle or callback emitted for
+  // a prior function.
+  for (const auto &[_, names] : packed_globals_) {
+    name_supply_->ReserveName(names.handle);
+    name_supply_->ReserveName(names.initializer);
+  }
 }
 
 void CodeGenCHost::InitGlobalContext() {
-  decl_stream << "void* " << symbol::tvm_ffi_library_ctx << " = NULL;\n";
-}
-
-void CodeGenCHost::DefineModuleName() {
-  decl_stream << "void* " << module_name_ << " = NULL;\n";
+  decl_stream << "void* " << ffi::symbol::tvm_ffi_library_ctx << " = NULL;\n";
 }
 
 void CodeGenCHost::AddFunction(const tvm::GlobalVar &gvar,
-                               const tvm::tirx::PrimFunc &func) {
+                               const tvm::tirx::Function &func) {
   return AddFunction(gvar, func, /*emit_fwd_func_decl=*/false);
 }
 
 void CodeGenCHost::AddFunction(const tvm::GlobalVar &gvar,
-                               const tvm::tirx::PrimFunc &func,
+                               const tvm::tirx::Function &func,
                                bool emit_fwd_func_decl) {
-  auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol);
+  if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+    DeclareFunction(gvar, func);
+    return;
+  }
+  auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol);
   if (global_symbol) {
     function_names_.push_back(global_symbol.value());
   }
 
   emit_fwd_func_decl_ = emit_fwd_func_decl;
-  tvm::codegen::CodeGenC::AddFunction(gvar, func);
-  if (func->HasNonzeroAttr(tvm::tirx::attr::kIsEntryFunc) && !has_main_func_) {
+  tvm::tl::codegen::CodeGenC::AddFunction(gvar, func);
+  if (func->HasNonzeroAttr(tvm::tirx::attr::kIsEntryFunc.name) &&
+      !has_tvm_ffi_main_func_) {
     ICHECK(global_symbol.has_value())
         << "CodeGenCHost: The entry func must have the global_symbol "
            "attribute, "
         << "but function " << gvar << " only has attributes " << func->attrs;
-    if (global_symbol.value() != symbol::tvm_ffi_main) {
-      function_names_.push_back(symbol::tvm_ffi_main);
+    if (global_symbol.value() != ffi::symbol::tvm_ffi_main) {
+      function_names_.push_back(ffi::symbol::tvm_ffi_main);
       stream << "// CodegenC: NOTE: Auto-generated entry function\n";
       PrintFuncPrefix(stream);
       PrintType(func->ret_type, stream);
-      stream << " " << symbol::tvm_ffi_main
+      stream << " " << ffi::symbol::tvm_ffi_main
              << "(void* self, void* args,int num_args, void* result) {\n";
       stream << "  return " << static_cast<std::string>(global_symbol.value())
              << "(self, args, num_args, result);\n";
       stream << "}\n";
     }
-    has_main_func_ = true;
+    has_tvm_ffi_main_func_ = true;
   }
 }
 
 void CodeGenCHost::GenerateForwardFunctionDeclarations(
-    String global_symbol, const Array<tvm::Type> &arg_types,
+    ffi::String global_symbol, const ffi::Array<tvm::Type> &arg_types,
     const tvm::Type &ret_type) {
-  if (!emit_fwd_func_decl_) {
+  // Runtime declarations come from the included ABI headers. Reconstructing
+  // them from IR would lose const qualifiers on their borrowed pointer inputs.
+  if (!emit_fwd_func_decl_ || global_symbol.starts_with("TVMFFI")) {
     return;
   }
   for (auto &func_already_defined : GetFunctionNames()) {
@@ -128,7 +187,7 @@ void CodeGenCHost::GenerateForwardFunctionDeclarations(
     if (i > 0) {
       fwd_decl_stream << ", ";
     }
-    tvm::codegen::CodeGenSourceBase::PrintType(arg_types[i], fwd_decl_stream);
+    this->PrintType(arg_types[i], fwd_decl_stream);
   }
   fwd_decl_stream << ");\n";
 }
@@ -136,26 +195,22 @@ void CodeGenCHost::GenerateForwardFunctionDeclarations(
 void CodeGenCHost::PrintFuncPrefix(std::ostream &os) { // NOLINT(*)
   os << "#ifdef __cplusplus\n"
      << "extern \"C\"\n"
-     << "#endif\n";
+     << "#endif\n"
+     << "TVM_DLL ";
 }
 
-void CodeGenCHost::PrintType(tvm::DataType t, std::ostream &os) { // NOLINT(*)
-  int lanes = t.lanes();
-  if (t.is_handle()) {
-    ICHECK_EQ(lanes, 1) << "does not support vector types";
-    os << "void*";
-    return;
-  }
-  if (t.is_void()) {
+void CodeGenCHost::PrintType(const PrimType &t, std::ostream &os) { // NOLINT(*)
+  if (t.IsVoid()) {
     os << "void";
     return;
   }
-  if (t == tvm::DataType::Bool()) {
+  int lanes = t.lanes();
+  if (t.MatchesCode(DLDataTypeCode::kDLBool) && lanes == 1) {
     os << "bool";
     return;
   }
   bool fail = false;
-  if (t.is_float()) {
+  if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
     switch (t.bits()) {
     case 16:
       os << "half";
@@ -177,12 +232,12 @@ void CodeGenCHost::PrintType(tvm::DataType t, std::ostream &os) { // NOLINT(*)
       return;
     }
   }
-  if (t.is_bfloat16()) {
+  if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) && lanes == 1) {
     os << "__bf16";
     return;
   }
-  if (t.is_int() || t.is_uint()) {
-    if (t.is_uint()) {
+  if (t.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+    if (t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       os << 'u';
     }
     switch (t.bits()) {
@@ -212,15 +267,31 @@ void CodeGenCHost::PrintType(tvm::DataType t, std::ostream &os) { // NOLINT(*)
       return;
     }
   }
-  LOG(FATAL) << "Cannot convert type " << t << " to C type";
+  TVM_FFI_THROW(InternalError)
+      << "Cannot convert type " << t->dtype << " to C type";
 }
 
-void CodeGenCHost::VisitExpr_(const tvm::tirx::BroadcastNode *op,
-                              std::ostream &os) { // NOLINT(*)
-  std::string v = PrintExpr(op->value);
-  int lanes = op->dtype.lanes();
+void CodeGenCHost::PrintType(const Type &type, std::ostream &os) {
+  if (type.as<ObjectTypeObj>()) {
+    os << "TVMFFIObjectHandle";
+  } else if (type.as<AnyTypeObj>()) {
+    os << "TVMFFIAny";
+  } else if (IsOpaqueHostPtr(type.as<PtrTypeObj>())) {
+    // Host C stubs only include standard C ABI headers and pass device data
+    // pointers (e.g. half/bfloat16/fp8/fp4/grid_constant) opaquely.
+    os << "void*";
+  } else {
+    tvm::tl::codegen::CodeGenC::PrintType(type, os);
+  }
+}
+
+void CodeGenCHost::Dispatch_(const prim::BroadcastObj *op,
+                             std::ostream &os) { // NOLINT(*)
+  std::string v = PrintExprToSSA(op->value);
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
+  int lanes = dtype.lanes();
   os << "((";
-  PrintType(op->dtype, os);
+  PrintType(dtype, os);
   os << ")(";
   for (int i = 0; i < lanes; ++i) {
     if (i != 0)
@@ -230,156 +301,276 @@ void CodeGenCHost::VisitExpr_(const tvm::tirx::BroadcastNode *op,
   os << "))";
 }
 
-void CodeGenCHost::PrintGetFuncFromBackend(
-    const std::string &func_name, const std::string &packed_func_name) {
-  this->PrintIndent();
-  this->stream << "if (" << packed_func_name << " == NULL) {\n";
-  int packed_func_if_scope = this->BeginScope();
-  this->PrintIndent();
-  this->stream << "if (TVMBackendGetFuncFromEnv(" << module_name_ << ", \""
-               << func_name << "\""
-               << ", &" << packed_func_name << ") != 0) {\n";
-  int get_func_env_scope = this->BeginScope();
-  this->PrintIndent();
-  this->stream << "return -1;\n";
-  this->EndScope(get_func_env_scope);
-  this->PrintIndent();
-  this->stream << "}\n";
-  this->EndScope(packed_func_if_scope);
-  this->PrintIndent();
-  this->stream << "}\n";
+void CodeGenCHost::DeclareFrameCleanup() {
+  if (managed_cleanup_declared_)
+    return;
+  managed_cleanup_declared_ = true;
+  decl_stream << R"(
+// Match the runtime's cold-code convention with C-compatible syntax.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold))
+#endif
+static void __tvm_managed_cleanup_on_error(TVMFFIObjectHandle* objects, int64_t nobj,
+                                          TVMFFIAny* anys, int64_t nany) {
+  TVMFFIObjectHandle primary = NULL;
+  TVMFFIErrorMoveFromRaised(&primary);
+  for (int64_t i = 0; i < nobj; ++i) {
+    TVMFFIObjectHandle value = objects[i];
+    objects[i] = NULL;
+    if (value) TVMFFIObjectDecRef(value);
+  }
+  for (int64_t i = 0; i < nany; ++i) {
+    TVMFFIAny value = anys[i];
+    anys[i].type_index = kTVMFFINone;
+    anys[i].zero_padding = 0;
+    anys[i].v_int64 = 0;
+    if (value.type_index >= kTVMFFIStaticObjectBegin) TVMFFIObjectDecRef(value.v_obj);
+  }
+  TVMFFIErrorSetRaised(primary);
+  if (primary) TVMFFIObjectDecRef(primary);
+}
+)";
 }
 
-std::string CodeGenCHost::PrintCallPacked(const tvm::tirx::CallNode *op) {
-  using namespace tvm::tirx;
-  const StringImmNode *func_name = op->args[0].as<StringImmNode>();
-  ICHECK(func_name != nullptr)
-      << "tvm_call_[c]packed_lowered expects first argument as function name";
-  int64_t begin = op->args[2].as<IntImmNode>()->value;
-  int64_t end = op->args[3].as<IntImmNode>()->value;
-  int64_t num_args = end - begin;
-  ICHECK_GE(num_args, 0);
-
-  std::string packed_func_name;
-  if (op->op.same_as(builtin::tvm_call_packed_lowered())) {
-    packed_func_name = GetPackedName(op);
-    this->PrintGetFuncFromBackend(func_name->value, packed_func_name);
-  } else {
-    // directly use the original symbol
-    ICHECK(op->op.same_as(builtin::tvm_call_cpacked_lowered()));
-    packed_func_name = symbol::tvm_ffi_symbol_prefix + func_name->value;
+void CodeGenCHost::EmitFrameCleanup(const std::string &scratch_result) {
+  bool has_frames = object_frame_count_ || any_frame_count_;
+  if (!has_frames && scratch_result.empty())
+    return;
+  DeclareFrameCleanup();
+  if (!scratch_result.empty()) {
+    // A failing packed callee can leave an owned value in the ordinary result
+    // cell.
+    PrintIndent();
+    stream << "__tvm_managed_cleanup_on_error(NULL, 0, " << scratch_result
+           << ", 1);\n";
   }
-
-  std::string args_stack = PrintExpr(op->args[1]);
-  this->PrintIndent();
-  std::string result = name_supply_->FreshName("result");
-  if (is_in_metal_context) {
-    this->stream << "__block ";
+  if (has_frames) {
+    PrintIndent();
+    stream << "__tvm_managed_cleanup_on_error(" << object_frame_ << ", "
+           << object_frame_count_ << ", " << any_frame_ << ", "
+           << any_frame_count_ << ");\n";
   }
-  this->stream << "TVMFFIAny " << result << ";\n";
-  this->PrintIndent();
-  // must make sure type_index is set to none
-  this->stream << result << ".type_index = kTVMFFINone;\n";
-  this->PrintIndent();
-  this->stream << result << ".zero_padding = 0;\n";
-  this->PrintIndent();
-  this->stream << result << ".v_int64 = 0;\n";
-
-  int metal_scope;
-  std::string metal_result;
-  if (is_in_metal_context) {
-    metal_result = name_supply_->FreshName("metal_ret");
-    this->PrintLine("__block int ", metal_result, " = 0;");
-    this->PrintLine("auto serialQueue = torch::mps::get_dispatch_queue();");
-    this->PrintLine("dispatch_sync(serialQueue, ^() {");
-    metal_scope = this->BeginScope();
-
-    this->PrintLine("const id<MTLCommandBuffer> commandBuffer = "
-                    "torch::mps::get_command_buffer();");
-    this->PrintLine(
-        "const auto f = tvm::ffi::Function::GetGlobal(\"metal.SetStream\");");
-    this->PrintLine("(*f)(static_cast<TVMStreamHandle>(commandBuffer));");
-  }
-
-  this->PrintIndent();
-  if (op->op.same_as(builtin::tvm_call_packed_lowered())) {
-    this->stream << "if (TVMFFIFunctionCall(" << packed_func_name << ", ";
-  } else {
-    this->stream << "if (" << packed_func_name << "(NULL, ";
-  }
-  this->stream << "(TVMFFIAny*) " << args_stack << ", " << num_args << ", "
-               << "&" << result << ") != 0) {\n";
-  int func_call_scope = this->BeginScope();
-  if (is_in_metal_context) {
-    this->PrintLine(metal_result, " = -1;");
-  } else {
-    this->PrintLine("return -1;");
-  }
-  this->EndScope(func_call_scope);
-
-  this->PrintLine("}");
-
-  if (is_in_metal_context) {
-    this->EndScope(metal_scope);
-    this->PrintLine("});");
-    this->PrintLine("if (", metal_result, " != 0) return ", metal_result, ";");
-  }
-  return result;
 }
 
-std::string CodeGenCHost::GetPackedName(const tvm::tirx::CallNode *op) {
-  using namespace tvm::tirx;
-  const StringImmNode *s = op->args[0].as<StringImmNode>();
-  ICHECK(s != nullptr)
-      << "tvm_call_packed_lowered expects first argument as function name";
-  std::string func_name = s->value;
-  std::string packed_func_name = func_name + "_packed";
-  std::string unique_name;
-  auto it = declared_globals_.find(packed_func_name);
-  if (it != declared_globals_.end()) {
-    unique_name = it->second;
-  } else {
-    unique_name = name_supply_->FreshName(packed_func_name);
-    declared_globals_[packed_func_name] = unique_name;
-    decl_stream << "static void* " << unique_name << " = NULL;\n";
-  }
-  return unique_name;
+void CodeGenCHost::CheckRuntimeStatus(const std::string &call,
+                                      const std::string &scratch_result) {
+  auto status = name_supply_->FreshName("status");
+  PrintIndent();
+  stream << "int " << status << " = " << call << ";\n";
+  PrintIndent();
+  stream << "if (" << status << " != 0) {\n";
+  auto scope = BeginScope();
+  EmitFrameCleanup(scratch_result);
+  PrintIndent();
+  stream << "return " << status << ";\n";
+  EndScope(scope);
+  PrintIndent();
+  stream << "}\n";
 }
 
-void CodeGenCHost::VisitExpr_(const tvm::tirx::CallNode *op,
-                              std::ostream &os) { // NOLINT(*)
-  using namespace tvm::tirx;
-  if (op->op.same_as(tl::tvm_ffi_call_with_result())) {
-    ICHECK_EQ(op->args.size(), 4U);
-    const auto *func_name = op->args[0].as<StringImmNode>();
-    const auto *num_args = op->args[2].as<IntImmNode>();
-    ICHECK(func_name != nullptr);
-    ICHECK(num_args != nullptr);
+std::string
+CodeGenCHost::PrintGetFuncFromBackend(const std::string &func_name) {
+  auto [it, inserted] = packed_globals_.try_emplace(func_name);
+  PackedGlobalNames &names = it->second;
+  if (inserted) {
+    auto fresh_global = [&](const std::string &hint) {
+      std::string name;
+      do {
+        name = name_supply_->FreshName(hint);
+      } while (func_name_supply_->ContainsName(name));
+      func_name_supply_->ReserveName(name);
+      return name;
+    };
+    names.handle = fresh_global(func_name + "_packed");
+    names.initializer = fresh_global(names.handle + "_init");
+    decl_stream << "static void* " << names.handle << " = NULL;\n";
+    decl_stream << "static int " << names.initializer << "(void** result) {\n"
+                << "  return TVMFFIEnvModLookupFromImports(" << module_name_
+                << ", ";
+    PrintEscapedCString(func_name, decl_stream);
+    decl_stream << ", result);\n}\n";
+  }
+  CheckRuntimeStatus("TVMFFIHandleInitOnce(&" + names.handle + ", " +
+                     names.initializer + ")");
+  return names.handle;
+}
 
-    std::string packed_func_name = GetPackedName(op);
-    PrintGetFuncFromBackend(func_name->value, packed_func_name);
-    os << "TVMFFIFunctionCall(" << packed_func_name << ", (TVMFFIAny*) "
-       << PrintExpr(op->args[1]) << ", " << num_args->value << ", (TVMFFIAny*) "
-       << PrintExpr(op->args[3]) << ")";
-  } else if (op->op.same_as(builtin::tvm_stack_alloca())) {
+void CodeGenCHost::PrintCallPacked(const CallObj *op, std::ostream &os) {
+  auto name = op->args[0].as_or_throw<StringImm>()->value;
+  int64_t begin = IntImmVal(op->args[2].as_or_throw<IntImm>());
+  int64_t end = IntImmVal(op->args[3].as_or_throw<IntImm>());
+  ICHECK_GE(end - begin, 0);
+  bool lookup = op->op.same_as(tirx::call_packed_lowered_op());
+  std::string callee;
+  if (lookup) {
+    std::string handle = PrintGetFuncFromBackend(name);
+    callee = "TVMFFIFunctionCall(" + handle;
+  } else {
+    ICHECK(op->op.same_as(tirx::call_cpacked_lowered_op()));
+    auto symbol = ffi::symbol::tvm_ffi_symbol_prefix + name;
+    if (!func_name_supply_->ContainsName(symbol)) {
+      decl_stream << "#ifdef __cplusplus\nextern \"C\"\n#endif\nint " << symbol
+                  << "(void*, TVMFFIAny*, int32_t, TVMFFIAny*);\n";
+    }
+    callee = symbol + "(NULL";
+  }
+
+  auto stack = PrintExprToSSA(op->args[1]);
+  auto result_stack = PrintExprToSSA(op->args[4]);
+  auto result_index = PrintExpr(op->args[5]);
+  auto result = name_supply_->FreshName("packed_result_slot");
+  PrintIndent();
+  stream << "TVMFFIAny* " << result << " = (TVMFFIAny*)" << result_stack
+         << " + (" << result_index << ");\n";
+
+  std::string call_expr = callee + ", ((TVMFFIAny*)" + stack + " + " +
+                          std::to_string(begin) + "), " +
+                          std::to_string(end - begin) + ", " + result + ")";
+  std::string scratch_result = op->args[1].same_as(op->args[4]) ? result : "";
+
+  CheckRuntimeStatus(call_expr, scratch_result);
+
+  if (!IsVoidType(op->ty) && !tl::IsPrimVoidType(op->ty)) {
+    PrintType(op->ty, os << "((");
+    auto type = op->ty.as<PrimType>();
+    bool is_ptr = op->ty.as<PtrTypeObj>() != nullptr;
+    os << ")" << result << "->"
+       << (is_ptr ? "v_ptr"
+           : type && type.value().MatchesCode(DLDataTypeCode::kDLFloat)
+               ? "v_float64"
+               : "v_int64")
+       << ")";
+  }
+}
+
+std::string CodeGenCHost::EmitFrameArray(const char *name, const char *type,
+                                         const char *empty, int64_t count) {
+  // Emit a stack array and initialize every slot before a fallible operation
+  // can use it.
+  if (!count)
+    return "NULL";
+  auto frame = name_supply_->FreshName(name);
+  PrintIndent();
+  stream << type << " " << frame << "[" << count << "];\n";
+  PrintIndent();
+  stream << "for (int64_t i = 0; i < " << count << "; ++i) " << frame
+         << "[i] = " << empty << ";\n";
+  return frame;
+}
+
+void CodeGenCHost::EmitAllocObjectFrame(const CallObj *op, std::ostream &os) {
+  object_frame_count_ = IntImmVal(op->args[0].as_or_throw<IntImm>());
+  object_frame_ = EmitFrameArray("object_frame", "TVMFFIObjectHandle", "NULL",
+                                 object_frame_count_);
+  os << object_frame_;
+}
+
+void CodeGenCHost::EmitAllocAnyFrame(const CallObj *op, std::ostream &os) {
+  any_frame_count_ = IntImmVal(op->args[0].as_or_throw<IntImm>());
+  any_frame_ =
+      EmitFrameArray("any_frame", "TVMFFIAny",
+                     "(TVMFFIAny){kTVMFFINone, 0, {0}}", any_frame_count_);
+  os << any_frame_;
+}
+
+void CodeGenCHost::EmitRetainAnySlot(const CallObj *op, std::ostream &os) {
+  auto ptr = PrintExpr(op->args[0]);
+  auto index = PrintExpr(op->args[1]);
+  auto borrowed = name_supply_->FreshName("borrowed_any");
+  std::string convert;
+  if (auto *literal = op->args[2].as<StringImmObj>()) {
+    PrintIndent();
+    stream << "static const TVMFFIByteArray " << borrowed << " = {";
+    PrintEscapedCString(literal->value, stream);
+    stream << ", " << literal->value.size() << "};\n";
+    convert = "TVMFFIStringFromByteArray";
+  } else {
+    auto value = PrintExpr(op->args[2]);
+    PrintIndent();
+    stream << "TVMFFIAny " << borrowed << " = " << value << ";\n";
+    convert = "TVMFFIAnyViewToOwnedAny";
+  }
+  CheckRuntimeStatus(convert + "(&" + borrowed + ", ((TVMFFIAny*)" + ptr +
+                     ") + " + index + ")");
+  os << "0";
+}
+
+std::string CodeGenCHost::EmitClearSlot(const CallObj *op, const char *type,
+                                        const char *empty) {
+  auto ptr = PrintExprToSSA(op->args[0]);
+  auto index = PrintExpr(op->args[1]);
+  auto slot = name_supply_->FreshName("drop_slot");
+  auto value = name_supply_->FreshName("drop");
+  PrintIndent();
+  stream << type << "* " << slot << " = (" << type << "*)" << ptr << " + ("
+         << index << ");\n";
+  PrintIndent();
+  stream << type << " " << value << " = *" << slot << ";\n";
+  PrintIndent();
+  stream << "*" << slot << " = " << empty << ";\n";
+  return value;
+}
+
+void CodeGenCHost::EmitConditionalDecRef(const std::string &object,
+                                         const std::string &condition) {
+  PrintIndent();
+  stream << "if (" << condition << ") {\n";
+  auto scope = BeginScope();
+  CheckRuntimeStatus("TVMFFIObjectDecRef(" + object + ")");
+  EndScope(scope);
+  PrintIndent();
+  stream << "}\n";
+}
+
+void CodeGenCHost::EmitDropObjectSlot(const CallObj *op, std::ostream &os) {
+  auto object = EmitClearSlot(op, "TVMFFIObjectHandle", "NULL");
+  EmitConditionalDecRef(object, object);
+  os << "0";
+}
+
+void CodeGenCHost::EmitDropAnySlot(const CallObj *op, std::ostream &os) {
+  auto value =
+      EmitClearSlot(op, "TVMFFIAny", "(TVMFFIAny){kTVMFFINone, 0, {0}}");
+  EmitConditionalDecRef(value + ".v_obj",
+                        value + ".type_index >= kTVMFFIStaticObjectBegin");
+  os << "0";
+}
+
+void CodeGenCHost::Dispatch_(const CallObj *op,
+                             std::ostream &os) { // NOLINT(*)
+  if (op->op.same_as(tirx::alloc_object_frame_op()))
+    return EmitAllocObjectFrame(op, os);
+  if (op->op.same_as(tirx::alloc_any_frame_op()))
+    return EmitAllocAnyFrame(op, os);
+  if (op->op.same_as(tirx::retain_any_slot_op()))
+    return EmitRetainAnySlot(op, os);
+  if (op->op.same_as(tirx::drop_object_slot_op()))
+    return EmitDropObjectSlot(op, os);
+  if (op->op.same_as(tirx::drop_any_slot_op()))
+    return EmitDropAnySlot(op, os);
+
+  if (op->op.same_as(tirx::stack_alloca_op())) {
     std::string stack_name = name_supply_->FreshName("stack");
-    const std::string &type = op->args[0].as<StringImmNode>()->value;
-    const IntImmNode *num = op->args[1].as<IntImmNode>();
+    const std::string &type = op->args[0].as<StringImmObj>()->value;
+    const IntImmObj *num = op->args[1].as<IntImmObj>();
     ICHECK(num != nullptr);
     static_assert(alignof(TVMFFIAny) % alignof(DLTensor) == 0, "invariant");
+    size_t count = num->value.as<size_t>().value();
     size_t unit = sizeof(TVMFFIAny);
     size_t size = 0;
     if (type == "shape") {
-      size = (num->value * sizeof(Shape::index_type) + unit - 1) / unit;
+      size = (count * sizeof(ffi::Shape::index_type) + unit - 1) / unit;
     } else if (type == "tvm_ffi_any") {
-      size = (num->value * sizeof(TVMFFIAny) + unit - 1) / unit;
+      size = (count * sizeof(TVMFFIAny) + unit - 1) / unit;
     } else if (type == "array") {
-      size = (num->value * sizeof(DLTensor) + unit - 1) / unit;
+      size = (count * sizeof(DLTensor) + unit - 1) / unit;
+    } else if (type == "tensormap") {
+      size = (count * 128 + unit - 1) / unit;
     } else {
-      LOG(FATAL) << "Unknown stack alloca type " << type;
+      TVM_FFI_THROW(InternalError) << "Unknown stack alloca type " << type;
     }
     this->PrintIndent();
-    if (type == "tvm_ffi_any") {
+    if (type == "tvm_ffi_any" || type == "tensormap") {
       // TMA descriptors are materialized through tvm_ffi_any stack allocas and
       // are passed by value to the kernel as ``__grid_constant__ const
       // CUtensorMap``.
@@ -388,90 +579,123 @@ void CodeGenCHost::VisitExpr_(const tvm::tirx::CallNode *op,
     } else {
       this->stream << "TVMFFIAny " << stack_name << "[" << size << "];\n";
     }
-    os << stack_name;
-  } else if (op->op.same_as(builtin::tvm_call_packed_lowered()) ||
-             op->op.same_as(builtin::tvm_call_cpacked_lowered())) {
-    // Runtime queries (for example, mapped host addresses) use the returned
-    // scalar or opaque pointer, unlike kernel launches with ignored results.
-    std::string result = this->PrintCallPacked(op);
     os << "((";
-    PrintType(op->dtype, os);
-    os << ")" << result
-       << (op->dtype.is_handle()  ? ".v_ptr"
-           : op->dtype.is_float() ? ".v_float64"
-                                  : ".v_int64")
-       << ")";
-  } else if (op->op.same_as(builtin::tvm_throw_last_error())) {
+    PrintType(op->ty, os);
+    os << ")" << stack_name << ")";
+  } else if (op->op.same_as(tirx::reinterpret_op()) &&
+             IsOpaqueHostPtr(op->ty.as<PtrTypeObj>())) {
+    os << "((void*)";
+    this->PrintExpr(op->args[0], os);
+    os << ")";
+  } else if (op->op.same_as(tirx::call_packed_lowered_op()) ||
+             op->op.same_as(tirx::call_cpacked_lowered_op())) {
+    this->PrintCallPacked(op, os);
+  } else if (op->op.same_as(tirx::throw_last_error_op())) {
+    EmitFrameCleanup();
     this->PrintIndent();
     this->stream << "return -1;\n";
   } else {
-    tvm::codegen::CodeGenC::VisitExpr_(op, os);
+    tvm::tl::codegen::CodeGenC::Dispatch_(op, os);
   }
 }
 
-void CodeGenCHost::VisitStmt_(const tvm::tirx::EvaluateNode *op) { // NOLINT(*)
-  using namespace tvm::tirx;
-  if (const auto *call = op->value.as<CallNode>()) {
-    if (call->op.same_as(builtin::tvm_struct_set())) {
+void CodeGenCHost::Dispatch_(const BindObj *op) { // NOLINT(*)
+  if (const auto *call = op->value.as<CallObj>();
+      call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
+                          call->op.same_as(tirx::decl_tensor_op()))) {
+    tvm::tl::codegen::CodeGenC::Dispatch_(op);
+    return;
+  }
+  if (IsOpaqueHostPtr(op->var->ty.as<PtrTypeObj>())) {
+    RegisterHandleTypeFromPointer(op->var, &op->value);
+    std::string value = PrintExpr(op->value);
+    if (print_ssa_form_) {
+      TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
+      var_idmap_[op->var.get()] = value;
+    } else {
+      PrintIndent();
+      stream << "void* " << AllocVarID(op->var.get()) << " = (void*)" << value
+             << ";\n";
+    }
+    return;
+  }
+  tvm::tl::codegen::CodeGenC::Dispatch_(op);
+}
+
+void CodeGenCHost::Dispatch_(const EvaluateObj *op) { // NOLINT(*)
+  if (const auto *call = op->value.as<CallObj>()) {
+    if (call->op.same_as(tirx::abi_field_set_op())) {
       ICHECK_EQ(call->args.size(), 4U);
-      const auto *field = call->args[2].as<IntImmNode>();
+      const auto *field = call->args[2].as<IntImmObj>();
       ICHECK(field != nullptr);
-      if (field->value == builtin::kDLTensorShape) {
-        std::string ref = GetStructRef(call->args[3].dtype(), call->args[0],
-                                       call->args[1], builtin::kDLTensorShape);
+      if (IntImmVal(field) == tirx::kDLTensorShape) {
+        std::string ref = GetStructRef(call->args[3]->ty, call->args[0],
+                                       call->args[1].as_or_throw<PrimExpr>(),
+                                       tirx::kDLTensorShape);
         PrintIndent();
         stream << ref << " = (int64_t*)" << PrintExpr(call->args[3]) << ";\n";
         return;
       }
     }
   }
-  tvm::codegen::CodeGenC::VisitStmt_(op);
+  tvm::tl::codegen::CodeGenC::Dispatch_(op);
 }
 
-void CodeGenCHost::VisitStmt_(
-    const tvm::tirx::AssertStmtNode *op) { // NOLINT(*)
+void CodeGenCHost::Dispatch_(const AssertStmtObj *op) { // NOLINT(*)
   if (emit_asserts_) {
     std::string cond = PrintExpr(op->condition);
     PrintIndent();
     stream << "if (!(" << cond << ")) {\n";
     int assert_if_scope = this->BeginScope();
-    {
-      // Join message_parts into a single string
-      std::string joined_msg;
-      bool all_literal = true;
-      for (const auto &part : op->message_parts) {
-        joined_msg += part->value;
-      }
-      if (!joined_msg.empty()) {
-        std::string esc_msg = tvm::support::StrEscape(
-            joined_msg.c_str(), joined_msg.length(), /*use_octal_escape=*/true,
-            /*escape_whitespace_special_chars=*/true);
-
-        // Only print expected/got values for equality when message is available
-        if (const auto *eq = op->condition.as<tvm::tirx::EQNode>()) {
-          std::string lhs = PrintExpr(eq->a);
-          std::string rhs = PrintExpr(eq->b);
-          PrintIndent();
-          stream << "char __tvm_assert_msg_buf[512];\n";
-          PrintIndent();
-          stream << "snprintf(__tvm_assert_msg_buf, 512, \"%s; expected: %lld, "
-                    "got: %lld\", \""
-                 << esc_msg << "\", (long long)(" << lhs << "), (long long)("
-                 << rhs << "));\n";
-          PrintIndent();
-          stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", "
-                    "__tvm_assert_msg_buf);\n";
-        } else {
-          PrintIndent();
-          stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \""
-                 << esc_msg << "\");\n";
+    const std::string error_kind =
+        op->error_kind->value.empty()
+            ? "RuntimeError"
+            : static_cast<std::string>(op->error_kind->value);
+    int num_parts = static_cast<int>(op->message_parts.size());
+    if (num_parts > 0) {
+      if (const auto *eq = op->condition.as<prim::EQObj>();
+          eq && eq->a.ty().MatchesCode(DLDataTypeCode::kDLInt,
+                                       DLDataTypeCode::kDLUInt,
+                                       DLDataTypeCode::kDLBool)) {
+        std::string joined_msg;
+        for (const auto &part : op->message_parts) {
+          joined_msg += static_cast<std::string>(part->value);
         }
+        std::string lhs = PrintExpr(eq->a);
+        std::string rhs = PrintExpr(eq->b);
+        PrintIndent();
+        stream << "char __tvm_assert_msg_buf[512];\n";
+        PrintIndent();
+        stream << "snprintf(__tvm_assert_msg_buf, 512, "
+                  "\"%s; expected: %lld, got: %lld\", ";
+        PrintEscapedCString(joined_msg, stream);
+        stream << ", (long long)(" << lhs << "), (long long)(" << rhs
+               << "));\n";
+        PrintIndent();
+        stream << "TVMFFIErrorSetRaisedFromCStr(";
+        PrintEscapedCString(error_kind, stream);
+        stream << ", __tvm_assert_msg_buf);\n";
       } else {
         PrintIndent();
-        stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", "
-                  "\"assertion failed\");\n";
+        stream << "const char* __tvm_assert_parts[" << num_parts << "] = {";
+        for (int i = 0; i < num_parts; ++i) {
+          if (i > 0)
+            stream << ", ";
+          PrintEscapedCString(op->message_parts[i]->value, stream);
+        }
+        stream << "};\n";
+        PrintIndent();
+        stream << "TVMFFIErrorSetRaisedFromCStrParts(";
+        PrintEscapedCString(error_kind, stream);
+        stream << ", __tvm_assert_parts, " << num_parts << ");\n";
       }
+    } else {
+      PrintIndent();
+      stream << "TVMFFIErrorSetRaisedFromCStr(";
+      PrintEscapedCString(error_kind, stream);
+      stream << ", \"assertion failed\");\n";
     }
+    EmitFrameCleanup();
     PrintIndent();
     stream << "return -1;\n";
     this->EndScope(assert_if_scope);
@@ -480,50 +704,67 @@ void CodeGenCHost::VisitStmt_(
   }
 }
 
-void CodeGenCHost::VisitStmt_(const tvm::tirx::AttrStmtNode *op) {
-  bool enter_metal_ctx = op->attr_key == "metal_context";
-  if (enter_metal_ctx) {
-    ICHECK(!is_in_metal_context) << "Nested metal context";
-    is_in_metal_context = true;
+void CodeGenCHost::Dispatch_(const FloatImmObj *op,
+                             std::ostream &os) { // NOLINT(*)
+  if (std::isfinite(op->value)) {
+    tvm::tl::codegen::CodeGenC::Dispatch_(op, os);
+    return;
   }
-  tvm::codegen::CodeGenC::VisitStmt_(op);
-  if (enter_metal_ctx) {
-    is_in_metal_context = false;
+  const char *literal;
+  if (std::isnan(op->value)) {
+    literal = "NAN";
+  } else if (op->value < 0) {
+    literal = "-INFINITY";
+  } else {
+    literal = "INFINITY";
   }
+  os << "((";
+  PrintType(op->ty.as_or_throw<PrimType>(), os);
+  os << ")" << literal << ")";
 }
 
-void CodeGenCHost::VisitExpr_(const tvm::tirx::MinNode *op,
-                              std::ostream &os) { // NOLINT(*)
-  PrintTernaryCondExpr(op, "<", os);
+void CodeGenCHost::Dispatch_(const prim::MinObj *op,
+                             std::ostream &os) { // NOLINT(*)
+  PrintMinMax(op->a, op->b, /*is_min=*/true, os);
 }
 
-void CodeGenCHost::VisitExpr_(const tvm::tirx::MaxNode *op,
-                              std::ostream &os) { // NOLINT(*)
-  PrintTernaryCondExpr(op, ">", os);
+void CodeGenCHost::Dispatch_(const prim::MaxObj *op,
+                             std::ostream &os) { // NOLINT(*)
+  PrintMinMax(op->a, op->b, /*is_min=*/false, os);
 }
 
-template <typename T>
-inline void CodeGenCHost::PrintTernaryCondExpr(const T *op, const char *compare,
-                                               std::ostream &os) { // NOLINT(*)
-  std::ostringstream temp_a;
-  VisitExpr(op->a, temp_a);
-  std::string a_id = SSAGetID(temp_a.str(), op->a.dtype());
-  std::ostringstream temp_b;
-  VisitExpr(op->b, temp_b);
-  std::string b_id = SSAGetID(temp_b.str(), op->b.dtype());
+void CodeGenCHost::PrintMinMax(const PrimExpr &lhs, const PrimExpr &rhs,
+                               bool is_min, std::ostream &os) { // NOLINT(*)
+  std::string lhs_value = "(" + PrintExprToSSA(lhs) + ")";
+  std::string rhs_value = "(" + PrintExprToSSA(rhs) + ")";
+  PrimType dtype = lhs.ty();
+  FloatNaNStatus lhs_nan_status = GetFloatNaNStatus(lhs);
+  FloatNaNStatus rhs_nan_status = GetFloatNaNStatus(rhs);
+  const char *compare = is_min ? "<" : ">";
+  const char *take_rhs_compare = is_min ? ">=" : "<=";
 
-  os << "((" << a_id << ") " << compare << " (" << b_id << ") "
-     << "? (" << a_id << ") : (" << b_id << "))";
+  std::string condition;
+  std::string true_value = lhs_value;
+  std::string false_value = rhs_value;
+  if (!dtype.MatchesCode(DLDataTypeCode::kDLFloat) ||
+      lhs_nan_status == FloatNaNStatus::kKnownNotNaN) {
+    condition = lhs_value + " " + compare + " " + rhs_value;
+  } else if (lhs_nan_status == FloatNaNStatus::kKnownNaN) {
+    os << lhs_value;
+    return;
+  } else if (rhs_nan_status == FloatNaNStatus::kKnownNaN) {
+    condition = lhs_value + " != " + lhs_value;
+  } else if (rhs_nan_status == FloatNaNStatus::kKnownNotNaN) {
+    condition = lhs_value + " " + take_rhs_compare + " " + rhs_value;
+    true_value = rhs_value;
+    false_value = lhs_value;
+  } else {
+    condition = "(" + lhs_value + " " + compare + " " + rhs_value + ") || (" +
+                lhs_value + " != " + lhs_value + ")";
+  }
+  os << "((" << condition << ") ? " << true_value << " : " << false_value
+     << ")";
 }
-
-} // namespace tl
-} // namespace tvm
-
-namespace tvm {
-namespace tl {
-
-using tvm::codegen::CodeGenSourceBase;
-using tvm::codegen::CSourceModuleCreate;
 
 // Build function that mirrors TVM's host C codegen, registered under a
 // TileLang-specific name.
@@ -531,46 +772,26 @@ using tvm::codegen::CSourceModuleCreate;
 // is only used to generate C host code for TileLang when the host codegen is
 // enabled. If you use TileLang to generate CPU code (in this case, C is the
 // device code) , it will be generated by BuildTileLangC.
-Module BuildTileLangCHost(IRModule mod, Target target) {
+ffi::Module BuildTileLangCHost(IRModule mod, Target target) {
   bool output_ssa = false;
   bool emit_asserts = true;
   bool emit_fwd_func_decl = true;
 
-  std::unordered_set<std::string> devices;
-  if (mod->GetAttr<Map<GlobalVar, String>>("device_contexts") != nullptr) {
-    Map<GlobalVar, String> device_contexts =
-        mod->GetAttr<Map<GlobalVar, String>>("device_contexts").value();
-    for (auto const &context : device_contexts) {
-      devices.insert(context.second.data());
-    }
-  }
-
   CodeGenCHost cg;
-  cg.Init(output_ssa, emit_asserts, emit_fwd_func_decl, target->str(), devices);
+  cg.Init(output_ssa, emit_asserts, emit_fwd_func_decl, target->str());
   cg.SetEmitLineDirectives(tl_config::EmitLineDirectivesEnabled());
-  cg.SetConstantsByteAlignment(
-      target->GetAttr<::tvm::Integer>("constants-byte-alignment").value_or(16));
 
-  auto is_aot_executor_fn = [](::tvm::tirx::PrimFunc const &func) -> bool {
-    return func->GetAttr<::tvm::Bool>("runner_function", ::tvm::Bool(false))
-        .value();
-  };
-
-  std::vector<std::pair<::tvm::GlobalVar, ::tvm::tirx::PrimFunc>> funcs;
+  std::vector<std::pair<GlobalVar, tirx::Function>> funcs;
   for (auto [gvar, base_func] : mod->functions) {
-    ICHECK(base_func->IsInstance<::tvm::tirx::PrimFuncNode>())
-        << "TileLangCodegenCHost: Can only take PrimFunc";
-    auto prim_func = ::tvm::Downcast<::tvm::tirx::PrimFunc>(base_func);
+    ICHECK(base_func->IsInstance<tirx::FunctionObj>())
+        << "TileLangCodegenCHost: Can only take tirx::Function";
+    auto prim_func = base_func.as_or_throw<tirx::Function>();
     funcs.push_back({gvar, prim_func});
   }
 
-  auto sort_key = [&is_aot_executor_fn](const auto &kv) {
-    return std::tuple{is_aot_executor_fn(kv.second), kv.first->name_hint};
-  };
-  std::sort(funcs.begin(), funcs.end(),
-            [&sort_key](const auto &kv_a, const auto &kv_b) {
-              return sort_key(kv_a) < sort_key(kv_b);
-            });
+  std::sort(funcs.begin(), funcs.end(), [](const auto &kv_a, const auto &kv_b) {
+    return kv_a.first->name_hint < kv_b.first->name_hint;
+  });
 
   for (const auto &[gvar, prim_func] : funcs) {
     cg.DeclareFunction(gvar, prim_func);
@@ -581,14 +802,16 @@ Module BuildTileLangCHost(IRModule mod, Target target) {
   }
 
   std::string code = cg.Finish();
-  if (const auto f = Function::GetGlobal("tilelang_callback_c_host_postproc")) {
+  if (const auto f =
+          ffi::Function::GetGlobal("tilelang_callback_c_host_postproc")) {
     code = (*f)(code, target).cast<std::string>();
   }
-  return ::tvm::codegen::CSourceModuleCreate(code, "c", cg.GetFunctionNames());
+  return ::tvm::tl::codegen::CSourceModuleCreate(code, "c",
+                                                 cg.GetFunctionNames());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  namespace refl = reflection;
+  namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def("target.build.tilelang_c_host", BuildTileLangCHost);
 }
 

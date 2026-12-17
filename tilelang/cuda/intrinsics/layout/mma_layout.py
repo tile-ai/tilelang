@@ -1,7 +1,7 @@
 from __future__ import annotations
-from tvm import DataType
-from tvm.tirx import IndexMap
+from tvm_tirx.tirx import IndexMap
 import tilelang.language as T
+from tilelang.language.dtypes import get_tvm_dtype
 
 
 def ldmatrix_32x4_to_shared_16x8_layout_a(thread_id, local_id):
@@ -292,9 +292,8 @@ def shared_32x16_to_mma_32x16_smoothlayout(i, j):
     return (i * 2 + j // 16, j % 16)
 
 
-def get_swizzle_layout(row_idx, col_idx, row_size, dtype: DataType | str, swizzle_bytes=None):
-    if isinstance(dtype, str):
-        dtype = DataType(dtype)
+def get_swizzle_layout(row_idx, col_idx, row_size, dtype, swizzle_bytes=None):
+    dtype = get_tvm_dtype(dtype)
     row_bytes = dtype.bits * row_size // 8
     assert row_bytes % 32 == 0, "Row size must be multiple of 32B."
     if swizzle_bytes is None:
@@ -337,7 +336,7 @@ def make_mma_swizzle_layout(shared_buf, is_smooth: bool = False):
     dtype = shared_buf.dtype
     shape = shared_buf.shape
 
-    can_swizzle = shape[-1] * DataType(dtype).bits % 512 == 0
+    can_swizzle = shape[-1] * get_tvm_dtype(dtype).bits % 512 == 0
     if is_smooth or (not can_swizzle):
         return T.Layout(shape, lambda *args: args)
 

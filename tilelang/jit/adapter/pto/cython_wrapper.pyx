@@ -3,7 +3,13 @@
 import torch
 import ctypes
 from libc.stdint cimport int64_t
-from tvm import arith, tirx
+import tvm_ffi
+from tvm_tirx import ir, sym, tirx
+from tilelang.language.dtypes import expr_dtype
+
+
+def _substitute_vars(expr, substitutions):
+    return tvm_ffi.structural_map(expr, (ir.Var, lambda v: substitutions.get(v, v)))
 
 
 cdef class PTOKernelWrapper:
@@ -36,7 +42,7 @@ cdef class PTOKernelWrapper:
         self.params = params
         self.lib = lib
         # Convert TVM types to native Python types during initialization
-        # Convert tvm.DataType to torch.dtype for tensor creation
+        # Convert tvm_ffi.dtype to torch.dtype for tensor creation
         self.param_dtypes = [param.torch_dtype() for param in params]
         self.param_storage_metadata = [(-1, 1) for _ in params]
         self.dynamic_strides_map = {}
@@ -49,10 +55,10 @@ cdef class PTOKernelWrapper:
         for param in params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    native_shape.append(dim)  # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    native_shape.append(dim)  # Keep ir.Var for dynamic dimensions
                 else:
                     native_shape.append(dim)
             self.param_shapes.append(native_shape)
@@ -190,8 +196,9 @@ cdef class PTOKernelWrapper:
                 if var is None or i >= len(tensor_list):
                     continue
                 value = tensor_list[i]
-                # tirx.IntImm only accepts int/uint/bool dtypes (codes 0, 1, 6).
-                if isinstance(value, int) and var.dtype.type_code in (0, 1, 6):
+                var_dtype = expr_dtype(var)
+                # ir.IntImm only accepts int/uint/bool dtypes (codes 0, 1, 6).
+                if isinstance(value, int) and var_dtype.type_code in (0, 1, 6):
                     values[var] = int(value)
         return values
 
@@ -201,10 +208,10 @@ cdef class PTOKernelWrapper:
             return
 
         substitutions = {
-            var: tirx.IntImm(var.dtype, value)
+            var: ir.IntImm(expr_dtype(var), value)
             for var, value in dynamic_values.items()
         }
-        analyzer = arith.Analyzer()
+        analyzer = sym.Analyzer()
 
         for buffer_name, (buffer_idx, strides) in self.dynamic_strides_map.items():
             tensor = tensor_list[buffer_idx]
@@ -223,9 +230,9 @@ cdef class PTOKernelWrapper:
                 actual_storage_stride = int(tensor.stride(stride_idx))
                 expected_logical_stride = actual_storage_stride * packing_factor
                 evaluated_stride = analyzer.simplify(
-                    tirx.stmt_functor.substitute(stride_expr, substitutions)
+                    _substitute_vars(stride_expr, substitutions)
                 )
-                if not isinstance(evaluated_stride, tirx.IntImm):
+                if not isinstance(evaluated_stride, ir.IntImm):
                     raise ValueError(
                         f"Cannot validate dynamic packed stride for {buffer_name}[{stride_idx}]: "
                         f"expression {stride_expr} did not resolve to a constant"
@@ -331,7 +338,7 @@ cdef class PTOKernelWrapper:
                     if scalar_index is not None:
                         shape.append(tensor_list[scalar_index])
                         continue
-                    if isinstance(s, tirx.Var):
+                    if isinstance(s, ir.Var):
                         for key in self.dynamic_symbolic_map:
                             if str(s) == str(key):
                                 ref_id, ref_tensor_idx, ref_shape_idx, storage_scale = self.dynamic_symbolic_map[key]

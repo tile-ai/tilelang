@@ -15,7 +15,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   ffi::reflection::GlobalDef()
       .def("tl.ascend.current_device",
            []() {
-             int32_t device_id;
+             int32_t device_id = 0;
              int32_t result = aclrtGetDevice(&device_id);
              TVM_FFI_ICHECK_EQ(result, 0)
                  << "Cannot determine the current Ascend device: " << result;

@@ -1,339 +1,213 @@
 /*!
  * \file tl/ascend/ir.cc
- * \brief Ascend-specific TileLang frontend frames.
- *
- * The NPU dialect owns its execution-region frames and its launch:
- *
- *  - T.SimtVF / T.SimdVF  -> tl.SimtVFFrame / tl.SimdVFFrame
- *  - T.Cube   / T.Vector  -> tl.CubeFrame   / tl.VectorFrame
- *  - T.MixedKernel        -> tl.MixedKernelLaunch, an AIC+AIV launch that
- *                            yields (bx, sid)
- *
- * None of these exist on any other backend, and
- * tilelang.ascend.language.frame binds the first four object types by name.
- * They live here rather than in the shared src/ir.cc so that the neutral
- * frontend carries only the frames every target uses.
- *
- * The mixed launch still produces a tl.KernelLaunchFrame -- the Python dialect
- * binds its launch surface to that object type -- so it reuses the neutral
- * launch frame machinery declared in "ir.h".
+ * \brief Ascend-specific TileLang frontend frames on external apache/tvm-tirx.
  */
 
 #include "ir.h"
 
 #include <tvm/ffi/reflection/creator.h>
-#include <tvm/script/ir_builder/tir/ir.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/script/ir_builder/frame.h>
+#include <tvm/script/ir_builder/ir.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 
+#include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
 
-using namespace script::ir_builder::tirx;
+using namespace script::ir_builder::ir;
 using namespace ffi;
+
+namespace {
+
+Stmt WrapLaunchThreadRegion(const Var &var, const String &thread_tag,
+                            const PrimExpr &extent, Stmt inner) {
+  return RegionStmt(tirx::launch_thread_op(), {StringImm(thread_tag), extent},
+                    {var}, DictAttrs(), SeqStmt(std::move(inner)), {});
+}
+
+Stmt WrapCodeBlock(const char *name, Map<String, Any> annotations, Stmt body) {
+  annotations.Set(kBlockNameAttr, String(name));
+  return RegionStmt(region_op::code_block(), {}, {}, DictAttrs(annotations),
+                    SeqStmt(std::move(body)), {});
+}
+
+} // namespace
 
 KernelLaunchFrame MixedKernelLaunch(const Array<PrimExpr> &grid_size,
                                     PrimExpr cthread_extent,
                                     const Map<String, Any> &attrs) {
-  ObjectPtr<KernelLaunchFrameNode> n =
-      tvm::ffi::make_object<KernelLaunchFrameNode>();
+  ObjectPtr<KernelLaunchFrameObj> n = make_object<KernelLaunchFrameObj>();
 
-  ICHECK_EQ(grid_size.size(), 1) << "MixedKernel only supports 1-D grid";
-  const auto *vector_count = cthread_extent.as<IntImmNode>();
+  ICHECK_EQ(grid_size.size(), 1U) << "MixedKernel only supports 1-D grid";
+  const auto *vector_count = cthread_extent.as<IntImmObj>();
   ICHECK(vector_count != nullptr &&
-         (vector_count->value == 1 || vector_count->value == 2))
+         (IntImmVal(vector_count) == 1 || IntImmVal(vector_count) == 2))
       << "Mixed-kernel vector_count must be the constant integer 1 or 2, got "
       << cthread_extent;
 
-  // Frame 0: bx = blockIdx.x. Emit a target-neutral thread_binding For loop;
-  // tl.MaterializeKernelLaunch turns it into a thread_extent AttrStmt.
   ForFrame bx_frame = MakeThreadBindingFrame("bx", "blockIdx.x", grid_size[0]);
   n->grid_vars.push_back(bx_frame->vars[0]);
   n->grid_extents.push_back(grid_size[0]);
   n->frames.push_back(bx_frame);
 
-  // Frame 1: sid = asc_get_sub_block_id() via the Ascend "cthread" binding.
-  // Also emitted as a thread_binding For loop; MaterializeKernelLaunch
-  // recognizes the "cthread" tag (declared by the Ascend pipeline in
-  // launch_dim_tags) and materializes it into a thread_extent AttrStmt. It is a
-  // block-level launch dimension of the mixed kernel, so it is reported
-  // alongside bx as one of the vars the launch yields
-  // (`with T.MixedKernel(...) as (bx, sid)`).
   ForFrame sid_frame = MakeThreadBindingFrame("sid", "cthread", cthread_extent);
   n->grid_vars.push_back(sid_frame->vars[0]);
   n->grid_extents.push_back(cthread_extent);
   n->frames.push_back(sid_frame);
 
-  // Frame 2: thread placeholders, dropped by the Ascend pipeline
-  // (lower_thread_binding=false) exactly as for T.Kernel. They exist so a body
-  // that references a thread index gets the actionable "no SIMT threads"
-  // diagnostic instead of an out-of-range frame lookup.
   ForFrame thread_frame = MakeLaunchThreadFrame();
   n->thread_vars = thread_frame->vars;
   n->frames.push_back(thread_frame);
 
-  // Frame 3: MainBlock with NPU marker
-  auto main_block = tvm::script::ir_builder::tirx::Block(DeviceMainBlockName);
-  main_block->reads = Array<tvm::tirx::BufferRegion>();
-  main_block->writes = Array<tvm::tirx::BufferRegion>();
   Map<String, Any> block_annotations = attrs;
+  block_annotations.Set(kBlockNameAttr, String(DeviceMainBlockName));
   block_annotations.Set("vector_count", cthread_extent);
-  main_block->annotations = block_annotations;
+  RegionFrame main_block = Region(region_op::kernel_root(), {}, Array<Var>{},
+                                  DictAttrs(block_annotations));
   n->frames.push_back(main_block);
 
   return KernelLaunchFrame(n);
 }
 
-/**
- * Record the current number of alloc_buffers on the parent SBlockFrame.
- * Call this during EnterWithScope of SimtVF/Cube/Vector frames so that
- * ExitWithScope can later steal only the buffers added during this frame's
- * lifetime (i.e. those hoisted by TVM's AllocBuffer).
- */
-static size_t RecordParentAllocCount() {
-  script::ir_builder::IRBuilder builder =
-      script::ir_builder::IRBuilder::Current();
-  ffi::Optional<SBlockFrame> opt_parent = builder->FindFrame<SBlockFrame>();
-  if (!opt_parent.defined()) {
-    return 0;
-  }
-  return opt_parent.value()->alloc_buffers.size();
-}
-
-/**
- * Steal buffers that were added to the parent SBlockFrame during this frame's
- * lifetime.  TVM's AllocBuffer() hoists buffers to the nearest SBlockFrame,
- * but for SimtVF/Cube/Vector frames we want those buffers inside their own
- * Block node instead.
- *
- * @param parent_alloc_count  The alloc_buffers count recorded at
- *                            EnterWithScope time via RecordParentAllocCount().
- */
-static ffi::Array<tvm::tirx::Buffer>
-StealAllocBuffers(size_t parent_alloc_count) {
-  using namespace tvm::tirx;
-  script::ir_builder::IRBuilder builder =
-      script::ir_builder::IRBuilder::Current();
-
-  ffi::Optional<SBlockFrame> opt_parent = builder->FindFrame<SBlockFrame>();
-  if (!opt_parent.defined()) {
-    return {};
-  }
-  SBlockFrame parent = opt_parent.value();
-
-  size_t total = parent->alloc_buffers.size();
-  if (parent_alloc_count >= total) {
-    return {};
-  }
-
-  ffi::Array<Buffer> stolen;
-  ffi::Array<Buffer> remaining;
-  for (size_t i = 0; i < total; ++i) {
-    if (i < parent_alloc_count) {
-      remaining.push_back(parent->alloc_buffers[i]);
-    } else {
-      stolen.push_back(parent->alloc_buffers[i]);
-    }
-  }
-
-  parent->alloc_buffers = remaining;
-  return stolen;
-}
-
-class SimtVFFrameNode : public TIRFrameNode {
+class SimtVFFrameObj : public StmtFrameObj {
 public:
   Array<PrimExpr> thread_extents;
   Array<Var> thread_vars;
-  size_t parent_alloc_count_{0};
   int64_t vf_latency_{0};
   int64_t source_index_{0};
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<SimtVFFrameNode>()
-        .def_ro("thread_extents", &SimtVFFrameNode::thread_extents)
-        .def_ro("thread_vars", &SimtVFFrameNode::thread_vars);
+    refl::ObjectDef<SimtVFFrameObj>()
+        .def_ro("thread_extents", &SimtVFFrameObj::thread_extents)
+        .def_ro("thread_vars", &SimtVFFrameObj::thread_vars);
   }
 
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.SimtVFFrame", SimtVFFrameNode,
-                                    TIRFrameNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.SimtVFFrame", SimtVFFrameObj,
+                                    StmtFrameObj);
 
 public:
-  TVM_DLL void EnterWithScope() final {
-    TIRFrameNode::EnterWithScope();
-    parent_alloc_count_ = RecordParentAllocCount();
-  }
+  TL_DLL void EnterWithScope() final { StmtFrameObj::EnterWithScope(); }
 
-  TVM_DLL void ExitWithScope() final {
-    using namespace tvm::tirx;
-    TIRFrameNode::ExitWithScope();
-    auto stolen_bufs = StealAllocBuffers(parent_alloc_count_);
-
-    auto make_thread_extent = [](const Var &var, const String &thread_tag,
-                                 const PrimExpr &extent, Stmt inner) {
-      DataType dtype = extent.dtype();
-      IterVar iv(Range::FromMinExtent(make_zero(dtype), extent), var,
-                 IterVarType::kThreadIndex, thread_tag);
-      return AttrStmt(iv, tirx::attr::thread_extent, extent, inner);
-    };
-
-    ICHECK_EQ(thread_extents.size(), 3)
+  TL_DLL void ExitWithScope() final {
+    StmtFrameObj::ExitWithScope();
+    ICHECK_EQ(thread_extents.size(), 3U)
         << "SimtVF requires exactly 3 thread extents [tx, ty, tz]";
-    ICHECK_EQ(thread_vars.size(), 3)
+    ICHECK_EQ(thread_vars.size(), 3U)
         << "SimtVF requires exactly 3 thread vars [tx, ty, tz]";
 
-    Stmt body = tvm::tirx::SeqStmt::Flatten(stmts);
+    Stmt body = SeqStmt(stmts);
+    Map<String, Any> scope_attrs;
+    scope_attrs.Set("tl.simtvf_scope", IntImm(PrimType::Int(32), 1));
+    body = RegionStmt(region_op::code_block(), {StringImm("simtvf")}, {},
+                      DictAttrs(scope_attrs), SeqStmt(std::move(body)), {});
 
-    // SimtVF scope marker: placed inside thread extents (innermost),
-    // so that StorageRewrite attaches local.fragment allocations here.
-    // This keeps fragments inside the VF function as local variables.
-    body = AttrStmt(StringImm("simtvf"), "tl.simtvf_scope",
-                    IntImm(DataType::Int(32), 1), std::move(body));
+    body = WrapLaunchThreadRegion(thread_vars[2], "threadIdx.z",
+                                  thread_extents[2], std::move(body));
+    body = WrapLaunchThreadRegion(thread_vars[1], "threadIdx.y",
+                                  thread_extents[1], std::move(body));
+    body = WrapLaunchThreadRegion(thread_vars[0], "threadIdx.x",
+                                  thread_extents[0], std::move(body));
 
-    body = make_thread_extent(thread_vars[2], "threadIdx.z", thread_extents[2],
-                              std::move(body));
-    body = make_thread_extent(thread_vars[1], "threadIdx.y", thread_extents[1],
-                              std::move(body));
-    body = make_thread_extent(thread_vars[0], "threadIdx.x", thread_extents[0],
-                              std::move(body));
-
-    ffi::Map<ffi::String, ffi::Any> simtvf_annotations;
+    Map<String, Any> simtvf_annotations;
     simtvf_annotations.Set("tl.vf_source_index",
-                           IntImm(DataType::Int(64), source_index_));
+                           IntImm(PrimType::Int(64), source_index_));
     if (vf_latency_ > 0) {
       simtvf_annotations.Set("tl.vf_latency",
-                             IntImm(DataType::Int(64), vf_latency_));
+                             IntImm(PrimType::Int(64), vf_latency_));
     }
-    Stmt stmt = SBlock({}, {}, {}, "SIMT_VF", body, std::nullopt, stolen_bufs,
-                       {}, simtvf_annotations);
-
-    script::ir_builder::IRBuilder builder =
-        script::ir_builder::IRBuilder::Current();
-    if (builder->frames.empty()) {
-      ICHECK(!builder->result.defined())
-          << "ValueError: Builder.result has already been set";
-      builder->result = stmt;
-    } else if (const auto *tir_frame =
-                   builder->frames.back().as<TIRFrameNode>()) {
-      ffi::GetRef<TIRFrame>(tir_frame)->stmts.push_back(stmt);
-    } else {
-      LOG(FATAL) << "TypeError: Unsupported frame type: "
-                 << builder->frames.back();
-    }
+    Stmt stmt = WrapCodeBlock("SIMT_VF", std::move(simtvf_annotations),
+                              std::move(body));
+    AddToParent(std::move(stmt), UnknownLoc());
   }
 };
 
-class SimtVFFrame : public TIRFrame {
+class SimtVFFrame : public StmtFrame {
 public:
-  explicit SimtVFFrame(ObjectPtr<SimtVFFrameNode> data)
-      : TIRFrame(::tvm::ffi::UnsafeInit{}) {
+  explicit SimtVFFrame(ObjectPtr<SimtVFFrameObj> data)
+      : StmtFrame(UnsafeInit{}) {
     ICHECK(data != nullptr);
     data_ = std::move(data);
   }
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(SimtVFFrame, TIRFrame,
-                                                SimtVFFrameNode);
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(SimtVFFrame, StmtFrame,
+                                                SimtVFFrameObj);
 };
 
 SimtVFFrame SimtVF(const Array<PrimExpr> &thread_extents, int64_t vf_latency,
                    int64_t source_index) {
-  ICHECK_EQ(thread_extents.size(), 3)
+  ICHECK_EQ(thread_extents.size(), 3U)
       << "SimtVF requires exactly 3 thread extents [tx, ty, tz]";
-  ObjectPtr<SimtVFFrameNode> n = tvm::ffi::make_object<SimtVFFrameNode>();
+  ObjectPtr<SimtVFFrameObj> n = make_object<SimtVFFrameObj>();
   n->thread_extents = thread_extents;
-  DataType dtype = DataType::Int(32);
+  PrimType dtype = PrimType::Int(32);
   n->thread_vars = {
-      Var("simtvf_tx", dtype),
-      Var("simtvf_ty", dtype),
-      Var("simtvf_tz", dtype),
+      PrimVar("simtvf_tx", dtype),
+      PrimVar("simtvf_ty", dtype),
+      PrimVar("simtvf_tz", dtype),
   };
   n->vf_latency_ = vf_latency;
   n->source_index_ = source_index;
   return SimtVFFrame(n);
 }
 
-class SimdVFFrameNode : public TIRFrameNode {
+class SimdVFFrameObj : public StmtFrameObj {
 public:
-  size_t parent_alloc_count_{0};
   int64_t vf_latency_{0};
   int64_t source_index_{0};
   int64_t lanes_{128};
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<SimdVFFrameNode>();
+    refl::ObjectDef<SimdVFFrameObj>();
   }
 
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.SimdVFFrame", SimdVFFrameNode,
-                                    TIRFrameNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.SimdVFFrame", SimdVFFrameObj,
+                                    StmtFrameObj);
 
 public:
-  TVM_DLL void EnterWithScope() final {
-    TIRFrameNode::EnterWithScope();
-    parent_alloc_count_ = RecordParentAllocCount();
-  }
+  TL_DLL void EnterWithScope() final { StmtFrameObj::EnterWithScope(); }
 
-  TVM_DLL void ExitWithScope() final {
-    using namespace tvm::tirx;
-    TIRFrameNode::ExitWithScope();
-    auto stolen_bufs = StealAllocBuffers(parent_alloc_count_);
+  TL_DLL void ExitWithScope() final {
+    StmtFrameObj::ExitWithScope();
+    Stmt body = SeqStmt(stmts);
 
-    Stmt body = tvm::tirx::SeqStmt::Flatten(stmts);
+    Map<String, Any> scope_attrs;
+    scope_attrs.Set("tl.simdvf_scope", IntImm(PrimType::Int(32), 1));
+    body = RegionStmt(region_op::code_block(), {StringImm("simdvf")}, {},
+                      DictAttrs(scope_attrs), SeqStmt(std::move(body)), {});
 
-    // SimdVF scope marker: placed inside the Block body so that
-    // fragment allocations (stolen into alloc_buffers) stay inside
-    // the helper function during codegen.
-    body = AttrStmt(StringImm("simdvf"), "tl.simdvf_scope",
-                    IntImm(DataType::Int(32), 1), std::move(body));
-
-    // No thread extent AttrStmts — SimdVF has no thread dimensions.
-
-    ffi::Map<ffi::String, ffi::Any> simdvf_annotations;
+    Map<String, Any> simdvf_annotations;
     simdvf_annotations.Set("tl.vf_source_index",
-                           IntImm(DataType::Int(64), source_index_));
-    // Logical lane count for the PTO SIMD vector path (64/128/256). AscendC
-    // lowering ignores it and keeps its physical register width.
+                           IntImm(PrimType::Int(64), source_index_));
     simdvf_annotations.Set("tl.simdvf_lanes",
-                           IntImm(DataType::Int(64), lanes_));
+                           IntImm(PrimType::Int(64), lanes_));
     if (vf_latency_ > 0) {
       simdvf_annotations.Set("tl.vf_latency",
-                             IntImm(DataType::Int(64), vf_latency_));
+                             IntImm(PrimType::Int(64), vf_latency_));
     }
-    Stmt stmt = SBlock({}, {}, {}, "SIMD_VF", body, std::nullopt, stolen_bufs,
-                       {}, simdvf_annotations);
-
-    script::ir_builder::IRBuilder builder =
-        script::ir_builder::IRBuilder::Current();
-    if (builder->frames.empty()) {
-      ICHECK(!builder->result.defined())
-          << "ValueError: Builder.result has already been set";
-      builder->result = stmt;
-    } else if (const auto *tir_frame =
-                   builder->frames.back().as<TIRFrameNode>()) {
-      ffi::GetRef<TIRFrame>(tir_frame)->stmts.push_back(stmt);
-    } else {
-      LOG(FATAL) << "TypeError: Unsupported frame type: "
-                 << builder->frames.back();
-    }
+    Stmt stmt = WrapCodeBlock("SIMD_VF", std::move(simdvf_annotations),
+                              std::move(body));
+    AddToParent(std::move(stmt), UnknownLoc());
   }
 };
 
-class SimdVFFrame : public TIRFrame {
+class SimdVFFrame : public StmtFrame {
 public:
-  explicit SimdVFFrame(ObjectPtr<SimdVFFrameNode> data)
-      : TIRFrame(::tvm::ffi::UnsafeInit{}) {
+  explicit SimdVFFrame(ObjectPtr<SimdVFFrameObj> data)
+      : StmtFrame(UnsafeInit{}) {
     ICHECK(data != nullptr);
     data_ = std::move(data);
   }
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(SimdVFFrame, TIRFrame,
-                                                SimdVFFrameNode);
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(SimdVFFrame, StmtFrame,
+                                                SimdVFFrameObj);
 };
 
-// Shared validation for the lane count. The Python frontend checks the same
-// set before calling; this is the backstop for hand-written TIR and other
-// FFI callers. Keep the value list in sync with frame.py's
-// _SIMDVF_VALID_LANES and PushPtoSimdVFContext in layout_inference.cc.
 bool SimdVFLanesValid(int64_t lanes) {
   return lanes == 64 || lanes == 128 || lanes == 256;
 }
@@ -342,150 +216,99 @@ SimdVFFrame SimdVF(int64_t vf_latency, int64_t source_index, int64_t lanes) {
   ICHECK(SimdVFLanesValid(lanes))
       << "ValueError: T.SimdVF lanes must be one of {64, 128, 256}, got "
       << lanes;
-  ObjectPtr<SimdVFFrameNode> n = tvm::ffi::make_object<SimdVFFrameNode>();
+  ObjectPtr<SimdVFFrameObj> n = make_object<SimdVFFrameObj>();
   n->vf_latency_ = vf_latency;
   n->source_index_ = source_index;
   n->lanes_ = lanes;
   return SimdVFFrame(n);
 }
 
-class CubeFrameNode : public TIRFrameNode {
+class CubeFrameObj : public StmtFrameObj {
 public:
-  size_t parent_alloc_count_{0};
-
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<CubeFrameNode>();
+    refl::ObjectDef<CubeFrameObj>();
   }
 
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.CubeFrame", CubeFrameNode,
-                                    TIRFrameNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.CubeFrame", CubeFrameObj, StmtFrameObj);
 
 public:
-  TVM_DLL void EnterWithScope() final {
-    TIRFrameNode::EnterWithScope();
-    parent_alloc_count_ = RecordParentAllocCount();
-  }
+  TL_DLL void EnterWithScope() final { StmtFrameObj::EnterWithScope(); }
 
-  TVM_DLL void ExitWithScope() final {
-    using namespace tvm::tirx;
-    TIRFrameNode::ExitWithScope();
-    auto stolen_bufs = StealAllocBuffers(parent_alloc_count_);
-
-    Stmt body = tvm::tirx::SeqStmt::Flatten(stmts);
-    Stmt stmt =
-        SBlock({}, {}, {}, "CUBE", body, std::nullopt, stolen_bufs, {}, {});
-
-    script::ir_builder::IRBuilder builder =
-        script::ir_builder::IRBuilder::Current();
-    if (builder->frames.empty()) {
-      ICHECK(!builder->result.defined())
-          << "ValueError: Builder.result has already been set";
-      builder->result = stmt;
-    } else if (const auto *tir_frame =
-                   builder->frames.back().as<TIRFrameNode>()) {
-      ffi::GetRef<TIRFrame>(tir_frame)->stmts.push_back(stmt);
-    } else {
-      LOG(FATAL) << "TypeError: Unsupported frame type: "
-                 << builder->frames.back();
-    }
+  TL_DLL void ExitWithScope() final {
+    StmtFrameObj::ExitWithScope();
+    Stmt body = SeqStmt(stmts);
+    Stmt stmt = WrapCodeBlock("CUBE", {}, std::move(body));
+    AddToParent(std::move(stmt), UnknownLoc());
   }
 };
 
-class CubeFrame : public TIRFrame {
+class CubeFrame : public StmtFrame {
 public:
-  explicit CubeFrame(ObjectPtr<CubeFrameNode> data)
-      : TIRFrame(::tvm::ffi::UnsafeInit{}) {
+  explicit CubeFrame(ObjectPtr<CubeFrameObj> data) : StmtFrame(UnsafeInit{}) {
     ICHECK(data != nullptr);
     data_ = std::move(data);
   }
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(CubeFrame, TIRFrame,
-                                                CubeFrameNode);
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(CubeFrame, StmtFrame,
+                                                CubeFrameObj);
 };
 
-CubeFrame Cube() { return CubeFrame(tvm::ffi::make_object<CubeFrameNode>()); }
+CubeFrame Cube() { return CubeFrame(make_object<CubeFrameObj>()); }
 
-class VectorFrameNode : public TIRFrameNode {
+class VectorFrameObj : public StmtFrameObj {
 public:
-  int vector_count;
-  tvm::tirx::Var sid_var;
-  size_t parent_alloc_count_{0};
+  int vector_count{1};
+  Var sid_var{UnsafeInit{}};
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<VectorFrameNode>()
-        .def_ro("vector_count", &VectorFrameNode::vector_count)
-        .def_ro("sid_var", &VectorFrameNode::sid_var);
+    refl::ObjectDef<VectorFrameObj>()
+        .def_ro("vector_count", &VectorFrameObj::vector_count)
+        .def_ro("sid_var", &VectorFrameObj::sid_var);
   }
 
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.VectorFrame", VectorFrameNode,
-                                    TIRFrameNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.VectorFrame", VectorFrameObj,
+                                    StmtFrameObj);
 
 public:
-  TVM_DLL void EnterWithScope() final {
-    TIRFrameNode::EnterWithScope();
-    parent_alloc_count_ = RecordParentAllocCount();
-  }
+  TL_DLL void EnterWithScope() final { StmtFrameObj::EnterWithScope(); }
 
-  TVM_DLL void ExitWithScope() final {
-    using namespace tvm::tirx;
-    TIRFrameNode::ExitWithScope();
-    auto stolen_bufs = StealAllocBuffers(parent_alloc_count_);
+  TL_DLL void ExitWithScope() final {
+    StmtFrameObj::ExitWithScope();
+    Stmt body = SeqStmt(stmts);
 
-    Stmt body = tvm::tirx::SeqStmt::Flatten(stmts);
-
-    DataType dtype = DataType::Int(32);
+    PrimType dtype = PrimType::Int(32);
     PrimExpr extent = IntImm(dtype, vector_count);
-    IterVar iv(Range::FromMinExtent(make_zero(dtype), extent), sid_var,
-               IterVarType::kThreadIndex, "cthread");
-    body = AttrStmt(iv, tirx::attr::thread_extent, extent, body);
+    body = WrapLaunchThreadRegion(sid_var, "cthread", extent, std::move(body));
 
-    Map<String, ObjectRef> annotations;
+    Map<String, Any> annotations;
     annotations.Set("vector_count", IntImm(dtype, vector_count));
-    Stmt stmt = SBlock({}, {}, {}, "VECTOR", body, std::nullopt, stolen_bufs,
-                       {}, annotations);
-
-    script::ir_builder::IRBuilder builder =
-        script::ir_builder::IRBuilder::Current();
-    if (builder->frames.empty()) {
-      ICHECK(!builder->result.defined())
-          << "ValueError: Builder.result has already been set";
-      builder->result = stmt;
-    } else if (const auto *tir_frame =
-                   builder->frames.back().as<TIRFrameNode>()) {
-      ffi::GetRef<TIRFrame>(tir_frame)->stmts.push_back(stmt);
-    } else {
-      LOG(FATAL) << "TypeError: Unsupported frame type: "
-                 << builder->frames.back();
-    }
+    Stmt stmt =
+        WrapCodeBlock("VECTOR", std::move(annotations), std::move(body));
+    AddToParent(std::move(stmt), UnknownLoc());
   }
 };
 
-class VectorFrame : public TIRFrame {
+class VectorFrame : public StmtFrame {
 public:
-  explicit VectorFrame(ObjectPtr<VectorFrameNode> data)
-      : TIRFrame(::tvm::ffi::UnsafeInit{}) {
+  explicit VectorFrame(ObjectPtr<VectorFrameObj> data)
+      : StmtFrame(UnsafeInit{}) {
     ICHECK(data != nullptr);
     data_ = std::move(data);
   }
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(VectorFrame, TIRFrame,
-                                                VectorFrameNode);
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(VectorFrame, StmtFrame,
+                                                VectorFrameObj);
 };
 
 VectorFrame Vector(int vector_count) {
   ICHECK(vector_count >= 1 && vector_count <= 2)
       << "Vector core count must be 1 or 2, got " << vector_count;
-  auto n = tvm::ffi::make_object<VectorFrameNode>();
+  auto n = make_object<VectorFrameObj>();
   n->vector_count = vector_count;
-  n->sid_var = tvm::tirx::Var("sid", DataType::Int(32));
+  n->sid_var = PrimVar("sid", PrimType::Int(32));
   return VectorFrame(n);
 }
 
-// Registered here, with the rest of the Ascend surface. This is compiled for
-// every target (TILE_LANG_ASCEND_ALWAYS_SRCS in src/ascend/CMakeLists.txt):
-// tilelang/__init__.py imports tilelang.ascend unconditionally, and
-// tilelang.ascend.language.frame binds the four frame object types at import
-// time, so they have to exist even in a build without the Ascend backend.
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
   refl::GlobalDef()
@@ -497,10 +320,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](int64_t vf_latency, int64_t source_index, int64_t lanes) {
              return SimdVF(vf_latency, source_index, lanes);
            });
-  SimtVFFrameNode::RegisterReflection();
-  SimdVFFrameNode::RegisterReflection();
-  CubeFrameNode::RegisterReflection();
-  VectorFrameNode::RegisterReflection();
+  SimtVFFrameObj::RegisterReflection();
+  SimdVFFrameObj::RegisterReflection();
+  CubeFrameObj::RegisterReflection();
+  VectorFrameObj::RegisterReflection();
 }
 
 } // namespace tl

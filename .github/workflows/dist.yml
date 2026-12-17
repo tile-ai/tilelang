@@ -46,6 +46,9 @@ env:
   CLICOLOR_FORCE: "1"
   UV_INDEX_STRATEGY: "unsafe-best-match"
   UV_HTTP_TIMEOUT: "600"
+  # TODO(upstream-tirx): remove once apache-tvm-tirx>=0.1.1 is published on PyPI.
+  PIP_FIND_LINKS: "https://github.com/LeiWang1999/tvm-tirx/releases/expanded_assets/v0.1.1.dev2"
+  UV_FIND_LINKS: "https://github.com/LeiWang1999/tvm-tirx/releases/expanded_assets/v0.1.1.dev2"
   XDG_CACHE_HOME: "${{ github.workspace }}/.cache" # to be updated
   PIP_CACHE_DIR: "${{ github.workspace }}/.cache/pip" # to be updated
   UV_CACHE_DIR: "${{ github.workspace }}/.cache/uv" # to be updated
@@ -261,9 +264,11 @@ jobs:
             uv pip install --python $python @extra
           }
           uv build --wheel --no-build-isolation --python $python --out-dir raw-wheelhouse `
-            -C cmake.build-type=Release -C "cmake.define.Python3_EXECUTABLE=$python"
+            -C cmake.build-type=Release -C "cmake.define.Python_EXECUTABLE=$python"
           Get-ChildItem raw-wheelhouse -Filter *.whl | ForEach-Object {
-            uvx delvewheel repair -w wheelhouse $_.FullName
+            uvx delvewheel repair --analyze-existing --ignore-existing `
+              --exclude "*tvm_ffi*.dll" --exclude tvm_tirx_compiler.dll --exclude tvm_runtime.dll `
+              -w wheelhouse $_.FullName
           }
 
       - name: Windows wheel build summary

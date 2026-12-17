@@ -12,8 +12,7 @@ from __future__ import annotations
 from typing import ClassVar
 
 import tvm_ffi
-from tvm.ir import Node
-from tvm import tirx
+from tvm_tirx.ir import Node, Var
 from tvm_ffi.dataclasses import Enum
 
 from tilelang import _ffi_api
@@ -80,13 +79,13 @@ class WSPipeline(Node):
     ----------
     name : str
         Pipeline name; referenced by :class:`WSSync` instructions.
-    buffers : list[tirx.Buffer]
-        The on-chip buffers this pipeline protects (and multi-versions).
+    buffers : list[Var]
+        The on-chip tensor variables this pipeline protects (and multi-versions).
     depth : int
         The number of versions this pipeline contributes to each buffer.
     """
 
-    def __init__(self, name: str, buffers: list[tirx.Buffer], depth: int):
+    def __init__(self, name: str, buffers: list[Var], depth: int):
         self.__init_handle_by_constructor__(_ffi_api.WSPipeline, name, list(buffers), depth)
 
 

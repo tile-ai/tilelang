@@ -60,9 +60,9 @@ TileLang supports both synchronous and explicitly-asynchronous copies.
 - A barrier is still required when `dst` is produced cooperatively and consumed
   across threads. In most TileLang programs you do not need to write it
   manually: `ThreadSync("shared")` will insert the required
-  `T.tvm_storage_sync("shared")` before the first read from `dst`. If you want
+  `tirx.gpu_storage_sync("shared")` before the first read from `dst`. If you want
   explicit control (or if you're writing very low-level code), you can insert
-  `T.tvm_storage_sync("shared")` yourself (or `T.tvm_storage_sync("warp")` for
+  `T.sync_threads()` yourself (or `T.tvm_storage_sync("warp")` for
   warp-local consumption).
 - This op is intentionally strict: if the copy cannot be lowered to `cp.async`
   (e.g., wrong scopes, unsupported vector width), compilation fails instead of

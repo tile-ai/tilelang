@@ -2,11 +2,12 @@
 
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx
 from tilelang.language.fp8 import determine_fp8_type
 
 
@@ -30,10 +31,10 @@ def _gemm(M, N, K, dtype):
 @pytest.mark.parametrize("dtype", ["float8_e4m3", "float8_e4m3fn", "float8_e4m3fnuz"])
 def test_gemm_fp8_e4m3_lower(mcpu, dtype):
     """All E4M3 names lower to the 16x16x32 fp8 MFMA (no GPU needed)."""
-    if tvm.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
+    if tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
         pytest.skip("TileLang HIP codegen is not enabled")
-    target = {"kind": "hip", "mcpu": mcpu}
-    with tvm.transform.PassContext(opt_level=3), tvm.target.Target(target):
+    target = {"kind": "rocm", "mcpu": mcpu}
+    with tvm_tirx.transform.PassContext(opt_level=3):
         artifact = tilelang.lower(_gemm(64, 64, 32, dtype), target=target)
     src = artifact.kernel_source
     assert "__builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(*(((long*)" in src

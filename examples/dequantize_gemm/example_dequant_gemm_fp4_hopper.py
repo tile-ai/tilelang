@@ -1,16 +1,16 @@
 import tilelang
 import tilelang.language as T
 from tilelang.autotuner import *
-from tvm import tirx
+from tvm_tirx import tirx
 import itertools
 import torch
 import argparse
 
 
-def _tir_u8_to_f4_to_f16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, dtype: str):
+def _tir_u8_to_f4_to_f16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
     assert nbit == 4
     assert dtype == T.float16
-    assert val.dtype == T.uint8
+    assert val.ty.dtype == T.uint8
     # e_f4 == 0 -> e_f16 = 0
     # e_f4 != 0 -> e_f16 = e_f4 + ExponentialBias(f16, f4) = e_f4 + (2^4 - 2^1) = e_f4 + 14
     # s1e2m1
@@ -21,7 +21,7 @@ def _tir_u8_to_f4_to_f16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, dtyp
     e_f16 = e_f4 + tirx.const(14, T.uint16)
     m_f4 = f4 & tirx.const(1, T.uint16)
     m_f16 = m_f4
-    val_f16 = tirx.reinterpret(
+    val_f16 = T.reinterpret(
         T.float16,
         ((e_f16 | (s << tirx.const(5, T.uint16))) << tirx.const(10, T.uint16) | m_f16 << tirx.const(9, T.uint16)).astype(T.uint16),
     )
@@ -138,7 +138,7 @@ def matmul(
         B: T.Tensor(B_shape, storage_dtype),
         Ct: T.Tensor((N, M), out_dtype),
     ):
-        SplitC = T.alloc_buffer([split, (N + block_N - 1) // block_N * block_N, (M + block_M - 1) // block_M * block_M], out_dtype)
+        SplitC = T.alloc_global([split, (N + block_N - 1) // block_N * block_N, (M + block_M - 1) // block_M * block_M], out_dtype)
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), split, threads=threads) as (bx, by, bz):
             A_shared = T.alloc_shared(A_shared_shape, in_dtype)
             B_shared = T.alloc_shared(B_shared_shape, storage_dtype)

@@ -2,11 +2,12 @@
 
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx
 from tilelang.language.fp8 import determine_fp8_type
 
 
@@ -50,10 +51,10 @@ KERNELS = {"clear": _clear, "fill": _fill, "masked_copy": _masked_copy}
 @pytest.mark.parametrize("kernel", list(KERNELS))
 def test_fp8_e5m2_const_lower(mcpu, dtype, kernel):
     """E5M2 constants are printed through fp8_e5_t (no GPU needed)."""
-    if tvm.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
+    if tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
         pytest.skip("TileLang HIP codegen is not enabled")
-    target = {"kind": "hip", "mcpu": mcpu}
-    with tvm.transform.PassContext(opt_level=3), tvm.target.Target(target):
+    target = {"kind": "rocm", "mcpu": mcpu}
+    with tvm_tirx.transform.PassContext(opt_level=3):
         src = tilelang.lower(KERNELS[kernel](dtype), target=target).kernel_source
     assert "fp8_e5_t(" in src
 

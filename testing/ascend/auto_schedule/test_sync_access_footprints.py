@@ -3,16 +3,16 @@
 import pytest
 
 import tilelang.ascend.language as T
-from tilelang import tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tilelang.layout import make_ascend_nz_layout
 from testing.ascend._ir import calls, copy, kernel, nodes, schedule, seq
 from testing.ascend.auto_schedule._scheduled_ir import unit
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 
 def _events(program, disable_reuse=False, auto_schedule=False):
-    with tvm.transform.PassContext(config={"tl.disable_shared_memory_reuse": disable_reuse}):
+    with tvm_tirx.transform.PassContext(config={"tl.disable_shared_memory_reuse": disable_reuse}):
         before = schedule(program, through="ResolveCore", auto_schedule=auto_schedule)
         after = transform.InsertSync()(before)
         return {
@@ -51,7 +51,9 @@ def test_contiguous_pointer_load_keeps_dma_dependency(layout, auto_schedule):
     after = schedule(main, through="InsertSync", auto_schedule=auto_schedule)
     trace = []
     events = []
-    for call in nodes(after, tirx.Call):
+    for call in nodes(after, ir.Call):
+        if not isinstance(call.op, ir.Op):
+            continue
         if call.op.name == "tl.tileop.ascend_copy":
             trace.append("copy")
         elif call.op.name == "tl.simd.vld":
@@ -60,7 +62,7 @@ def test_contiguous_pointer_load_keeps_dma_dependency(layout, auto_schedule):
             trace.append("set" if call.op.name == "tl.ascend_set_flag" else "wait")
             events.append(call)
     assert trace == ["copy", "set", "wait", "load", "copy"]
-    tvm.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
+    tvm_tirx.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
 
 
 @pytest.mark.parametrize("row", [0, 1], ids=["overlap", "adjacent-slot"])
@@ -124,7 +126,9 @@ def test_indirect_pointer_access_orders_dma_overwrite(layout, access):
     after = schedule(main, through="InsertSync", auto_schedule=False)
     trace = []
     events = []
-    for call in nodes(after, tirx.Call):
+    for call in nodes(after, ir.Call):
+        if not isinstance(call.op, ir.Op):
+            continue
         if call.op.name == "tl.tileop.ascend_copy":
             trace.append("copy")
         elif call.op.name in ("tl.simd.vgather2", "tl.simd.vgatherb", "tl.simd.vscatter", "tl.simd.vld2", "tl.simd.vld"):
@@ -136,18 +140,18 @@ def test_indirect_pointer_access_orders_dma_overwrite(layout, access):
         assert trace == ["copy", "access", "copy"]
     else:
         assert trace == ["copy", "access", "set", "wait", "copy"]
-        tvm.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
+        tvm_tirx.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
 
 
 @pytest.mark.parametrize("fill_first", [False, True], ids=["protect-source-reuse", "wait-for-source-padding"])
 @pytest.mark.parametrize("row", [24, 32], ids=["same-fractal", "next-fractal"])
 @pytest.mark.parametrize("scope", ["shared.l0a", "shared.l0b"])
 def test_l0_tail_load_accounts_for_source_fractal_padding(fill_first, row, scope):
-    src = tirx.decl_buffer((48, 16), "bfloat16", name="src", scope="shared.l1")
-    dst = tirx.decl_buffer((32, 16), "bfloat16", name="dst", scope=scope)
+    src = tirx.Var("src", tirx.TensorType((48, 16), "bfloat16", scope="shared.l1"))
+    dst = tirx.Var("dst", tirx.TensorType((32, 16), "bfloat16", scope=scope))
     load = unit(copy(src, dst, src_shape=[24, 16], dst_shape=[24, 16]), core=2)
-    padding = tirx.BufferRegion(src, [tvm.ir.Range.from_min_extent(row, 8), tvm.ir.Range(0, 16)])
-    fill = unit(tirx.Evaluate(T.fill(padding, 0)), core=2)
+    padding = ir.TensorRegion(src, [ir.Range.from_min_extent(row, 8), ir.Range(0, 16)], ty=ir.TensorRegionType())
+    fill = unit(ir.Evaluate(T.fill(padding, 0)), core=2)
     # The copy normalizer exposes its two transferred row16 blocks. Fill
     # keeps the explicitly requested eight rows.
     before = kernel(
@@ -161,7 +165,7 @@ def test_l0_tail_load_accounts_for_source_fractal_padding(fill_first, row, scope
     events = [call for op in ("set", "wait") for call in calls(after, "tl.ascend_" + op + "_flag") if call.args[0].value == pipe]
     if row == 24:
         assert len(events) == 2
-        tvm.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
+        tvm_tirx.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
     else:
         assert not events
 
@@ -187,19 +191,19 @@ def test_l0_load_matches_explicit_transfer_region_conflicts():
 @pytest.mark.parametrize("fill_first", [False, True])
 @pytest.mark.parametrize("row", [16, 24], ids=["overlap", "adjacent"])
 def test_declared_l1_pointer_read_keeps_its_own_footprint(fill_first, row):
-    src = tirx.decl_buffer((32, 16), "bfloat16", name="src", scope="shared.l1")
+    src = tirx.Var("src", tirx.TensorType((32, 16), "bfloat16", scope="shared.l1"))
     # A pointer consumer declares 24 rows. Unlike the L1->L0 load above,
     # this access contract does not imply a whole-fractal read of 32 rows.
-    read = unit(tirx.Evaluate(tirx.call_extern("int32", "read_l1", T.access_ptr(src[0, 0], "r", 24, 16))), core=2)
-    region = tirx.BufferRegion(src, [tvm.ir.Range.from_min_extent(row, 8), tvm.ir.Range(0, 16)])
-    fill = unit(tirx.Evaluate(T.fill(region, 0)), core=2)
+    read = unit(ir.Evaluate(tirx.call_extern("read_l1", T.access_ptr(src[0, 0], "r", 24, 16), ty="int32")), core=2)
+    region = ir.TensorRegion(src, [ir.Range.from_min_extent(row, 8), ir.Range(0, 16)], ty=ir.TensorRegionType())
+    fill = unit(ir.Evaluate(T.fill(region, 0)), core=2)
     before = kernel(seq(fill, read) if fill_first else seq(read, fill), buffers=[src])
     after = transform.InsertSync()(before)
     pipe = "MTE2_S" if fill_first else "S_MTE2"
     events = [call for op in ("set", "wait") for call in calls(after, "tl.ascend_" + op + "_flag") if call.args[0].value == pipe]
     assert len(events) == (2 if row == 16 else 0)
     if events:
-        tvm.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
+        tvm_tirx.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
 
 
 @pytest.mark.parametrize("disable_reuse", [False, True])
@@ -212,7 +216,7 @@ def test_pointer_store_past_view_keeps_scalar_read_dependency(disable_reuse, str
             if strided:
                 view = T.StridedTensor((80,), (2,), "float32", data=allocation.data, scope="shared.dyn")
             else:
-                view = tvm.tirx.decl_buffer((96,), "float32", data=allocation.data, scope="shared.dyn")
+                view = T.Tensor((96,), "float32", data=allocation.data, scope="shared.dyn")
             with T.Stage(0):
                 with T.SimdVF():
                     T.simd.vsts(view[64], T.simd.vdup(T.float32(1), "float32"))
@@ -327,7 +331,7 @@ def test_physical_pointer_write_orders_control_expression_reads(control, disable
     def main(out: T.Tensor((1,), "int32")):
         with T.Kernel(1):
             allocation = T.alloc_shared((256,), "int32")
-            view = tvm.tirx.decl_buffer((96,), "int32", data=allocation.data, scope="shared.dyn")
+            view = T.Tensor((96,), "int32", data=allocation.data, scope="shared.dyn")
             with T.Stage(0):
                 with T.SimdVF():
                     T.simd.vsts(view[64], T.simd.vdup(T.int32(1), "int32"))

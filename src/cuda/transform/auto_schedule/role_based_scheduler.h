@@ -10,12 +10,8 @@ namespace tvm {
 namespace tl {
 namespace cuda {
 
-// Fixed-role heuristic: classify ops by lowering eligibility (Load / MMA /
-// Store / Worker), pull warp-private def-use chains into their consumers'
-// roles, and pipeline every shared / tensor-memory storage handed across
-// roles. See role_based_scheduler.cc for the full model.
-ffi::Optional<WSSchedule> RoleBasedSchedule(const tirx::SBlock &block,
-                                            const tirx::Stmt &body,
+ffi::Optional<WSSchedule> RoleBasedSchedule(const RegionStmt &root_region,
+                                            const SeqStmt &body,
                                             int worker_threads,
                                             const Target &target);
 

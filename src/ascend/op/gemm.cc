@@ -42,7 +42,7 @@ struct Gemm {
   }
 
   static bool ReuseExistingSharedLayout(String gemm_inst, const tvm::tl::Gemm &,
-                                        const Buffer &, const Layout &,
+                                        const tirx::TensorVar &, const Layout &,
                                         const Target &) {
     (void)gemm_inst;
     return true;

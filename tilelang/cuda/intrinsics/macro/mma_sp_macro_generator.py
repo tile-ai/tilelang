@@ -3,10 +3,11 @@ from __future__ import annotations
 import tilelang.language as T
 from typing import Literal
 from collections.abc import Callable
-from tvm import DataType, tirx
-from tvm.tirx import PrimExpr, IndexMap, Buffer, Var, BufferRegion, BufferLoad
-from tvm.ir import Range
-from tvm.runtime import convert
+from tvm_ffi import convert
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Expr as PrimExpr, Range, TensorLoad, TensorRegion, Var
+from tvm_tirx.tirx import IndexMap
+from tilelang.language.dtypes import get_tvm_dtype
 from ..layout.utils import (
     mma_store_index_map,
     get_ldmatrix_offset,
@@ -56,10 +57,13 @@ class SparseTensorCoreIntrinEmitter:
         "float16": "fp16",
         "bfloat16": "bf16",
         "float32": "fp32",
+        "tfloat32": "tf32",
+        "custom[tfloat32]": "tf32",
         "int8": "int8",
         "uint8": "uint8",
         "int32": "int32",
         "float8_e4m3": "e4m3",
+        "float8_e4m3fn": "e4m3",
         "float8_e5m2": "e5m2",
     }
 
@@ -117,8 +121,7 @@ class SparseTensorCoreIntrinEmitter:
             )
 
     def _initialize_k_dim(self, a_dtype="float16"):
-        if isinstance(a_dtype, str):
-            a_dtype = DataType(a_dtype)
+        a_dtype = get_tvm_dtype(a_dtype)
         # NOTE: k_dim here represents the logical shape of the MMA operation.
         # When referring to the physical data movement, it should be divided by sparse_factor.
         self.k_dim = 256 // a_dtype.bits * self.SPARSE_FACTOR
@@ -133,10 +136,20 @@ class SparseTensorCoreIntrinEmitter:
         assert self.local_size_b > 0, f"local_size_b must be greater than 0, got {self.local_size_b}"
         assert self.local_size_out > 0, f"local_size_out must be greater than 0, got {self.local_size_out}"
 
+    def _get_dtype_abbrv(self, dtype) -> str:
+        dtype_str = str(dtype)
+        if "tfloat32" in dtype_str:
+            return "tf32"
+        if "float4_e2m1_unpacked" in dtype_str:
+            return "e2m1"
+        if dtype_str not in self.dtype_abbrv:
+            raise ValueError(f"Unsupported dtype: {dtype}")
+        return self.dtype_abbrv[dtype_str]
+
     def _initialize_abbrev(self, a_dtype, b_dtype, accum_dtype):
-        self.a_dtype_abbrv = self.dtype_abbrv[a_dtype]
-        self.b_dtype_abbrv = self.dtype_abbrv[b_dtype]
-        self.accum_dtype_abbrv = self.dtype_abbrv[accum_dtype]
+        self.a_dtype_abbrv = self._get_dtype_abbrv(a_dtype)
+        self.b_dtype_abbrv = self._get_dtype_abbrv(b_dtype)
+        self.accum_dtype_abbrv = self._get_dtype_abbrv(accum_dtype)
 
     def _initialize_mma_sp_prefix(self, k_dim: int = 16):
         if k_dim == 16:
@@ -224,7 +237,7 @@ class SparseTensorCoreIntrinEmitter:
             )
             return lane_id, warp_n, warp_m
 
-    def ldmatrix_a(self, A_local_buf: Buffer, A_shared_buf: Buffer | BufferRegion | BufferLoad, ki: PrimExpr, rk: PrimExpr = 0):
+    def ldmatrix_a(self, A_local_buf: Var, A_shared_buf: Var | TensorRegion | TensorLoad, ki: PrimExpr, rk: PrimExpr = 0):
         warp_row_tiles = self.warp_row_tiles
         warp_rows = self.warp_rows
         warp_k = self.warp_k
@@ -234,17 +247,17 @@ class SparseTensorCoreIntrinEmitter:
         a_dtype = self.a_dtype
         a_transposed = self.a_transposed
         # ldmatrix cannot be used for int8 + trans case.
-        ldmatrix_available = not (DataType(a_dtype).bits != 16 and a_transposed)
+        ldmatrix_available = not (get_tvm_dtype(a_dtype).bits != 16 and a_transposed)
 
         def mma_load_layout(i, j):
             return i, j
 
         if not ldmatrix_available:
-            if DataType(a_dtype).bits == 8:
+            if get_tvm_dtype(a_dtype).bits == 8:
                 mma_load_layout = mma_sp_load_a_32x16_to_shared_16x64_layout
-            elif DataType(a_dtype).bits == 16:
+            elif get_tvm_dtype(a_dtype).bits == 16:
                 mma_load_layout = mma_sp_load_a_32x8_to_shared_16x32_layout
-            elif DataType(a_dtype).bits == 32:
+            elif get_tvm_dtype(a_dtype).bits == 32:
                 mma_load_layout = mma_sp_load_a_32x4_to_shared_16x16_layout
             else:
                 raise ValueError(f"Unsupported dtype: {a_dtype}")
@@ -252,10 +265,10 @@ class SparseTensorCoreIntrinEmitter:
         thread_binding = self.get_thread_binding()
 
         A_region = self._legalize_to_buffer_region(A_shared_buf)
-        A_buf = A_region.buffer
-        A_base0 = A_region.region[-2].min
-        A_base1 = A_region.region[-1].min
-        A_other = [r.min for r in A_region.region[:-2]]
+        A_buf = A_region.source
+        A_base0 = A_region.region[-2].begin
+        A_base1 = A_region.region[-1].begin
+        A_other = [r.begin for r in A_region.region[:-2]]
         A_stride_last = A_buf.shape[-1]
 
         @T.macro
@@ -297,7 +310,7 @@ class SparseTensorCoreIntrinEmitter:
 
         return _warp_ldmatrix_a(A_local_buf, A_region, ki, thread_binding, rk)
 
-    def ldmatrix_e(self, E_local_buf: Buffer, E_shared_buf: Buffer | BufferRegion | BufferLoad, ki: PrimExpr, rk: PrimExpr = 0):
+    def ldmatrix_e(self, E_local_buf: Var, E_shared_buf: Var | TensorRegion | TensorLoad, ki: PrimExpr, rk: PrimExpr = 0):
         warp_row_tiles = self.warp_row_tiles
         warp_rows = self.warp_rows
         warp_k = self.warp_k
@@ -315,26 +328,26 @@ class SparseTensorCoreIntrinEmitter:
             return i, j
 
         if not ldmatrix_available:
-            if DataType(e_dtype).bits == 8:
-                if DataType(a_dtype).bits == 8:
+            if get_tvm_dtype(e_dtype).bits == 8:
+                if get_tvm_dtype(a_dtype).bits == 8:
                     mma_load_layout = metadata_8bit_load_32x4_to_shared_16x8_layout_8bit
-                elif DataType(a_dtype).bits == 16:
+                elif get_tvm_dtype(a_dtype).bits == 16:
                     mma_load_layout = metadata_8bit_load_32x4_to_shared_16x4_layout_16bit
-                elif DataType(a_dtype).bits == 32:
+                elif get_tvm_dtype(a_dtype).bits == 32:
                     mma_load_layout = metadata_8bit_load_32x4_to_shared_16x4_layout_32bit
                 else:
                     raise ValueError(f"Unsupported a_dtype for e_dtype 8bit: {a_dtype}")
-            elif DataType(e_dtype).bits == 16:
-                if DataType(a_dtype).bits == 8:
+            elif get_tvm_dtype(e_dtype).bits == 16:
+                if get_tvm_dtype(a_dtype).bits == 8:
                     mma_load_layout = metadata_16bit_load_32x2_to_shared_16x4_layout_8bit
-                elif DataType(a_dtype).bits == 16:
+                elif get_tvm_dtype(a_dtype).bits == 16:
                     mma_load_layout = metadata_16bit_load_32x2_to_shared_16x2_layout_16bit
-                elif DataType(a_dtype).bits == 32:
+                elif get_tvm_dtype(a_dtype).bits == 32:
                     mma_load_layout = metadata_16bit_load_32x2_to_shared_16x2_layout_32bit
                 else:
                     raise ValueError(f"Unsupported a_dtype for e_dtype 16bit: {a_dtype}")
-            elif DataType(e_dtype).bits == 32:
-                if DataType(a_dtype).bits == 8:
+            elif get_tvm_dtype(e_dtype).bits == 32:
+                if get_tvm_dtype(a_dtype).bits == 8:
                     mma_load_layout = metadata_32bit_load_32x1_to_shared_16x2_layout_8bit
                 else:
                     raise ValueError(f"Unsupported a_dtype for e_dtype 32bit: {a_dtype}")
@@ -344,10 +357,10 @@ class SparseTensorCoreIntrinEmitter:
         thread_binding = self.get_thread_binding()
 
         E_region = self._legalize_to_buffer_region(E_shared_buf)
-        E_buf = E_region.buffer
-        E_base0 = E_region.region[-2].min
-        E_base1 = E_region.region[-1].min
-        E_other = [r.min for r in E_region.region[:-2]]
+        E_buf = E_region.source
+        E_base0 = E_region.region[-2].begin
+        E_base1 = E_region.region[-1].begin
+        E_other = [r.begin for r in E_region.region[:-2]]
 
         @T.macro
         def _warp_ldmatrix_e(
@@ -371,7 +384,7 @@ class SparseTensorCoreIntrinEmitter:
 
         return _warp_ldmatrix_e(E_local_buf, E_region, ki, thread_binding, rk)
 
-    def ldmatrix_b(self, B_local_buf: Buffer, B_shared_buf: Buffer | BufferRegion | BufferLoad, ki: PrimExpr, rk: PrimExpr = 0):
+    def ldmatrix_b(self, B_local_buf: Var, B_shared_buf: Var | TensorRegion | TensorLoad, ki: PrimExpr, rk: PrimExpr = 0):
         warp_col_tiles = self.warp_col_tiles
         warp_cols = self.warp_cols
         warp_k = self.warp_k
@@ -383,26 +396,26 @@ class SparseTensorCoreIntrinEmitter:
         thread_binding = self.get_thread_binding()
         replicate_b = self.n_dim == 16
         # ldmatrix cannot be used for int8 + trans case.
-        ldmatrix_available = not (DataType(b_dtype).bits != 16 and not b_transposed)
+        ldmatrix_available = not (get_tvm_dtype(b_dtype).bits != 16 and not b_transposed)
 
         def mma_load_layout(i, j):
             return i, j
 
         if not ldmatrix_available:
-            if DataType(b_dtype).bits == 8:
+            if get_tvm_dtype(b_dtype).bits == 8:
                 mma_load_layout = mma_sp_load_b_32x32_to_shared_16x64_layout
-            elif DataType(b_dtype).bits == 16:
+            elif get_tvm_dtype(b_dtype).bits == 16:
                 mma_load_layout = mma_sp_load_b_32x16_to_shared_16x32_layout
-            elif DataType(b_dtype).bits == 32:
+            elif get_tvm_dtype(b_dtype).bits == 32:
                 mma_load_layout = mma_sp_load_b_32x8_to_shared_16x16_layout
             else:
                 raise ValueError(f"Unsupported dtype: {b_dtype}")
 
         B_region = self._legalize_to_buffer_region(B_shared_buf)
-        B_buf = B_region.buffer
-        B_base0 = B_region.region[-2].min
-        B_base1 = B_region.region[-1].min
-        B_other = [r.min for r in B_region.region[:-2]]
+        B_buf = B_region.source
+        B_base0 = B_region.region[-2].begin
+        B_base1 = B_region.region[-1].begin
+        B_other = [r.begin for r in B_region.region[:-2]]
         B_stride_last = B_buf.shape[-1]
 
         @T.macro
@@ -479,24 +492,24 @@ class SparseTensorCoreIntrinEmitter:
         return _warp_ldmatrix_b(B_local_buf, B_region, ki, thread_binding, rk)
 
     @staticmethod
-    def _legalize_to_buffer_region(obj: Buffer | BufferLoad | BufferRegion) -> BufferRegion:
-        if isinstance(obj, BufferRegion):
+    def _legalize_to_buffer_region(obj: Var | TensorLoad | TensorRegion) -> TensorRegion:
+        if isinstance(obj, TensorRegion):
             return obj
-        if isinstance(obj, Buffer):
-            mins = [tirx.IntImm("int32", 0) for _ in obj.shape]
+        if tirx.is_tensor_var(obj):
+            mins = [ir.IntImm("int32", 0) for _ in obj.shape]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, obj.shape)]
-            return BufferRegion(obj, ranges)
-        if isinstance(obj, BufferLoad):
+            return TensorRegion(obj, ranges, ir.TensorRegionType())
+        if isinstance(obj, TensorLoad):
             region = get_buffer_region_from_load(obj)
             if region is not None:
                 return region
             mins = [idx for idx in obj.indices]
-            ones = [tirx.IntImm("int32", 1) for _ in obj.indices]
+            ones = [ir.IntImm("int32", 1) for _ in obj.indices]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, ones)]
-            return BufferRegion(obj.buffer, ranges)
-        raise ValueError(f"Unsupported argument type for BufferRegion: {type(obj)}")
+            return TensorRegion(obj.source, ranges, ir.TensorRegionType())
+        raise ValueError(f"Unsupported argument type for TensorRegion: {type(obj)}")
 
-    def mma_sp(self, A_local_buf: Buffer, E_local_buf: Buffer, B_local_buf: Buffer, C_local_buf: Buffer, k_inner: PrimExpr = 0):
+    def mma_sp(self, A_local_buf: Var, E_local_buf: Var, B_local_buf: Var, C_local_buf: Var, k_inner: PrimExpr = 0):
         warp_rows = self.warp_rows
         warp_cols = self.warp_cols
         local_size_a = self.local_size_a
@@ -619,27 +632,11 @@ class SparseTensorCoreIntrinEmitter:
             else _warp_stmatrix_shared(C_local_buf, C_buf, thread_binding)
         )
 
-    def make_mma_load_layout(self, local_buf: Buffer, matrix: Literal["A", "B"] = "A") -> T.Fragment:
+    def make_mma_load_layout(self, local_buf: Var, matrix: Literal["A", "B"] = "A") -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
         This layout is used in conjunction with `inverse_mma_store_layout` to
         map fragment indices to threads and local indices.
-
-        Parameters
-        ----------
-        local_buf : tirx.Buffer
-            The local buffer representing a fragment of a matrix.
-
-        Returns
-        -------
-        T.Fragment
-            A fragment object that describes how threads and indices
-            in `local_buf` are laid out.
-
-        Raises
-        ------
-        AssertionError
-            If `local_buf` is not detected to be a fragment buffer.
         """
         from tilelang.utils import is_fragment
 
@@ -647,7 +644,7 @@ class SparseTensorCoreIntrinEmitter:
         matrix_is_a: bool = matrix == "A"
         matrix_is_b: bool = matrix == "B"
         dtype = self.a_dtype if matrix_is_a else self.b_dtype
-        dtype_bits = DataType(dtype).bits
+        dtype_bits = get_tvm_dtype(dtype).bits
         transposed = self.a_transposed if matrix_is_a else self.b_transposed
 
         # s represents spatial axis
@@ -748,7 +745,7 @@ class SparseTensorCoreIntrinEmitter:
 
         return block_fragment
 
-    def make_mma_store_layout(self, local_buf: Buffer) -> T.Fragment:
+    def make_mma_store_layout(self, local_buf: Var) -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
         This layout is used in conjunction with `inverse_mma_store_layout` to

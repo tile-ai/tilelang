@@ -44,6 +44,7 @@ def tilelang_callback_ascend_compile(code, target, pass_config=None):
         npu_arch=target_arch,
         options=options,
         verbose=env.get_default_verbose(),
+        target=target,
     )
     AscendBinaryCache.save(cache_key, compile_format, aibin)
     return aibin

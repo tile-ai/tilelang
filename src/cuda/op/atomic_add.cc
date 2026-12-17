@@ -4,10 +4,14 @@
  */
 
 #include "op/atomic_add.h"
+#include "op/tl_ops.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 #include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/runtime/memory_scope.h>
 
 #include "backend/common/op/atomic_simt.h"
 #include "backend/common/target_utils.h"
@@ -17,12 +21,9 @@
 #include "layout/layout.h"
 #include "op/utils.h"
 #include "span_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
-
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
 
 #include <optional>
 #include <sstream>
@@ -41,33 +42,37 @@ namespace cuda {
 namespace {
 
 bool UseTMA(const AtomicAddNode &op) {
-  if (auto val = op.annotations.Get("use_tma")) {
-    if (auto int_val = val->as<IntImmNode>()) {
-      if (int_val->value != 0) {
-        ICHECK(!op.src_value.defined())
-            << "TMA is not supported when using TiledAtomicAdd with PrimExpr "
-               "as value.";
-        return true;
-      }
+  if (auto val = TryGetIntAnnotation(op.annotations, "use_tma")) {
+    if (*val != 0) {
+      ICHECK(!op.src_value.has_value())
+          << "TMA is not supported when using TiledAtomicAdd with PrimExpr "
+             "as value.";
+      return true;
     }
   }
   return false;
 }
 
-bool IsValidTMAReduceAddDtype(DataType dtype) {
-  if (!dtype.is_scalar()) {
+bool IsValidTMAReduceAddDtype(const PrimType &dtype,
+                              const Optional<String> &dtype_tag) {
+  if (IsTFloat32Tag(dtype_tag) || IsFloat4E2M1UnpackedTag(dtype_tag)) {
     return false;
   }
-  if (dtype.is_bfloat16()) {
+  if (!dtype.IsScalar()) {
+    return false;
+  }
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     return true;
   }
-  if (dtype.is_float()) {
-    return dtype.bits() == 16 || dtype.bits() == 32;
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+      dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 32)) {
+    return true;
   }
-  if (dtype.is_int()) {
-    return dtype.bits() == 32;
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLInt, 32)) {
+    return true;
   }
-  return dtype.is_uint() && (dtype.bits() == 32 || dtype.bits() == 64);
+  return dtype.MatchesElementType(DLDataTypeCode::kDLUInt, 32) ||
+         dtype.MatchesElementType(DLDataTypeCode::kDLUInt, 64);
 }
 
 struct TMAAtomicAddPlan {
@@ -83,26 +88,32 @@ TMAAtomicAddAnalysis UnsupportedTMAAtomicAdd(std::string reason) {
   return {std::nullopt, std::move(reason)};
 }
 
-TMAAtomicAddAnalysis AnalyzeTMAAtomicAdd(const AtomicAddNode &op, Target target,
+TMAAtomicAddAnalysis AnalyzeTMAAtomicAdd(const AtomicAddNode &op,
+                                         const LowerArgs &lower_args,
                                          const Layout &shared_layout) {
+  ICHECK(op.src.has_value());
+  const TensorVar &src_buf = op.src.value();
+  Target target = lower_args.target;
   if (!target.defined() || !TargetHasBulkCopy(target)) {
     std::ostringstream reason;
     reason << "TMA atomic add requires a CUDA target with TMA support (SM90+), "
               "but got target "
-           << target;
+           << (target.defined() ? target->str() : String("<undefined>"));
     return UnsupportedTMAAtomicAdd(reason.str());
   }
 
-  if (op.src->dtype != op.dst->dtype) {
+  Optional<String> src_tag = GetTensorDtypeTag(lower_args.dtype_tags, src_buf);
+  Optional<String> dst_tag = GetTensorDtypeTag(lower_args.dtype_tags, op.dst);
+  if (src_buf.dtype() != op.dst.dtype() || src_tag != dst_tag) {
     std::ostringstream reason;
-    reason << "TMA atomic add between buffer " << op.src->name << " and "
+    reason << "TMA atomic add between buffer " << src_buf->name << " and "
            << op.dst->name << " requires matching dtypes, but got "
-           << op.src->dtype << " and " << op.dst->dtype;
+           << src_buf.dtype() << " and " << op.dst.dtype();
     return UnsupportedTMAAtomicAdd(reason.str());
   }
 
-  DataType dtype = op.dst->dtype;
-  if (!IsValidTMAReduceAddDtype(dtype)) {
+  PrimType dtype = op.dst.dtype();
+  if (!IsValidTMAReduceAddDtype(dtype, dst_tag)) {
     std::ostringstream reason;
     reason << "TMA atomic add does not support dtype " << dtype
            << "; supported scalar dtypes are float16, bfloat16, float32, "
@@ -115,28 +126,29 @@ TMAAtomicAddAnalysis AnalyzeTMAAtomicAdd(const AtomicAddNode &op, Target target,
   if (!layout_analysis.encoding.has_value()) {
     std::ostringstream reason;
     reason << "TMA atomic add cannot encode the shared layout for buffer "
-           << op.src->name << ": " << layout_analysis.reason;
+           << src_buf->name << ": " << layout_analysis.reason;
     return UnsupportedTMAAtomicAdd(reason.str());
   }
 
-  TMAAtomicAddPlan plan{to_CUtensorMapDataType(dtype)};
+  TMAAtomicAddPlan plan{to_CUtensorMapDataType(dtype, dst_tag)};
   return {std::move(plan), ""};
 }
 
-Layout MakeTMAAtomicAddSharedLayout(const Buffer &shared_tensor,
+Layout MakeTMAAtomicAddSharedLayout(const TensorVar &shared_tensor,
                                     const Array<Range> &region) {
-  ICHECK_GE(shared_tensor->shape.size(), 2U)
+  const Array<PrimExpr> &shape = shared_tensor.shape();
+  ICHECK_GE(shape.size(), 2U)
       << "TMA atomic add layout inference requires a rank-2+ shared buffer";
-  int ndim = static_cast<int>(shared_tensor->shape.size());
-  const int64_t *mat_stride = as_const_int(shared_tensor->shape[ndim - 2]);
-  const int64_t *mat_continuous = as_const_int(shared_tensor->shape[ndim - 1]);
-  ICHECK(mat_stride != nullptr && mat_continuous != nullptr)
+  int ndim = static_cast<int>(shape.size());
+  auto mat_stride = AsConstInt(shape[ndim - 2]);
+  auto mat_continuous = AsConstInt(shape[ndim - 1]);
+  ICHECK(mat_stride.has_value() && mat_continuous.has_value())
       << "TMA atomic add requires constant innermost shared-buffer shapes, "
          "but got "
-      << shared_tensor->shape;
+      << shape;
 
-  Layout inferred_layout = MakeTmaLinearLayout(shared_tensor->shape, region);
-  int element_bits = shared_tensor->dtype.bits();
+  Layout inferred_layout = MakeTmaLinearLayout(shape, region);
+  int element_bits = shared_tensor.dtype().bits();
   if ((element_bits == 16 || element_bits == 32) && *mat_stride % 8 == 0) {
     int vector_size = 128 / element_bits;
     if (*mat_continuous % (vector_size * 8) == 0) {
@@ -149,56 +161,55 @@ Layout MakeTMAAtomicAddSharedLayout(const Buffer &shared_tensor,
   }
 
   TMASharedLayoutAnalysis layout_analysis =
-      AnalyzeTMASharedLayout(inferred_layout, shared_tensor->dtype);
+      AnalyzeTMASharedLayout(inferred_layout, shared_tensor.dtype());
   ICHECK(layout_analysis.encoding.has_value())
       << "Internal error: inferred TMA atomic-add layout is not encodable: "
       << layout_analysis.reason;
   return inferred_layout;
 }
 
-For MakeSIMTLoop(const AtomicAddNode &op, arith::Analyzer *analyzer) {
-  Optional<BufferRegion> src_region;
-  if (!op.src_value.defined()) {
-    src_region = BufferRegion(op.src, op.src_range);
+For MakeSIMTLoop(const AtomicAddNode &op, AnalyzerContext *analyzer) {
+  Optional<TensorRegion> src_region;
+  if (!op.src_value.has_value()) {
+    ICHECK(op.src.has_value());
+    src_region = TensorRegion(op.src.value(), op.src_range, TensorRegionType());
   }
   backend::AtomicSIMTIndexMap index_map = backend::MakeAtomicSIMTIndexMap(
-      op.GetElemOp(), BufferRegion(op.dst, op.dst_range), src_region, analyzer);
-  const Array<IterVar> &loop_vars = index_map.loop_vars;
-  for (const auto &iv : loop_vars) {
-    analyzer->Bind(iv->var, iv->dom);
+      op.GetElemOp(), TensorRegion(op.dst, op.dst_range, TensorRegionType()),
+      src_region, analyzer);
+  const LoopVarRanges &loop_vars = index_map.loop_vars;
+  for (const auto &[var, dom] : loop_vars) {
+    analyzer->Bind(var, dom);
   }
 
   const Array<PrimExpr> &dst_indices = index_map.dst_indices;
-  Array<PrimExpr> new_args;
-  PrimExpr src_value_arg = op.src_value;
-  if (!op.src_value.defined()) {
-    src_value_arg = BufferLoad(op.src, index_map.src_indices);
+  PrimExpr src_value_arg =
+      op.src_value.has_value()
+          ? op.src_value.value()
+          : PrimExpr(TensorLoad(op.src.value(), index_map.src_indices));
+
+  if (src_value_arg.ty() != op.dst.dtype()) {
+    src_value_arg = prim::cast(src_value_arg, op.dst.dtype());
   }
 
-  if (src_value_arg->dtype != op.dst->dtype) {
-    src_value_arg = Cast(op.dst->dtype, src_value_arg);
-  }
+  PrimType idx_dtype =
+      dst_indices.empty() ? PrimType::Int(32) : dst_indices[0].ty();
+  Expr dst_ptr = Call(op.dst.ty()->DataPtrType(), tl::access_ptr(),
+                      {TensorLoad(op.dst, dst_indices), MakeConst(idx_dtype, 1),
+                       IntImm::Int32(3)});
 
-  DataType idx_dtype =
-      dst_indices.empty() ? DataType::Int(32) : dst_indices[0].dtype();
-  PrimExpr dst_ptr =
-      Call(DataType::Handle(), tl::access_ptr(),
-           {BufferLoad(op.dst, dst_indices), make_const(idx_dtype, 1),
-            make_const(DataType::Int(32), 3)});
-
-  new_args.push_back(dst_ptr);
-  new_args.push_back(src_value_arg);
-  new_args.push_back(op.GetMemoryOrder());
+  Array<Expr> new_args = {dst_ptr, src_value_arg,
+                          IntImm::Int32(op.GetMemoryOrder())};
 
   auto annotations = op.annotations;
   annotations.erase("use_tma");
   Call atomicadd_call =
-      tvm::tirx::Call(op.dst->dtype, op.GetElemOp(), new_args, annotations);
+      MakePrimCall(op.dst.dtype(), op.GetElemOp(), new_args, annotations);
 
-  Stmt body = tvm::tirx::Evaluate(atomicadd_call);
+  Stmt body = Evaluate(atomicadd_call);
 
-  for (int i = loop_vars.size() - 1; i >= 0; i--) {
-    Map<String, ObjectRef> loop_annotations;
+  for (int i = static_cast<int>(loop_vars.size()) - 1; i >= 0; i--) {
+    Map<String, Any> loop_annotations;
     if (i == 0) {
       if (annotations.count(attr::kCoalescedWidth)) {
         loop_annotations.Set(attr::kCoalescedWidth,
@@ -206,25 +217,29 @@ For MakeSIMTLoop(const AtomicAddNode &op, arith::Analyzer *analyzer) {
       }
     }
 
-    body = For(loop_vars[i]->var, 0, loop_vars[i]->dom->extent,
-               ForKind::kParallel, body, std::nullopt, loop_annotations);
+    const PrimVar &var = loop_vars[i].first;
+    const Range &dom = loop_vars[i].second;
+    body = For(var, MakeZero(var.ty()), dom->extent, MakeOne(var.ty()),
+               ForKind::kParallel, SeqStmt({body}), loop_annotations);
   }
-  return Downcast<For>(body);
+  return body.as_or_throw<For>();
 }
 
 LayoutMap InferSIMTLayout(const AtomicAddNode &op,
                           const LayoutInferArgs &layout_args, InferLevel) {
-  if (IsFragmentBuffer(op.src) && IsFragmentBuffer(op.dst)) {
-    if (layout_args.layout_map.count(op.src) &&
+  if (op.src.has_value() && IsFragmentBuffer(op.src.value()) &&
+      IsFragmentBuffer(op.dst)) {
+    const TensorVar &src_buf = op.src.value();
+    if (layout_args.layout_map.count(src_buf) &&
         layout_args.layout_map.count(op.dst)) {
-      Layout src_layout = layout_args.layout_map.at(op.src);
+      Layout src_layout = layout_args.layout_map.at(src_buf);
       Layout dst_layout = layout_args.layout_map.at(op.dst);
       ICHECK(StructuralEqual()(src_layout, dst_layout))
           << "AtomicAdd requires src and dst to have the same layout, but got "
           << "src layout: " << src_layout << ", dst layout: " << dst_layout
-          << " for src buffer: " << op.src->name
+          << " for src buffer: " << src_buf->name
           << ", dst buffer: " << op.dst->name
-          << SpanHintSuffix({op.dst->span, op.src->span});
+          << SpanHintSuffix({op.dst->loc, src_buf->loc});
     }
   }
   return {};
@@ -234,9 +249,9 @@ LayoutMap InferSIMTLayout(const AtomicAddNode &op,
 
 struct AtomicAdd {
   static Stmt LowerSIMT(const AtomicAddNode &op, const LowerArgs &lower_args,
-                        arith::Analyzer *analyzer) {
-    auto simt_loop = MakeSIMTLoop(op, analyzer);
-    auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(simt_loop));
+                        AnalyzerContext *analyzer) {
+    For simt_loop = MakeSIMTLoop(op, analyzer);
+    For fused_loop = ParallelLoopFuser::Fuse(simt_loop).as_or_throw<For>();
     auto par_op = ParallelOp(fused_loop);
     std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                       InferLevel::kFree};
@@ -246,14 +261,19 @@ struct AtomicAdd {
                            lower_args.layout_map,
                            analyzer,
                            lower_args.buffer_remap,
-                           {}},
+                           {},
+                           false,
+                           {},
+                           0,
+                           lower_args.dtype_tags},
                           level);
     }
     auto loop_layout = par_op->GetLoopLayout();
     return LowerParallelLoop(
         fused_loop, loop_layout, lower_args.thread_index, analyzer,
         lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
-        /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+        /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard(),
+        lower_args.target);
   }
 
   static LayoutMap InferLayout(const AtomicAddNode &op,
@@ -263,8 +283,9 @@ struct AtomicAdd {
       return InferSIMTLayout(op, layout_args, level);
     }
 
-    Map<Buffer, Layout> result_map;
-    Buffer shared_tensor = op.src;
+    LayoutMap result_map;
+    ICHECK(op.src.has_value());
+    TensorVar shared_tensor = op.src.value();
     Array<Range> shared_range = op.src_range;
     bool is_tma_1d = shared_range.size() == 1;
     if (is_tma_1d) {
@@ -281,32 +302,33 @@ struct AtomicAdd {
   }
 
   static Stmt Lower(const AtomicAddNode &op, const LowerArgs &lower_args,
-                    arith::Analyzer *analyzer) {
+                    AnalyzerContext *analyzer) {
     if (!UseTMA(op)) {
       return LowerSIMT(op, lower_args, analyzer);
     }
 
     // For AtomicAdd with TMA: src is shared memory, dst is global memory.
-    Buffer shared_tensor = op.src;
-    Buffer global_tensor = op.dst;
+    ICHECK(op.src.has_value());
+    TensorVar shared_tensor = op.src.value();
+    TensorVar global_tensor = op.dst;
     Array<Range> shared_range = op.src_range;
     Array<Range> global_range = op.dst_range;
 
     // The reduce dtype whitelist is stricter than plain TMA copies.
-    Layout shared_layout = MakeLinearLayout(shared_tensor->shape);
+    Layout shared_layout = MakeLinearLayout(shared_tensor.shape());
     if (lower_args.layout_map.count(shared_tensor)) {
       shared_layout = lower_args.layout_map.at(shared_tensor);
     }
     TMAAtomicAddAnalysis analysis =
-        AnalyzeTMAAtomicAdd(op, lower_args.target, shared_layout);
+        AnalyzeTMAAtomicAdd(op, lower_args, shared_layout);
     ICHECK(analysis.plan.has_value())
-        << analysis.reason << SpanHintSuffix({op.dst->span, op.src->span});
+        << analysis.reason << SpanHintSuffix({op.dst->loc, shared_tensor->loc});
 
     TMABulkCopyAnalysis bulk_analysis = AnalyzeTMABulkCopy(
         lower_args, global_tensor, shared_tensor, global_range, shared_range);
     ICHECK(bulk_analysis.plan.has_value())
         << "TMA atomic add cannot lower the copy: " << bulk_analysis.reason
-        << SpanHintSuffix({op.dst->span, op.src->span});
+        << SpanHintSuffix({op.dst->loc, shared_tensor->loc});
     const TMABulkCopyPlan &plan = bulk_analysis.plan.value();
 
     TMADesc desc = plan.desc;
@@ -316,27 +338,29 @@ struct AtomicAdd {
     desc.interleave = static_cast<int>(CU_TENSOR_MAP_INTERLEAVE_NONE);
     shared_tensor = plan.shared_tensor;
 
-    Call create_descriptor = Call(DataType::Handle(), create_tma_descriptor(),
-                                  desc.EncodeCallArgs());
+    Call create_descriptor(PtrType(tirx::TensorMapType()),
+                           create_tma_descriptor(), desc.EncodeCallArgs());
 
-    PrimExpr total_elements = IntImm(DataType::Int(32), plan.box_size);
+    PrimExpr total_elements = IntImm::Int32(plan.box_size);
 
     auto op_annotations = op.annotations;
     op_annotations.erase("use_tma");
 
-    auto make_copy = [&](std::optional<PrimExpr> rest_idx) {
-      Array<PrimExpr> args;
+    auto make_copy = [&](std::optional<PrimExpr> rest_idx) -> Stmt {
+      Array<Expr> args;
       args.reserve(desc.rank + 4);
       args.push_back(create_descriptor);
-      args.push_back(shared_tensor.access_ptr(1, DataType::Handle(), 1,
-                                              plan.SharedOffset(rest_idx),
-                                              total_elements));
-      for (auto coord : plan.TmaCoords(rest_idx))
+      args.push_back(MakeAccessPtrFromByteOffset(
+          shared_tensor,
+          ElemOffsetToByteOffset(plan.SharedOffset(rest_idx),
+                                 shared_tensor.dtype()),
+          total_elements, /*rw_mask=read*/ 1));
+      for (const auto &coord : plan.TmaCoords(rest_idx))
         args.push_back(coord);
-      args.push_back(1); // reduce (add)
-      args.push_back(0); // eviction policy
+      args.push_back(IntImm::Int32(1)); // reduce (add)
+      args.push_back(IntImm::Int32(0)); // eviction policy
       return Evaluate(
-          Call(DataType::Handle(), tma_store(), args, op_annotations));
+          MakePrimCall(PrimType::Void(), tma_store(), args, op_annotations));
     };
 
     Stmt tma_reduce = plan.EmitInstructions(make_copy);
@@ -344,11 +368,11 @@ struct AtomicAdd {
     Array<Stmt> seq;
     seq.reserve(3);
     seq.push_back(tma_reduce);
-    seq.push_back(Evaluate(Call(DataType::Handle(), tma_store_arrive(), {})));
-    seq.push_back(Evaluate(Call(DataType::Handle(), tma_store_wait(),
-                                {IntImm(DataType::Int(32), 0), Bool(true)})));
-    return IfThenElse(
-        EQ(lower_args.thread_index, lower_args.thread_bounds->min),
+    seq.push_back(Evaluate(Call(PrimType::Void(), tma_store_arrive(), {})));
+    seq.push_back(Evaluate(Call(PrimType::Void(), tma_store_wait(),
+                                {IntImm::Int32(0), IntImm::Bool(true)})));
+    return If(
+        prim::EQ(lower_args.thread_index, lower_args.thread_bounds->begin),
         SeqStmt(std::move(seq)));
   }
 };

@@ -1,36 +1,51 @@
 from __future__ import annotations
-from contextlib import contextmanager, AbstractContextManager
-from dataclasses import dataclass
-import inspect
+
 import builtins
+from collections.abc import Callable, Hashable, Sequence
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import partial
+import inspect
+import logging
+import re
+import threading
+from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, ParamSpec, Self, TypeVar, _eval_type, get_origin
+
+import tvm_ffi
+from tvm_tirx import DataTypeCode, ir, prim, sym
+from tvm_tirx.ir import (
+    CallEffectKind,
+    DictAttrs,
+    Expr,
+    FloatImm,
+    IntImm,
+    Location,
+    Range,
+    RegionStmt,
+    Stmt,
+    StringImm,
+    TensorLoad,
+    TensorRegion,
+    TensorStore,
+    UnknownLoc,
+    Var,
+)
+from tvm_tirx.ir._prim_expr_overload import EqualOp, NotEqualOp
+from tvm_tirx.script.ir_builder import AlreadyEmitted, IRBuilder, _ffi_api as _ib_ffi, frame as ib_frame, tirx
+from tvm_tirx.script.ir_builder.base import IRBuilderFrame
+from tvm_tirx.tirx import Function, TensorType, is_tensor_var
 
 from tilelang import env
-from tilelang.language.kernel import KernelLaunchFrame
-from tvm_ffi.container import Map
-from tvm.ir.base import Span
-from tvm.ir.expr import Range
-from tvm.tirx.stmt import BufferRegion
-from tvm.tirx.stmt_functor import substitute
-from .ast import BaseBuilder, IRGenerator, _mutate_macro, eval_op, has_internal_prim_func, mutate
-from .utils import construct_strides
+from tilelang.jit.exceptions import EagerJITBuildError, JITNoBuilderError
 from tilelang.language.frame import clear_let_values, register_let_value
+from tilelang.language.kernel import KernelLaunchFrame
+from tilelang.language.utils import get_tensor_strides, make_tile_layout as _make_tile_layout
 from tilelang.utils import side_effect
-import tvm
-from tvm.tirx import Buffer
-from tvm.script.ir_builder import tirx, IRBuilder
-
-from tvm.tirx.expr import BufferLoad, CallEffectKind, EqualOp, FloatImm, IntImm, NotEqualOp, PrimExpr, StringImm, Var
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, ForwardRef, Literal, get_origin, ParamSpec, Self
-from collections.abc import Callable
-from collections.abc import Hashable
-from collections.abc import Sequence
 
 from .. import dtypes as dt
 from . import utils
-from tilelang.jit.exceptions import JITNoBuilderError, EagerJITBuildError
-import threading
-import logging
+from .ast import BaseBuilder, IRGenerator, _mutate_macro, eval_op, has_internal_prim_func, mutate
+from .utils import construct_strides
 
 logger = logging.getLogger(__name__)
 
@@ -62,49 +77,115 @@ _BUILTIN_ITERABLE_ARG_MAP = {
     for func in funcs
 }
 
+# Region/block attribute keys whose values are maps merged across multiple calls.
+_MERGE_MAP_ATTR_KEYS = frozenset(
+    {
+        "barrier_init",
+        "layout_map",
+        "safe_value_map",
+        "l2_hit_ratio_map",
+        "reducer_info",
+        "reducer_info_v2",
+        "tl.dtype_tags",
+        "tl.ws_pipeline_depth",
+        "tl.manual_multi_buffer",
+        "tl.buffer_versions_map",
+        "tl.buffer_version_mode",
+        "tl.ascend_buffer_addresses",
+        "tl.l0_sf_bindings",
+        "tl.simd_pointer_dtypes",
+        "tl.aiv_storage_map",
+        "tl.local_var_init",
+    }
+)
 
-def unwrap_expr(expr) -> PrimExpr | int | float:
-    """
-    unwrap expr and convert it into PrimExpr like
-    """
-    if isinstance(expr, tirx.meta_var):
+# Region/block attribute keys whose values are sequences concatenated across calls.
+_MERGE_LIST_ATTR_KEYS = frozenset({"tl.non_restrict_params", "tl.unlimit_memory_scopes"})
+
+
+def _merge_attr_dicts(target: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge region/block attribute dictionaries using TileLang accumulation rules."""
+    merged = dict(target)
+    for key, value in incoming.items():
+        if key in _MERGE_MAP_ATTR_KEYS and key in merged:
+            prev = dict(merged[key])
+            prev.update(dict(value))
+            merged[key] = prev
+        elif key in _MERGE_LIST_ATTR_KEYS and key in merged:
+            prev_list = list(merged[key])
+            for item in value:
+                if not any(
+                    (isinstance(p, ir.Node) and isinstance(item, ir.Node) and p.same_as(item))
+                    or (not isinstance(p, ir.Node) and not isinstance(item, ir.Node) and p == item)
+                    for p in prev_list
+                ):
+                    prev_list.append(item)
+            merged[key] = prev_list
+        elif key == "pragma_import_c" and key in merged:
+            merged[key] = f"{merged[key]}\n\n{value}"
+        else:
+            merged[key] = value
+    return merged
+
+
+def unwrap_expr(expr) -> Expr | int | float:
+    """Unwrap frontend wrappers and convert into an Expr-like value."""
+    if isinstance(expr, AlreadyEmitted):
         expr = expr.value
-    elif isinstance(expr, Ref):
+    if isinstance(expr, Ref):
         return expr.load()
     elif is_var(expr):
-        expr = tirx.BufferLoad(expr, indices=[0])
+        load = TensorLoad(expr, [IntImm("int32", 0)])
+        if _is_handle_var(expr):
+            return tirx.reinterpret(load, ty=ir.PtrType(ir.PrimType("void")))
+        expr = load
     elif isinstance(expr, (EqualOp, NotEqualOp)):
-        expr = expr.asobject()
+        expr = expr.__tvm_ffi_object__()
     return expr
 
 
-def _dtype_total_bits(dtype: dt.dtype) -> int:
+def _dtype_total_bits(dtype: dt.dtype | dt.TaggedDType) -> int:
     return dtype.bits * dtype.lanes
 
 
 def _read_buffer_axis(value, is_stride: bool, dim: int, packed_bits: int):
     if not is_stride:
         extent = value.shape[dim]
-    elif isinstance(value, Buffer):
-        return value.strides[dim]
+    elif is_tensor_var(value):
+        strides = get_tensor_strides(value)
+        if strides:
+            return strides[dim]
+        return construct_strides(tuple(value.shape))[dim]
     else:
         extent = value.stride()[dim]
-    if packed_bits and not isinstance(value, Buffer):
+    if packed_bits and not is_tensor_var(value):
         extent *= _dtype_total_bits(dt.dtype(value.dtype)) // packed_bits
     return extent
 
 
+def _coerce_ifexp_arm(val: Any, other_expr: Expr) -> Any:
+    if not isinstance(val, (bool, int, float)):
+        return val
+    ty = getattr(other_expr, "ty", None)
+    if not isinstance(ty, ir.PrimType) or ty.dtype.lanes != 1:
+        return val
+    dtype_val = ty.dtype
+    if isinstance(val, float) and not dt.is_float_dtype(dtype_val):
+        return val
+    if dtype_val.type_code == int(DataTypeCode.UINT) and isinstance(val, int) and not isinstance(val, bool) and val < 0:
+        return val
+    return ir.const(val, ty)
+
+
 def unwrap_cond(expr):
-    """
-    unwrap expr and convert to bool condition
-    """
+    """Unwrap expr and convert to a bool or primitive condition expression."""
     expr = unwrap_expr(expr)
+    if is_tensor_var(expr):
+        raise TypeError(f"Tensor `{expr}` cannot be used as condition directly.")
     if isinstance(expr, (IntImm, FloatImm, StringImm)):
         return bool(expr.value)
-    elif isinstance(expr, PrimExpr):
+    elif ir.is_prim_expr(expr):
         return expr
-    elif isinstance(expr, Buffer):
-        raise TypeError(f"Buffer `{expr}` cannot be used as condition directly.")
     elif isinstance(expr, (int, bool)) or expr is None:
         return bool(expr)
     else:
@@ -119,9 +200,9 @@ thread_local_storage = threading.local()
 
 
 class Frame:
-    """
-    Frame are virtual context managers used in frontend only
-    They do not have any runtime representation in the generated TIR.
+    """Virtual context managers used in the frontend only.
+
+    They do not have any runtime representation in the generated TIRx.
     """
 
     def __enter__(self): ...
@@ -149,16 +230,24 @@ class PythonLoopFrame(Frame): ...
 
 @dataclass
 class SerialForWithStep:
-    start: PrimExpr
-    stop: PrimExpr
-    step: PrimExpr
+    start: Expr
+    stop: Expr
+    step: Expr
     annotations: dict[str, Any] | None = None
 
 
 @dataclass
+class ThreadBindingWithOffset:
+    """Wrapper for ``T.thread_binding(start, stop, thread)`` with non-zero start."""
+
+    frame: ib_frame.RegionFrame
+    offset: Expr | int
+
+
+@dataclass
 class OutTensor:
-    shape: Sequence[PrimExpr]
-    dtype: dt.dtype
+    shape: Sequence[Expr]
+    dtype: dt.dtype | dt.TaggedDType
 
     @property
     def strides(self):
@@ -167,14 +256,18 @@ class OutTensor:
 
 @dataclass
 class Ref:
-    bufload: BufferLoad
+    bufload: TensorLoad
 
     @property
     def buffer(self):
-        return self.bufload.buffer
+        return self.bufload.source
+
+    @property
+    def source(self):
+        return self.bufload.source
 
     def store(self, value):
-        tirx.buffer_store(self.bufload.buffer, value, self.bufload.indices)
+        tirx.tensor_store(self.bufload.source, list(self.bufload.indices), value)
 
     def load(self):
         return self.bufload
@@ -185,20 +278,20 @@ class UnrollForWithStep(SerialForWithStep): ...
 
 # Runtime frame checks use tuple form; AnyFrame is kept as an annotation alias.
 ContinueOrBreak = (ContinueFrame, BreakFrame)
-AnyFrame = tirx.frame.IRBuilderFrame | Frame
+AnyFrame = IRBuilderFrame | Frame
 
 TIR_CONTROL_FRAME = (
-    tirx.frame.WhileFrame,
-    tirx.frame.ForFrame,
-    tirx.frame.IfFrame,
-    tirx.frame.PrimFuncFrame,
+    ib_frame.WhileFrame,
+    ib_frame.ForFrame,
+    ib_frame.IfFrame,
+    tirx.frame.FunctionFrame,
 )
 
 TIR_VAR_SCOPE_FRAME = (
-    tirx.frame.WhileFrame,
-    tirx.frame.ForFrame,
-    tirx.frame.IfFrame,
-    tirx.frame.PrimFuncFrame,
+    ib_frame.WhileFrame,
+    ib_frame.ForFrame,
+    ib_frame.IfFrame,
+    tirx.frame.FunctionFrame,
     MacroFrame,
     KernelLaunchFrame,
 )
@@ -212,7 +305,11 @@ def register_var_scope_frame(frame_type: type) -> None:
 
 
 def is_var(v: Any) -> bool:
-    return isinstance(v, Buffer) and v.scope() == "local.var"
+    return is_tensor_var(v) and str(v.scope()) == "local.var"
+
+
+def _is_handle_var(v: Any) -> bool:
+    return is_var(v) and dt.get_tensor_dtype_tag(v) == "handle"
 
 
 # phase1: eager jit obtain function signature
@@ -231,35 +328,104 @@ class Builder(BaseBuilder):
         self.out_tensor_cnt = 0
         self.constexpr_var = set()
         self.eager_jit: EagerJITStage = "none"
-        self.eager_jit_subs: dict[str, PrimExpr] = {}
+        self.eager_jit_subs: dict[str, Expr] = {}
         self.func_pass_configs: dict[str, Any] | None = None
         self.func_compile_flags: list[str] | str | None = None
-        self.host_mapped_buffers: list[Buffer] = []
+        self.host_mapped_buffers: list[Var] = []
         self.current_file = "<unknown>"
         self.current_line = 0
         self.current_macro_name = "<unknown-macro>"
         # stack to record caller fileline, not callee fileline
         self.macro_fileline_stack: list[tuple[str, int, str]] = []
         self._spans_enabled = env.is_span_enable()
-        # Pending leaf segment: (stmt_frame, stmt_count, file, line) recorded
-        # by set_fileline; stmts appended to the frame afterwards belong to
-        # that source statement until the next set_fileline / frame exit.
-        self._span_pending: tuple[Any, int, str, int] | None = None
+        self._loc_token_stack: list[int] = []
         self._span_first_fileline: tuple[str, int] | None = None
+        # Deferred RegionStmt attrs (keyed by pre-order tl.kernel_root index)
+        # and function-level tl.dtype_tags.
+        self._kernel_root_counter: int = 0
+        self._region_frame_to_idx: dict[int, int] = {}
+        self._pending_region_attrs: dict[int, dict[str, Any]] = {}
+        self._host_root_attrs: dict[str, Any] = {}
+        self._func_dtype_tags: dict[Var, str] = {}
+        # Map from placeholder handle param Var -> upgraded TensorVar
+        self._param_replacements: dict[Var, Var] = {}
 
     @classmethod
-    def current(cls) -> Self:
+    def current(cls) -> Self | None:
         builder = getattr(thread_local_storage, "builder", None)
         return builder
+
+    def register_kernel_root(self, region_frame: ib_frame.RegionFrame) -> int:
+        """Assign a stable pre-order index to a newly entered ``tl.kernel_root`` frame."""
+        handle = region_frame.__chandle__()
+        if handle not in self._region_frame_to_idx:
+            idx = self._kernel_root_counter
+            self._kernel_root_counter += 1
+            self._region_frame_to_idx[handle] = idx
+        return self._region_frame_to_idx[handle]
+
+    def add_region_attrs(self, region_frame: ib_frame.RegionFrame | None, attrs: dict[str, Any]) -> None:
+        """Accumulate block/region attributes for *region_frame* (or host root if None)."""
+        if not attrs:
+            return
+        if region_frame is None:
+            self._host_root_attrs = _merge_attr_dicts(self._host_root_attrs, attrs)
+            return
+        idx = self.register_kernel_root(region_frame)
+        existing = self._pending_region_attrs.get(idx, {})
+        self._pending_region_attrs[idx] = _merge_attr_dicts(existing, attrs)
+
+    def record_func_dtype_tag(self, tensor_var: Var, tag: str) -> None:
+        """Record a logical dtype tag for a function parameter or top-level tensor."""
+        self._func_dtype_tags[tensor_var] = tag
+
+    def lookup_region_map_attr(self, attr_key: str, var: Var) -> Any | None:
+        """Look up *var* in a Var-keyed region attribute map accumulated on this Builder."""
+        for attrs in (*self._pending_region_attrs.values(), self._host_root_attrs):
+            mapping = attrs.get(attr_key)
+            if mapping:
+                for k, v in mapping.items():
+                    if k.same_as(var):
+                        return v
+        return None
+
+    def lookup_dtype_tag(self, tensor_var: Var) -> str | None:
+        """Look up a recorded logical dtype tag for *tensor_var*."""
+        for k, v in self._func_dtype_tags.items():
+            if k.same_as(tensor_var):
+                return v
+        return self.lookup_region_map_attr(dt.DTYPE_TAGS_ATTR, tensor_var)
+
+    def register_param_replacement(self, old_param: Var, new_tensor: Var) -> None:
+        """Upgrade a placeholder handle function parameter to a typed TensorVar."""
+        self._param_replacements[old_param] = new_tensor
+
+    def is_function_param(self, var: Var) -> bool:
+        """Return True if *var* is currently a parameter of the enclosing FunctionFrame."""
+        if not IRBuilder.is_in_scope():
+            return False
+        for frame in reversed(IRBuilder.current().frames):
+            if isinstance(frame, tirx.frame.FunctionFrame):
+                return any(p.same_as(var) for p in frame.args)
+        return False
 
     @contextmanager
     def prim_func(self, name):
         thread_local_storage.builder = self
         clear_let_values()
         try:
-            with self.ir_builder, self.with_frame(tirx.prim_func()):
-                tirx.func_name(name)
-                yield
+            with self.ir_builder:
+                if self._spans_enabled:
+                    token = _ib_ffi.IRBuilderPushLoc(self.ir_builder, UnknownLoc())
+                    self._loc_token_stack.append(token)
+                try:
+                    with self.with_frame(tirx.function()):
+                        tirx.func_name_(name)
+                        yield
+                finally:
+                    if self._spans_enabled and self._loc_token_stack:
+                        self._loc_token_stack.pop()
+                        _ib_ffi.IRBuilderPopLoc(self.ir_builder)
             if self.eager_jit != "phase1" and len(self.out_idx) != self.out_tensor_cnt:
                 raise RuntimeError("Not all tensor allocated from `T.empty` are returned")
         finally:
@@ -277,29 +443,105 @@ class Builder(BaseBuilder):
         self.name_inside_frame = {}
         self.macro_arg_annot = annotations or {}
         pos = len(self.frames)
-        # here we add a ExitedMacroFrame to preserve the frame stack inside macro
-        # because macro may bind some variable, and return it
-        #
-        # ```py
-        # @T.macro
-        # def foo(x):
-        #    y = x + 1
-        #    return y
-        # @T.prim_func
-        # def bar():
-        #    c = foo(1) # macro generates let y = x + 1
-        #    d = c # d = c should lay inside frame of `let y = x + 1`
         self.macro_fileline_stack.append((self.current_file, self.current_line, self.current_macro_name))
         self.frames.append(MacroFrame())
-        yield
-        self.frames[pos] = ExitedMacroFrame()
-        self.macro_fileline_stack.pop()
-        self.name_inside_frame, self.macro_arg_annot = save
+        pushed_loc = False
+        if self._spans_enabled and IRBuilder.is_in_scope():
+            token = _ib_ffi.IRBuilderPushLoc(self.ir_builder, UnknownLoc())
+            self._loc_token_stack.append(token)
+            pushed_loc = True
+        try:
+            yield
+        finally:
+            if pushed_loc and self._loc_token_stack:
+                self._loc_token_stack.pop()
+                _ib_ffi.IRBuilderPopLoc(self.ir_builder)
+            self.frames[pos] = ExitedMacroFrame()
+            self.macro_fileline_stack.pop()
+            self.name_inside_frame, self.macro_arg_annot = save
 
-    def get(self) -> PrimFunc:
-        if self._spans_enabled:
-            self._flush_span_pending()
+    def _apply_pending_region_attrs(self, func: Function) -> Function:
+        body = func.body
+        if self._pending_region_attrs:
+            pending = self._pending_region_attrs
+            region_idx = 0
+
+            def _mutate_region(node: RegionStmt, mutator):
+                nonlocal region_idx
+                my_idx = None
+                if node.op.name == "tl.kernel_root":
+                    my_idx = region_idx
+                    region_idx += 1
+                node = mutator.default_mutate(node)
+                if my_idx is not None and my_idx in pending:
+                    existing = dict(node.attrs.dict) if node.attrs is not None else {}
+                    merged = _merge_attr_dicts(existing, pending[my_idx])
+                    return RegionStmt(
+                        node.op,
+                        node.args,
+                        node.body_params,
+                        DictAttrs(merged),
+                        node.body,
+                        node.result_vars,
+                        node.loc,
+                    )
+                return node
+
+            body = tvm_ffi.structural_mutate(body, (RegionStmt, _mutate_region))
+
+        if self._host_root_attrs:
+            host_attrs = {"tl.block_name": "root", **self._host_root_attrs}
+            body = RegionStmt(
+                ir.Op.get("tl.kernel_root"),
+                [],
+                [],
+                DictAttrs(host_attrs),
+                body,
+                [],
+                func.loc,
+            )
+
+        if not body.same_as(func.body):
+            func = func.with_body(body)
+        return func
+
+    def _apply_param_replacements(self, func: Function) -> Function:
+        if not self._param_replacements:
+            return func
+        new_params = []
+        old_to_data: dict[Var, Expr] = {}
+        for p in func.params:
+            replaced = None
+            for old_p, new_t in self._param_replacements.items():
+                if p.same_as(old_p):
+                    replaced = new_t
+                    old_to_data[old_p] = new_t.data
+                    break
+            new_params.append(replaced if replaced is not None else p)
+
+        body = func.body
+        if old_to_data:
+
+            def _sub_old_param(node: Var, mutator):
+                for old_p, data_expr in old_to_data.items():
+                    if node.same_as(old_p):
+                        return data_expr
+                return node
+
+            body = tvm_ffi.structural_mutate(body, (Var, _sub_old_param))
+
+        return Function(new_params, body, func.ret_type, func.attrs, func.loc)
+
+    def get(self) -> Function:
         func = self.ir_builder.get()
+        func = self._apply_param_replacements(func)
+        func = self._apply_pending_region_attrs(func)
+        if self._func_dtype_tags:
+            existing_tags = {}
+            if func.attrs is not None and dt.DTYPE_TAGS_ATTR in func.attrs:
+                existing_tags = dict(func.attrs[dt.DTYPE_TAGS_ATTR])
+            existing_tags.update(self._func_dtype_tags)
+            func = func.with_attr(dt.DTYPE_TAGS_ATTR, existing_tags)
         if self._spans_enabled and self._span_first_fileline is not None:
             from tilelang.ir import make_span, set_prim_func_span
 
@@ -307,11 +549,11 @@ class Builder(BaseBuilder):
         return func
 
     # ------------------------------------------------------------------
-    # Source span injection (TILELANG_ENABLE_IR_SPAN)
+    # Source location injection (TILELANG_ENABLE_IR_SPAN)
     # ------------------------------------------------------------------
 
-    def with_buffer_span(self, buffer: Buffer) -> Buffer:
-        """Stamp an unspanned buffer with the current user source location."""
+    def with_buffer_span(self, buffer: Var) -> Var:
+        """Stamp an unspanned TensorVar with the current user source location."""
         if not self._spans_enabled or self.current_line <= 0:
             return buffer
 
@@ -321,75 +563,19 @@ class Builder(BaseBuilder):
             set_buffer_span(buffer, make_span(self.current_file, self.current_line))
         return buffer
 
-    def _current_stmt_frame(self):
-        """The innermost open frame whose `stmts` accumulates emitted stmts."""
-        for frame in reversed(self.frames):
-            if isinstance(frame, tirx.frame.TIRFrame):
-                f = frame
-                # KernelLaunchFrame nests launch/block frames entered C++-side;
-                # leaf statements accumulate in its innermost sub-frame.
-                while isinstance(f, KernelLaunchFrame) and len(f.frames) > 0 and isinstance(f.frames[-1], tirx.frame.TIRFrame):
-                    f = f.frames[-1]
-                return f
-        return None
-
-    def _flush_span_pending(self):
-        """Stamp stmts appended since the last recorded source statement."""
-        if self._span_pending is None:
-            return
-        from tilelang.ir import get_stmt_span, make_span, set_stmt_span
-
-        frame, start, file, line = self._span_pending
-        self._span_pending = None
-        if line <= 0:
-            return
-        try:
-            stmts = frame.stmts
-        except Exception:
-            return
-        span = make_span(file, line)
-        for i in range(start, len(stmts)):
-            if get_stmt_span(stmts[i]) is None:
-                set_stmt_span(stmts[i], span)
-
-    def _stamp_new_parent_stmts(self, parent, start: int, file: str, line: int):
-        """Stamp stmts produced by an exited frame into its parent frame.
-
-        Frames like KernelLaunchFrame assemble a whole subtree (launch grid
-        loops, block realize) whose intermediate nodes never pass through
-        `with_frame`; stamp every still-unspanned stmt in the produced
-        subtree with the frame's entry line. Nodes already stamped with their
-        own statement line keep their span.
-        """
-        if parent is None or line <= 0:
-            return
-        from tilelang.ir import get_stmt_span, make_span, set_stmt_span
-        from tvm.tirx.stmt_functor import post_order_visit
-
-        try:
-            stmts = parent.stmts
-        except Exception:
-            return
-        if len(stmts) <= start:
-            return
-        span = make_span(file, line)
-
-        def stamp(node):
-            if isinstance(node, tvm.tirx.Stmt) and get_stmt_span(node) is None:
-                set_stmt_span(node, span)
-
-        for i in range(start, len(stmts)):
-            post_order_visit(stmts[i], stamp)
-
     def find_frame_idx(self, frame: type | tuple[type, ...], start=0) -> int | None:
         for idx in reversed(range(start, len(self.frames))):
             f = self.frames[idx]
             if isinstance(f, frame):
                 return idx
+        return None
 
     def enter_frame(self, frame: AbstractContextManager[Any]):
         self.frames.append(frame)
-        return frame.__enter__()
+        res = frame.__enter__()
+        if isinstance(frame, ib_frame.RegionFrame) and frame.op.name == "tl.kernel_root":
+            self.register_kernel_root(frame)
+        return res
 
     def check_continue_break(self):
         idx = self.find_frame_idx(ContinueOrBreak)
@@ -397,50 +583,35 @@ class Builder(BaseBuilder):
             logger.warning("Statements after continue/break have no effect and will be ignored.", stacklevel=3)
 
     @contextmanager
-    def with_frame(self, frame: AbstractContextManager[Any] | None):
+    def with_frame(self, frame: AbstractContextManager[Any] | None, *, unpack: bool = False):
         pop_idx = len(self.frames)
-        span_entry = None
-        if self._spans_enabled and frame is not None:
-            # Record the enclosing stmt container and the entry position (the
-            # `with`/`for` line), so stmts this frame produces into its parent
-            # can be stamped after it exits.
-            parent = self._current_stmt_frame()
-            span_entry = (
-                parent,
-                len(parent.stmts) if parent is not None else 0,
-                self.current_file,
-                self.current_line,
-            )
         try:
-            yield self.enter_frame(frame)
+            res = self.enter_frame(frame)
+            if unpack and isinstance(frame, KernelLaunchFrame) and isinstance(res, Var):
+                res = (res,)
+            yield res
         except BaseException as exc:
-            # Unwind Python frame state without finalizing incomplete TIR.
+            # Unwind Python frame state without finalizing incomplete TIRx.
             while len(self.frames) > pop_idx:
                 self.frames.pop().__exit__(type(exc), exc, exc.__traceback__)
             raise
-        if self._spans_enabled:
-            # Flush leaf stmts of the frame being exited before its __exit__
-            # moves them into the produced node.
-            self._flush_span_pending()
         while len(self.frames) > pop_idx:
             self.frames.pop().__exit__(None, None, None)
-        if self._spans_enabled and span_entry is not None:
-            self._stamp_new_parent_stmts(*span_entry)
 
     class _has_if_frame: ...
 
     def ctx_if(self, cond):
         self.check_continue_break()
         cond = unwrap_cond(cond)
-        if isinstance(cond, PrimExpr):
-            with self.with_frame(tirx.If(cond)):
+        if ir.is_prim_expr(cond):
+            with self.with_frame(tirx.if_(cond)):
                 yield self._has_if_frame
         else:
             yield cond
 
     def ctx_then(self, val):
         if val is self._has_if_frame:
-            with self.with_frame(tirx.Then()):
+            with self.with_frame(tirx.then_()):
                 yield
         else:
             if val:
@@ -448,32 +619,36 @@ class Builder(BaseBuilder):
 
     def ctx_else(self, val):
         if val is self._has_if_frame:
-            with self.with_frame(tirx.Else()):
+            with self.with_frame(tirx.else_()):
                 yield
         else:
             if not val:
                 yield
 
     def eval(self, val: Any):
+        if isinstance(val, AlreadyEmitted):
+            return
         val = unwrap_expr(val)
         if val is None:
             pass
-        elif isinstance(val, tirx.frame.IRBuilderFrame):
-            if isinstance(val, tirx.frame.ForFrame):
+        elif isinstance(val, IRBuilderFrame):
+            if isinstance(val, ib_frame.ForFrame):
                 logger.warning(
                     "A for-loop frame is being evaluated as a standalone expression. Did you mean to use it in a `for` statement?",
                     stacklevel=2,
                 )
             self.enter_frame(val)
-        elif isinstance(val, PrimExpr):
+        elif isinstance(val, TensorStore):
+            tirx.tensor_store(val.dest, list(val.indices), val.value)
+        elif isinstance(val, Stmt):
+            tirx.add_to_parent(val)
+        elif is_tensor_var(val) or isinstance(val, Var):
+            pass
+        elif isinstance(val, Expr):
             tirx.evaluate(val)
         elif isinstance(val, (int, bool)):
-            tirx.evaluate(tvm.tirx.const(val))
+            tirx.evaluate(ir.const(val))
         elif isinstance(val, str):
-            pass
-        elif isinstance(val, tvm.tirx.stmt.BufferStore):
-            tirx.buffer_store(val.buffer, val.value, val.indices, val.predicate)
-        elif isinstance(val, (Buffer, Var)):
             pass
         else:
             logger.warning(f"Return value `{val}` ({type(val)}) is unused and will be discarded.", stacklevel=2)
@@ -485,11 +660,11 @@ class Builder(BaseBuilder):
             from tilelang.language import serial
 
             it = serial(it.start, it.stop, it.step)
-        if not isinstance(it, (SerialForWithStep, UnrollForWithStep, tirx.frame.ForFrame)):
-            # Python iterables expand the body at IR construction time. TIR
-            # values must be excluded explicitly: Var carries an __iter__ shim
-            # for single-binding unpacking and Buffer.__getitem__ never raises
-            # IndexError, so both would iterate instead of failing.
+        is_thread_region = isinstance(it, ib_frame.RegionFrame) and len(it.body_params) > 0
+        if not isinstance(it, (SerialForWithStep, UnrollForWithStep, ThreadBindingWithOffset, ib_frame.ForFrame)) and not is_thread_region:
+            # Python iterables expand the body at IR construction time. TIRx
+            # values must be excluded explicitly: TensorVar.__getitem__ never
+            # raises IndexError, so it would iterate instead of failing.
             self.python_iterable(it, "Invalid for loop")
             try:
                 iterator = iter(it)
@@ -507,25 +682,31 @@ class Builder(BaseBuilder):
                     yield value
             finally:
                 # Python loops do not introduce a lexical scope. Keep emitted
-                # lets/allocations alive for later iterations and following code.
+                # bindings/allocations alive for later iterations and following code.
                 self.frames.pop(pos)
             return
-        if isinstance(it, (SerialForWithStep, UnrollForWithStep)):
+        if isinstance(it, ThreadBindingWithOffset):
+            with self.with_frame(it.frame) as v:
+                yield it.offset + v
+        elif is_thread_region:
+            with self.with_frame(it) as v:
+                yield v
+        elif isinstance(it, (SerialForWithStep, UnrollForWithStep)):
             # Validate and compute the trip count before constructing the frame
             if isinstance(it.step, (int, IntImm)):
-                step_value = it.step if isinstance(it.step, int) else it.step.value
+                step_value = it.step if isinstance(it.step, int) else int(it.step.value)
                 if step_value == 0:
                     raise ValueError("Invalid stepped serial: step must be non-zero")
                 if step_value > 0:
-                    real_stop = tirx.ceildiv(it.stop - it.start, step_value)
+                    real_stop = prim.ceildiv(it.stop - it.start, step_value)
                 else:
-                    real_stop = tirx.ceildiv(it.start - it.stop, -step_value)
+                    real_stop = prim.ceildiv(it.start - it.stop, -step_value)
             else:
                 logger.warning(
                     f"Non-constant step `{it.step}` in serial range may produce unexpected results. Consider using a constant step if possible.",
                     stacklevel=2,
                 )
-                real_stop = tirx.ceildiv(it.stop - it.start, it.step)
+                real_stop = prim.ceildiv(it.stop - it.start, it.step)
             if isinstance(it, UnrollForWithStep):
                 real_frame = tirx.unroll(real_stop, annotations=it.annotations)
             elif isinstance(it, SerialForWithStep):
@@ -539,7 +720,7 @@ class Builder(BaseBuilder):
                 IRBuilder.name("_tmp", v)
                 yield it.start + v * it.step
         else:
-            if not isinstance(it, tirx.frame.ForFrame):
+            if not isinstance(it, ib_frame.ForFrame):
                 raise TypeError(
                     f"Invalid for loop, got {it}({type(it)}), expect one of the following: "
                     "range, T.serial, T.grid, T.parallel, T.vectorized, T.unroll, T.thread_binding"
@@ -548,10 +729,10 @@ class Builder(BaseBuilder):
                 yield v
 
     def _is_python_loop_control(self):
-        idx = self.find_frame_idx((PythonLoopFrame, tirx.frame.ForFrame, tirx.frame.WhileFrame, MacroFrame))
+        idx = self.find_frame_idx((PythonLoopFrame, ib_frame.ForFrame, ib_frame.WhileFrame, MacroFrame))
         if idx is None or not isinstance(self.frames[idx], PythonLoopFrame):
             return False
-        if self.find_frame_idx(tirx.frame.IfFrame, start=idx + 1) is not None:
+        if self.find_frame_idx(ib_frame.IfFrame, start=idx + 1) is not None:
             raise NotImplementedError(
                 "Cannot lower break/continue targeting a compile-time Python iterable loop under a device-side condition: "
                 "the expanded loop has no runtime control-flow target. Use T.serial over runtime-indexable data, "
@@ -565,7 +746,7 @@ class Builder(BaseBuilder):
             raise self.PythonLoopContinue
         # add a dummy frame for checking code after continue/break
         self.enter_frame(ContinueFrame())
-        tirx.evaluate(tirx.continue_loop())
+        tirx.continue_()
 
     def ctx_break(self):
         self.check_continue_break()
@@ -573,13 +754,13 @@ class Builder(BaseBuilder):
             raise self.PythonLoopBreak
         # add a dummy frame for checking code after continue/break
         self.enter_frame(BreakFrame())
-        tirx.evaluate(tirx.break_loop())
+        tirx.break_()
 
     def ctx_while(self, cond):
         self.check_continue_break()
         cond_v = cond()
         cond_v_unwrap = unwrap_cond(cond_v)
-        if not isinstance(cond_v_unwrap, PrimExpr):
+        if not ir.is_prim_expr(cond_v_unwrap):
             if cond_v_unwrap:
                 raise RuntimeError(
                     f"Infinite while loop detected in TileLang\n"
@@ -591,47 +772,43 @@ class Builder(BaseBuilder):
                     f"Condition: {cond_v} ({type(cond_v)}) => {cond_v_unwrap} ({type(cond_v_unwrap)})\n",
                     stacklevel=2,
                 )
-        with self.with_frame(tirx.While(cond_v_unwrap)):
+        with self.with_frame(tirx.while_(cond_v_unwrap)):
             yield None
 
     def bind(self, name, value, annot=BaseBuilder.empty, *, loop_target=False):
         self.check_continue_break()
 
-        # in prim func, before T.match_buffer
-        # user may write some shape size expression like
-        #   ```py
-        #   M = T.const('M')
-        #   M_2 = M * 2
-        #   A = T.match_buffer(A, (M, M_2))
-        #   ```
-        # If not deal properly, M_2 will be treated as a LetStmt, and causes error in match_buffer
-        # here we do a quick check in prim_func_frame, if the value is pure expr, we directly return it
+        if isinstance(value, AlreadyEmitted):
+            value = value.value
+
+        # At function top-level before T.match_buffer / T.Tensor annotations,
+        # keep pure shape expressions as raw Exprs to avoid emitting Bind stmts.
         if (
-            isinstance(value, PrimExpr)
-            and isinstance(self.frames[-1], tirx.frame.PrimFuncFrame)
-            and side_effect(value) <= CallEffectKind.Pure.value
+            ir.is_prim_expr(value)
+            and isinstance(self.frames[-1], tirx.frame.FunctionFrame)
+            and side_effect(value) <= int(CallEffectKind.Pure)
         ):
             return value
 
         locals = self.get_parent_locals()
 
-        # Handle type annotation
+        # Handle type-annotation-only statement: `A: T.Tensor((M, N), T.float32)`
         if value is self.empty:
             orig_value = locals.get(name, value)
-            if isinstance(annot, Buffer) and annot.scope() == "global":
-                from tilelang.language import match_buffer
+            if is_tensor_var(annot) and str(annot.scope()) == "global":
+                from tilelang.language.proxy import match_buffer
 
-                return self.with_buffer_span(
-                    IRBuilder.name(
-                        name,
-                        match_buffer(
-                            orig_value,
-                            annot.shape,
-                            annot.dtype,
-                            strides=annot.strides,
-                        ),
-                    )
+                logical_dtype = dt.resolve_tensor_logical_dtype(annot)
+                strides = get_tensor_strides(annot) or None
+                matched = match_buffer(
+                    orig_value,
+                    annot.shape,
+                    logical_dtype,
+                    strides=strides,
+                    name=name,
                 )
+                IRBuilder.name(name, matched)
+                return self.with_buffer_span(matched)
             else:
                 return orig_value
 
@@ -642,42 +819,37 @@ class Builder(BaseBuilder):
         else:
             orig_value = locals.get(name, self.empty)
 
-        # if orig_value is a local.var, we use buffer_store to modify it immutably
-        #   however, if rvalue is not a PrimExpr, such as buffer,
-        #   we should not use buffer_store, and bind it instead
-        #   ```py
-        #   a = tl.alloc_var('float32')  # bind var `a`
-        #   a = tl.alloc_var('float32')  # bind a new var `a_1`
-        #   a = tl.alloc_shared((1,), T.float32) # bind a to new buffer
-        #   b = a                        # get value of var `b = a_1[0]``
-        #   c = tl.alloc_var('float32')  # bind var `c`
-        #   c = a                        # get and assign `c[0] = a_1[0]`
-        #   ```
-        # Convert deferred comparison ops to PrimExpr so that Ref/alloc_var
-        # store paths below can recognise them as assignable values.
+        # Convert deferred comparison ops to Expr so Ref/alloc_var store paths recognise them.
         if isinstance(value, (EqualOp, NotEqualOp)):
-            value = value.asobject()
+            value = value.__tvm_ffi_object__()
 
-        if isinstance(orig_value, Ref) and isinstance(value, (int, float, PrimExpr)):
+        if isinstance(orig_value, Ref) and (isinstance(value, (int, float)) or ir.is_prim_expr(value)):
             orig_value.store(value)
             return orig_value
-        if is_var(orig_value) and isinstance(value, (int, float, PrimExpr)):
-            tirx.buffer_store(orig_value, value, 0)
-            return orig_value
+        if is_var(orig_value):
+            if _is_handle_var(orig_value) and isinstance(getattr(value, "ty", None), ir.PtrType):
+                value = tirx.reinterpret(value, ty="uint64")
+                tirx.tensor_store(orig_value, [IntImm("int32", 0)], value)
+                return orig_value
+            if isinstance(value, (int, float)) or ir.is_prim_expr(value):
+                tirx.tensor_store(orig_value, [IntImm("int32", 0)], value)
+                return orig_value
 
-        # 2. Quick return for trivil types
-        if isinstance(value, (tuple, list, tvm.ffi.Array, int, float, str)):
+        # 2. Quick return for trivial types
+        if isinstance(value, (tuple, list, tvm_ffi.Array, int, float, str)):
             self.name_inside_frame.pop(name, None)
             return value
-        if isinstance(value, tirx.IntImm) and value.dtype == "int32":
-            return value.value
-        if isinstance(value, (Var, Buffer)):
-            # Bind TVM Var/Buffer names and also record scope so reusing the same
-            # Python name (e.g., loop vars like `i`) across different for-frames
-            # works without triggering out-of-scope errors.
-            if isinstance(value, Buffer):
+        if isinstance(value, IntImm) and value.ty.dtype == "int32":
+            return int(value.value)
+        if isinstance(value, Var):
+            # Bind TVM Var/TensorVar names and record scope so reusing the same
+            # Python name across different for-frames works cleanly.
+            if is_tensor_var(value):
                 self.with_buffer_span(value)
             IRBuilder.name(name, value)
+            backing_ptr = getattr(value, "_tl_backing_ptr", None)
+            if backing_ptr is not None and name != "_":
+                IRBuilder.name(name, backing_ptr)
             if name != "_":
                 frame = self.find_frame_idx(TIR_VAR_SCOPE_FRAME)
                 assert frame is not None, f"Variable `{name}` is not defined inside any control flow."
@@ -686,7 +858,7 @@ class Builder(BaseBuilder):
 
         # 3. Bind immutable tilelang objects
         res = self.bind_immutable(name, value)
-        if isinstance(res, Buffer):
+        if is_tensor_var(res):
             self.with_buffer_span(res)
 
         # 4. Check variable scope
@@ -697,52 +869,73 @@ class Builder(BaseBuilder):
         return res
 
     def binding_expired(self, name: str | None) -> bool:
-        """Whether `name` was last bound inside a TIR region that has since closed."""
+        """Whether `name` was last bound inside a TIRx region that has since closed."""
         frame = self.name_inside_frame.get(name)
         return frame is not None and frame not in self.frames
 
     def unwrap_value(self, value):
-        """
-        Unwrap some tilelang objects to get their inner value
-        """
+        """Unwrap tilelang objects to get their inner value."""
         value = unwrap_expr(value)
         # handle bx, by = tl.Kernel(128, 128), rval is frame
-        if isinstance(value, tirx.frame.IRBuilderFrame):
+        if isinstance(value, IRBuilderFrame):
             return self.enter_frame(value)
         else:
             return value
 
     def bind_immutable(self, name, value):
-        """
-        Bind an immutable tilelang objects.
-        The immutability means the result is usually not changed or re-assigned in a python block.
-        """
+        """Bind an immutable tilelang object."""
         if name == "_":
-            # use _tmp to make the generated tir more readable
+            # use _tmp to make the generated tirx more readable
             name = "_tmp"
-        if isinstance(value, tirx.meta_var):
-            return value.value
-        elif isinstance(value, tirx.frame.IRBuilderFrame):
+        if isinstance(value, AlreadyEmitted):
+            value = value.value
+        if isinstance(value, IRBuilderFrame):
             return self.enter_frame(value)
         elif isinstance(value, OutTensor):
-            arg = tirx.arg(
+            storage_dtype, tag = dt.split_storage_dtype_and_tag(value.dtype)
+            layout = _make_tile_layout(value.shape, value.strides)
+            arg = tirx.arg_(
                 name,
-                tirx.buffer(
-                    shape=value.shape,
-                    dtype=value.dtype,
-                    strides=value.strides,
+                TensorType(
+                    value.shape,
+                    storage_dtype,
+                    layout=layout,
                 ),
             )
+            if tag is not None:
+                dt.record_tensor_dtype_tag(arg, tag, is_param=True)
             arg._out_idx = self.out_tensor_cnt
             self.out_tensor_cnt += 1
             return arg
-        elif isinstance(value, (Buffer, tirx.IterVar, tirx.Var)):
+        elif isinstance(value, Var):
             IRBuilder.name(name, value)
             return value
-        elif isinstance(value, (PrimExpr, BufferRegion)):
-            var = tirx.bind(value)
-            register_let_value(var, value)
-            IRBuilder.name(name, var)
+        elif isinstance(value, TensorRegion):
+            if value.source.dtype.lanes == 1:
+                analyzer = sym.Analyzer()
+                extents = [analyzer.simplify(r.extent) for r in value.region]
+                non_unit_axes = [i for i, ext in enumerate(extents) if not (isinstance(ext, IntImm) and int(ext.value) == 1)]
+                if len(non_unit_axes) <= 1 and all(isinstance(ext, IntImm) and int(ext.value) >= 1 for ext in extents):
+                    if len(non_unit_axes) == 1:
+                        axis = non_unit_axes[0]
+                        lanes = int(extents[axis].value)
+                        indices = [
+                            prim.Ramp(r.begin, ir.const(1, r.begin.ty), lanes) if i == axis else r.begin for i, r in enumerate(value.region)
+                        ]
+                    else:
+                        indices = [r.begin for r in value.region]
+                    load_expr = TensorLoad(value.source, indices)
+                    var = tirx.bind_(load_expr, name=name)
+                    if isinstance(var, Var):
+                        register_let_value(var, value)
+                        IRBuilder.name(name, var)
+                    return var
+            return value
+        elif isinstance(value, Expr):
+            var = tirx.bind_(value, name=name)
+            if isinstance(var, Var):
+                register_let_value(var, value)
+                IRBuilder.name(name, var)
             return var
         else:
             return value
@@ -751,8 +944,8 @@ class Builder(BaseBuilder):
         self.check_continue_break()
         if annot is not self.empty:
             logger.warning("Type annotation on slice assignment is not supported and will be ignored.", stacklevel=2)
-        if isinstance(lval, Buffer):
-            tirx.buffer_store(lval, value, sl)
+        if is_tensor_var(lval):
+            tirx.tensor_store(lval, sl, value)
         else:
             return super().assign_slice(lval, sl, value)
 
@@ -762,11 +955,11 @@ class Builder(BaseBuilder):
             target.store(eval_op(op, target.bufload, aug_value))
             return target
         elif is_var(target):
-            tirx.buffer_store(target, eval_op(op, target[0], aug_value), 0)
+            tirx.tensor_store(target, [IntImm("int32", 0)], eval_op(op, target[0], aug_value))
             return target
-        elif isinstance(target, Buffer):
+        elif is_tensor_var(target):
             raise RuntimeError(
-                f"Attempting to update buffer `{target}` using augmented assignment.\n"
+                f"Attempting to update tensor `{target}` using augmented assignment.\n"
                 "Please use slice assignment, e.g. `buf[0] += value` instead."
             )
         elif isinstance(target, Var):
@@ -775,13 +968,11 @@ class Builder(BaseBuilder):
             name = name or getattr(target, "orig_name", None) or target.name  # type: ignore[attr-defined]
             res = eval_op(op, target, aug_value)
 
-            # Mirror the `bind` fast-path: if we're at the prim_func frame and the
-            # expression is pure, keep it as a raw PrimExpr to avoid creating
-            # LetStmts before match_buffer.
+            # Mirror the `bind` fast-path at FunctionFrame top level.
             if (
-                isinstance(res, PrimExpr)
-                and isinstance(self.frames[-1], tirx.frame.PrimFuncFrame)
-                and side_effect(res) <= CallEffectKind.Pure.value
+                ir.is_prim_expr(res)
+                and isinstance(self.frames[-1], tirx.frame.FunctionFrame)
+                and side_effect(res) <= int(CallEffectKind.Pure)
             ):
                 return res
 
@@ -796,43 +987,48 @@ class Builder(BaseBuilder):
 
     def aug_assign_slice(self, op, target, sl, aug_value):
         self.check_continue_break()
-        if isinstance(target, Buffer):
-            tirx.buffer_store(target, eval_op(op, target[sl], aug_value), sl)
+        if is_tensor_var(target):
+            tirx.tensor_store(target, sl, eval_op(op, target[sl], aug_value))
         else:
             return super().aug_assign_slice(op, target, sl, aug_value)
 
     def boolop(self, op, left, right=None):
         left = unwrap_cond(left)
-        if isinstance(left, PrimExpr):
+        if ir.is_prim_expr(left):
             with self.with_frame(BoolOpFrame()):
                 if op == "And":
-                    return tirx.And(left, right())
+                    return prim.And(left, right())
                 if op == "Or":
-                    return tirx.Or(left, right())
+                    return prim.Or(left, right())
                 if op == "Not":
-                    return tirx.Not(left)
+                    return prim.Not(left)
             raise RuntimeError(f"Unsupported boolean operator: {op}")
         else:
             return super().boolop(op, left, right)
 
     def unaryop(self, op, operand):
-        if op == "UAdd" and isinstance(operand, PrimExpr):
-            # PrimExpr overloads unary minus and invert but not unary plus.
+        if op == "UAdd" and ir.is_prim_expr(operand):
+            # Expr overloads unary minus and invert but not unary plus.
             # Unary plus is the identity on numbers, so hand back the operand.
             return operand
         return super().unaryop(op, operand)
 
     def ifexp(self, cond, then, otherwise):
         cond = unwrap_cond(cond)
-        if isinstance(cond, PrimExpr):
+        if ir.is_prim_expr(cond):
             with self.with_frame(BoolOpFrame()):
-                return tirx.if_then_else(cond, then(), otherwise())
+                t_val = then()
+                f_val = otherwise()
+                if ir.is_prim_expr(t_val):
+                    f_val = _coerce_ifexp_arm(f_val, t_val)
+                elif ir.is_prim_expr(f_val):
+                    t_val = _coerce_ifexp_arm(t_val, f_val)
+                return tirx.if_then_else(cond, t_val, f_val)
         else:
             return super().ifexp(cond, then, otherwise)
 
     def ret(self, value=None):
         self.check_continue_break()
-        # handle return T.alloc_var()
         if value is None:
             value = tuple()
         elif isinstance(value, tuple):
@@ -863,7 +1059,7 @@ class Builder(BaseBuilder):
             if not isinstance(value, tuple):
                 value = (value,)
             for v in value:
-                if not isinstance(v, Buffer) or not hasattr(v, "_out_idx"):
+                if not is_tensor_var(v) or not hasattr(v, "_out_idx"):
                     raise RuntimeError(f"Only tensor allocated from `T.empty` can be returned in a prim_func, got {v}({type(v)})")
                 # convert 0, 1, 2 => -3, -2, -1 as the out tensor index
                 self.out_idx.append(v._out_idx - self.out_tensor_cnt)
@@ -871,20 +1067,20 @@ class Builder(BaseBuilder):
                 raise RuntimeError(f"Not all tensor from `T.empty` are returned, only got {value}")
             return NotImplemented
 
-    def ctx_with(self, ctx):
+    def ctx_with(self, ctx, *, unpack: bool = False):
         self.check_continue_break()
-        if isinstance(ctx, tirx.frame.IRBuilderFrame):
-            return self.with_frame(ctx)
+        if isinstance(ctx, IRBuilderFrame):
+            return self.with_frame(ctx, unpack=unpack)
         else:
-            return super().ctx_with(ctx)
+            return super().ctx_with(ctx, unpack=unpack)
 
     def assert_expr(self, cond, msg=None):
         self.check_continue_break()
         cond = unwrap_cond(cond)
         if msg is None:
             msg = "Assertion failed"
-        if isinstance(cond, PrimExpr):
-            self.enter_frame(tirx.Assert(cond, msg))
+        if ir.is_prim_expr(cond):
+            tirx.assert_(cond, msg)
         elif not cond:
             raise AssertionError(msg)
 
@@ -901,32 +1097,30 @@ class Builder(BaseBuilder):
         if annot_value is Var or annot_value is Ref:
             if annot_value is Var:
                 logger.warning("Use `T.Var` as macro annotations is deprecated, please use `T.Ref`")
-            if isinstance(value, BufferLoad):
-                if is_var(value.buffer):
-                    return value.buffer
+            if isinstance(value, TensorLoad):
+                if is_var(value.source):
+                    return value.source
                 idx = [self.bind("_", idx) for idx in value.indices]
-                # indices = self.bind(f'_', value.indices)
-                return Ref(BufferLoad(value.buffer, indices=idx))
-            if isinstance(value, BufferRegion):
-                region = [Range(self.bind("_", x.begin), end=self.bind("_", x.end) if x.end is not None else None) for x in value.region]
-                return BufferRegion(value.buffer, region=region)
+                return Ref(TensorLoad(value.source, idx))
+            if isinstance(value, TensorRegion):
+                region = [Range.from_min_extent(self.bind("_", x.begin), self.bind("_", x.extent)) for x in value.region]
+                return TensorRegion(value.source, region, value.ty)
             raise ValueError(
-                f"To pass as reference, argument `{name}` is expected to be a variable or a buffer region, but got {value}({type(value)})"
+                f"To pass as reference, argument `{name}` is expected to be a variable or a tensor region, but got {value}({type(value)})"
             )
-        elif isinstance(value, (PrimExpr, int, float)):
+        elif isinstance(value, (int, float)) or ir.is_prim_expr(value):
             return self.bind(name, value)
         else:
             return value
 
     def prim_func_arg(self, name, value):
-        if isinstance(value, (Buffer, Var)):
-            arg = tirx.arg(name, value)
-            # Stamp parameter buffers with the signature line (SpanAttacher
-            # emits set_fileline with the parameter's own line before each
-            # `__tb.arg(...)` call), so diagnostics involving only argument
-            # buffers (e.g. T.copy(A, B)) also carry a source location.
-            if isinstance(arg, Buffer):
+        if isinstance(value, Var):
+            tag = getattr(value, "_tl_dtype_tag", None)
+            arg = tirx.arg_(name, value)
+            if is_tensor_var(arg):
                 self.with_buffer_span(arg)
+            if tag is not None:
+                dt.record_tensor_dtype_tag(arg, tag, is_param=True)
             return arg
         elif value is self.empty:
             raise ValueError(f"Argument `{name}` is not annotated")
@@ -950,13 +1144,13 @@ class Builder(BaseBuilder):
 
     def python_iterable(self, value, context):
         """Reject device values before Python can acquire an iterator over them."""
-        if isinstance(value, (PrimExpr, Buffer, BufferRegion, Ref, EqualOp, NotEqualOp)):
+        if isinstance(value, (Expr, TensorRegion, Ref, EqualOp, NotEqualOp)):
             raise TypeError(
-                f"{context}: a TIR expression or buffer is not iterable (got {type(value).__name__}). "
+                f"{context}: a TIRx expression or tensor is not iterable (got {type(value).__name__}). "
                 "Use range(n) or T.serial(n) in a for statement to loop over a runtime extent, "
-                "or iterate over a Python container such as [expr] or buffer.shape."
+                "or iterate over a Python container such as [expr] or tensor.shape."
             )
-        if isinstance(value, (SerialForWithStep, tirx.frame.IRBuilderFrame)):
+        if isinstance(value, (SerialForWithStep, ThreadBindingWithOffset, IRBuilderFrame)):
             raise TypeError(
                 f"{context}: a TileLang loop or IR builder frame is not a compile-time Python iterable. "
                 "Use TileLang loop constructors directly in a for statement; "
@@ -978,12 +1172,13 @@ class Builder(BaseBuilder):
 
     def comprehension_filter(self, cond):
         cond = unwrap_cond(cond)
-        if isinstance(cond, PrimExpr):
+        if ir.is_prim_expr(cond):
             raise TypeError("Comprehension filters must be evaluable at compile time; use a serial loop with an if statement instead.")
         return cond
 
     def constexpr(self, name: str, dtype: str = "int32") -> Var:
-        var = tirx.Var(name, dtype)
+        storage_dtype = dt.get_storage_dtype(dtype)
+        var = Var(name, storage_dtype)
         self.constexpr_var.add(var)
         var.orig_name = name
         return var
@@ -992,13 +1187,13 @@ class Builder(BaseBuilder):
         self.current_file = filename
         self.current_line = lineno
         self.current_macro_name = name
-        if self._spans_enabled:
-            self._flush_span_pending()
-            frame = self._current_stmt_frame()
-            if frame is not None:
-                self._span_pending = (frame, len(frame.stmts), filename, lineno)
-                if self._span_first_fileline is None and lineno > 0:
-                    self._span_first_fileline = (filename, lineno)
+        if self._spans_enabled and lineno > 0:
+            if self._span_first_fileline is None:
+                self._span_first_fileline = (filename, lineno)
+            if self._loc_token_stack and IRBuilder.is_in_scope():
+                from tilelang.ir import make_span
+
+                _ib_ffi.IRBuilderUpdateLoc(self.ir_builder, self._loc_token_stack[-1], make_span(filename, lineno))
 
     def get_fileline_stack(self, stacklevel=1):
         stack = self.macro_fileline_stack + [(self.current_file, self.current_line, self.current_macro_name)]
@@ -1014,18 +1209,17 @@ _T = TypeVar("_T")
 
 if TYPE_CHECKING:
 
-    class PrimFunc(Generic[_P, _T], tvm.tirx.PrimFunc):
-        params: list[tvm.tirx.Var | tvm.tirx.Buffer]
-        body: tvm.tirx.Stmt
-        ret_type: tvm.ir.Type
-        buffer_map: Map[tvm.tirx.Var, tvm.tirx.Buffer]
-        attrs: tvm.Attrs | None
-        span: Span | None
+    class PrimFunc(Generic[_P, _T], Function):
+        params: list[Var]
+        body: Stmt
+        ret_type: ir.Type
+        attrs: ir.DictAttrs | None
+        loc: Location
         ir_gen: IRGenerator[_P, _T] | None
         orig_func: Callable[_P, _T] | None
 
 else:
-    PrimFunc = tvm.tirx.PrimFunc
+    PrimFunc = Function
 
 
 @dataclass
@@ -1056,36 +1250,7 @@ class Macro(Generic[_P, _T]):
 
 
 def macro(func: Callable[_P, _T] = None) -> Macro[_P, _T]:
-    """
-    Decorator that converts a Python function into a TileLang macro.
-    TileLang macro is very similar to PrimFunc, it can be used in prim_func or another macro.
-    Parameters
-    ----------
-    func : Callable[_P, _T]
-        The Python function to be converted into a macro. This function will be analyzed
-        and transformed into an IR generation function. The function can take any parameters
-        (_P) and return any type (_T).
-    Returns
-    -------
-    Macro[_P, _T]
-        A Macro object that wraps the original function with IR generation capabilities.
-        The returned Macro preserves the original function's signature (parameters _P and
-        return type _T) while adding metaprogramming capabilities.
-    Example:
-    --------
-        >>> @macro
-        ... def my_macro(x: T.int32) -> T.int32:
-        ...    return x ** 2
-        >>> @prim_func
-        ... def my_func(A: T.Tensor((10,), T.int32), B: T.Tensor((10,), T.int32)):
-        ...    with T.Kernel(1) as _:
-        ...        for i in T.serial(10):
-        ...            B[i] = my_macro(A[i])
-    See Also
-    --------
-    Macro : The class that wraps macro functions
-    mutate : The function that transforms Python code into IR generators
-    """
+    """Decorator that converts a Python function into a TileLang macro."""
 
     def impl(func: Callable[_P, _T]) -> Macro[_P, _T]:
         annotations = get_type_hints(func)
@@ -1094,52 +1259,22 @@ def macro(func: Callable[_P, _T] = None) -> Macro[_P, _T]:
     return impl(func) if func is not None else impl
 
 
-from typing import _eval_type
-import re
-
-
 def get_type_hints(func):
     annot = getattr(func, "__annotations__", None)
     if annot is None:
         raise TypeError(f"Failed to get function type hints, {func} is not a function")
     hints = {}
-    # Build eval namespaces from function globals plus captured closure variables
-    # This lets annotations reference symbols like `n`, `h`, or dtype vars
-    # defined in the outer scope of a nested function.
     globalns = func.__globals__
-    # Here we add nonlocals into localns, to capture the parameters declared in the parent function
-    # ```py
-    # def foo():
-    #   n = 128 # n is nonlocal
-    #   def bar(
-    #       A: T.Tensor(n, T.float32) # we add nonlocal in its eval context
-    #   ):
-    #      for i in range(n): ...
-    # ```
-    #
-    # This is incomplete and buggy
-    #   the only bug scenario the function body doesn't use the parameters
-    #   but such define-no-use scenario is very rare in writing kernels
-    #
-    # ```py
-    # def foo():
-    #   n = 128
-    #   def bar(A: T.Tensor((n,), T.float32)):
-    #     ... # empty function, do not use `n`
     localns = utils.get_func_nonlocals(func)
     for name, value in annot.items():
         if name == "return":
             continue
-        if isinstance(value, tvm.DataType):
+        if isinstance(value, (dt.dtype, dt.TaggedDType)):
             hints[name] = value
             continue
         if value is None:
             value = type(None)
         if isinstance(value, str):
-            # if the annotation is string, is can be: (i) a T.float32 like annotations, (ii) a ForwardRef object
-            # typing doesn't handle (i), it will try to interpret T.float32
-            #    typing see: T.float32 is str('float32'), and there is no object named `flaot32` and give a NameError
-            # here we manually interpret it to return T.float32 object
             try:
                 _, v = value.split(".", maxsplit=1)
             except ValueError:
@@ -1158,28 +1293,12 @@ def get_type_hints(func):
 
 
 def const(name: str, dtype: str = "int32") -> Var | tuple[Var, ...]:
-    """
-    Declare constexpr variables for dynamic tensor dimensions (eager mode only).
-
-    In eager mode, use T.const() to declare shape dimensions that will be
-    inferred from actual tensor arguments at runtime.
-
-    Example::
-
-        @tilelang.jit
-        def kernel(A, B):
-            M, N = T.const("M, N")
-            A: T.Tensor[[M, N], T.float32]
-            ...
-    """
+    """Declare constexpr variables for dynamic tensor dimensions (eager mode only)."""
     builder = Builder.current()
-    # assert builder is not None, "T.const() can only be used inside @tilelang.jit (eager mode)"
-    # assert builder.eager_jit, "T.const() can only be used inside @tilelang.jit (eager mode)"
     if builder is None or builder.eager_jit == "none":
         raise JITNoBuilderError("T.const() can only be used inside @tilelang.jit (eager mode)")
 
     if builder.eager_jit == "phase1":
-        # in stage 1, we create constexpr variables
         if "," in name:
             names = re.split(r"\s*,\s*", name)
             return tuple(builder.constexpr(n, dtype) for n in names)
@@ -1189,7 +1308,6 @@ def const(name: str, dtype: str = "int32") -> Var | tuple[Var, ...]:
         else:
             return builder.constexpr(name, dtype)
     elif builder.eager_jit == "phase2":
-        # in stage 2, we substitute constexpr variables with actual values
         if "," in name:
             names = re.split(r"\s*,\s*", name)
             return tuple(builder.eager_jit_subs[n] for n in names)
@@ -1201,19 +1319,7 @@ def const(name: str, dtype: str = "int32") -> Var | tuple[Var, ...]:
 
 
 def annotate_compile_flags(flags: list[str] | str) -> None:
-    """
-    Annotate additional device compile flags inside a function body.
-
-    The flags will be merged with any externally provided compile_flags
-    at compilation time. Can be placed before or after tensor type annotations.
-
-    Example::
-
-        @tilelang.jit
-        def kernel(A, B):
-            T.annotate_compile_flags(["--use_fast_math"])
-            ...
-    """
+    """Annotate additional device compile flags inside a function body."""
     builder = Builder.current()
     if builder is None:
         raise JITNoBuilderError("T.annotate_compile_flags() can only be used inside @tilelang.jit or @T.prim_func")
@@ -1223,21 +1329,7 @@ def annotate_compile_flags(flags: list[str] | str) -> None:
 
 
 def annotate_pass_configs(configs: dict[str, Any]) -> None:
-    """
-    Annotate pass configuration inside a function body.
-
-    The configs will be merged with any externally provided pass_configs
-    at compilation time (function-level configs take lower priority, i.e.
-    external configs override). Can be placed before or after tensor type annotations.
-
-    Example::
-
-        @tilelang.jit
-        def kernel(A, B):
-            T.annotate_pass_configs({
-                PassConfigKey.TL_ENABLE_FAST_MATH: True})
-            ...
-    """
+    """Annotate pass configuration inside a function body."""
     builder = Builder.current()
     if builder is None:
         raise JITNoBuilderError("T.annotate_pass_configs() can only be used inside @tilelang.jit or @T.prim_func")
@@ -1246,16 +1338,16 @@ def annotate_pass_configs(configs: dict[str, Any]) -> None:
     builder.func_pass_configs = configs
 
 
-def _patch_prim_func_attrs(pf: PrimFunc, builder: Builder) -> PrimFunc:
-    """Attach function-level out_idx, pass_configs and compile_flags as PrimFunc attrs."""
+def _patch_prim_func_attrs(pf: Function, builder: Builder) -> Function:
+    """Attach function-level out_idx, pass_configs, compile_flags, and host-mapped params."""
     if builder.host_mapped_buffers:
         from tilelang.engine.host_mapped import HOST_MAPPED_PARAMS_ATTR, get_host_mapped_params
 
         indices = set(get_host_mapped_params(pf))
         for buffer in builder.host_mapped_buffers:
-            matches = [i for i, param in enumerate(pf.params) if param in pf.buffer_map and pf.buffer_map[param].data.same_as(buffer.data)]
+            matches = [i for i, param in enumerate(pf.params) if is_tensor_var(param) and param.same_as(buffer)]
             if not matches:
-                raise ValueError(f"Host-mapped buffer {buffer.name!r} must be a function parameter")
+                raise ValueError(f"Host-mapped tensor {buffer.name!r} must be a function parameter")
             indices.update(matches)
         pf = pf.with_attr(HOST_MAPPED_PARAMS_ATTR, sorted(indices))
     if builder.out_idx:
@@ -1272,19 +1364,13 @@ def _patch_prim_func_attrs(pf: PrimFunc, builder: Builder) -> PrimFunc:
 
 @dataclass
 class TirTemplate(Generic[_P, _T]):
-    """
-    Template for generating TIR PrimFunc with dynamic shape substitution.
-
-    For lazy-style functions, the PrimFunc is used directly without substitution.
-    For eager-style functions, constexpr variables are substituted based on
-    actual tensor shapes at runtime.
-    """
+    """Template for generating TIRx Function with dynamic shape substitution."""
 
     name: str
-    prim_func: PrimFunc[_P, _T]
+    prim_func: Function
     matcher: dict[Var, tuple[str, str, int, str, int]] | None = None
     constexprs: set[Var] = None
-    is_lazy_style: bool = False  # True if from lazy-style (returns PrimFunc directly)
+    is_lazy_style: bool = False
     ir_gen: IRGenerator[_P, _T] | None = None
 
     @staticmethod
@@ -1296,39 +1382,40 @@ class TirTemplate(Generic[_P, _T]):
         )
 
     @classmethod
-    def create(
-        cls, name: str, prim_func: PrimFunc[_P, _T], constexpr: set[Var], ir_gen: IRGenerator[_P, _T] | None = None
-    ) -> TirTemplate[_P, _T]:
+    def create(cls, name: str, func: Function, constexpr: set[Var], ir_gen: IRGenerator[_P, _T] | None = None) -> TirTemplate[_P, _T]:
         matcher = {}
-        for k, v in prim_func.buffer_map.items():
-            logical_bits = _dtype_total_bits(v.dtype)
-            for i, s in enumerate(v.shape):
+        for param in func.params:
+            if not is_tensor_var(param):
+                continue
+            logical_bits = _dtype_total_bits(param.dtype)
+            for i, s in enumerate(param.shape):
                 if s in constexpr and s not in matcher:
-                    packed_bits = logical_bits if (logical_bits < 8 and i == len(v.shape) - 1) else 0
-                    matcher[s] = (k.name, "shape", i, s.name, packed_bits)
-            for i, s in enumerate(v.strides):
+                    packed_bits = logical_bits if (logical_bits < 8 and i == len(param.shape) - 1) else 0
+                    matcher[s] = (param.name, "shape", i, s.name, packed_bits)
+            strides = get_tensor_strides(param)
+            for i, s in enumerate(strides):
                 if s in constexpr and s not in matcher:
-                    packed_bits = logical_bits if (logical_bits < 8 and i != len(v.strides) - 1) else 0
-                    matcher[s] = (k.name, "stride", i, s.name, packed_bits)
+                    packed_bits = logical_bits if (logical_bits < 8 and i != len(strides) - 1) else 0
+                    matcher[s] = (param.name, "stride", i, s.name, packed_bits)
         for s in constexpr:
             if s not in matcher:
-                shapes = {k: v.shape for k, v in prim_func.buffer_map.items()}
-                strides = {k: v.strides for k, v in prim_func.buffer_map.items()}
+                shapes = {p: p.shape for p in func.params if is_tensor_var(p)}
+                strides_map = {p: get_tensor_strides(p) for p in func.params if is_tensor_var(p)}
                 raise RuntimeError(
-                    f"Constexpr variable `{s}` is not used in any buffer shape or stride.\n"
+                    f"Constexpr variable `{s}` is not used in any tensor shape or stride.\n"
                     "At least one **DIRECT** usage is required. Please check:\n"
                     "(1) the variable is not used\n"
                     f"(2) all uses are indirect, e.g. {s} * 2, {s} * 3. (you can replace them with separate constexpr variables)\n"
-                    f"Buffer shapes: {shapes}\n"
-                    f"Buffer strides: {strides}"
+                    f"Tensor shapes: {shapes}\n"
+                    f"Tensor strides: {strides_map}"
                 )
         matcher = {k: matcher[k] for k in constexpr}
-        return cls(name=name, prim_func=prim_func, matcher=matcher, constexprs=constexpr, is_lazy_style=False, ir_gen=ir_gen)
+        return cls(name=name, prim_func=func, matcher=matcher, constexprs=constexpr, is_lazy_style=False, ir_gen=ir_gen)
 
     @classmethod
-    def from_lazy_style(cls, name: str, prim_func: PrimFunc[_P, _T]) -> TirTemplate[_P, _T]:
-        """Create template from lazy-style function that returns PrimFunc directly."""
-        return cls(name=name, prim_func=prim_func, is_lazy_style=True)
+    def from_lazy_style(cls, name: str, func: Function) -> TirTemplate[_P, _T]:
+        """Create template from lazy-style function that returns Function directly."""
+        return cls(name=name, prim_func=func, is_lazy_style=True)
 
     def _parse_phase2_key(self, **kwargs):
         if not self.matcher:
@@ -1384,18 +1471,7 @@ class _BoundJITArgs:
 
 
 class _JITArgumentBinder:
-    """Bind Python JIT calls into TileLang's phase-1 cache inputs.
-
-    The binder keeps three pieces of data separate:
-
-    - phase-1 key values: compile-time arguments that identify the TIR template
-    - tensor args: runtime tensors used later for phase-2 shape/stride matching
-    - compile kwargs: raw values passed back to the user's Python JIT function
-
-    The common path avoids inspect.Signature.bind() because this code runs before
-    every cache lookup. Signatures with *args or **kwargs still use Python's
-    binder because their call semantics are harder to reproduce safely.
-    """
+    """Bind Python JIT calls into TileLang's phase-1 cache inputs."""
 
     def __init__(
         self,
@@ -1451,20 +1527,13 @@ class _JITArgumentBinder:
 
     @staticmethod
     def _extra_key(extra_kwargs: dict[str, Any]) -> _ExtraJITKwargsKey:
-        # Extra kwargs are compile-time values for explicit T.const bindings.
-        # Sort names so f(M=1, N=2) and f(N=2, M=1) share one key.
         return tuple(sorted(extra_kwargs.items()))
 
     def _pack_no_tensor_key(self, arguments: dict[str, Any]) -> tuple[Any, ...]:
-        """Pack a lazy no-tensor call directly into a phase-1 key."""
-
         p1_values: list[Any] = []
         for param in self.params:
             value = arguments[param.name]
             if param.kind == inspect.Parameter.VAR_KEYWORD:
-                # Signature.bind() stores **kwargs as one dict under the
-                # VAR_KEYWORD parameter. Flatten it so each keyword remains a
-                # normal compile-time key component.
                 if value:
                     p1_values.append(self._extra_key(value))
             else:
@@ -1484,15 +1553,11 @@ class _JITArgumentBinder:
             name = param.name
             value = arguments[name]
             if param.kind == inspect.Parameter.VAR_KEYWORD:
-                # Keep **kwargs flattened both in the key and in compile_kwargs;
-                # passing {"kwargs": {...}} would change the user's call form.
                 if value:
                     p1_values.append(self._extra_key(value))
                     compile_kwargs.update(value)
                 continue
             if name in self.tensor_arg_names:
-                # Tensor args are runtime inputs. They do not identify the TIR
-                # template, but they are needed for phase-2 shape/stride keys.
                 tensor_args[name] = value
             else:
                 p1_values.append(value)
@@ -1503,15 +1568,11 @@ class _JITArgumentBinder:
         return _BoundJITArgs(_make_jit_key(tuple(p1_values)), tensor_args, compile_kwargs)
 
     def _bind_with_signature(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _BoundJITArgs:
-        """Slow path for signatures that need Python's full binding rules."""
-
         bound = self.signature.bind(*args, **kwargs)
         bound.apply_defaults()
         return self._pack_bound_arguments(bound.arguments)
 
     def bind_slots(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], Sequence[Any], dict[str, Any] | None]:
-        """Bind positional/keyword calls into signature-order slots without allocating dicts."""
-
         n_args = len(args)
         if n_args > self.positional_param_count:
             raise TypeError(f"too many positional arguments for JIT function: expected at most {self.positional_param_count}, got {n_args}")
@@ -1537,7 +1598,6 @@ class _JITArgumentBinder:
         for name, value in kwargs.items():
             index = self.param_index.get(name)
             if index is None:
-                # TileLang allows extra compile-time kwargs for explicit T.const bindings.
                 if extra_kwargs is None:
                     extra_kwargs = {name: value}
                 else:
@@ -1582,7 +1642,6 @@ class _JITArgumentBinder:
         self,
         matcher: dict[Var, tuple[str, str, int, str, int]] | None,
     ) -> Callable[[Sequence[Any], dict[str, Any] | None], tuple[Any, ...]]:
-        """Bind a TirTemplate's parameter-name matcher onto signature slot indices."""
         if not matcher:
             return lambda slots, extra_kwargs: ()
 
@@ -1629,32 +1688,17 @@ class _JITArgumentBinder:
 
 @dataclass
 class JITFunc(Generic[_P, _T]):
-    """
-    Internal wrapper for JIT-compiled functions.
-
-    This class handles both lazy and eager execution styles:
-
-    - **lazy style**: Function explicitly returns a PrimFunc. The original function
-      is called directly to obtain the TIR.
-
-    - **eager style**: Function uses the DSL builder pattern with tensor type
-      annotations. The TIR is constructed by tracing the function body through
-      the Builder.
-
-    The style is determined by `_is_lazy_style()` which checks if calling the
-    original function returns a PrimFunc directly.
-    """
+    """Internal wrapper for JIT-compiled functions (lazy and eager styles)."""
 
     orig_func: Callable[_P, _T]
     signature: inspect.Signature
     arg_names: list[str]
-    tensor_args: dict[str, Buffer | Var]
+    tensor_args: dict[str, Var]
     tensor_args_defaults: dict[str, Any]
     ir_gen: IRGenerator[_P, _T]
     mode: Literal["auto", "lazy", "eager"] = "auto"
 
     def __post_init__(self):
-        # we don't want it to show up in the constructor
         self.p1_cache: dict[Any, TirTemplate[_P, _T]] = {}
         self._p2_matchers: dict[Any, Callable[[Sequence[Any], dict[str, Any] | None], tuple[Any, ...]]] = {}
         self._argument_binder = _JITArgumentBinder(self.signature, set(self.tensor_args))
@@ -1664,23 +1708,6 @@ class JITFunc(Generic[_P, _T]):
         return bound.p1_key, bound.tensor_args, bound.compile_kwargs
 
     def _is_lazy_style(self, *args, **kwargs) -> bool:
-        """
-        Check if the function uses lazy style (explicitly returns PrimFunc).
-
-        Lazy style functions define an inner @T.prim_func and return it:
-            @jit
-            def foo(M, N):
-                @T.prim_func
-                def kernel(...): ...
-                return kernel  # <- returns PrimFunc
-
-        Eager style functions use the builder pattern with type annotations:
-            @jit
-            def foo(A, B):
-                A: T.Tensor[...]
-                with T.Kernel(...): ...
-                # no return
-        """
         if has_internal_prim_func(self.orig_func):
             return True
         try:
@@ -1689,27 +1716,18 @@ class JITFunc(Generic[_P, _T]):
             return False
         bound = self._argument_binder.bind(args, kwargs)
         try:
-            prim_func = self.orig_func(*args, **kwargs)
-            # lazy jit must return PrimFunc
-            if isinstance(prim_func, PrimFunc):
-                self.p1_cache[bound.p1_key] = TirTemplate.from_lazy_style(self.orig_func.__name__, prim_func)
+            fn = self.orig_func(*args, **kwargs)
+            if isinstance(fn, Function):
+                self.p1_cache[bound.p1_key] = TirTemplate.from_lazy_style(self.orig_func.__name__, fn)
                 return True
             return False
         except (JITNoBuilderError, EagerJITBuildError):
-            # In eager mode, we construct AST directly without prim_func,
-            # so there's no Builder available when the function is called.
-            # When eager-only features like T.const() or T.Kernel() are used,
-            # they raise JITNoBuilderError because no Builder exists yet.
-            # This indicates the function is eager-style, not lazy-style.
             return False
 
     def _build_tir_template(self, *args, **kwargs) -> TirTemplate[_P, _T]:
-        """Build TIR template based on the execution mode."""
         if self.mode == "lazy":
-            # lazy: function returns PrimFunc directly
             return TirTemplate.from_lazy_style(self.orig_func.__name__, self.orig_func(*args, **kwargs))
         elif self.mode == "eager":
-            # eager: trace function body through Builder to construct TIR
             builder = Builder()
             builder.eager_jit = "phase1"
             with builder.prim_func(self.orig_func.__name__):
@@ -1730,7 +1748,6 @@ class JITFunc(Generic[_P, _T]):
         if p2_matcher is None:
             tir_temp = self.p1_cache.get(p1_key)
             if tir_temp is None:
-                # mode should be set by JITImpl before calling parse_args / resolve_call
                 _, compile_kwargs = self._argument_binder.materialize_dicts(slots, extra_kwargs)
                 tir_temp = self._build_tir_template(**compile_kwargs)
                 self.p1_cache[p1_key] = tir_temp
@@ -1739,7 +1756,6 @@ class JITFunc(Generic[_P, _T]):
         return p2_matcher(slots, extra_kwargs)
 
     def resolve_call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, Any], Sequence[Any]]:
-        """Parse a JIT call into (cache_key, positional_runtime_args) without allocating dicts."""
         binder = self._argument_binder
         if binder.use_signature_bind:
             key, kernel_args = self.parse_args(*args, **kwargs)
@@ -1752,7 +1768,6 @@ class JITFunc(Generic[_P, _T]):
         return (p1_key, p2_key), binder.extract_runtime_args(slots, len(args), bool(kwargs))
 
     def parse_args(self, *args, **kwargs):
-        """Parse arguments and return cache key and tensor args."""
         binder = self._argument_binder
         if not self.tensor_args:
             p1_key = binder.bind_no_tensor_key(args, kwargs)
@@ -1774,7 +1789,6 @@ class JITFunc(Generic[_P, _T]):
     def get_tir(self, *args, **kwargs):
         bound = self._argument_binder.bind(args, kwargs)
         if bound.p1_key not in self.p1_cache:
-            # Lazy factories retain their positional arguments.
             if self.mode == "lazy":
                 template = self._build_tir_template(*args, **kwargs)
             else:
@@ -1790,12 +1804,8 @@ class JITFunc(Generic[_P, _T]):
         return self.get_tir(*args, **kwargs)
 
     def set_mode(self, mode: Literal["lazy", "eager"]):
-        """Set the JIT execution mode (internal use only)."""
         self.mode = mode
 
-    # Proxy function attributes for compatibility with autotuner and inspect.
-    # These attributes are needed by autotuner to extract closure variables
-    # and generate cache keys.
     _PROXIED_ATTRS = frozenset({"__closure__", "__code__", "__name__", "__globals__", "__wrapped__"})
 
     def __getattr__(self, name):
@@ -1806,26 +1816,16 @@ class JITFunc(Generic[_P, _T]):
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
 
-def substitute_primfunc(prim_func, vmap):
-    analyzer = tvm.arith.Analyzer()
+def substitute_primfunc(func: Function, vmap: dict[Var, Expr]) -> Function:
+    """Substitute variables in a ``tirx.Function`` (including TensorType shapes/layouts)."""
+    analyzer = sym.Analyzer()
 
-    def sub(v):
-        return analyzer.simplify(substitute(v, vmap))
+    def _sub_var(node: Var, mutator):
+        if node in vmap:
+            return analyzer.simplify(vmap[node])
+        return mutator.default_mutate(node)
 
-    def substitute_buffer(buf):
-        return tvm.tirx.decl_buffer(
-            data=sub(buf.data),
-            shape=[sub(dim) for dim in buf.shape],
-            dtype=buf.dtype,
-            strides=[sub(stride) for stride in buf.strides] if buf.strides else None,
-        )
-
-    return PrimFunc(
-        params=[sub(v) for v in prim_func.params],
-        body=substitute(prim_func.body, vmap),
-        buffer_map={k: substitute_buffer(v) for k, v in prim_func.buffer_map.items()},
-        attrs=prim_func.attrs,
-    )
+    return tvm_ffi.structural_mutate(func, (Var, _sub_var))
 
 
 def prim_func(func: Callable[_P, _T] = None, *, eager_jit: bool = False) -> PrimFunc[_P, _T] | JITFunc[_P, _T]:
@@ -1836,21 +1836,18 @@ def prim_func(func: Callable[_P, _T] = None, *, eager_jit: bool = False) -> Prim
         annot = {}
         for param in sig.parameters.values():
             if param.kind == param.POSITIONAL_ONLY:
-                raise TypeError(f"PrimFunc does not support positional-only parameters: `{param.name}`")
+                raise TypeError(f"prim_func does not support positional-only parameters: `{param.name}`")
             if param.name in ir_gen.extra_type_hints:
                 annot[param.name] = ir_gen.extra_type_hints[param.name]
             elif param.name in func_annot:
                 annot[param.name] = func_annot[param.name]
         for k in annot:
-            # Call callable annotations (e.g., factory functions) to get the actual type.
-            # Skip typing generics like Optional[int], Union[...], List[...] which are
-            # callable but cannot be instantiated.
-            if not isinstance(annot[k], type) and callable(annot[k]) and get_origin(annot[k]) is None:
+            if not isinstance(annot[k], (type, Expr)) and callable(annot[k]) and get_origin(annot[k]) is None:
                 annot[k] = annot[k]()
 
         if eager_jit:
             arg_names = list(sig.parameters.keys())
-            tensor_args = {k: v for k, v in annot.items() if isinstance(v, (Buffer, Var))}
+            tensor_args = {k: v for k, v in annot.items() if isinstance(v, Var)}
             tensor_args_defaults = {
                 k: sig.parameters[k].default for k in tensor_args if sig.parameters[k].default is not sig.parameters[k].empty
             }
@@ -1860,10 +1857,10 @@ def prim_func(func: Callable[_P, _T] = None, *, eager_jit: bool = False) -> Prim
                 builder = Builder()
                 with builder.prim_func(func.__name__):
                     ir_gen.gen(builder)(**annot)
-                prim_func = builder.get()
-                prim_func = _patch_prim_func_attrs(prim_func, builder)
-                prim_func.orig_func = func
-                return prim_func
+                built = builder.get()
+                built = _patch_prim_func_attrs(built, builder)
+                built.orig_func = func
+                return built
             except Exception as e:
                 logger.fatal(f"Failed to build prim_func from {func.__name__}\nargs={annot}\nsource={ir_gen.source}")
                 raise e

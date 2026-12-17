@@ -9,8 +9,8 @@ from __future__ import annotations
 from typing import Any
 from collections.abc import Callable
 
-from tilelang import tvm
-from tvm.tirx import PrimFunc
+import tvm_tirx
+from tvm_tirx.tirx import Function
 
 from tilelang.autotuner.param import CompileArgs
 from tilelang.backend.module import create_backend_context
@@ -45,13 +45,13 @@ def _with_device_compile_flags(
 def compile_grouped_unit_tvm_ffi(
     unit_items: list[tuple[int, dict[str, Any]]],
     compile_args: CompileArgs,
-    elaborate_func: Callable[..., PrimFunc],
+    elaborate_func: Callable[..., Function],
 ) -> list[CompileUnitResult]:
     """Compile one grouped unit for CUDA+tvm_ffi backend.
 
     Flow:
-    1. Elaborate each config into a PrimFunc.
-    2. Lower each PrimFunc and build its host module.
+    1. Elaborate each config into a Function.
+    2. Lower each Function and build its host module.
     3. Merge all device IR and compile it once.
     4. Import the shared device module into each host runtime module.
     5. Construct per-config JITKernel objects that share the grouped device module.
@@ -64,7 +64,7 @@ def compile_grouped_unit_tvm_ffi(
         base_pass_instruments = []
         if pass_configs.get(PassConfigKey.TL_ENABLE_DUMP_IR):
             dump_ir_path = pass_configs.get(PassConfigKey.TL_DUMP_IR_DIR, "./dump_ir")
-            base_pass_instruments.append(tvm.ir.instrument.DumpIR(dump_dir=dump_ir_path))
+            base_pass_instruments.append(tvm_tirx.ir.transform.instrument.DumpIR(dump_dir=dump_ir_path))
 
         unit_results: list[CompileUnitResult] = []
         lowered_items: list[dict[str, Any]] = []
@@ -91,10 +91,7 @@ def compile_grouped_unit_tvm_ffi(
                     *create_pass_instruments(context=lower_context),
                     *base_pass_instruments,
                 ]
-                with (
-                    tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=config_instruments),
-                    compile_args.target,
-                ):
+                with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=config_instruments):
                     host_mod, device_mod, params, normalized_target, normalized_target_host = lower_to_host_device_ir(
                         program,
                         backend_context,
@@ -105,10 +102,7 @@ def compile_grouped_unit_tvm_ffi(
                     *create_pass_instruments(context=host_context),
                     *base_pass_instruments,
                 ]
-                with (
-                    tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=host_instruments),
-                    normalized_target,
-                ):
+                with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=host_instruments):
                     host_rt_mod = host_codegen(host_mod, backend_context)
 
                 lowered_items.append(
@@ -145,19 +139,15 @@ def compile_grouped_unit_tvm_ffi(
                         )
                     merged_names.add(name_hint)
                     merged_funcs[global_var] = func
-            merged_device_mod = tvm.IRModule(merged_funcs, attrs=merged_attrs)
+            merged_device_mod = tvm_tirx.IRModule(merged_funcs, attrs=merged_attrs)
 
-            reference_target = lowered_items[0]["target"]
             grouped_config_indices = ",".join(str(item["idx"]) for item in lowered_items)
             device_context = f"stage=grouped-device, configs=[{grouped_config_indices}]"
             device_instruments = [
                 *create_pass_instruments(context=device_context),
                 *base_pass_instruments,
             ]
-            with (
-                tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=device_instruments),
-                reference_target,
-            ):
+            with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=device_instruments):
                 grouped_device_rt_mod = device_codegen(merged_device_mod, backend_context)
 
             grouped_kernel_source = grouped_device_rt_mod.inspect_source()

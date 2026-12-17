@@ -6,26 +6,27 @@ mean is decided per backend by ``MaterializeKernelLaunch``. Ascend is the one
 backend that needs the two decisions decoupled:
 
   * the NPU launch is a real 1-D core grid, so the ``blockIdx.x`` loop must
-    become a ``thread_extent`` AttrStmt (like CUDA), and
+    become a ``tirx.launch_thread`` RegionStmt (like CUDA), and
   * there is no threadIdx at kernel scope, so the placeholders must be dropped
     (like CPU). Thread domains only exist inside ``T.SimtVF``, which emits its
     own scopes below the launch nest.
 
 ``T.MixedKernel`` adds a second launch dimension, ``cthread``, which the Ascend
-codegen reads back off the ``thread_extent`` AttrStmt; it is declared through
+codegen reads back off the ``tirx.launch_thread`` RegionStmt; it is declared through
 the pass's ``launch_dim_tags`` rather than hard-coded in the pass.
 """
 
 import pytest
+import tvm_tirx
+from tvm_tirx import ir, tirx
 import tilelang
 import tilelang.ascend.language as TA
-from tilelang import tvm
 from testing.ascend._ir import nodes as _collect
 
 
 def _materialize(func, target: str = "ascend", **kwargs):
-    mod = tvm.IRModule.from_expr(func)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target(target))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target(target))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch(**kwargs)(mod)
     return mod[func.attrs["global_symbol"]]
 
@@ -46,17 +47,17 @@ def _ascend_materialize(func):
 def _launch_placeholders(func):
     return [
         stmt
-        for stmt in _collect(func, tvm.tirx.Bind)
-        if isinstance(stmt.value, tvm.tirx.Call) and str(stmt.value.op.name) == "tl.launch_thread_idx"
+        for stmt in _collect(func, ir.Bind)
+        if isinstance(stmt.value, ir.Call) and isinstance(stmt.value.op, ir.Op) and stmt.value.op.name == "tl.launch_thread_idx"
     ]
 
 
 def _thread_extents(func):
-    """{thread_tag: extent} of every thread_extent AttrStmt in `func`."""
+    """{thread_tag: extent} of every tirx.launch_thread RegionStmt in `func`."""
     extents = {}
-    for attr in _collect(func, tvm.tirx.AttrStmt):
-        if attr.attr_key == "thread_extent":
-            extents[str(attr.node.thread_tag)] = int(attr.value)
+    for region in _collect(func, ir.RegionStmt):
+        if region.op.name == "tirx.launch_thread":
+            extents[str(region.args[0].value)] = int(region.args[1])
     return extents
 
 
@@ -86,7 +87,8 @@ def test_ascend_kernel_accepts_prelude():
         with TA.Kernel(1, prelude="// ascend"):
             A[0] = 0
 
-    assert str(_collect(main, tvm.tirx.SBlock)[0].annotations["pragma_import_c"]) == "// ascend"
+    root = next(r for r in _collect(main, ir.RegionStmt) if r.op.name == "tl.kernel_root")
+    assert str(root.attrs["pragma_import_c"]) == "// ascend"
 
 
 def test_ascend_kernel_rejects_multidimensional_grid():
@@ -138,7 +140,7 @@ def test_ascend_rejects_cluster_dims_annotation_from_other_dialects():
 
 
 def test_ascend_accepts_cthread_as_a_launch_dimension():
-    """T.MixedKernel's sub-block id must survive as a thread_extent AttrStmt:
+    """T.MixedKernel's sub-block id must survive as a tirx.launch_thread RegionStmt:
     the Ascend codegen reads it back off the cthread tag."""
 
     @TA.prim_func

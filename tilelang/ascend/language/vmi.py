@@ -5,27 +5,30 @@ from __future__ import annotations
 from collections.abc import Sequence
 from functools import wraps
 
-from tvm import tirx
-from tvm.tirx import Buffer, BufferLoad, BufferRegion
-from tvm.tirx.script.builder.ir import bind as _bind, sblock_attr as _sblock_attr
-from tvm.script.ir_builder import IRBuilder
+import tvm_ffi
+from tvm_tirx import ir, prim, tirx
+from tvm_tirx.ir import Call, Expr, IntImm, PtrType, StringImm, TensorLoad, TensorRegion, Var
+from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
 
-from tilelang.language.dtypes import dtype as _dtype
+from tilelang.language.dtypes import TaggedDType, dtype as _dtype, expr_dtype
+from tilelang.language.tir.op import call_intrin as _call_intrin
 from .frame import inside_simdvf as _inside_simdvf
 
-_Op = tirx.op.Op.get
+_Op = ir.Op.get
+_bind = T_ib.bind_
 
 
 # Numeric element type codes accepted for VMI register arrays.  These are the
-# DLDataType codes int=0, uint=1, float=2, bfloat=4, float8=7..14,
-# float6=15..16, float4=17, tfloat32=130 and float4_e2m1_unpacked=131; bool,
-# handle and void are excluded.  The set mirrors IsDataArrayElementType in
-# ascend/transform/vmi_alloc.h: every numeric width is allowed and
-# instruction-level width limits belong to the individual operations.
-_NUMERIC_ELEMENT_TYPE_CODES = frozenset({0, 1, 2, 4, *range(7, 18), 130, 131})
+# standard DLDataType codes int=0, uint=1, float=2, bfloat=4, float8=7..14,
+# float6=15..16, float4=17; bool, handle and void are excluded.  Logical dtype tags
+# logical types (tfloat32, float4_e2m1_unpacked) are TaggedDType instances
+# backed by standard storage dtypes and are accepted as numeric too.
+_NUMERIC_ELEMENT_TYPE_CODES = frozenset({0, 1, 2, 4, *range(7, 18)})
 
 
 def _is_numeric_element(dtype) -> bool:
+    if isinstance(dtype, TaggedDType):
+        return True
     return int(dtype.type_code) in _NUMERIC_ELEMENT_TYPE_CODES
 
 
@@ -65,9 +68,12 @@ def alloc_local(shape, vreg_type):
 
     from tilelang.language.allocate import alloc_local as _alloc_local
 
-    buffer = _alloc_local(tuple(normalized_shape), dtype, scope="local")
-    _sblock_attr({"tl.vmi.alloc_kind": {buffer.data: "data_array"}})
-    return buffer
+    return _alloc_local(
+        tuple(normalized_shape),
+        dtype,
+        scope="local",
+        annotations={"tl.vmi.alloc_kind": "data_array"},
+    )
 
 
 def alloc_var(dtype, *, size):
@@ -87,9 +93,10 @@ def alloc_var(dtype, *, size):
     elem = _scalar_dtype(dtype, context="T.vmi.alloc_var(...)")
     from tilelang.language.allocate import alloc_var as _alloc_var
 
-    buffer = _alloc_var(f"{elem}x{lanes}")
-    _sblock_attr({"tl.vmi.alloc_kind": {buffer.data: "data"}})
-    return buffer
+    return _alloc_var(
+        f"{elem}x{lanes}",
+        annotations={"tl.vmi.alloc_kind": "data"},
+    )
 
 
 def _normalize_lanes(lanes: int, *, context: str) -> int:
@@ -148,11 +155,11 @@ def _wrap_pair(pair):
 def _dtype_of(value):
     if isinstance(value, VmiPair):
         return value.dtype
+    if isinstance(value, Expr) or tirx.is_tensor_var(value) or isinstance(value, TensorRegion):
+        return _dtype(expr_dtype(value))
     if hasattr(value, "dtype"):
         return _dtype(value.dtype)
-    if hasattr(value, "buffer") and hasattr(value.buffer, "dtype"):
-        return _dtype(value.buffer.dtype)
-    return _dtype(tirx.convert(value).dtype)
+    return _dtype(expr_dtype(prim.convert(value)))
 
 
 def _element_dtype_of(value):
@@ -201,23 +208,23 @@ def _require_compatible_mask(mask, lanes: int, *, context: str):
 
 
 def _access_ptr_base_load(value):
-    """Return the immediate BufferLoad behind a frontend ``tl.access_ptr`` call.
+    """Return the immediate TensorLoad behind a frontend ``tl.access_ptr`` call.
 
     This is a local type recovery for an explicit pointer expression, not
     general pointer provenance analysis: only the call's own base argument
     (through a direct frontend ``Bind`` alias) is inspected.
     """
-    if isinstance(value, tirx.Var):
+    if isinstance(value, Var) and not tirx.is_tensor_var(value):
         from tilelang.language.frame import has_let_value, get_let_value
 
         if has_let_value(value):
             bound = get_let_value(value)
-            if bound is not None and not isinstance(bound, tirx.Var):
+            if bound is not None and not (isinstance(bound, Var) and not tirx.is_tensor_var(bound)):
                 return _access_ptr_base_load(bound)
         return None
-    if isinstance(value, tirx.Call):
+    if isinstance(value, Call):
         op = value.op
-        if getattr(op, "name", None) == "tl.access_ptr" and value.args and isinstance(value.args[0], BufferLoad):
+        if getattr(op, "name", None) == "tl.access_ptr" and value.args and isinstance(value.args[0], TensorLoad):
             return value.args[0]
     return None
 
@@ -242,41 +249,44 @@ def _require_ub_address(value, *, context: str):
     buffer = None
     base_load = _access_ptr_base_load(value)
     if base_load is not None:
-        buffer = base_load.buffer
-    elif isinstance(value, (BufferLoad, BufferRegion)):
-        buffer = value.buffer
-    elif isinstance(value, Buffer):
+        buffer = base_load.source
+    elif isinstance(value, (TensorLoad, TensorRegion)):
+        buffer = value.source
+    elif tirx.is_tensor_var(value):
         buffer = value
-    if buffer is not None and buffer.scope() not in _UB_SCOPES:
-        raise TypeError(f"{context} requires a UB pointer, got buffer scope {buffer.scope()!r}")
-    type_annotation = getattr(value, "type_annotation", None)
-    storage_scope = getattr(type_annotation, "storage_scope", None)
-    if storage_scope and storage_scope not in _UB_SCOPES:
-        raise TypeError(f"{context} requires a UB pointer, got pointer scope {storage_scope!r}")
+    if buffer is not None and str(buffer.scope()) not in _UB_SCOPES:
+        raise TypeError(f"{context} requires a UB pointer, got buffer scope {str(buffer.scope())!r}")
+    ty = getattr(value, "ty", None)
+    if isinstance(ty, PtrType):
+        storage_scope = str(ty.scope) if ty.scope is not None else ""
+        if storage_scope and storage_scope not in _UB_SCOPES:
+            raise TypeError(f"{context} requires a UB pointer, got pointer scope {storage_scope!r}")
     return value
 
 
 def _address_element_dtype(value):
     base_load = _access_ptr_base_load(value)
     if base_load is not None:
-        return _dtype(base_load.buffer.dtype)
-    if isinstance(value, BufferLoad):
-        return _dtype(value.buffer.dtype)
-    if isinstance(value, BufferRegion):
-        return _dtype(value.buffer.dtype)
-    if isinstance(value, Buffer):
+        return _dtype(base_load.source.dtype)
+    if isinstance(value, TensorLoad):
+        return _dtype(value.source.dtype)
+    if isinstance(value, TensorRegion):
+        return _dtype(value.source.dtype)
+    if tirx.is_tensor_var(value):
         return _dtype(value.dtype)
-    type_annotation = getattr(value, "type_annotation", None)
-    element_type = getattr(type_annotation, "element_type", None)
-    dtype = getattr(element_type, "dtype", None)
-    if dtype is not None and str(dtype):
-        return _dtype(dtype)
-    value_dtype = getattr(value, "dtype", None)
-    if value_dtype is not None and str(value_dtype) not in {"", "handle"}:
-        try:
-            return _element_dtype_of(value)
-        except (TypeError, ValueError):
-            return None
+    ty = getattr(value, "ty", None)
+    if isinstance(ty, PtrType):
+        element_type = getattr(ty, "element_type", None)
+        dtype = getattr(element_type, "dtype", None)
+        if dtype is not None and str(dtype):
+            return _dtype(dtype)
+    if isinstance(value, Expr):
+        value_dtype = expr_dtype(value)
+        if value_dtype is not None and str(value_dtype) not in {"", "handle"}:
+            try:
+                return _element_dtype_of(value)
+            except (TypeError, ValueError):
+                return None
     return None
 
 
@@ -298,21 +308,21 @@ def _normalize_compare_predicate(cmp, *, context: str):
 def _constant_int(value):
     if isinstance(value, int) and not isinstance(value, bool):
         return value
-    if isinstance(value, tirx.IntImm):
+    if isinstance(value, IntImm):
         return int(value.value)
     return None
 
 
 def _annotation_value(value):
     if isinstance(value, str):
-        return tirx.StringImm(value)
+        return StringImm(value)
     return value
 
 
 def _call_vmi(op_name: str, result_dtype, *args, **annotations):
     attrs = {key: _annotation_value(value) for key, value in annotations.items() if value is not None and key not in {"loc", "ip"}}
     args = tuple(arg for arg in args if arg is not None)
-    return tirx.call_intrin(str(result_dtype), _Op(f"tl.vmi.{op_name}"), *args, annotations=attrs or None)
+    return _call_intrin(str(result_dtype), _Op(f"tl.vmi.{op_name}"), *args, annotations=attrs or None)
 
 
 def _scope_guarded(fn):
@@ -356,7 +366,7 @@ def _validate_pto_memory_modes(context: str, *, group, stride, block_stride):
 
 
 def _zero_offset():
-    return tirx.IntImm("int32", 0)
+    return IntImm("int32", 0)
 
 
 def _looks_like_mask(value) -> bool:
@@ -369,28 +379,28 @@ def _looks_like_mask(value) -> bool:
 
 
 def _is_integer_scalar(expr) -> bool:
-    dtype = getattr(expr, "dtype", None)
+    dtype = expr_dtype(expr) if isinstance(expr, Expr) else getattr(expr, "dtype", None)
     if dtype is None or int(getattr(dtype, "lanes", 1)) != 1:
         return False
     return str(dtype).startswith(("int", "uint"))
 
 
 # Node types accepted in an explicit ``tl.access_ptr`` extent expression.  A
-# BufferLoad (for example a mutable local.var read) or any call is rejected:
+# TensorLoad (for example a mutable local.var read) or any call is rejected:
 # an extent that can change at run time or depends on a call is not a stable
 # structural declaration for the descriptor.  Cast nodes are kept as-is so
 # narrowed or overflowing arithmetic is never silently reinterpreted.
 _STABLE_SCALAR_NODE_TYPES = (
-    tirx.Var,
-    tirx.IntImm,
-    tirx.Cast,
-    tirx.Add,
-    tirx.Sub,
-    tirx.Mul,
-    tirx.FloorDiv,
-    tirx.FloorMod,
-    tirx.Min,
-    tirx.Max,
+    Var,
+    IntImm,
+    prim.Cast,
+    prim.Add,
+    prim.Sub,
+    prim.Mul,
+    prim.FloorDiv,
+    prim.FloorMod,
+    prim.Min,
+    prim.Max,
 )
 
 
@@ -402,12 +412,17 @@ def _is_stable_integer_arithmetic(expr) -> bool:
     physical-envelope containment without requiring logical pointer-region
     coverage.
     """
-    if not isinstance(expr, tirx.PrimExpr) or not _is_integer_scalar(expr):
+    if not isinstance(expr, Expr) or not _is_integer_scalar(expr):
         return False
     nodes = []
-    tirx.stmt_functor.post_order_visit(expr, nodes.append)
+
+    def _collect(node):
+        if isinstance(node, Expr):
+            nodes.append(node)
+
+    tvm_ffi.structural_walk(expr, _collect, order="post")
     for node in nodes:
-        if isinstance(node, (tirx.BufferLoad, tirx.Call)):
+        if isinstance(node, (TensorLoad, Call)):
             return False
         if not isinstance(node, _STABLE_SCALAR_NODE_TYPES):
             return False
@@ -417,26 +432,26 @@ def _is_stable_integer_arithmetic(expr) -> bool:
 def _scalar_start_indices(source, *, buffer, context, ramp_base=False):
     """Extract one scalar integer start per buffer dimension.
 
-    An automatic BufferLoad address follows the public
+    An automatic TensorLoad address follows the public
     ``get_buffer_region_from_load``/``T.access_ptr`` convention: a Ramp index
     contributes only its scalar ``base``.  The Ramp lanes and stride describe
     the vector value, not the VMI physical envelope, so they are never used as
     address bounds.  Explicit ``tl.access_ptr`` descriptors stay scalar-only
     (that frontend already reduced a Ramp base to a scalar).
     """
-    if isinstance(source, Buffer):
-        dtype = "int32" if not buffer.shape else str(buffer.shape[0].dtype)
-        starts = [tirx.IntImm(dtype, 0) for _ in buffer.shape]
-    elif isinstance(source, BufferLoad):
+    if tirx.is_tensor_var(source):
+        dtype = "int32" if not buffer.shape else str(expr_dtype(buffer.shape[0]))
+        starts = [IntImm(dtype, 0) for _ in buffer.shape]
+    elif isinstance(source, TensorLoad):
         starts = list(source.indices)
-    elif isinstance(source, BufferRegion):
-        starts = [region.min for region in source.region]
+    elif isinstance(source, TensorRegion):
+        starts = [region.begin for region in source.region]
     else:
         starts = []
     if len(starts) != len(buffer.shape):
         raise TypeError(f"{context} requires a full-rank buffer address, got {len(starts)} indices for rank {len(buffer.shape)}")
     if ramp_base:
-        starts = [start.base if isinstance(start, tirx.Ramp) else start for start in starts]
+        starts = [start.base if isinstance(start, prim.Ramp) else start for start in starts]
     for start in starts:
         if not _is_integer_scalar(start):
             raise TypeError(f"{context} requires scalar integer buffer indices; vector indices cannot be reduced to one address start")
@@ -456,18 +471,21 @@ class _VmiAddress:
 
 def _validate_ub_buffer(buffer, *, context):
     """Require the accessed buffer to live in UB with one scalar linear address."""
-    scope = buffer.scope()
+    scope = str(buffer.scope())
     if scope not in _UB_SCOPES:
         raise TypeError(f"{context} requires a UB pointer, got buffer scope {scope!r}")
-    if buffer.axis_separators:
+    axis_separators = getattr(buffer, "axis_separators", None)
+    if axis_separators:
         raise TypeError(
             f"{context} requires a single scalar linear buffer address, but buffer {buffer.name!r} "
-            f"declares axis separators {tuple(buffer.axis_separators)}"
+            f"declares axis separators {tuple(axis_separators)}"
         )
 
 
 def _validate_linear_address(buffer, starts, *, context):
-    """Require ``buffer.offset_of`` to yield exactly one scalar linear offset."""
+    """Require ``buffer.offset_of`` (if present) to yield exactly one scalar linear offset."""
+    if not hasattr(buffer, "offset_of"):
+        return
     try:
         offsets = buffer.offset_of(list(starts))
         origin = buffer.offset_of([0] * len(buffer.shape))
@@ -481,18 +499,20 @@ def _validate_linear_address(buffer, starts, *, context):
 
 
 def _validate_pointer_annotation(source, buffer, *, context):
-    """Check the original handle's PointerType against the parsed buffer, if any.
+    """Check the original handle's PtrType against the parsed buffer, if any.
 
     Plain handle annotations carry no scope or element information; the buffer
     itself was already validated by :func:`_validate_ub_buffer`.
     """
-    annotation = getattr(source, "type_annotation", None)
-    storage_scope = getattr(annotation, "storage_scope", None)
+    ty = getattr(source, "ty", None)
+    if not isinstance(ty, PtrType):
+        return
+    storage_scope = str(ty.scope) if ty.scope is not None else ""
     if storage_scope and storage_scope not in _UB_SCOPES:
         raise TypeError(f"{context} requires a UB pointer, got pointer scope {storage_scope!r}")
-    if storage_scope and storage_scope != buffer.scope():
-        raise TypeError(f"{context} requires the pointer scope {buffer.scope()!r} to match the accessed buffer, got {storage_scope!r}")
-    element_dtype = getattr(getattr(annotation, "element_type", None), "dtype", None)
+    if storage_scope and storage_scope != str(buffer.scope()):
+        raise TypeError(f"{context} requires the pointer scope {str(buffer.scope())!r} to match the accessed buffer, got {storage_scope!r}")
+    element_dtype = getattr(ty.element_type, "dtype", None)
     if element_dtype is not None and str(element_dtype) not in {"", "void"} and str(element_dtype) != str(buffer.dtype):
         raise TypeError(f"{context} requires the pointer element dtype {buffer.dtype} to match the accessed buffer, got {element_dtype}")
 
@@ -502,9 +522,9 @@ def _parse_access_ptr_call(call, *, source, is_load, context):
     # rw_mask) shape; the frontend decodes that shape rather than re-auditing
     # a contract the constructor already guarantees.
     base, extent, mask = call.args
-    if not isinstance(base, BufferLoad):
-        raise TypeError(f"{context} requires tl.access_ptr to be constructed from a BufferLoad base")
-    if not isinstance(mask, tirx.IntImm) or isinstance(mask.value, bool) or int(mask.value) not in (1, 2, 3):
+    if not isinstance(base, TensorLoad):
+        raise TypeError(f"{context} requires tl.access_ptr to be constructed from a TensorLoad base")
+    if not isinstance(mask, IntImm) or isinstance(mask.value, bool) or int(mask.value) not in (1, 2, 3):
         raise TypeError(f"{context} requires a valid tl.access_ptr rw_mask (1, 2, or 3), got {mask!r}")
     rw_mask = int(mask.value)
     if is_load and not (rw_mask & 1):
@@ -513,11 +533,11 @@ def _parse_access_ptr_call(call, *, source, is_load, context):
         raise TypeError(f"{context} requires the explicit descriptor to declare write access, got rw_mask={rw_mask}")
     if not _is_stable_integer_arithmetic(extent):
         raise TypeError(f"{context} requires a stable scalar integer tl.access_ptr extent, got {extent!r}")
-    buffer = base.buffer
+    buffer = base.source
     _validate_ub_buffer(buffer, context=context)
     starts = _scalar_start_indices(base, buffer=buffer, context=context)
     _validate_linear_address(buffer, starts, context=context)
-    if isinstance(source, tirx.Var):
+    if isinstance(source, Var) and not tirx.is_tensor_var(source):
         _validate_pointer_annotation(source, buffer, context=context)
     return _VmiAddress(source=source, buffer=buffer, starts=starts)
 
@@ -525,7 +545,7 @@ def _parse_access_ptr_call(call, *, source, is_load, context):
 def _parse_vmi_address(source, *, is_load, context):
     """Resolve one VMI address form exactly once.
 
-    Accepted forms are ``Buffer``, ``BufferLoad``, ``BufferRegion``, a direct
+    Accepted forms are ``TensorVar``, ``TensorLoad``, ``TensorRegion``, a direct
     ``tl.access_ptr`` call, and a handle ``Var`` whose direct let binding is that
     call.  Every form must address a UB buffer with one scalar linear offset and
     no axis separators; a numeric ``Var`` is never followed to its definition
@@ -536,47 +556,49 @@ def _parse_vmi_address(source, *, is_load, context):
     descriptor from it and rebuilds an indexed gather/scatter
     descriptor at the real owner origin.
     """
-    if isinstance(source, tirx.Var):
-        from tilelang.language.frame import get_let_value, has_let_value
-
-        if str(source.dtype) != "handle":
-            raise TypeError(f"{context} requires a Buffer address or an explicit tl.access_ptr; got a scalar {source.dtype} variable")
-        if not has_let_value(source):
-            raise TypeError(
-                f"{context} requires a Buffer address or an explicit tl.access_ptr; got a handle with no recoverable definition"
-            )
-        bound = get_let_value(source)
-        if isinstance(bound, tirx.Var):
-            raise TypeError(f"{context} does not support multi-level pointer aliases; bind the tl.access_ptr result directly")
-        if isinstance(bound, tirx.Call) and getattr(bound.op, "name", None) == "tl.access_ptr":
-            if str(bound.dtype) != "handle":
-                raise TypeError(f"{context} requires a bound tl.access_ptr to produce a handle, got {bound.dtype}")
-            return _parse_access_ptr_call(bound, source=source, is_load=is_load, context=context)
-        if isinstance(bound, (Buffer, BufferLoad, BufferRegion)):
-            raise TypeError(f"{context} requires a pointer-producing tl.access_ptr; got a value alias of {type(bound).__name__}")
-        raise TypeError(f"{context} requires a Buffer address or an explicit tl.access_ptr; got an unsupported handle definition")
-    if isinstance(source, tirx.Call):
-        if getattr(source.op, "name", None) != "tl.access_ptr" or str(source.dtype) != "handle":
-            raise TypeError(f"{context} requires a Buffer address or an explicit tl.access_ptr")
-        return _parse_access_ptr_call(source, source=source, is_load=is_load, context=context)
-    if isinstance(source, (Buffer, BufferLoad, BufferRegion)):
-        buffer = source if isinstance(source, Buffer) else source.buffer
+    if tirx.is_tensor_var(source) or isinstance(source, (TensorLoad, TensorRegion)):
+        buffer = source if tirx.is_tensor_var(source) else source.source
         _validate_ub_buffer(buffer, context=context)
         starts = _scalar_start_indices(source, buffer=buffer, context=context, ramp_base=True)
         _validate_linear_address(buffer, starts, context=context)
-        if isinstance(source, BufferLoad) and any(isinstance(index, tirx.Ramp) for index in source.indices):
+        if isinstance(source, TensorLoad) and any(isinstance(index, prim.Ramp) for index in source.indices):
             # Consume the same scalar start everywhere: descriptor construction,
             # address-preservation and coverage all use the normalized load, the
             # same position the public access_ptr convention selects.
-            source = tirx.BufferLoad(buffer, starts)
+            source = TensorLoad(buffer, starts)
         return _VmiAddress(source=source, buffer=buffer, starts=starts)
-    raise TypeError(f"{context} requires a Buffer, BufferLoad, BufferRegion, or an explicit tl.access_ptr")
+    if isinstance(source, Var):
+        from tilelang.language.frame import get_let_value, has_let_value
+
+        source_dtype = expr_dtype(source)
+        if str(source_dtype) != "handle":
+            raise TypeError(f"{context} requires a Tensor address or an explicit tl.access_ptr; got a scalar {source_dtype} variable")
+        if not has_let_value(source):
+            raise TypeError(
+                f"{context} requires a Tensor address or an explicit tl.access_ptr; got a handle with no recoverable definition"
+            )
+        bound = get_let_value(source)
+        if isinstance(bound, Var) and not tirx.is_tensor_var(bound):
+            raise TypeError(f"{context} does not support multi-level pointer aliases; bind the tl.access_ptr result directly")
+        if isinstance(bound, Call) and getattr(bound.op, "name", None) == "tl.access_ptr":
+            bound_dtype = expr_dtype(bound)
+            if str(bound_dtype) != "handle":
+                raise TypeError(f"{context} requires a bound tl.access_ptr to produce a handle, got {bound_dtype}")
+            return _parse_access_ptr_call(bound, source=source, is_load=is_load, context=context)
+        if tirx.is_tensor_var(bound) or isinstance(bound, (TensorLoad, TensorRegion)):
+            raise TypeError(f"{context} requires a pointer-producing tl.access_ptr; got a value alias of {type(bound).__name__}")
+        raise TypeError(f"{context} requires a Tensor address or an explicit tl.access_ptr; got an unsupported handle definition")
+    if isinstance(source, Call):
+        if getattr(source.op, "name", None) != "tl.access_ptr" or str(expr_dtype(source)) != "handle":
+            raise TypeError(f"{context} requires a Tensor address or an explicit tl.access_ptr")
+        return _parse_access_ptr_call(source, source=source, is_load=is_load, context=context)
+    raise TypeError(f"{context} requires a TensorVar, TensorLoad, TensorRegion, or an explicit tl.access_ptr")
 
 
 def _normalize_vmi_address_operand(source, *, context, offset=None):
     """Return the raw VMI address operand and its scalar instruction offset.
 
-    Automatic buffer addresses become the ``BufferLoad(buffer, scalar_starts)``
+    Automatic buffer addresses become the ``TensorLoad(buffer, scalar_starts)``
     consumed by ``LegalizePTOVMIMemoryAccess``; the descriptor itself is built
     later in TIR.  An ordinary explicit pointer operand keeps the original
     expression and caller offset so the pass can verify the declaration without
@@ -587,15 +609,15 @@ def _normalize_vmi_address_operand(source, *, context, offset=None):
     integer): it is part of the indexed address / the position inside an
     ordinary explicit descriptor, not a coverage proof.
     """
-    if isinstance(source, (BufferLoad, Buffer, BufferRegion)):
+    if tirx.is_tensor_var(source) or isinstance(source, (TensorLoad, TensorRegion)):
         if offset is not None:
             raise TypeError("T.vmi buffer addresses do not accept an offset; express the offset in the buffer index")
-        buffer = source if isinstance(source, Buffer) else source.buffer
+        buffer = source if tirx.is_tensor_var(source) else source.source
         starts = _scalar_start_indices(source, buffer=buffer, context=context, ramp_base=True)
-        return tirx.BufferLoad(buffer, starts), _zero_offset()
+        return TensorLoad(buffer, starts), _zero_offset()
     if offset is None:
         return source, _zero_offset()
-    offset = offset if isinstance(offset, tirx.PrimExpr) else tirx.convert(offset)
+    offset = offset if isinstance(offset, Expr) else prim.convert(offset)
     if not _is_integer_scalar(offset):
         raise TypeError(f"{context} requires a scalar integer instruction offset, got {offset!r}")
     return source, offset
@@ -631,7 +653,7 @@ class VmiPair:
 
     @property
     def dtype(self):
-        return self._pair.dtype
+        return expr_dtype(self._pair)
 
     def __iter__(self):
         yield _pair_get(self, 0)
@@ -674,7 +696,7 @@ def mask(lanes: int):
 def _pair_get(pair, index):
     """Extract one value from a VMI pair."""
     inner = pair._pair if isinstance(pair, VmiPair) else pair
-    return tirx.call_intrin(str(inner.dtype), _Op("tl.vmi.pair_get"), inner, index)
+    return _call_intrin(str(expr_dtype(inner)), _Op("tl.vmi.pair_get"), inner, index)
 
 
 @_scope_guarded
@@ -721,13 +743,18 @@ def vload(
     ptr, extra_offset = _normalize_vmi_address_operand(address.source, context=context, offset=offset)
     attrs = {
         "size": size,
-        "stride": stride,
-        "block_stride": block_stride,
         "group": group,
         "loc": loc,
         "ip": ip,
     }
-    return _call_vmi("vload", result_dtype, ptr, extra_offset, **attrs)
+    extra_args = []
+    if stride is not None:
+        attrs["has_stride"] = True
+        extra_args.append(stride)
+    elif block_stride is not None:
+        attrs["has_block_stride"] = True
+        extra_args.append(block_stride)
+    return _call_vmi("vload", result_dtype, ptr, extra_offset, *extra_args, **attrs)
 
 
 @_scope_guarded
@@ -791,6 +818,18 @@ def vstore(
                 f"half as many lanes as its {store_lanes}-lane logical FP4 value "
                 f"(expected {physical_lanes}, got {_lanes_of(mask)})"
             )
+    attrs = {
+        "group": group,
+        "loc": loc,
+        "ip": ip,
+    }
+    extra_args = []
+    if stride is not None:
+        attrs["has_stride"] = True
+        extra_args.append(stride)
+    elif block_stride is not None:
+        attrs["has_block_stride"] = True
+        extra_args.append(block_stride)
     return _call_vmi(
         "vstore",
         "void",
@@ -798,11 +837,8 @@ def vstore(
         ptr,
         extra_offset,
         mask,
-        stride=stride,
-        block_stride=block_stride,
-        group=group,
-        loc=loc,
-        ip=ip,
+        *extra_args,
+        **attrs,
     )
 
 

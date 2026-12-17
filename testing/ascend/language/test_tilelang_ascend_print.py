@@ -6,10 +6,7 @@ import tilelang.testing
 
 
 def _source(program):
-    with (
-        tilelang.tvm.target.Target("ascend"),
-        tilelang.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}),
-    ):
+    with tilelang.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}):
         return tilelang.lower(program, target="ascend").kernel_source
 
 

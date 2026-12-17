@@ -42,28 +42,51 @@ identical to its input.
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import shutil
 from contextlib import contextmanager
 
 import pytest
 import torch
-import torch_npu  # noqa: F401,E402  (must import before tilelang/ptodsl)
+
+try:
+    import torch_npu  # noqa: F401,E402  (must import before tilelang/ptodsl)
+except ImportError:
+    torch_npu = None
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, prim, tirx
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 
-tirx = tvm.tirx
-_PASS = tvm.ffi.get_global_func("tl.transform.VerifyPTOCodegenLegality")()
+_PASS = tvm_ffi.get_global_func("tl.transform.VerifyPTOCodegenLegality")()
 _PTO_TARGET = normalize_pto_target("pto")
 _MARKER = "[VerifyPTOCodegenLegality]"
-_INTERNAL_ERROR = tvm.error.InternalError
-_OP_VSTORE = tvm.ir.Op.get("tl.vmi.vstore")
-_OP_VSCATTER = tvm.ir.Op.get("tl.vmi.vscatter")
-_OP_CREATE_MASK = tvm.ir.Op.get("tl.vmi.create_mask")
+_INTERNAL_ERROR = RuntimeError
+_OP_VSTORE = ir.Op.get("tl.vmi.vstore")
+_OP_VSCATTER = ir.Op.get("tl.vmi.vscatter")
+_OP_CREATE_MASK = ir.Op.get("tl.vmi.create_mask")
+_OP_PTR_BYTE_OFFSET = ir.Op.get("tirx.ptr_byte_offset")
+_OP_REINTERPRET = ir.Op.get("tirx.reinterpret")
+_OP_ALLOC_TENSOR = ir.Op.get("tirx.alloc_tensor")
+_PTR_VOID = ir.PtrType(ir.PrimType("void"), "global")
+
+
+def _has_pto_toolchain():
+    if importlib.util.find_spec("ptodsl") is None or shutil.which("ptoas") is None:
+        return False
+    try:
+        from tilelang.contrib import bisheng
+
+        bisheng.find_bisheng_path()
+        return True
+    except Exception:
+        return False
 
 
 def _require_npu_runtime():
@@ -82,17 +105,17 @@ def _require_npu_runtime():
 # Raw TIR builders (direct read-only pass tests)
 # ---------------------------------------------------------------------------
 def _imm(dtype, value):
-    return tirx.IntImm(dtype, value)
+    return ir.IntImm(dtype, value)
 
 
 def _float_value(dtype, lanes):
-    base = tirx.FloatImm(dtype, 1.0)
-    return base if lanes == 1 else tirx.Broadcast(base, lanes)
+    base = ir.FloatImm(dtype, 1.0)
+    return base if lanes == 1 else prim.Broadcast(base, lanes)
 
 
 def _int_value(dtype, lanes):
-    base = tirx.IntImm(dtype, 1)
-    return base if lanes == 1 else tirx.Broadcast(base, lanes)
+    base = ir.IntImm(dtype, 1)
+    return base if lanes == 1 else prim.Broadcast(base, lanes)
 
 
 def _value(dtype, lanes):
@@ -103,51 +126,62 @@ def _value(dtype, lanes):
 
 def _seed(lanes, active=None):
     active = lanes if active is None else active
-    return tirx.Call(
-        f"boolx{lanes}",
+    mask_ty = ir.PrimType("bool" if lanes == 1 else f"boolx{lanes}")
+    return ir.Call(
         _OP_CREATE_MASK,
         [active if not isinstance(active, int) else _imm("int32", active)],
-        annotations={"size": _imm("int32", lanes)},
+        attrs={"size": _imm("int32", lanes)},
+        ty=mask_ty,
     )
 
 
 def _store(value, ptr, offset, mask, annotations=None):
-    return tirx.Evaluate(tirx.Call(value.dtype, _OP_VSTORE, [value, ptr, offset, mask], annotations=annotations))
+    return ir.Evaluate(ir.Call(_OP_VSTORE, [value, ptr, offset, mask], attrs=annotations, ty=value.ty))
 
 
 def _root(name="root", dtype="uint8", size=8192, scope="shared.dyn"):
-    var = tirx.Var(name, tvm.ir.PointerType(tvm.ir.PrimType(dtype), scope))
-    buffer = tirx.decl_buffer((size,), dtype, data=var, scope=scope)
-    return var, tirx.AllocBuffer(buffer)
+    var = tirx.Var(name, tirx.TensorType((size,), dtype, scope=scope))
+    alloc = ir.Bind(var, ir.Call(_OP_ALLOC_TENSOR, [], ty_args=[var.ty], ty=var.ty))
+    return var, alloc
 
 
 def _typed_int_base(name, dtype, base, scope="shared.dyn"):
-    var = tirx.Var(name, tvm.ir.PointerType(tvm.ir.PrimType(dtype), scope))
-    bind = tirx.Bind(var, tirx.reinterpret("handle", tirx.IntImm("int64", base)))
+    var = tirx.Var(name, ir.PtrType(ir.PrimType(dtype), scope))
+    bind = ir.Bind(var, ir.Call(_OP_REINTERPRET, [ir.IntImm("int64", base)], ty=var.ty))
     return var, bind
 
 
 def _access(dtype, data, offset, extent=64):
-    return tirx.tvm_access_ptr(
-        tirx.type_annotation(dtype),
-        data,
-        offset if not isinstance(offset, int) else _imm("int32", offset),
-        _imm("int32", extent),
-        _imm("int32", 2),
+    del extent
+    elem_bytes = ir.PrimType(dtype).dtype.bits // 8
+    off_expr = _imm("int32", offset) if isinstance(offset, int) else offset
+    byte_off = off_expr if elem_bytes == 1 else off_expr * ir.IntImm(off_expr.ty.dtype, elem_bytes)
+    base = data.data if tirx.is_tensor_var(data) else data
+    scope = data.scope() if tirx.is_tensor_var(data) else (data.ty.scope if isinstance(data.ty, ir.PtrType) else "shared.dyn")
+    return ir.Call(
+        _OP_PTR_BYTE_OFFSET,
+        [base, byte_off],
+        ty=ir.PtrType(ir.PrimType(dtype), scope),
     )
 
 
 def _func(body, params=(), target=None):
-    return tirx.PrimFunc(params, body).with_attr("target", target if target is not None else _PTO_TARGET)
+    seq = body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body])
+    return tirx.Function(
+        list(params),
+        seq,
+        None,
+        ir.DictAttrs({"target": target if target is not None else _PTO_TARGET}),
+    )
 
 
 def _run(func):
-    return _PASS(tvm.IRModule({"main_kernel": func}))
+    return _PASS(tvm_tirx.IRModule({"main_kernel": func}))
 
 
 def _accept(func):
     out = _run(func)
-    assert tvm.ir.structural_equal(out["main_kernel"], func), "the alignment pass must return the input IR unchanged"
+    assert tvm_ffi.structural_equal(out["main_kernel"], func), "the alignment pass must return the input IR unchanged"
     return out
 
 
@@ -231,7 +265,7 @@ def _ordinary_case(dtype="float32", lanes=64, offset=0):
     value = _value(dtype, lanes)
     mask = _seed(lanes)
     ptr = _access(dtype, root, offset)
-    return _func(tirx.SeqStmt([alloc, _store(value, ptr, 0, mask)]))
+    return _func(ir.SeqStmt([alloc, _store(value, ptr, 0, mask)]))
 
 
 # ---------------------------------------------------------------------------
@@ -249,9 +283,9 @@ class TestMatcher:
         assert "byte remainder" in misaligned
         assert "required alignment=32" in misaligned
         root, alloc = _root()
-        unknown_offset = tirx.Var("dynamic_offset", "int32")
+        unknown_offset = ir.Var("dynamic_offset", "int32")
         func = _func(
-            tirx.SeqStmt(
+            ir.SeqStmt(
                 [
                     alloc,
                     _store(
@@ -278,7 +312,7 @@ class TestMatcher:
         mask = _seed(64)
         statements = [alloc]
         if case == "no_mask":
-            statements.append(tirx.Evaluate(tirx.Call(value.dtype, _OP_VSTORE, [value, ptr, _imm("int32", 1)])))
+            statements.append(ir.Evaluate(ir.Call(_OP_VSTORE, [value, ptr, _imm("int32", 1)], ty=value.ty)))
         elif case == "group":
             statements.append(
                 _store(
@@ -291,15 +325,15 @@ class TestMatcher:
             )
         else:  # vscatter
             statements.append(
-                tirx.Evaluate(
-                    tirx.Call(
-                        value.dtype,
+                ir.Evaluate(
+                    ir.Call(
                         _OP_VSCATTER,
                         [value, ptr, _imm("int32", 1), _imm("int32", 0), mask],
+                        ty=value.ty,
                     )
                 )
             )
-        _accept(_func(tirx.SeqStmt(statements)))
+        _accept(_func(ir.SeqStmt(statements)))
 
 
 # ---------------------------------------------------------------------------
@@ -309,14 +343,15 @@ class TestInstructionUnit:
     @pytest.mark.pto
     def test_cross_type_inherited_offset_counted_once(self):
         root, alloc = _root()
-        base = tirx.Var("base", "handle")
-        alias = tirx.Var("alias", "handle")
-        prefix = [alloc, tirx.Bind(base, _access("uint8", root, 32)), tirx.Bind(alias, base)]
+        base_expr = _access("uint8", root, 32)
+        base = ir.Var("base", base_expr.ty)
+        alias = ir.Var("alias", base_expr.ty)
+        prefix = [alloc, ir.Bind(base, base_expr), ir.Bind(alias, base)]
         value = _value("float32", 64)
         # 32 + 6*4 + 2*4 = 64 bytes: aligned only when every layer is counted
         # exactly once with its own element unit.
         aligned = _func(
-            tirx.SeqStmt(
+            ir.SeqStmt(
                 prefix
                 + [
                     _store(
@@ -330,7 +365,7 @@ class TestInstructionUnit:
         )
         _accept(aligned)
         misaligned = _func(
-            tirx.SeqStmt(
+            ir.SeqStmt(
                 prefix
                 + [
                     _store(
@@ -352,7 +387,7 @@ class TestInstructionUnit:
         root, alloc = _root()
         _accept(
             _func(
-                tirx.SeqStmt(
+                ir.SeqStmt(
                     [
                         alloc,
                         _store(
@@ -367,7 +402,7 @@ class TestInstructionUnit:
         )
         text = _reject(
             _func(
-                tirx.SeqStmt(
+                ir.SeqStmt(
                     [
                         alloc,
                         _store(
@@ -395,17 +430,17 @@ class TestMaskSeed:
     @pytest.mark.pto
     def test_point_writeback_needs_only_natural_alignment(self, dtype, natural):
         ptr, bind = _typed_int_base("mt", dtype, natural)
-        _accept(_func(tirx.SeqStmt([bind, _store(_value(dtype, 1), ptr, _imm("int32", 0), _seed(1))])))
+        _accept(_func(ir.SeqStmt([bind, _store(_value(dtype, 1), ptr, _imm("int32", 0), _seed(1))])))
         if natural > 1:
             ptr, bind = _typed_int_base("mt", dtype, natural - 1)
-            _reject(_func(tirx.SeqStmt([bind, _store(_value(dtype, 1), ptr, _imm("int32", 0), _seed(1))])))
+            _reject(_func(ir.SeqStmt([bind, _store(_value(dtype, 1), ptr, _imm("int32", 0), _seed(1))])))
 
     @pytest.mark.parametrize(
         "mask_factory",
         [
             lambda: _seed(4, active=2),
-            lambda: _seed(1, active=tirx.Var("active", "int32")),
-            lambda: tirx.Or(_seed(1), _seed(1)),
+            lambda: _seed(1, active=ir.Var("active", "int32")),
+            lambda: prim.Or(_seed(1), _seed(1)),
         ],
         ids=["partial", "dynamic_active", "all_true_arith"],
     )
@@ -413,11 +448,11 @@ class TestMaskSeed:
     def test_non_full_seeds_stay_ordinary(self, mask_factory):
         root, alloc = _root()
         mask = mask_factory()
-        lanes = mask.dtype.lanes
+        lanes = mask.ty.dtype.lanes
         value = _value("float32", lanes)
         text = _reject(
             _func(
-                tirx.SeqStmt(
+                ir.SeqStmt(
                     [
                         alloc,
                         _store(value, _access("float32", root, 1), _imm("int32", 0), mask),
@@ -428,7 +463,7 @@ class TestMaskSeed:
         assert "ordinary masked vstore" in text
         _accept(
             _func(
-                tirx.SeqStmt(
+                ir.SeqStmt(
                     [
                         alloc,
                         _store(value, _access("float32", root, 8), _imm("int32", 0), mask),
@@ -450,14 +485,15 @@ def _loop_with_offset(offset_builder):
         _imm("int32", 0),
         _seed(64),
     )
-    loop = tirx.For(
+    loop = ir.For(
         loop_var,
         _imm("int32", 0),
         _imm("int32", 4),
-        tirx.ForKind.SERIAL,
+        _imm("int32", 1),
+        ir.ForKind.DEFAULT,
         body,
     )
-    return _func(tirx.SeqStmt([alloc, loop]))
+    return _func(ir.SeqStmt([alloc, loop]))
 
 
 class TestAnalysisScope:
@@ -477,15 +513,15 @@ class TestAnalysisScope:
             _imm("int32", 0),
             _seed(64),
         )
-        loop = tirx.For(
+        loop = ir.For(
             i,
             _imm("int32", 4),
-            _imm("int32", 8),
-            tirx.ForKind.SERIAL,
+            _imm("int32", 12),
+            _imm("int32", 4),
+            ir.ForKind.DEFAULT,
             body,
-            step=_imm("int32", 4),
         )
-        _accept(_func(tirx.SeqStmt([alloc, loop])))
+        _accept(_func(ir.SeqStmt([alloc, loop])))
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +550,7 @@ def _pass_boundary_capture():
 
 def _lower_capture(func):
     target = normalize_pto_target("pto")
-    with _pass_boundary_capture() as captured, target:
+    with _pass_boundary_capture() as captured:
         _lower(func, target=target)
     return captured["module"]
 
@@ -773,6 +809,8 @@ class TestFinalPipeline:
     )
     @pytest.mark.pto
     def test_aligned_controls_full_compile(self, name, kernel):
+        if not _has_pto_toolchain():
+            pytest.skip("PTO toolchain (ptodsl/ptoas/bisheng) is unavailable in the current environment")
         compiled = tilelang.compile(kernel, target="pto", out_idx=-1)
         source = compiled.get_kernel_source()
         assert "vmi.vstore" in source, name
@@ -782,7 +820,8 @@ class TestFinalPipeline:
         aligned = _dynamic_offset_kernel(8)
         module = _lower_capture(aligned)
         assert module is not None
-        tilelang.compile(aligned, target="pto", out_idx=-1)
+        if _has_pto_toolchain():
+            tilelang.compile(aligned, target="pto", out_idx=-1)
         text = _lower_expect_error(_dynamic_offset_kernel(1))
         assert "cannot prove destination alignment" in text
 
@@ -822,20 +861,28 @@ class TestFinalPipeline:
         stores = []
 
         def visit(node):
-            if isinstance(node, tirx.Call) and hasattr(node.op, "name") and node.op.name == "tl.vmi.vstore":
+            if isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.vmi.vstore":
                 stores.append(node)
 
-        tirx.stmt_functor.post_order_visit(module["main_kernel"].body, visit)
+        for fn in module.functions.values():
+            if isinstance(fn, tirx.Function):
+                tvm_ffi.structural_walk(fn.body, visit, order="post")
         assert stores, "expected a versioned VMI store"
         for store in stores:
-            descriptor_offset = store.args[1].args[2]
+            ptr = store.args[1]
+            if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.address_of":
+                descriptor_offset = ptr.args[0].indices[0]
+            elif isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.ptr_byte_offset":
+                descriptor_offset = ptr.args[1]
+            else:
+                raise AssertionError(f"expected tirx.address_of or tirx.ptr_byte_offset, got {ptr}")
             version_terms = []
 
             def offset_visit(node, terms=version_terms):
-                if isinstance(node, tirx.FloorMod):
+                if isinstance(node, prim.FloorMod):
                     terms.append(node)
 
-            tirx.stmt_functor.post_order_visit(descriptor_offset, offset_visit)
+            tvm_ffi.structural_walk(descriptor_offset, offset_visit, order="post")
             assert version_terms, f"expected the final descriptor to contain the version-slot index, got {descriptor_offset}"
         kernel = tilelang.compile(_serial_version_kernel(), target="pto", out_idx=-1)
         values = torch.arange(512, dtype=torch.float32)

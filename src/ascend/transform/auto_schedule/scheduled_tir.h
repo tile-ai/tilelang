@@ -21,8 +21,10 @@
 
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/map.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/buffer.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
@@ -39,7 +41,10 @@
 #include "./ir_structure.h"
 #include "./multi_buffer.h"
 #include "ascend/transform/attr.h"
+#include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/assume.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -60,12 +65,16 @@ constexpr const char *kVectorCount = "vector_count";
 constexpr const char *kRootConflictHints = "tl.root_conflict_hints";
 
 inline bool IsScheduleGuardAttribute(const ffi::String &key) {
-  return key == tirx::attr::tilelang_assume ||
-         key == tl::attr::kAssumeRequiresRuntimeCheck;
+  return key == tirx::assume_always_op()->name ||
+         key == tl::attr::kAssumeRequiresRuntimeCheck ||
+         key == "tilelang_assume";
 }
 
-inline tirx::Stmt WrapScheduledGuards(tirx::Stmt body,
-                                      const GuardList &guards) {
+inline bool IsScheduleGuardRegion(const RegionStmtObj *op) {
+  return op != nullptr && op->op.same_as(tl::region_op::pipeline_exec_scope());
+}
+
+inline Stmt WrapScheduledGuards(Stmt body, const GuardList &guards) {
   for (auto it = guards.rbegin(); it != guards.rend(); ++it)
     body = (*it)->Wrap(std::move(body));
   return body;
@@ -78,7 +87,10 @@ using ScheduleUnitMetadata = ffi::Map<ffi::String, ffi::Any>;
 // semantic transition between input and output snapshots.
 struct ScheduledTIRMetadata {
   // Kernel root shell carrying fields that are not represented by IRStructure.
-  tirx::SBlock kernel_root;
+  RegionStmt kernel_root{ffi::UnsafeInit{}};
+  // Tensor allocations/views (Bind(tv, alloc_tensor_op|decl_tensor_op)) owned
+  // at the top level of kernel_root->body.
+  std::vector<Bind> tensor_allocs;
   // Frontend overrides before AutoSchedule; selected versions afterward.
   BufferVersionMap buffer_versions;
   // User-declared physical versions before MaterializeMultiBuffer; all
@@ -107,32 +119,43 @@ struct ScheduledTIR {
 
 using ScheduledExtraInfoFactory = std::unique_ptr<IRExtraInfo> (*)();
 
-tirx::SBlock EncodeScheduledTIR(ScheduledTIR scheduled_tir);
+RegionStmt EncodeScheduledTIR(ScheduledTIR scheduled_tir);
 
 ScheduledTIR
-DecodeScheduledTIR(const tirx::SBlock &root, const ConstrSet &outer_ctx,
+DecodeScheduledTIR(const RegionStmt &root, const ConstrSet &outer_ctx,
                    ScheduledExtraInfoFactory make_extra_info = nullptr);
 
-inline std::optional<int64_t> GetScheduleUnitInt(const tirx::AttrStmtNode *op,
+inline bool IsScheduleUnit(const RegionStmtObj *op) {
+  return op != nullptr && op->op.same_as(tl::region_op::code_block()) &&
+         op->attrs->dict.Get(attr::kScheduleUnit).has_value();
+}
+
+inline std::optional<int64_t> GetScheduleUnitInt(const RegionStmtObj *op,
                                                  const char *key) {
-  if (op->attr_key != attr::kScheduleUnit)
+  if (!IsScheduleUnit(op))
     return std::nullopt;
-  const auto *metadata = op->node.as<ffi::MapObj>();
+  auto unit_val = op->attrs->dict.Get(attr::kScheduleUnit);
+  if (!unit_val.has_value())
+    return std::nullopt;
+  const auto *metadata = unit_val.value().as<ffi::MapObj>();
   if (metadata == nullptr)
     return std::nullopt;
   for (const auto &[metadata_key, value] : *metadata) {
     if (metadata_key.cast<ffi::String>() != key)
       continue;
-    PrimExpr expr = value.cast<PrimExpr>();
-    const auto *integer = expr.as<IntImmNode>();
-    ICHECK(integer != nullptr) << "Scheduled metadata `" << key
-                               << "` must be an integer, got " << expr;
-    return integer->value;
+    if (const auto *integer = value.as<IntImmObj>()) {
+      return tl::IntImmVal(integer);
+    }
+    if (auto i = value.try_cast<int64_t>()) {
+      return *i;
+    }
+    LOG(FATAL) << "Scheduled metadata `" << key << "` must be an integer, got "
+               << value.GetTypeKey();
   }
   return std::nullopt;
 }
 
-inline int64_t RequireScheduleUnitInt(const tirx::AttrStmtNode *op,
+inline int64_t RequireScheduleUnitInt(const RegionStmtObj *op,
                                       const char *key) {
   std::optional<int64_t> value = GetScheduleUnitInt(op, key);
   ICHECK(value.has_value())
@@ -140,11 +163,7 @@ inline int64_t RequireScheduleUnitInt(const tirx::AttrStmtNode *op,
   return value.value();
 }
 
-inline bool IsScheduleUnit(const tirx::AttrStmtNode *op) {
-  return op->attr_key == attr::kScheduleUnit;
-}
-
-inline int GetScheduleUnitStage(const tirx::AttrStmtNode *op) {
+inline int GetScheduleUnitStage(const RegionStmtObj *op) {
   int64_t stage = RequireScheduleUnitInt(op, kScheduleUnitStage);
   ICHECK_GE(stage, std::numeric_limits<int>::min());
   ICHECK_LE(stage, std::numeric_limits<int>::max());
@@ -152,9 +171,9 @@ inline int GetScheduleUnitStage(const tirx::AttrStmtNode *op) {
 }
 
 std::optional<CoreMask>
-GetScheduledCoreMask(const tirx::AttrStmtNode *schedule_unit);
+GetScheduledCoreMask(const RegionStmtObj *schedule_unit);
 
-CoreMask RequireScheduledCoreMask(const tirx::AttrStmtNode *schedule_unit);
+CoreMask RequireScheduledCoreMask(const RegionStmtObj *schedule_unit);
 
 } // namespace ascend
 } // namespace tl

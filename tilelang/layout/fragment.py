@@ -2,8 +2,8 @@
 
 # pylint: disable=invalid-name, unsupported-binary-operation
 import tvm_ffi
-from tvm.ir import Range
-from tvm.tirx import IterVar, Var, PrimExpr, IndexMap
+from tvm_tirx.ir import Expr, Var
+from tvm_tirx.tirx import IndexMap
 from tilelang import _ffi_api
 from tilelang.layout import Layout
 
@@ -13,7 +13,7 @@ class Fragment(Layout):
     """
     A Fragment layout object that encapsulates iteration variables (forward_vars),
     thread iteration variables (forward_thread), and index transformations
-    (forward_index). This class supports replication (thread_replicate) and
+    (forward_index). This class supports replication (replicate_var) and
     index mapping for fine-grained control over multi-dimensional data layouts.
     """
 
@@ -23,79 +23,43 @@ class Fragment(Layout):
     def __init__(self, shape, forward_fn=None, forward_thread_fn=None, replicate=1, forward_index_fn=None):
         """
         Initialize the Fragment with iteration variables and optional thread replication.
-
-        Parameters
-        ----------
-        shape : list[int]
-            A list of integer sizes for each dimension of this fragment.
-        forward_fn : callable, optional
-            A function that takes the iteration variables, plus optionally a replicate
-            IterVar, and returns a tuple: (forward_thread, forward_index).
-            It is used when you want to compute both thread mapping and index mapping
-            from the shape variables.
-        forward_thread_fn : callable, optional
-            A function that takes iteration variables (plus optionally a replicate Var)
-            and returns an IterVar representing the thread index. This is used if
-            `forward_fn` is not provided, and only the thread mapping is derived
-            here while the index mapping is derived separately via `forward_index_fn`.
-        replicate : int, optional
-            How many times to replicate the iteration over the threads, typically
-            used for multi-threading or replication in the hardware threads. Defaults to 1.
-        forward_index_fn : callable, optional
-            A function that takes iteration variables and returns an index or list
-            of indices for this fragment. Used when `forward_fn` is None and
-            the index transformation is derived separately.
         """
+        input_size = list(shape)
+        forward_vars = [Var(f"i{idx}", "int32") for idx in range(len(input_size))]
 
-        # Create a list of IterVar objects based on shape dimensions
-        # Each dimension is assigned a range from 0..size and a Var like i0, i1, etc.
-        forward_vars = []
-        for idx, size in enumerate(shape):
-            iv = IterVar(Range(0, size), Var(f"i{idx}", "int32"), 0)
-            forward_vars.append(iv)
+        forward_thread = None
+        forward_index = None
+        replicate_var = Var("rep", "int32") if replicate > 1 else None
 
-        # Collect the underlying variables (i.e., Var objects) from the IterVars
-        vars = [iv.var for iv in forward_vars]
-
-        # Initialize placeholders for optional outputs
-        forward_thread: IterVar = None
-        forward_index: tvm_ffi.Array = None
-        thread_replicate: IterVar = None
-
-        # If a forward_fn is provided, use it to derive both thread mapping and indices
         if forward_fn is not None:
-            # If replication is greater than 1, create a replicate IterVar
-            # and pass it to forward_fn
-            if replicate > 1:
-                thread_replicate = IterVar(Range(0, replicate), Var("rep", "int32"), 0)
-                forward_thread, forward_index = forward_fn(*vars, thread_replicate)
+            if replicate_var is not None:
+                forward_thread, forward_index = forward_fn(*forward_vars, replicate_var)
             else:
-                thread_replicate = None
-                forward_thread, forward_index = forward_fn(*vars)
+                forward_thread, forward_index = forward_fn(*forward_vars)
         else:
-            # If no forward_fn is provided, compute forward_index (if any) via forward_index_fn
-            forward_index = forward_index_fn(*vars) if forward_index_fn else None
-            # Then compute forward_thread via forward_thread_fn
-            if replicate > 1:
-                thread_replicate = IterVar(Range(0, replicate), Var("rep", "int32"), 0)
-                forward_thread = forward_thread_fn(*vars, thread_replicate.var)
+            forward_index = forward_index_fn(*forward_vars) if forward_index_fn else None
+            if replicate_var is not None:
+                forward_thread = forward_thread_fn(*forward_vars, replicate_var)
             else:
-                thread_replicate = None
-                forward_thread = forward_thread_fn(*vars)
+                forward_thread = forward_thread_fn(*forward_vars)
 
-        # Ensure forward_index is an array if it isn't None
         if forward_index is None:
             forward_index = []
-        elif not isinstance(forward_index, tvm_ffi.Array):
+        elif isinstance(forward_index, Expr):
+            forward_index = [forward_index]
+        elif isinstance(forward_index, tuple):
+            forward_index = list(forward_index)
+        elif not isinstance(forward_index, (list, tvm_ffi.Array)):
             forward_index = [forward_index]
 
-        # Call TVM FFI constructor to set up internal data structures
         self.__init_handle_by_constructor__(
             _ffi_api.Fragment,
+            input_size,
             forward_vars,
             forward_index,
             forward_thread,
-            thread_replicate,
+            replicate,
+            replicate_var,
         )
 
     @property
@@ -163,7 +127,7 @@ class Fragment(Layout):
         """
         return _ffi_api.Fragment_condense_rep_var(self)
 
-    def map_forward_thread(self, indices: list[PrimExpr]) -> PrimExpr:
+    def map_forward_thread(self, indices: list[Expr]) -> Expr:
         """
         Get the thread mapping expression for a given set of argument indices.
 

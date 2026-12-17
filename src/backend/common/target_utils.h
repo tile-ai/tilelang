@@ -14,11 +14,12 @@
 #include "cuda/target_utils.h"
 #include "metal/target_utils.h"
 #include "rocm/target_utils.h"
+#include "support/tl_export.h"
 
 namespace tvm {
 namespace tl {
 
-bool TargetHasAsyncCopy(Target target);
+TL_DLL bool TargetHasAsyncCopy(Target target);
 } // namespace tl
 } // namespace tvm
 

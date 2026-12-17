@@ -1,9 +1,10 @@
 from __future__ import annotations
-import numpy as np
 from dataclasses import dataclass
-from tilelang import tvm
-from tvm.tirx.stmt_functor import ir_transform
 import logging
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, tirx
+from tilelang.language.dtypes import get_tvm_dtype
 
 # Configuration for different hardware architectures.
 # Each entry contains: (cores per SM, default clock (GHz), FLOPs per cycle, max SM count)
@@ -24,7 +25,7 @@ class DeviceInfo:
         import torch
 
         if torch.version.hip is not None:
-            dev = tvm.runtime.rocm(0)
+            dev = tvm_tirx.runtime.rocm(0)
             if not dev.exist:
                 raise RuntimeError("Cannot find HIP device 0.")
             return cls(
@@ -69,11 +70,11 @@ class Analyzer:
         """
         Initialize the Analyzer.
         Args:
-            fn: A TVM IRModule or PrimFunc to analyze.
+            fn: A TVM IRModule or tirx.Function to analyze.
             device: Optional target device information (defaults to current device).
         """
-        if isinstance(fn, tvm.tirx.function.PrimFunc):
-            self.fn = tvm.IRModule({"main": fn})
+        if isinstance(fn, tirx.Function):
+            self.fn = tvm_tirx.IRModule({"main": fn})
         else:
             self.fn = fn
         self.device = DeviceInfo.from_current_device() if device is None else device
@@ -81,7 +82,17 @@ class Analyzer:
         self.total_global_bytes = 0  # Total global memory bytes
         self.block_counts = {"blockIdx.x": 1, "blockIdx.y": 1}  # Block dimensions
         self.loop_stack = []  # Stack to track nested loops
-        self.global_buffers = set()  # Set of global memory buffers
+        self.global_buffers = set()  # Set of global memory tensor vars
+
+    @staticmethod
+    def _extract_buffer(arg):
+        if isinstance(arg, ir.TensorRegion):
+            return arg.source
+        if isinstance(arg, ir.Call) and arg.args:
+            first = arg.args[0]
+            if isinstance(first, (ir.TensorLoad, ir.TensorRegion)):
+                return first.source
+        return None
 
     def _analyze_copy(self, call):
         """
@@ -89,22 +100,30 @@ class Analyzer:
         Args:
             call: A TVM Call node representing the copy operation.
         """
-        src_buffer = call.args[0].args[0].buffer
-        dst_buffer = call.args[1].args[0].buffer
+        src_buffer = self._extract_buffer(call.args[0])
+        dst_buffer = self._extract_buffer(call.args[1])
 
         # Determine if the source or destination is a global buffer
         if src_buffer in self.global_buffers:
             buffer_region = call.args[0]
+            target_buf = src_buffer
         elif dst_buffer in self.global_buffers:
             buffer_region = call.args[1]
+            target_buf = dst_buffer
         else:
             return
 
         # Calculate the number of elements being copied
         elements = 1
-        for r in range(2, len(buffer_region.args)):
-            elements *= buffer_region.args[r]
-        dtype_size = np.dtype(buffer_region.args[0].buffer.dtype).itemsize  # Size of the data type
+        if isinstance(buffer_region, ir.TensorRegion):
+            for r in buffer_region.region:
+                elements *= r.extent.value if hasattr(r.extent, "value") else r.extent
+        else:
+            for r in range(2, len(buffer_region.args)):
+                arg_r = buffer_region.args[r]
+                elements *= arg_r.value if hasattr(arg_r, "value") else arg_r
+        dtype_bits = get_tvm_dtype(target_buf.dtype).bits
+        dtype_size = dtype_bits // 8 if dtype_bits >= 8 else dtype_bits / 8
         bytes_transferred = elements * dtype_size  # Total bytes transferred
 
         # Account for loop and block dimensions
@@ -135,66 +154,55 @@ class Analyzer:
 
     def ir_pass(self):
         """
-        Traverse and transform the IR module to extract performance-related information.
+        Traverse the IR module to extract performance-related information.
         Returns:
             self: The Analyzer instance.
         """
-
-        def _ftransform(f, mod, ctx):
-            # Initialize the set of global buffers
-            self.global_buffers = set(f.buffer_map.values())
+        for f in self.fn.functions.values():
+            if not isinstance(f, tirx.Function):
+                continue
+            # Initialize the set of global tensor parameters
+            self.global_buffers = {p for p in f.params if tirx.is_tensor_var(p)}
             self.block_counts = {"blockIdx.x": 1, "blockIdx.y": 1}
             self.loop_stack.clear()
 
-            def _pre_visit(stmt):
-                """
-                Pre-visit callback for IR nodes.
-                Args:
-                    stmt: The current IR node being visited.
-                """
-                if isinstance(stmt, tvm.tirx.AttrStmt):
-                    # Handle thread extent attributes
-                    if stmt.attr_key == "thread_extent":
-                        iter_var = stmt.node
-                        thread_tag = iter_var.thread_tag
-                        if thread_tag in self.block_counts:
-                            extent = stmt.value.value if hasattr(stmt.value, "value") else stmt.value
-                            self.block_counts[thread_tag] = extent
-                elif isinstance(stmt, tvm.tirx.For):
-                    thread_binding = stmt.thread_binding
-                    if thread_binding is not None:
-                        thread_tag = thread_binding.thread_tag
-                        if thread_tag in self.block_counts:
-                            extent = stmt.extent.value if hasattr(stmt.extent, "value") else stmt.extent
-                            self.block_counts[thread_tag] = extent
-                    else:
-                        self.loop_stack.append(stmt.extent)
-                elif isinstance(stmt, tvm.tirx.Evaluate):
-                    # Handle Evaluate nodes containing calls
-                    value = stmt.value
-                    if isinstance(value, tvm.tirx.Call):
-                        if value.op.name in ("tl.copy", "tl.tileop.copy"):
-                            self._analyze_copy(value)
-                        elif value.op.name in ("tl.gemm", "tl.tileop.gemm"):
-                            self._analyze_gemm(value)
-                return None
+            def _visit_region(stmt: ir.RegionStmt, visitor):
+                if isinstance(stmt.op, ir.Op) and stmt.op.name in ("tirx.launch_thread", "tl.grid_launch") and len(stmt.args) >= 2:
+                    tag_arg = stmt.args[0]
+                    thread_tag = tag_arg.value if isinstance(tag_arg, ir.StringImm) else str(tag_arg)
+                    if thread_tag in self.block_counts:
+                        extent_arg = stmt.args[1]
+                        extent = extent_arg.value if hasattr(extent_arg, "value") else extent_arg
+                        self.block_counts[thread_tag] = extent
+                visitor.visit(stmt.body)
 
-            def _post_visit(stmt):
-                """
-                Post-visit callback for IR nodes.
-                Args:
-                    stmt: The current IR node being visited.
-                """
-                if isinstance(stmt, tvm.tirx.For) and stmt.thread_binding is None and self.loop_stack:
-                    self.loop_stack.pop()
-                return None
+            def _visit_for(stmt: ir.For, visitor):
+                begin_val = stmt.begin.value if hasattr(stmt.begin, "value") else stmt.begin
+                end_val = stmt.end.value if hasattr(stmt.end, "value") else stmt.end
+                extent = end_val - begin_val
+                self.loop_stack.append(extent)
+                try:
+                    visitor.visit(stmt.body)
+                finally:
+                    if self.loop_stack:
+                        self.loop_stack.pop()
 
-            # Use IR transformation to traverse and modify the function body
-            new_body = ir_transform(f.body, _pre_visit, _post_visit)
-            return f.with_body(new_body)
+            def _visit_eval(stmt: ir.Evaluate, visitor):
+                value = stmt.value
+                if isinstance(value, ir.Call) and isinstance(value.op, ir.Op):
+                    if value.op.name in ("tl.copy", "tl.tileop.copy"):
+                        self._analyze_copy(value)
+                    elif value.op.name in ("tl.gemm", "tl.tileop.gemm"):
+                        self._analyze_gemm(value)
 
-        # Apply the custom PrimFunc pass
-        tvm.tirx.transform.prim_func_pass(_ftransform, opt_level=0)(self.fn)
+            tvm_ffi.structural_visit(
+                f.body,
+                (
+                    (ir.RegionStmt, _visit_region),
+                    (ir.For, _visit_for),
+                    (ir.Evaluate, _visit_eval),
+                ),
+            )
         return self
 
     def calculate(self) -> AnalysisResult:
@@ -243,9 +251,9 @@ class Analyzer:
     @classmethod
     def analysis(cls, fn, device=None):
         """
-        Perform a full analysis of the given IR module or PrimFunc.
+        Perform a full analysis of the given IR module or tirx.Function.
         Args:
-            fn: A TVM IRModule or PrimFunc to analyze.
+            fn: A TVM IRModule or tirx.Function to analyze.
             device: Optional target device information (defaults to current device).
         Returns:
             AnalysisResult: The calculated performance metrics.

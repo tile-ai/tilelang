@@ -4,7 +4,6 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
 
 
 def _kernel(dtype):
@@ -21,9 +20,8 @@ def _kernel(dtype):
 
 @pytest.mark.parametrize("dtype", ["int8", "uint8"])
 def test_hip_vectorized_narrow_xor_codegen(dtype):
-    target = {"kind": "hip", "mcpu": "gfx950"}
-    with tvm.target.Target(target):
-        artifact = tilelang.lower(_kernel(dtype), target=target)
+    target = {"kind": "rocm", "mcpu": "gfx950"}
+    artifact = tilelang.lower(_kernel(dtype), target=target)
     # This marker is emitted only for the packed four-lane broadcast path.
     assert "0x01010101u" in artifact.kernel_source
 
@@ -52,9 +50,8 @@ def _broadcast_kernel(dtype):
 
 @pytest.mark.parametrize("dtype", ["int8", "uint8"])
 def test_hip_dynamic_narrow_broadcast_codegen(dtype):
-    target = {"kind": "hip", "mcpu": "gfx950"}
-    with tvm.target.Target(target):
-        artifact = tilelang.lower(_broadcast_kernel(dtype), target=target)
+    target = {"kind": "rocm", "mcpu": "gfx950"}
+    artifact = tilelang.lower(_broadcast_kernel(dtype), target=target)
     assert "0x01010101u" in artifact.kernel_source
 
 

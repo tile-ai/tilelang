@@ -19,12 +19,14 @@
 
 #pragma once
 
-#include <tvm/arith/analyzer.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/buffer.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 
@@ -42,8 +44,12 @@
 #include "ascend/transform/attr.h"
 #include "op/copy.h"
 #include "op/fill.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
 
@@ -54,45 +60,70 @@ namespace ascend {
 using namespace tirx;
 
 inline ffi::Optional<Bind> GetFlatTaskBind(const Stmt &stmt) {
-  if (const auto *bind = stmt.as<BindNode>())
+  if (const auto *bind = stmt.as<BindObj>())
     return ffi::GetRef<Bind>(bind);
-  const auto *attribute = stmt.as<AttrStmtNode>();
-  if (attribute && (attribute->attr_key == tl::attr::kAscendTask ||
-                    attribute->attr_key == tl::attr::kScheduleUnit))
-    return GetFlatTaskBind(attribute->body);
+  if (const auto *seq = stmt.as<SeqStmtObj>();
+      seq != nullptr && seq->size() == 1U)
+    return GetFlatTaskBind(seq->seq[0]);
+  const auto *reg = stmt.as<RegionStmtObj>();
+  if (reg != nullptr && reg->op.same_as(tl::region_op::code_block()) &&
+      (reg->attrs->dict.Get(tl::attr::kAscendTask).has_value() ||
+       reg->attrs->dict.Get(tl::attr::kScheduleUnit).has_value()))
+    return GetFlatTaskBind(reg->body);
   return std::nullopt;
 }
 
 inline Stmt ReplaceFlatTaskBind(const Stmt &stmt, const Bind &replacement) {
-  if (stmt.as<BindNode>())
+  if (stmt.as<BindObj>())
     return replacement;
-  const auto *attribute = stmt.as<AttrStmtNode>();
-  ICHECK(attribute && (attribute->attr_key == tl::attr::kAscendTask ||
-                       attribute->attr_key == tl::attr::kScheduleUnit))
+  if (const auto *seq = stmt.as<SeqStmtObj>();
+      seq != nullptr && seq->size() == 1U)
+    return SeqStmt({ReplaceFlatTaskBind(seq->seq[0], replacement)}, seq->loc);
+  const auto *reg = stmt.as<RegionStmtObj>();
+  ICHECK(reg != nullptr && reg->op.same_as(tl::region_op::code_block()) &&
+         (reg->attrs->dict.Get(tl::attr::kAscendTask).has_value() ||
+          reg->attrs->dict.Get(tl::attr::kScheduleUnit).has_value()))
       << "Expected a flat Task/schedule-unit wrapper around Bind, got " << stmt;
-  return AttrStmt(attribute->node, attribute->attr_key, attribute->value,
-                  ReplaceFlatTaskBind(attribute->body, replacement),
-                  attribute->span);
+  return RegionStmt(reg->op, reg->args, reg->body_params, reg->attrs,
+                    SeqStmt(ReplaceFlatTaskBind(reg->body, replacement)),
+                    reg->result_vars, reg->loc);
 }
 
 class TaskAwareConstrVisitor : public ConstrVisitor {
+public:
+  using ConstrVisitor::Visit;
+  using ConstrVisitor::Visit_;
+
 protected:
   static ffi::Optional<Bind> GetFlatBind(const Stmt &stmt) {
     return GetFlatTaskBind(stmt);
   }
 
-  void VisitStmt_(const SeqStmtNode *op) final {
-    // Mirror ConstrVisitor's own SeqStmt handling: a flat Bind (here wrapped
-    // in a Task/schedule-unit attr) defines its variable for the following
-    // statements of this sequence, but not while its value is evaluated.
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const SeqStmtObj *op) final {
     size_t old_size = constr_stack_.size();
     for (const Stmt &stmt : op->seq) {
-      VisitStmt(stmt);
-      if (ffi::Optional<Bind> bind = GetFlatBind(stmt); bind.defined()) {
-        constr_stack_.emplace_back(bind.value()->var, bind.value()->value);
+      if (auto intr = Visit(stmt)) {
+        constr_stack_.resize(old_size);
+        return intr;
+      }
+      if (ffi::Optional<Bind> bind = GetFlatBind(stmt); bind.has_value()) {
+        if (bind.value()->var->ty.as<PrimTypeObj>() != nullptr) {
+          if (auto prim_val = bind.value()->value.as<PrimExpr>()) {
+            constr_stack_.emplace_back(bind.value()->var, prim_val.value());
+          }
+        }
+      } else if (const auto *assert_stmt = stmt.as<AssertStmtObj>()) {
+        if (SideEffect(assert_stmt->condition) <= CallEffectKind::kPure) {
+          constr_stack_.emplace_back(assert_stmt->condition);
+        }
+      } else if (auto assume_expr = tl::GetAssumeAlwaysExpr(stmt)) {
+        constr_stack_.emplace_back(assume_expr.value(), /*is_assume=*/true);
+      } else if (auto eval_assume = tl::GetAssumeExprInEvaluateForm(stmt)) {
+        constr_stack_.emplace_back(eval_assume.value(), /*is_assume=*/true);
       }
     }
     constr_stack_.resize(old_size);
+    return std::nullopt;
   }
 };
 
@@ -109,32 +140,34 @@ struct RegionElementUpperBound {
 // buffer dimension, and finally the legacy extent=1 heuristic. Static buffer
 // dimensions also cap weak dtype-wide Analyzer bounds.
 inline RegionElementUpperBound
-EstimateRegionElementUpperBound(const Buffer &buffer, const Region &ranges,
-                                arith::Analyzer *analyzer) {
+EstimateRegionElementUpperBound(const tirx::TensorVar &buffer,
+                                const ffi::Array<Range> &ranges,
+                                AnalyzerContext *analyzer) {
   RegionElementUpperBound result;
   for (size_t i = 0; i < ranges.size(); ++i) {
     const PrimExpr &extent_expr = ranges[i]->extent;
     int64_t extent = 1;
     bool extent_reliable = true;
 
-    if (const int64_t *extent_int = as_const_int(extent_expr)) {
+    if (auto extent_int = tl::AsConstInt(extent_expr)) {
       extent = *extent_int;
     } else {
-      const int64_t *shape_extent =
-          i < buffer->shape.size() ? as_const_int(buffer->shape[i]) : nullptr;
-      arith::ConstIntBound bound = analyzer->const_int_bound(extent_expr);
+      auto shape_extent = i < buffer.shape().size()
+                              ? tl::AsConstInt(buffer.shape()[i])
+                              : std::nullopt;
+      sym::ConstIntBound bound = analyzer->ConstIntBound(extent_expr);
 
-      arith::Analyzer unconstrained_analyzer;
-      Var unconstrained_extent("unconstrained_extent", extent_expr.dtype());
+      AnalyzerContext unconstrained_analyzer;
+      PrimVar unconstrained_extent("unconstrained_extent",
+                                   extent_expr.ty().as_or_throw<PrimType>());
       int64_t unconstrained_max =
-          unconstrained_analyzer.const_int_bound(unconstrained_extent)
-              ->max_value;
+          unconstrained_analyzer.ConstIntBound(unconstrained_extent)->max_value;
       bool has_finite_bound = bound->max_value >= 0 &&
-                              bound->max_value != arith::ConstIntBound::kPosInf;
+                              bound->max_value != sym::ConstIntBound::kPosInf;
       bool has_useful_bound =
           has_finite_bound && bound->max_value < unconstrained_max;
 
-      if (shape_extent != nullptr) {
+      if (shape_extent.has_value()) {
         extent = has_finite_bound ? std::min(bound->max_value, *shape_extent)
                                   : *shape_extent;
       } else if (has_useful_bound) {
@@ -150,14 +183,14 @@ EstimateRegionElementUpperBound(const Buffer &buffer, const Region &ranges,
   return result;
 }
 
-inline PrimExpr RegionElementCountExpr(const Region &ranges) {
-  PrimExpr elements = make_const(DataType::Int(64), 1);
+inline PrimExpr RegionElementCountExpr(const ffi::Array<Range> &ranges) {
+  PrimExpr elements = IntImm::Int64(1);
   for (const Range &range : ranges)
-    elements = elements * cast(DataType::Int(64), range->extent);
+    elements = elements * prim::cast(range->extent, PrimType::Int(64));
   return elements;
 }
 
-inline int64_t ElementsToBytes(int64_t elements, DataType dtype) {
+inline int64_t ElementsToBytes(int64_t elements, PrimType dtype) {
   int64_t elem_bits = dtype.bits() * dtype.lanes();
   return (elements * elem_bits + 7) / 8;
 }
@@ -174,16 +207,17 @@ struct TaskResourceUsage {
 // remain separate from hardware resource classification because AutoSchedule
 // also adds accesses from surrounding guards and loop expressions to a task.
 struct TaskAccessInfo {
-  std::vector<BufferRegion> read_regions;
-  std::vector<BufferRegion> write_regions;
-  Map<Var, Optional<PrimExpr>> l0_pitches;
+  std::vector<TensorRegion> read_regions;
+  std::vector<TensorRegion> write_regions;
+  ffi::Map<Var, ffi::Optional<PrimExpr>> l0_pitches;
   std::vector<Var> read_vars;
   std::vector<Var> write_vars;
+  TensorStorageRootMap storage_roots;
 };
 
 namespace task_analysis_detail {
 
-inline bool IsCrossCoreSyncCall(const CallNode *op) {
+inline bool IsCrossCoreSyncCall(const CallObj *op) {
   return op->op.same_as(tl::ascend_cross_core_set_flag()) ||
          op->op.same_as(tl::ascend_cross_core_wait_flag());
 }
@@ -202,7 +236,8 @@ inline uint16_t ResolvePipe(uint16_t mask) {
   return mask;
 }
 
-inline uint16_t GetHbmResourceMask(const Buffer &src, const Buffer &dst) {
+inline uint16_t GetHbmResourceMask(const tirx::TensorVar &src,
+                                   const tirx::TensorVar &dst) {
   if (IsGlobalBuffer(src) && IsSharedBuffer(dst))
     return static_cast<uint16_t>(HbmPort::kAiv);
   if (IsSharedBuffer(src) && IsGlobalBuffer(dst))
@@ -216,9 +251,8 @@ inline uint16_t GetHbmResourceMask(const Buffer &src, const Buffer &dst) {
   return 0;
 }
 
-inline SpecialRegister
-SpecialRegisterForCrossCorePipe(const PrimExpr &pipe_arg) {
-  const auto *pipe = pipe_arg.as<StringImmNode>();
+inline SpecialRegister SpecialRegisterForCrossCorePipe(const Expr &pipe_arg) {
+  const auto *pipe = pipe_arg.as<StringImmObj>();
   ICHECK(pipe != nullptr)
       << "Cross-core synchronization pipe must be a constant string, got "
       << pipe_arg;
@@ -247,17 +281,22 @@ SpecialRegisterForCrossCorePipe(const PrimExpr &pipe_arg) {
 
 class SpecialRegisterWriteAnalyzer : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static uint16_t Analyze(const Stmt &stmt) {
-    SpecialRegisterWriteAnalyzer analyzer;
-    analyzer(stmt);
-    return analyzer.mask_;
+    auto analyzer = ffi::make_object<SpecialRegisterWriteAnalyzer>();
+    analyzer->Visit(stmt);
+    return analyzer->mask_;
   }
 
-private:
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(tl::loop_break())) {
-      Add(SpecialRegister::kLoopControl);
-    } else if (op->op.same_as(tl::ascend_set_hf32_mode())) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+    Add(SpecialRegister::kLoopControl);
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tl::ascend_set_hf32_mode())) {
       Add(SpecialRegister::kHf32Mode);
     } else if (op->op.same_as(tl::ascend_set_mmad_direction())) {
       Add(SpecialRegister::kMmadDirection);
@@ -267,13 +306,14 @@ private:
                op->op.same_as(tl::ascend_set_atomic_none())) {
       Add(SpecialRegister::kAtomicMode);
     } else if (IsCrossCoreSyncCall(op)) {
-      ICHECK_EQ(op->args.size(), 3)
+      ICHECK_EQ(op->args.size(), 3U)
           << "ascend_cross_core_set_flag/wait_flag expects 3 arguments";
       Add(SpecialRegisterForCrossCorePipe(op->args[1]));
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
+private:
   void Add(SpecialRegister reg) { mask_ |= static_cast<uint16_t>(reg); }
 
   uint16_t mask_{0};
@@ -281,18 +321,25 @@ private:
 
 class ResourceAnalyzer : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static TaskResourceUsage Analyze(const Stmt &stmt) {
-    ResourceAnalyzer analyzer;
-    analyzer(stmt);
-    analyzer.usage_.pipe_mask = ResolvePipe(analyzer.usage_.pipe_mask);
-    return analyzer.usage_;
+    auto analyzer = ffi::make_object<ResourceAnalyzer>();
+    analyzer->Visit(stmt);
+    analyzer->usage_.pipe_mask = ResolvePipe(analyzer->usage_.pipe_mask);
+    return analyzer->usage_;
   }
 
-private:
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+    usage_.pipe_mask |= PipeMask(ResourcePipe::kScalar);
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     usage_.pipe_mask |= GetAscendTaskPipeMask(ffi::GetRef<Call>(op));
     if (IsAscendCopyCall(op)) {
-      AscendCopy copy_obj(op->args, op->annotations);
+      AscendCopy copy_obj(op->args, tl::GetCallAnnotations(op));
       const AscendCopyNode *copy = copy_obj.get();
       usage_.hbm_mask |= GetHbmResourceMask(copy->src, copy->dst);
       if (copy->data_select != 0)
@@ -301,14 +348,25 @@ private:
         usage_.reads_atomic = true;
     }
 
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  // Task-level blocks are atomic to all task analyses.
-  void VisitStmt_(const SBlockNode *op) final {
-    usage_.pipe_mask |= PipeMask(GetAscendBlockPipe(op->name_hint));
+  // Task-level named blocks (SIMT_VF/SIMD_VF/VECTOR/CUBE) are atomic to task
+  // analyses; code_block wrappers without tl.block_name (kAscendTask,
+  // kScheduleUnit) descend normally.
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::code_block())) {
+      if (auto bname = op->attrs->dict.Get(tl::kBlockNameAttr)) {
+        if (auto s = bname.value().try_cast<ffi::String>()) {
+          usage_.pipe_mask |= PipeMask(GetAscendBlockPipe(s.value()));
+          return std::nullopt;
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
+private:
   TaskResourceUsage usage_;
 };
 
@@ -317,74 +375,85 @@ private:
 // tile operation may legally transfer data between memories owned by different
 // cores while its address expressions must still be available on the issuing
 // core.
-class ScalarControlExpressionCollector : public StmtVisitor {
+class ScalarControlExpressionCollector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static std::vector<PrimExpr> Collect(const Stmt &stmt) {
-    ScalarControlExpressionCollector collector;
-    collector(stmt);
-    return std::move(collector.expressions_);
+    auto collector = ffi::make_object<ScalarControlExpressionCollector>();
+    collector->Visit(stmt);
+    return std::move(collector->expressions_);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto pe = op->value.as<PrimExpr>()) {
+      expressions_.push_back(pe.value());
+    }
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    bool is_task_marker =
+        op->op.same_as(tl::region_op::code_block()) &&
+        (op->attrs->dict.Get(tl::attr::kAscendTask).has_value() ||
+         op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value() ||
+         op->attrs->dict.Get(tl::attr::kScheduleUnit).has_value());
+    if (!is_task_marker) {
+      for (const Expr &arg : op->args) {
+        if (auto pe = arg.as<PrimExpr>()) {
+          expressions_.push_back(pe.value());
+        }
+      }
+    }
+    return Visit(op->body);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+    expressions_.push_back(op->condition);
+    if (auto intr = Visit(op->then_case))
+      return intr;
+    if (op->else_case.has_value())
+      return Visit(op->else_case.value());
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    expressions_.push_back(op->begin);
+    expressions_.push_back(op->end);
+    expressions_.push_back(op->step);
+    return Visit(op->body);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *op) final {
+    expressions_.push_back(op->condition);
+    return Visit(op->body);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const AssertStmtObj *op) final {
+    expressions_.push_back(op->condition);
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (auto cond = tl::GetAssumeAlwaysExpr(ffi::GetRef<Stmt>(op))) {
+      expressions_.push_back(cond.value());
+      return std::nullopt;
+    }
+    const auto *call = op->value.as<CallObj>();
+    if (call != nullptr && IsCrossCoreSyncCall(call)) {
+      ICHECK_EQ(call->args.size(), 3U)
+          << "ascend_cross_core_set_flag/wait_flag expects 3 arguments";
+      expressions_.push_back(call->args[2].as_or_throw<PrimExpr>());
+    }
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *) final {
+    return std::nullopt;
   }
 
 private:
-  void VisitExpr(const PrimExpr &) final {}
-
-  void VisitStmt_(const BindNode *op) final {
-    expressions_.push_back(op->value);
-  }
-
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key != tl::attr::kAscendTask &&
-        op->attr_key != tl::attr::kAscendPerCoreTask &&
-        op->attr_key != tl::attr::kScheduleUnit) {
-      if (const auto *expr = op->node.as<PrimExprNode>())
-        expressions_.push_back(ffi::GetRef<PrimExpr>(expr));
-      if (op->value.defined())
-        expressions_.push_back(op->value);
-    }
-    VisitStmt(op->body);
-  }
-
-  void VisitStmt_(const IfThenElseNode *op) final {
-    expressions_.push_back(op->condition);
-    VisitStmt(op->then_case);
-    if (op->else_case.defined())
-      VisitStmt(op->else_case.value());
-  }
-
-  void VisitStmt_(const ForNode *op) final {
-    expressions_.push_back(op->min);
-    expressions_.push_back(op->extent);
-    if (op->step.defined())
-      expressions_.push_back(op->step.value());
-    VisitStmt(op->body);
-  }
-
-  void VisitStmt_(const WhileNode *op) final {
-    expressions_.push_back(op->condition);
-    VisitStmt(op->body);
-  }
-
-  void VisitStmt_(const AssertStmtNode *op) final {
-    expressions_.push_back(op->condition);
-  }
-
-  void VisitStmt_(const EvaluateNode *op) final {
-    const auto *call = op->value.as<CallNode>();
-    if (call != nullptr && IsCrossCoreSyncCall(call)) {
-      ICHECK_EQ(call->args.size(), 3)
-          << "ascend_cross_core_set_flag/wait_flag expects 3 arguments";
-      expressions_.push_back(call->args[2]);
-    }
-  }
-
-  void VisitStmt_(const BufferStoreNode *) final {}
-  void VisitStmt_(const SBlockNode *op) final { VisitStmt(op->body); }
-
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    expressions_.push_back(op->predicate);
-    VisitStmt(op->block);
-  }
-
   std::vector<PrimExpr> expressions_;
 };
 
@@ -398,10 +467,11 @@ inline uint16_t AnalyzeSpecialRegisterWrites(const Stmt &stmt) {
   return task_analysis_detail::SpecialRegisterWriteAnalyzer::Analyze(stmt);
 }
 
-inline TaskAccessInfo AnalyzeTaskAccesses(const Stmt &stmt,
-                                          const LayoutMap &layouts = {}) {
+inline TaskAccessInfo
+AnalyzeTaskAccesses(const Stmt &stmt, const LayoutMap &layouts = {},
+                    const TensorStorageRootMap &storage_roots = {}) {
   MemoryAccessDetector memory_detector(
-      MemoryAccessDetector::AccessMode::kLogical, layouts);
+      MemoryAccessDetector::AccessMode::kLogical, layouts, storage_roots);
   memory_detector.Analyze(stmt);
   TaskAccessInfo result;
   result.read_regions = memory_detector.GetReadRegions();
@@ -409,15 +479,19 @@ inline TaskAccessInfo AnalyzeTaskAccesses(const Stmt &stmt,
   result.l0_pitches = memory_detector.GetL0Pitches();
   result.read_vars = memory_detector.GetReadVars();
   result.write_vars = memory_detector.GetWriteVars();
+  result.storage_roots = memory_detector.GetStorageRoots();
   return result;
 }
 
 inline bool TaskAccessesStorage(const TaskAccessInfo &accesses,
                                 const Var &storage) {
-  auto regions_access = [&](const std::vector<BufferRegion> &regions) {
-    return std::any_of(regions.begin(), regions.end(), [&](const auto &region) {
-      return region->buffer->data.same_as(storage);
-    });
+  auto regions_access = [&](const std::vector<TensorRegion> &regions) {
+    return std::any_of(
+        regions.begin(), regions.end(), [&](const TensorRegion &region) {
+          Var root = ResolveTensorStorageRoot(region->source.as_or_throw<Var>(),
+                                              accesses.storage_roots);
+          return root.same_as(storage);
+        });
   };
   if (regions_access(accesses.read_regions) ||
       regions_access(accesses.write_regions)) {
@@ -433,19 +507,22 @@ inline bool TaskAccessesStorage(const TaskAccessInfo &accesses,
 inline bool HasCrossCoreSync(const Stmt &stmt) {
   class Detector : public StmtExprVisitor {
   public:
+    using StmtExprVisitor::Visit;
+    using StmtExprVisitor::Visit_;
+
     bool found{false};
 
-  private:
-    void VisitExpr_(const CallNode *op) final {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
       if (task_analysis_detail::IsCrossCoreSyncCall(op)) {
         found = true;
-        return;
+        return ffi::VisitInterrupt();
       }
-      StmtExprVisitor::VisitExpr_(op);
+      return StmtExprVisitor::Visit_(op);
     }
-  } detector;
-  detector(stmt);
-  return detector.found;
+  };
+  auto detector = ffi::make_object<Detector>();
+  detector->Visit(stmt);
+  return detector->found;
 }
 
 // Queries where scalar values and control expressions can be evaluated from
@@ -465,9 +542,9 @@ public:
     for (const TaskNode *task : tasks) {
       for (const Var &var : task->GetWriteVars())
         writers_[var].push_back(task);
-      for (const BufferRegion &region : task->GetWriteRegions()) {
+      for (const TensorRegion &region : task->GetWriteRegions()) {
         if (IsRegisterRegion(region))
-          writers_[region->buffer->data].push_back(task);
+          writers_[task->StorageRoot(region->source)].push_back(task);
       }
     }
   }
@@ -501,7 +578,13 @@ public:
                                  const TaskNode *reader = nullptr) const {
     if (!expr.defined())
       return kCoreAll;
-    return GetAccessCoreMask(AnalyzeTaskAccesses(Evaluate(expr)), reader);
+    const TensorStorageRootMap *roots = reader && reader->GetStorageRoots()
+                                            ? reader->GetStorageRoots().get()
+                                            : nullptr;
+    return GetAccessCoreMask(
+        AnalyzeTaskAccesses(Evaluate(expr), {},
+                            roots ? *roots : TensorStorageRootMap()),
+        reader);
   }
 
   CoreMask GetAccessCoreMask(const TaskAccessInfo &accesses,
@@ -509,14 +592,18 @@ public:
     CoreMask result = kCoreAll;
     for (const Var &var : accesses.read_vars)
       result &= GetValueCoreMask(var, reader);
-    for (const BufferRegion &region : accesses.read_regions) {
-      if (IsSharedBuffer(region->buffer)) {
+    for (const TensorRegion &region : accesses.read_regions) {
+      auto tv = region->source.as<tirx::TensorVar>();
+      if (!tv.has_value())
+        continue;
+      if (IsSharedBuffer(tv.value())) {
         result &= kCoreVector;
-      } else if (IsL1Buffer(region->buffer) || IsL0ABuffer(region->buffer) ||
-                 IsL0BBuffer(region->buffer) || IsL0CBuffer(region->buffer)) {
+      } else if (IsL1Buffer(tv.value()) || IsL0ABuffer(tv.value()) ||
+                 IsL0BBuffer(tv.value()) || IsL0CBuffer(tv.value())) {
         result &= kCoreCube;
       } else if (IsRegisterRegion(region)) {
-        result &= GetValueCoreMask(region->buffer->data, reader);
+        Var root = ResolveTensorStorageRoot(tv.value(), accesses.storage_roots);
+        result &= GetValueCoreMask(root, reader);
       }
     }
     return result;
@@ -527,6 +614,8 @@ public:
     TaskAccessInfo accesses;
     accesses.read_regions = task->GetReadRegions();
     accesses.read_vars = task->GetReadVars();
+    if (task->GetStorageRoots())
+      accesses.storage_roots = *task->GetStorageRoots();
     return GetAccessCoreMask(accesses, task);
   }
 
@@ -534,9 +623,9 @@ public:
     ICHECK(task != nullptr);
     CoreMask result = GetValueInputCoreMask(task);
 
-    for (const BufferRegion &region : task->GetReadRegions())
+    for (const TensorRegion &region : task->GetReadRegions())
       result &= GetRegionIndexCoreMask(region, task);
-    for (const BufferRegion &region : task->GetWriteRegions())
+    for (const TensorRegion &region : task->GetWriteRegions())
       result &= GetRegionIndexCoreMask(region, task);
 
     for (const PrimExpr &expr :
@@ -552,8 +641,8 @@ public:
         continue;
       }
       const auto *attribute = static_cast<const AttributeGuard *>(guard.get());
-      if (const auto *expr = attribute->node.as<PrimExprNode>())
-        result &= GetExpressionCoreMask(ffi::GetRef<PrimExpr>(expr), task);
+      if (auto expr = attribute->node.as<PrimExpr>())
+        result &= GetExpressionCoreMask(expr.value(), task);
       if (attribute->value.defined())
         result &= GetExpressionCoreMask(attribute->value, task);
     }
@@ -566,25 +655,25 @@ public:
 
 private:
   using WriterMap = std::unordered_map<Var, std::vector<const TaskNode *>,
-                                       ObjectPtrHash, ObjectPtrEqual>;
-  using CoreMap =
-      std::unordered_map<Var, CoreMask, ObjectPtrHash, ObjectPtrEqual>;
+                                       ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+  using CoreMap = std::unordered_map<Var, CoreMask, ffi::ObjectPtrHash,
+                                     ffi::ObjectPtrEqual>;
   CoreMask GetValueInputCoreMask(const TaskNode *task) const {
     CoreMask result = kCoreAll;
     for (const Var &var : task->GetReadVars())
       result &= GetValueCoreMask(var, task);
-    for (const BufferRegion &region : task->GetReadRegions()) {
+    for (const TensorRegion &region : task->GetReadRegions()) {
       if (IsRegisterRegion(region))
-        result &= GetValueCoreMask(region->buffer->data, task);
+        result &= GetValueCoreMask(task->StorageRoot(region->source), task);
     }
     return result;
   }
 
-  CoreMask GetRegionIndexCoreMask(const BufferRegion &region,
+  CoreMask GetRegionIndexCoreMask(const TensorRegion &region,
                                   const TaskNode *reader) const {
     CoreMask result = kCoreAll;
     for (const Range &range : region->region) {
-      result &= GetExpressionCoreMask(range->min, reader);
+      result &= GetExpressionCoreMask(range->begin, reader);
       result &= GetExpressionCoreMask(range->extent, reader);
     }
     return result;
@@ -629,9 +718,9 @@ inline void ApplyTaskResourceUsage(const TaskResourceUsage &usage,
 
 inline void ApplyTaskAccesses(const TaskAccessInfo &accesses, TaskNode *task) {
   ICHECK(task != nullptr);
-  for (const BufferRegion &region : accesses.read_regions)
+  for (const TensorRegion &region : accesses.read_regions)
     task->AddReadRegion(region);
-  for (const BufferRegion &region : accesses.write_regions)
+  for (const TensorRegion &region : accesses.write_regions)
     task->AddWriteRegion(region);
   auto pitches = task->GetL0Pitches();
   for (const auto &[storage, pitch] : accesses.l0_pitches)

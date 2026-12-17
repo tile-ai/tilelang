@@ -32,18 +32,24 @@
 
 #include <tvm/ffi/extra/base.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/function.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/buffer.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include "./auto_schedule/ir_structure.h"
 #include "./auto_schedule/kernel_rewriter.h"
+#include "./auto_schedule/scheduled_tir.h"
 #include "./auto_schedule/task_analysis.h"
 #include "./auto_schedule/task_annotations.h"
 #include "./estimate_latency.h"
@@ -53,9 +59,17 @@
 #include "ascend/op/nd2nz.h"
 #include "ascend/op/utils.h"
 #include "ascend/transform/attr.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/copy.h"
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
+#include "op/operator.h"
+#include "op/tl_ops.h"
+#include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
 
@@ -63,7 +77,7 @@ namespace tvm {
 namespace tl {
 
 using namespace tirx;
-using namespace tirx::transform;
+using namespace tvm::transform;
 using namespace ascend;
 using ffi::GetRef;
 using ffi::String;
@@ -89,7 +103,7 @@ struct MteGeometry {
 };
 
 using Hf32ModeMap =
-    std::unordered_map<Call, uint8_t, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Call, uint8_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
 
 // Track the mode reaching each GEMM before estimating individual Task markers.
 // Keep branch conditions in the state: MaterializeScheduleUnits can split a
@@ -97,84 +111,98 @@ using Hf32ModeMap =
 // Loop backedges join possible modes; an ambiguous mode uses the FP32 cost.
 class Hf32ModeAnalyzer : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static constexpr uint8_t kDisabled = 1;
   static constexpr uint8_t kEnabled = 2;
 
   static Hf32ModeMap Analyze(const Stmt &body) {
-    Hf32ModeAnalyzer analyzer;
-    analyzer(body);
-    return std::move(analyzer.modes_);
+    auto impl = ffi::make_object<Hf32ModeAnalyzer>();
+    impl->Visit(body);
+    return std::move(impl->modes_);
   }
 
 private:
-  static PrimExpr Mode(uint8_t modes) {
-    return IntImm(DataType::Int(32), modes);
-  }
+  static PrimExpr Mode(uint8_t modes) { return IntImm::Int32(modes); }
 
   uint8_t PossibleModes() {
-    if (analyzer_.CanProve(state_ == kDisabled))
+    if (analyzer_.CanProve(state_ == Mode(kDisabled)))
       return kDisabled;
-    if (analyzer_.CanProve(state_ == kEnabled))
+    if (analyzer_.CanProve(state_ == Mode(kEnabled)))
       return kEnabled;
     return kDisabled | kEnabled;
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tl::ascend_set_hf32_mode())) {
-      ICHECK_EQ(op->args.size(), 1);
-      const auto *mode = op->args[0].as<IntImmNode>();
-      ICHECK(mode && mode->value >= 0 && mode->value <= 2)
+      ICHECK_EQ(op->args.size(), 1U);
+      const auto *mode = op->args[0].as<IntImmObj>();
+      int64_t mode_val = mode ? tl::IntImmVal(mode) : -1;
+      ICHECK(mode && mode_val >= 0 && mode_val <= 2)
           << "HF32 mode must be a constant in {0, 1, 2}";
-      state_ = Mode(mode->value == 0 ? kDisabled : kEnabled);
+      state_ = Mode(mode_val == 0 ? kDisabled : kEnabled);
     } else if (op->op.same_as(Op::Get("tl.tileop.gemm")) ||
                op->op.same_as(Op::Get("tl.tileop.gemm_blockscaled"))) {
       modes_[GetRef<Call>(op)] |= PossibleModes();
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const BindNode *op) final {
-    VisitExpr(op->value);
-    if (op->var.dtype().is_scalar() && !op->var.dtype().is_handle()) {
-      // A normalized condition is a snapshot. Distinct mutable reads must
-      // not become equal merely because their expressions look the same.
-      analyzer_.Bind(op->var, FreshenMutableReads()(op->value),
-                     /*allow_override=*/true);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto intr = Visit(op->value))
+      return intr;
+    if (op->var->ty.as<PrimTypeObj>() != nullptr) {
+      if (auto prim_val = op->value.as<PrimExpr>()) {
+        // A normalized condition is a snapshot. Distinct mutable reads must
+        // not become equal merely because their expressions look the same.
+        analyzer_.Bind(op->var, FreshenMutableReads()(prim_val.value()),
+                       /*allow_override=*/true);
+      }
     }
+    return std::nullopt;
   }
 
-  void VisitConditional(const PrimExpr &condition, const Stmt &then_case,
-                        const Optional<Stmt> &else_case = std::nullopt) {
-    VisitExpr(condition);
+  ffi::Optional<ffi::VisitInterrupt>
+  VisitConditional(const PrimExpr &condition, const Stmt &then_case,
+                   const ffi::Optional<Stmt> &else_case = std::nullopt) {
+    if (auto intr = Visit(condition))
+      return intr;
     PrimExpr guard = analyzer_.Simplify(FreshenMutableReads()(condition));
     if (analyzer_.CanProve(guard)) {
-      VisitStmt(then_case);
-      return;
+      return Visit(then_case);
     }
-    if (analyzer_.CanProve(Not(guard))) {
-      if (else_case)
-        VisitStmt(else_case.value());
-      return;
+    if (analyzer_.CanProve(prim::Not(guard))) {
+      if (else_case.has_value())
+        return Visit(else_case.value());
+      return std::nullopt;
     }
     PrimExpr incoming = state_;
-    PrimExpr then_out;
+    PrimExpr then_out{ffi::UnsafeInit{}};
     {
-      With<arith::ConstraintContext> context(&analyzer_, guard);
+      auto context = analyzer_.WithConstraint(guard);
       state_ = analyzer_.Simplify(incoming);
-      VisitStmt(then_case);
+      if (auto intr = Visit(then_case))
+        return intr;
       then_out = state_;
     }
     {
-      With<arith::ConstraintContext> context(&analyzer_, Not(guard));
+      auto context = analyzer_.WithConstraint(prim::Not(guard));
       state_ = analyzer_.Simplify(incoming);
-      if (else_case)
-        VisitStmt(else_case.value());
+      if (else_case.has_value()) {
+        if (auto intr = Visit(else_case.value()))
+          return intr;
+      }
     }
-    state_ = analyzer_.Simplify(Select(guard, then_out, state_));
+    state_ = analyzer_.Simplify(prim::Select(guard, then_out, state_));
+    return std::nullopt;
   }
 
-  void VisitStmt_(const IfThenElseNode *op) final {
-    VisitConditional(op->condition, op->then_case, op->else_case);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+    ffi::Optional<Stmt> else_stmt;
+    if (op->else_case.has_value())
+      else_stmt = Stmt(op->else_case.value());
+    return VisitConditional(op->condition, op->then_case, else_stmt);
   }
 
   void AnalyzeLoop(const Stmt &body, bool must_execute) {
@@ -186,7 +214,7 @@ private:
     // after at most three visits, including the final unchanged state.
     for (int i = 0; i < 3; ++i) {
       state_ = Mode(header);
-      VisitStmt(body);
+      Visit(body);
       uint8_t body_out = PossibleModes();
       uint8_t next = incoming | body_out;
       if (next == header) {
@@ -198,35 +226,30 @@ private:
     LOG(FATAL) << "HF32 mode analysis failed to converge";
   }
 
-  void VisitStmt_(const ForNode *op) final {
-    if (analyzer_.CanProve(op->extent <= 0))
-      return;
-    if (analyzer_.CanProve(op->extent == 1)) {
-      VisitStmt(op->body);
-      return;
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+    if (analyzer_.CanProve(extent <= tl::MakeZero(extent.ty())))
+      return std::nullopt;
+    if (analyzer_.CanProve(extent == tl::MakeOne(extent.ty()))) {
+      return Visit(op->body);
     }
-    AnalyzeLoop(op->body, analyzer_.CanProve(op->extent > 0));
+    AnalyzeLoop(op->body,
+                analyzer_.CanProve(extent > tl::MakeZero(extent.ty())));
+    return std::nullopt;
   }
 
-  void VisitStmt_(const WhileNode *op) final {
-    VisitExpr(op->condition);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *op) final {
+    if (auto intr = Visit(op->condition))
+      return intr;
     AnalyzeLoop(op->body, false);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    if (op->init) {
-      uint8_t incoming = PossibleModes();
-      VisitStmt(op->init.value());
-      state_ = Mode(PossibleModes() | incoming);
-    }
-    VisitStmt(op->body);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    VisitConditional(op->predicate, op->block);
-  }
-
-  arith::Analyzer analyzer_;
+  AnalyzerContext analyzer_;
   PrimExpr state_{Mode(kDisabled)};
   Hf32ModeMap modes_;
 };
@@ -239,7 +262,7 @@ struct TaskCostFeatures {
     int64_t m;
     int64_t n;
     int64_t k;
-    DataType input_dtype;
+    PrimType input_dtype{ffi::UnsafeInit{}};
     bool hf32;
     bool blockscaled;
   };
@@ -360,24 +383,19 @@ private:
   // Read `tl.vf_latency` annotation from SIMT_VF / SIMD_VF blocks within
   // the task. Returns 0 when no annotation is present.
   static int64_t ReadVFLatencyFromBlocks(const TaskNode *task) {
-    struct VFLatencyReader : public StmtVisitor {
-      void VisitStmt_(const SBlockNode *op) override {
-        if (op->name_hint == "SIMT_VF" || op->name_hint == "SIMD_VF") {
-          auto it = op->annotations.find("tl.vf_latency");
-          if (it != op->annotations.end()) {
-            if (auto *imm = (*it).second.as<IntImmNode>()) {
-              latency = std::max(latency, imm->value);
+    int64_t latency = 0;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        task->stmt,
+        [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
+          if (ascend::IsVFRegion(op)) {
+            if (auto val =
+                    tl::TryGetIntAnnotation(op->attrs->dict, "tl.vf_latency")) {
+              latency = std::max(latency, *val);
             }
           }
-        }
-        StmtVisitor::VisitStmt_(op);
-      }
-      int64_t latency{0};
-    };
-
-    VFLatencyReader reader;
-    reader(task->stmt);
-    return reader.latency;
+          return ffi::WalkResult::Advance();
+        });
+    return latency;
   }
 
   // Classification of (scope -> scope) for an MTE-style copy. Matches the
@@ -695,7 +713,7 @@ private:
   // transpose groups. Full FP32 on A5 has K parallelism 1; HF32 has 8.
   int64_t CubeOperations(const TaskCostFeatures::CubeShape &shape) const {
     int64_t k_group = 256 / shape.input_dtype.bits();
-    if (shape.input_dtype.is_float() && shape.input_dtype.bits() == 32)
+    if (tl::IsFloatType(shape.input_dtype) && shape.input_dtype.bits() == 32)
       k_group = shape.hf32 ? 8 : 1;
     auto align = [](int64_t extent, int64_t group) {
       return ((extent + group - 1) / group) * group;
@@ -711,26 +729,26 @@ private:
   }
 
   // Throughput in operations/cycle, matching the rounded operation count.
-  int64_t CubeThroughputFor(DataType dtype, bool hf32 = false,
+  int64_t CubeThroughputFor(PrimType dtype, bool hf32 = false,
                             bool blockscaled = false) const {
-    if (blockscaled && dtype.is_float4_e2m1fn())
+    if (blockscaled && dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn))
       return params_.cube_throughput_mxfp4;
-    if (dtype.is_float16())
+    if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) && dtype.bits() == 16)
       return params_.cube_throughput_fp16 ? params_.cube_throughput_fp16
                                           : params_.cube_fallback_throughput;
-    if (dtype.is_bfloat16())
+    if (dtype.MatchesCode(DLDataTypeCode::kDLBfloat) && dtype.bits() == 16)
       return params_.cube_throughput_bf16 ? params_.cube_throughput_bf16
                                           : params_.cube_fallback_throughput;
-    if (dtype.is_float() && dtype.bits() == 32) {
+    if (tl::IsFloatType(dtype) && dtype.bits() == 32) {
       int64_t throughput =
           hf32 ? params_.cube_throughput_hf32 : params_.cube_throughput_fp32;
       ICHECK_GT(throughput, 0) << "FP32/HF32 Cube throughput must be positive";
       return throughput;
     }
-    if (dtype.is_float8() || (dtype.is_float() && dtype.bits() == 8))
+    if (tl::IsFloatType(dtype) && dtype.bits() == 8)
       return params_.cube_throughput_fp8 ? params_.cube_throughput_fp8
                                          : params_.cube_fallback_throughput;
-    if (dtype.is_int() && dtype.bits() == 8)
+    if (tl::IsIntType(dtype) && dtype.bits() == 8)
       return params_.cube_throughput_int8 ? params_.cube_throughput_int8
                                           : params_.cube_fallback_throughput;
     return params_.cube_fallback_throughput;
@@ -738,7 +756,7 @@ private:
 
   // Ascend latency / II estimation entry point.
   void EstimateAscend(TaskNode *task, const TaskCostFeatures &cost_features,
-                      arith::Analyzer *analyzer) {
+                      AnalyzerContext *analyzer) {
     uint16_t pipe_mask = task->GetPipeMask();
     bool has_mte1 = pipe_mask & static_cast<uint16_t>(ResourcePipe::kMTE1);
     bool has_mte2 = pipe_mask & static_cast<uint16_t>(ResourcePipe::kMTE2);
@@ -841,9 +859,11 @@ private:
         add_memory_access(path, completion_latency, ii_bytes, ii_bandwidth);
       }
     } else {
-      auto visit_region = [&](const BufferRegion &region, bool is_read) {
-        const Buffer &buffer = region->buffer;
-        String scope = buffer.scope();
+      auto visit_region = [&](const TensorRegion &region, bool is_read) {
+        auto tv = region->source.as<tirx::TensorVar>();
+        if (!tv.has_value())
+          return;
+        String scope = tv.value().scope().name();
         AscendPath path = ClassifyRegion(scope, pipe_mask, is_read);
         int64_t bytes = CalculateAccessBytes(region, analyzer);
         if (IsAivMtePath(path)) {
@@ -888,10 +908,12 @@ private:
         // Bandwidth-bound path: total bytes the VALU consumes / valu_bandwidth.
         int64_t valu_bytes = 0;
         for (const auto &r : task->GetReadRegions()) {
-          String scope = r->buffer.scope();
-          if (scope == "local" || scope == "local.fragment" ||
-              scope == "shared" || scope == "shared.dyn") {
-            valu_bytes += CalculateAccessBytes(r, analyzer);
+          if (auto tv = r->source.as<tirx::TensorVar>()) {
+            String scope = tv.value().scope().name();
+            if (scope == "local" || scope == "local.fragment" ||
+                scope == "shared" || scope == "shared.dyn") {
+              valu_bytes += CalculateAccessBytes(r, analyzer);
+            }
           }
         }
         int64_t bw_latency = safe_div_ceil(valu_bytes, params_.valu_bandwidth);
@@ -916,7 +938,7 @@ private:
                                                  shape.blockscaled);
           if (shape.blockscaled) {
             base_latency = std::max(base_latency, params_.cube_mx_base_latency);
-          } else if (shape.input_dtype.is_float() &&
+          } else if (tl::IsFloatType(shape.input_dtype) &&
                      shape.input_dtype.bits() == 32) {
             base_latency =
                 std::max(base_latency, params_.cube_fp32_base_latency);
@@ -929,7 +951,7 @@ private:
         // Single unit mad fallback.
         int64_t unit_ops =
             params_.cube_unit_m * params_.cube_unit_k * params_.cube_unit_n;
-        int64_t throughput = CubeThroughputFor(DataType::Float(16));
+        int64_t throughput = CubeThroughputFor(PrimType::Float(16));
         matmul_latency =
             params_.cube_base_latency + safe_div_ceil(unit_ops, throughput);
       }
@@ -996,421 +1018,455 @@ private:
   }
 
   // VALU operation counter.
-  class OperationCounter : public StmtExprVisitor {
+  class OperationCounter {
   public:
-    // Loop dimension information
-    struct LoopDimension {
-      int64_t trip_count;
-      int depth;
-    };
-
-    int64_t total_latency = 0;
-    const AscendLatencyParams *params = nullptr;
-
-    // Track loop dimensions for loop-invariant detection
-    std::vector<LoopDimension> loop_stack;
-    std::unordered_map<const VarNode *, int> var_to_depth;
-
     explicit OperationCounter(const AscendLatencyParams *params)
-        : params(params) {}
+        : impl_(ffi::make_object<Impl>(params)) {}
 
-    // Operator to visit a statement
-    void operator()(const Stmt &stmt) { VisitStmt(stmt); }
+    void operator()(const Stmt &stmt) { impl_->Visit(stmt); }
 
-    // Get estimated latency
-    int64_t GetEstimatedLatency() const { return total_latency; }
+    int64_t GetEstimatedLatency() const { return impl_->total_latency; }
 
-    // Helper function to update latency for an operation based on throughput
-    void update_operation(
-        int64_t throughput,
-        const std::unordered_set<const VarNode *> &contained_vars) {
-      int64_t effective_factor =
-          CalculateEffectiveParallelFactor(contained_vars);
+  private:
+    class Impl : public StmtExprVisitor {
+    public:
+      using StmtExprVisitor::Visit;
+      using StmtExprVisitor::Visit_;
 
-      if (throughput > 0) {
-        int64_t cycles_for_operations =
-            (effective_factor + throughput - 1) / throughput;
-        total_latency += std::max<int64_t>(cycles_for_operations, 1);
-      } else {
-        total_latency += 1;
-      }
-    }
-
-    // Analyze which loop variables are contained in an expression
-    std::unordered_set<const VarNode *>
-    AnalyzeContainedLoopVars(const PrimExpr &expr) {
-      class VarCollector : public ExprVisitor {
-      public:
-        const std::unordered_map<const VarNode *, int> &var_to_depth;
-        std::unordered_set<const VarNode *> collected_vars;
-
-        VarCollector(
-            const std::unordered_map<const VarNode *, int> &var_to_depth)
-            : var_to_depth(var_to_depth) {}
-
-        void VisitExpr_(const VarNode *op) final {
-          if (var_to_depth.count(op)) {
-            collected_vars.insert(op);
-          }
-          ExprVisitor::VisitExpr_(op);
-        }
+      // Loop dimension information
+      struct LoopDimension {
+        int64_t trip_count;
+        int depth;
       };
 
-      VarCollector collector(var_to_depth);
-      collector(expr);
-      return collector.collected_vars;
-    }
+      int64_t total_latency = 0;
+      const AscendLatencyParams *params = nullptr;
 
-    // Calculate effective parallel factor based on contained loop variables
-    int64_t CalculateEffectiveParallelFactor(
-        const std::unordered_set<const VarNode *> &contained_vars) {
-      if (contained_vars.empty()) {
-        return 1; // Completely loop-invariant
-      }
+      // Track loop dimensions for loop-invariant detection
+      std::vector<LoopDimension> loop_stack;
+      std::unordered_map<const VarObj *, int> var_to_depth;
 
-      // Find the maximum depth of contained loop variables
-      int max_depth = -1;
-      for (const VarNode *var : contained_vars) {
-        auto it = var_to_depth.find(var);
-        if (it != var_to_depth.end()) {
-          max_depth = std::max(max_depth, it->second);
-        }
-      }
+      explicit Impl(const AscendLatencyParams *params) : params(params) {}
 
-      // Calculate effective parallel factor: product of trip counts for loops
-      // with depth <= max_depth
-      int64_t effective_factor = 1;
-      for (const auto &loop : loop_stack) {
-        if (loop.depth <= max_depth) {
-          effective_factor *= loop.trip_count;
-        }
-      }
+      // Helper function to update latency for an operation based on throughput
+      void update_operation(
+          int64_t throughput,
+          const std::unordered_set<const VarObj *> &contained_vars) {
+        int64_t effective_factor =
+            CalculateEffectiveParallelFactor(contained_vars);
 
-      return effective_factor;
-    }
-
-    void VisitExpr_(const AddNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->add_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const SubNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->sub_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const MulNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->mul_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const DivNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->div_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const ModNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->mod_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const FloorDivNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->div_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const FloorModNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->mod_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const LTNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->cmp_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const LENode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->cmp_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const GTNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->cmp_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const GENode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->cmp_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const EQNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->cmp_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const NENode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->cmp_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const AndNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->logic_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const OrNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->logic_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const NotNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->logic_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const MinNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->min_max_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const MaxNode *op) final {
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
-      update_operation(params->min_max_throughput, contained_vars);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    int64_t EstimateNd2NzScatterLatency(const CallNode *op) const {
-      // InsertNd2Nz validates this template contract before EstimateLatency.
-      ICHECK_EQ(op->args.size(), 7U);
-      const int64_t *rows = as_const_int(op->args[2]);
-      const int64_t *cols = as_const_int(op->args[3]);
-      const auto *dst_dtype = op->args[6].as<StringImmNode>();
-      const auto *src_dtype = op->args[5].as<StringImmNode>();
-      ICHECK(rows && cols && src_dtype && dst_dtype)
-          << "ND->NZ scatter requires static shape and dtype arguments: "
-          << GetRef<Call>(op);
-      ICHECK_GT(*rows, 0);
-      ICHECK_GT(*cols, 0);
-      ICHECK(src_dtype->value == "float" || src_dtype->value == "half" ||
-             src_dtype->value == "bfloat16_t");
-
-      const AscendLatencyParams::Nd2NzLatencyParams *profile =
-          &params->nd2nz_same_dtype;
-      if (src_dtype->value != dst_dtype->value) {
-        if (src_dtype->value == "bfloat16_t" && dst_dtype->value == "float") {
-          profile = &params->nd2nz_bf16_to_f32;
+        if (throughput > 0) {
+          int64_t cycles_for_operations =
+              (effective_factor + throughput - 1) / throughput;
+          total_latency += std::max<int64_t>(cycles_for_operations, 1);
         } else {
-          ICHECK(src_dtype->value == "float" &&
-                 dst_dtype->value == "bfloat16_t")
-              << "Unsupported ND->NZ scatter dtype conversion: "
-              << src_dtype->value << " -> " << dst_dtype->value;
-          profile = &params->nd2nz_f32_to_bf16;
+          total_latency += 1;
         }
       }
 
-      int64_t vector_elements = src_dtype->value == "float" ? 64 : 128;
-      int64_t passes = *cols / vector_elements + (*cols % vector_elements != 0);
-      int64_t row_iterations =
-          CheckedSerialTaskMultiply(*rows, passes, "ND->NZ row iterations");
-      int64_t row_cycles_x4 = CheckedSerialTaskMultiply(
-          row_iterations, profile->row_cycles_x4, "ND->NZ row cycles");
-      int64_t cycles = CheckedSerialTaskAdd(
-          profile->setup_cycles,
-          CheckedSerialTaskMultiply(passes, profile->pass_cycles,
-                                    "ND->NZ pass cycles"),
-          "ND->NZ setup cycles");
-      cycles = CheckedSerialTaskAdd(
-          cycles, row_cycles_x4 / 4 + (row_cycles_x4 % 4 != 0),
-          "ND->NZ scatter latency");
-      return std::max(profile->min_cycles, cycles);
-    }
+      // Analyze which loop variables are contained in an expression
+      std::unordered_set<const VarObj *>
+      AnalyzeContainedLoopVars(const Expr &expr) {
+        class VarCollector : public ExprVisitor {
+        public:
+          using ExprVisitor::Visit;
+          using ExprVisitor::Visit_;
 
-    void VisitExpr_(const CallNode *op) final {
-      if (op->op.same_as(tl::ascend_nd2nz_scatter())) {
-        // This opaque helper's loops, conversions and stores are absent from
-        // TIR. Count the full template, including repeated calls inside a VF.
-        // Access-pointer descriptors are not extra vector operations.
-        int64_t cycles = EstimateNd2NzScatterLatency(op);
+          const std::unordered_map<const VarObj *, int> &var_to_depth;
+          std::unordered_set<const VarObj *> collected_vars;
+
+          explicit VarCollector(
+              const std::unordered_map<const VarObj *, int> &var_to_depth)
+              : var_to_depth(var_to_depth) {}
+
+          ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
+            if (var_to_depth.count(op)) {
+              collected_vars.insert(op);
+            }
+            return ExprVisitor::Visit_(op);
+          }
+        };
+
+        auto collector = ffi::make_object<VarCollector>(var_to_depth);
+        collector->Visit(expr);
+        return collector->collected_vars;
+      }
+
+      // Calculate effective parallel factor based on contained loop variables
+      int64_t CalculateEffectiveParallelFactor(
+          const std::unordered_set<const VarObj *> &contained_vars) {
+        if (contained_vars.empty()) {
+          return 1; // Completely loop-invariant
+        }
+
+        // Find the maximum depth of contained loop variables
+        int max_depth = -1;
+        for (const VarObj *var : contained_vars) {
+          auto it = var_to_depth.find(var);
+          if (it != var_to_depth.end()) {
+            max_depth = std::max(max_depth, it->second);
+          }
+        }
+
+        // Calculate effective parallel factor: product of trip counts for
+        // loops with depth <= max_depth
+        int64_t effective_factor = 1;
         for (const auto &loop : loop_stack) {
-          cycles = CheckedSerialTaskMultiply(cycles, loop.trip_count,
-                                             "ND->NZ loop latency");
+          if (loop.depth <= max_depth) {
+            effective_factor *= loop.trip_count;
+          }
         }
-        total_latency =
-            CheckedSerialTaskAdd(total_latency, cycles, "ND->NZ task latency");
-        return;
+
+        return effective_factor;
       }
-      auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<PrimExpr>(op));
 
-      // Check for special math functions by name
-      if (op->op.as<OpNode>()) {
-        auto op_node = op->op.as<OpNode>();
-        std::string op_name = op_node->name;
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::AddObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->add_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
 
-        // Check for special math functions
-        if (op_name == "exp2" || op_name == "log2" || op_name == "exp" ||
-            op_name == "log" || op_name == "sin" || op_name == "cos" ||
-            op_name == "tan" || op_name == "asin" || op_name == "acos" ||
-            op_name == "atan" || op_name == "sinh" || op_name == "cosh" ||
-            op_name == "tanh" || op_name == "sqrt" || op_name == "rsqrt" ||
-            op_name == "pow" || op_name == "erf" || op_name == "sigmoid") {
-          // Special math functions have lower throughput
-          update_operation(params->special_func_throughput, contained_vars);
-        } else if (op_name.find("copy") != std::string::npos ||
-                   op_name.find("gemm") != std::string::npos) {
-          // Data movement and Cube latency are modeled separately.
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::SubObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->sub_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::MulObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->mul_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::DivObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->div_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::ModObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->mod_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt>
+      Visit_(const prim::FloorDivObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->div_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt>
+      Visit_(const prim::FloorModObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->mod_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::LTObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->cmp_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::LEObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->cmp_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::GTObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->cmp_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::GEObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->cmp_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::EQObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->cmp_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::NEObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->cmp_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::AndObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->logic_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::OrObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->logic_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::NotObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->logic_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::MinObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->min_max_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::MaxObj *op) final {
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        update_operation(params->min_max_throughput, contained_vars);
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      int64_t EstimateNd2NzScatterLatency(const CallObj *op) const {
+        // InsertNd2Nz validates this template contract before EstimateLatency.
+        ICHECK_EQ(op->args.size(), 7U);
+        std::optional<int64_t> rows;
+        if (auto e = op->args[2].as<PrimExpr>())
+          rows = tl::AsConstInt(e.value());
+        std::optional<int64_t> cols;
+        if (auto e = op->args[3].as<PrimExpr>())
+          cols = tl::AsConstInt(e.value());
+        const auto *dst_dtype = op->args[6].as<StringImmObj>();
+        const auto *src_dtype = op->args[5].as<StringImmObj>();
+        ICHECK(rows.has_value() && cols.has_value() && src_dtype && dst_dtype)
+            << "ND->NZ scatter requires static shape and dtype arguments: "
+            << GetRef<Call>(op);
+        ICHECK_GT(*rows, 0);
+        ICHECK_GT(*cols, 0);
+        ICHECK(src_dtype->value == "float" || src_dtype->value == "half" ||
+               src_dtype->value == "bfloat16_t");
+
+        const AscendLatencyParams::Nd2NzLatencyParams *profile =
+            &params->nd2nz_same_dtype;
+        if (src_dtype->value != dst_dtype->value) {
+          if (src_dtype->value == "bfloat16_t" && dst_dtype->value == "float") {
+            profile = &params->nd2nz_bf16_to_f32;
+          } else {
+            ICHECK(src_dtype->value == "float" &&
+                   dst_dtype->value == "bfloat16_t")
+                << "Unsupported ND->NZ scatter dtype conversion: "
+                << src_dtype->value << " -> " << dst_dtype->value;
+            profile = &params->nd2nz_f32_to_bf16;
+          }
+        }
+
+        int64_t vector_elements = src_dtype->value == "float" ? 64 : 128;
+        int64_t passes =
+            *cols / vector_elements + (*cols % vector_elements != 0);
+        int64_t row_iterations =
+            CheckedSerialTaskMultiply(*rows, passes, "ND->NZ row iterations");
+        int64_t row_cycles_x4 = CheckedSerialTaskMultiply(
+            row_iterations, profile->row_cycles_x4, "ND->NZ row cycles");
+        int64_t cycles = CheckedSerialTaskAdd(
+            profile->setup_cycles,
+            CheckedSerialTaskMultiply(passes, profile->pass_cycles,
+                                      "ND->NZ pass cycles"),
+            "ND->NZ setup cycles");
+        cycles = CheckedSerialTaskAdd(
+            cycles, row_cycles_x4 / 4 + (row_cycles_x4 % 4 != 0),
+            "ND->NZ scatter latency");
+        return std::max(profile->min_cycles, cycles);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+        if (op->op.same_as(tl::ascend_nd2nz_scatter())) {
+          // This opaque helper's loops, conversions and stores are absent from
+          // TIR. Count the full template, including repeated calls inside a VF.
+          // Access-pointer descriptors are not extra vector operations.
+          int64_t cycles = EstimateNd2NzScatterLatency(op);
+          for (const auto &loop : loop_stack) {
+            cycles = CheckedSerialTaskMultiply(cycles, loop.trip_count,
+                                               "ND->NZ loop latency");
+          }
+          total_latency = CheckedSerialTaskAdd(total_latency, cycles,
+                                               "ND->NZ task latency");
+          return std::nullopt;
+        }
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+
+        // Check for special math functions by name
+        if (const auto *op_node = op->op.as<OpObj>()) {
+          std::string op_name = std::string(op_node->name);
+          if (op_name.rfind("prim.", 0) == 0) {
+            op_name = op_name.substr(5);
+          }
+
+          // Check for special math functions
+          if (op_name == "exp2" || op_name == "log2" || op_name == "exp" ||
+              op_name == "log" || op_name == "sin" || op_name == "cos" ||
+              op_name == "tan" || op_name == "asin" || op_name == "acos" ||
+              op_name == "atan" || op_name == "sinh" || op_name == "cosh" ||
+              op_name == "tanh" || op_name == "sqrt" || op_name == "rsqrt" ||
+              op_name == "pow" || op_name == "erf" || op_name == "sigmoid") {
+            // Special math functions have lower throughput
+            update_operation(params->special_func_throughput, contained_vars);
+          } else if (op_name.find("copy") != std::string::npos ||
+                     op_name.find("gemm") != std::string::npos) {
+            // Data movement and Cube latency are modeled separately.
+          } else {
+            update_operation(params->default_operation_throughput,
+                             contained_vars);
+          }
         } else {
           update_operation(params->default_operation_throughput,
                            contained_vars);
         }
-      } else {
-        update_operation(params->default_operation_throughput, contained_vars);
+        // Visit arguments
+        return StmtExprVisitor::Visit_(op);
       }
-      // Visit arguments
-      StmtExprVisitor::VisitExpr_(op);
-    }
 
-    void VisitStmt_(const ForNode *op) final {
-      // Calculate trip count for the loop
-      int64_t trip_count = 1;
-      PrimExpr loop_extent = op->extent;
-      PrimExpr loop_step = op->step.has_value() ? op->step.value()
-                                                : IntImm(DataType::Int(32), 1);
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+        // Calculate trip count for the loop
+        int64_t trip_count = 1;
+        PrimExpr loop_extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+        PrimExpr loop_step = op->step;
 
-      // Try to get constant values
-      if (const int64_t *extent_ptr = as_const_int(loop_extent)) {
-        if (const int64_t *step_ptr = as_const_int(loop_step)) {
-          int64_t extent = *extent_ptr;
-          int64_t step = *step_ptr;
-          if (step > 0) {
-            // ceil(extent / step) = (extent + step - 1) / step
-            trip_count = (extent + step - 1) / step;
+        // Try to get constant values
+        if (auto extent_opt = tl::AsConstInt(loop_extent)) {
+          if (auto step_opt = tl::AsConstInt(loop_step)) {
+            int64_t extent = *extent_opt;
+            int64_t step = *step_opt;
+            if (step > 0) {
+              // ceil(extent / step) = (extent + step - 1) / step
+              trip_count = (extent + step - 1) / step;
+            } else {
+              trip_count = extent; // Invalid step, use extent
+            }
           } else {
-            trip_count = extent; // Invalid step, use extent
+            trip_count = 100; // Non-constant step, use default
           }
         } else {
-          trip_count = 100; // Non-constant step, use default
+          trip_count = 100; // Non-constant extent, use default
         }
-      } else {
-        trip_count = 100; // Non-constant extent, use default
+
+        // Create loop dimension information
+        LoopDimension loop_dim{.trip_count = trip_count,
+                               .depth = static_cast<int>(loop_stack.size())};
+
+        // Push loop onto stack and update mapping
+        loop_stack.push_back(loop_dim);
+        var_to_depth[op->var.get()] = loop_dim.depth;
+
+        // Visit loop body
+        auto intr = StmtExprVisitor::Visit_(op);
+
+        // Pop loop from stack
+        var_to_depth.erase(op->var.get());
+        loop_stack.pop_back();
+        return intr;
       }
 
-      // Create loop dimension information
-      LoopDimension loop_dim{.trip_count = trip_count,
-                             .depth = static_cast<int>(loop_stack.size())};
-
-      // Push loop onto stack and update mapping
-      loop_stack.push_back(loop_dim);
-      var_to_depth[op->loop_var.get()] = loop_dim.depth;
-
-      // Visit loop body
-      StmtExprVisitor::VisitStmt_(op);
-
-      // Pop loop from stack
-      var_to_depth.erase(op->loop_var.get());
-      loop_stack.pop_back();
-    }
-
-    void VisitStmt_(const EvaluateNode *op) final {
-      if (op->value.defined()) {
-        StmtExprVisitor::VisitExpr(op->value);
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+        if (op->value.defined()) {
+          return Visit(op->value);
+        }
+        return std::nullopt;
       }
-    }
 
-    void VisitStmt_(const BufferStoreNode *op) final {
-      // Count operations in indices
-      for (const auto &index : op->indices) {
-        StmtExprVisitor::VisitExpr(index);
+      ffi::Optional<ffi::VisitInterrupt>
+      Visit_(const TensorStoreObj *op) final {
+        // Count operations in indices
+        for (const auto &index : op->indices) {
+          if (auto intr = Visit(index))
+            return intr;
+        }
+        // Count operations in value
+        return Visit(op->value);
       }
-      // Count operations in value
-      StmtExprVisitor::VisitExpr(op->value);
-    }
 
-    void VisitStmt_(const SeqStmtNode *op) final {
-      for (const auto &child : op->seq) {
-        StmtExprVisitor::VisitStmt(child);
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const SeqStmtObj *op) final {
+        for (const auto &child : op->seq) {
+          if (auto intr = Visit(child))
+            return intr;
+        }
+        return std::nullopt;
       }
-    }
 
-    void VisitStmt_(const AttrStmtNode *op) final {
-      StmtExprVisitor::VisitStmt(op->body);
-    }
-
-    void VisitStmt_(const BindNode *op) final {
-      // Let binding: the value expression is evaluated once
-      StmtExprVisitor::VisitExpr(op->value);
-    }
-
-    void VisitStmt_(const IfThenElseNode *op) final {
-      VisitExpr(op->condition);
-
-      // For if-then-else branches, we need to take the maximum latency of both
-      // paths Save current latency
-      int64_t old_latency = total_latency;
-
-      // Count latency in then branch
-      StmtExprVisitor::VisitStmt(op->then_case);
-      int64_t then_latency = total_latency;
-
-      // Restore latency and count else branch
-      total_latency = old_latency;
-      if (op->else_case) {
-        StmtExprVisitor::VisitStmt(op->else_case.value());
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+        // Let binding: the value expression is evaluated once
+        return Visit(op->value);
       }
-      int64_t else_latency = total_latency;
 
-      // Take the maximum of both branches
-      total_latency = old_latency + std::max(then_latency - old_latency,
-                                             else_latency - old_latency);
-    }
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+        if (auto intr = Visit(op->condition))
+          return intr;
 
-    void VisitStmt_(const SBlockNode *op) final {
-      StmtExprVisitor::VisitStmt(op->body);
-    }
+        // For if-then-else branches, we need to take the maximum latency of
+        // both paths Save current latency
+        int64_t old_latency = total_latency;
+
+        // Count latency in then branch
+        if (auto intr = Visit(op->then_case))
+          return intr;
+        int64_t then_latency = total_latency;
+
+        // Restore latency and count else branch
+        total_latency = old_latency;
+        if (op->else_case.has_value()) {
+          if (auto intr = Visit(op->else_case.value()))
+            return intr;
+        }
+        int64_t else_latency = total_latency;
+
+        // Take the maximum of both branches
+        total_latency = old_latency + std::max(then_latency - old_latency,
+                                               else_latency - old_latency);
+        return std::nullopt;
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+        return Visit(op->body);
+      }
+    };
+
+    ffi::ObjectPtr<Impl> impl_;
   };
 
   // Helper function to calculate total bytes accessed in a region.
-  int64_t CalculateAccessBytes(const BufferRegion &region,
-                               arith::Analyzer *analyzer) {
-    RegionElementUpperBound estimate = EstimateRegionElementUpperBound(
-        region->buffer, region->region, analyzer);
-    return ElementsToBytes(estimate.elements, DataType(region->buffer->dtype));
+  int64_t CalculateAccessBytes(const TensorRegion &region,
+                               AnalyzerContext *analyzer) {
+    auto tv = region->source.as<tirx::TensorVar>();
+    ICHECK(tv.has_value()) << "Expected TensorVar in TensorRegion, got "
+                           << region->source;
+    RegionElementUpperBound estimate =
+        EstimateRegionElementUpperBound(tv.value(), region->region, analyzer);
+    return ElementsToBytes(estimate.elements, tv.value().dtype());
   }
 };
 
 class CostFeatureAnalyzer : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static TaskCostFeatures Analyze(const Stmt &stmt,
-                                  arith::Analyzer *arith_analyzer,
+                                  AnalyzerContext *arith_analyzer,
                                   const Hf32ModeMap &hf32_modes) {
     ICHECK(arith_analyzer != nullptr);
-    CostFeatureAnalyzer analyzer(arith_analyzer, hf32_modes);
-    analyzer(stmt);
-    return analyzer.features_;
+    auto impl =
+        ffi::make_object<CostFeatureAnalyzer>(arith_analyzer, hf32_modes);
+    impl->Visit(stmt);
+    return std::move(impl->features_);
   }
 
-private:
-  CostFeatureAnalyzer(arith::Analyzer *arith_analyzer,
+  CostFeatureAnalyzer(AnalyzerContext *arith_analyzer,
                       const Hf32ModeMap &hf32_modes)
       : arith_analyzer_(arith_analyzer), hf32_modes_(hf32_modes) {}
 
+private:
   static int64_t SafeHalf(int64_t value) {
     if (value <= 0)
       return 0;
@@ -1425,7 +1481,7 @@ private:
                : lhs * rhs;
   }
 
-  static int SplitAxis(const Array<Range> &ranges, int dual_dst_ctl) {
+  static int SplitAxis(const ffi::Array<Range> &ranges, int dual_dst_ctl) {
     if (ranges.empty())
       return -1;
     if (ranges.size() == 1)
@@ -1433,24 +1489,24 @@ private:
     return static_cast<int>(ranges.size()) - 2 + (dual_dst_ctl == 1 ? 0 : 1);
   }
 
-  static Array<Range> ReplaceExtent(const Array<Range> &ranges, int axis,
-                                    const PrimExpr &extent) {
-    Array<Range> result;
+  static ffi::Array<Range> ReplaceExtent(const ffi::Array<Range> &ranges,
+                                         int axis, const PrimExpr &extent) {
+    ffi::Array<Range> result;
     result.reserve(ranges.size());
     for (size_t i = 0; i < ranges.size(); ++i) {
       result.push_back(static_cast<int>(i) == axis
-                           ? Range::FromMinExtent(ranges[i]->min, extent)
+                           ? Range::FromMinExtent(ranges[i]->begin, extent)
                            : ranges[i]);
     }
     return result;
   }
 
   MteGeometry InferMteGeometry(const AscendCopyNode *copy) const {
-    Array<Range> src_ranges = copy->src_range;
-    Array<Range> dst_ranges = copy->dst_range;
+    ffi::Array<Range> src_ranges = copy->src_range;
+    ffi::Array<Range> dst_ranges = copy->dst_range;
     if (src_ranges.empty() || dst_ranges.empty() ||
-        src_ranges.size() != copy->src->shape.size() ||
-        dst_ranges.size() != copy->dst->shape.size()) {
+        src_ranges.size() != copy->src.shape().size() ||
+        dst_ranges.size() != copy->dst.shape().size()) {
       return {};
     }
 
@@ -1473,8 +1529,8 @@ private:
       }
     }
 
-    int src_bits = copy->src->dtype.bits() * copy->src->dtype.lanes();
-    int dst_bits = copy->dst->dtype.bits() * copy->dst->dtype.lanes();
+    int src_bits = copy->src.dtype().bits() * copy->src.dtype().lanes();
+    int dst_bits = copy->dst.dtype().bits() * copy->dst.dtype().lanes();
     StridedLayout src_layout =
         StridedLayout::FromBufferRange(copy->src, src_ranges, src_bits)
             .Coalesce(arith_analyzer_);
@@ -1518,34 +1574,34 @@ private:
     if (src_row_elements <= 0 || dst_row_elements <= 0)
       return {kind, 0};
     int64_t src_row_bytes =
-        ElementsToBytes(src_row_elements, DataType(copy->src->dtype));
+        ElementsToBytes(src_row_elements, copy->src.dtype());
     int64_t dst_row_bytes =
-        ElementsToBytes(dst_row_elements, DataType(copy->dst->dtype));
+        ElementsToBytes(dst_row_elements, copy->dst.dtype());
     return {kind, std::min(src_row_bytes, dst_row_bytes)};
   }
 
   int64_t EstimateExprUpperBound(const PrimExpr &expr) const {
-    if (const int64_t *value = as_const_int(expr))
+    if (auto value = tl::AsConstInt(expr))
       return std::max<int64_t>(*value, 0);
-    arith::ConstIntBound bound = arith_analyzer_->const_int_bound(expr);
+    sym::ConstIntBound bound = arith_analyzer_->ConstIntBound(expr);
     if (bound->max_value >= 0 &&
-        bound->max_value != arith::ConstIntBound::kPosInf) {
+        bound->max_value != sym::ConstIntBound::kPosInf) {
       return bound->max_value;
     }
     return 1;
   }
 
   int64_t EstimateExprPositiveLowerBound(const PrimExpr &expr) const {
-    if (const int64_t *value = as_const_int(expr))
+    if (auto value = tl::AsConstInt(expr))
       return std::max<int64_t>(*value, 0);
-    arith::ConstIntBound bound = arith_analyzer_->const_int_bound(expr);
+    sym::ConstIntBound bound = arith_analyzer_->ConstIntBound(expr);
     return bound->min_value > 0 ? bound->min_value : 0;
   }
 
   int64_t EstimateGemmExtent(const PrimExpr &extent, int64_t fallback) const {
-    arith::ConstIntBound bound = arith_analyzer_->const_int_bound(extent);
+    sym::ConstIntBound bound = arith_analyzer_->ConstIntBound(extent);
     if (bound->max_value >= 0 &&
-        bound->max_value != arith::ConstIntBound::kPosInf)
+        bound->max_value != sym::ConstIntBound::kPosInf)
       return std::min(fallback, bound->max_value);
     return fallback;
   }
@@ -1575,7 +1631,7 @@ private:
       } else if (dst_estimate.reliable) {
         elements = dst_elements;
       }
-      return ElementsToBytes(elements, DataType(copy->dst->dtype));
+      return ElementsToBytes(elements, copy->dst.dtype());
     }
 
     int64_t elements = src_estimate.elements;
@@ -1589,15 +1645,15 @@ private:
       }
     }
 
-    return ElementsToBytes(elements, DataType(copy->dst->dtype));
+    return ElementsToBytes(elements, copy->dst.dtype());
   }
 
-  void RecordNd2NzPostCopy(const CallNode *op) {
-    ICHECK_EQ(op->args.size(), 7)
+  void RecordNd2NzPostCopy(const CallObj *op) {
+    ICHECK_EQ(op->args.size(), 7U)
         << "tl.ascend_nd2nz_post_copy expects 7 arguments";
     int64_t element_bytes = Nd2NzElementBytes(op->args[6]);
-    int64_t rows = EstimateExprUpperBound(op->args[2]);
-    int64_t cols = EstimateExprUpperBound(op->args[3]);
+    int64_t rows = EstimateExprUpperBound(op->args[2].as_or_throw<PrimExpr>());
+    int64_t cols = EstimateExprUpperBound(op->args[3].as_or_throw<PrimExpr>());
     int64_t bytes = SafeMultiply(SafeMultiply(rows, cols), element_bytes);
 
     features_.copy_infos.push_back({String("shared.dyn"), String("shared.l1"),
@@ -1607,30 +1663,32 @@ private:
                                     /*is_nd2nz_post_copy=*/true});
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     static const auto gemm_op = Op::Get("tl.tileop.gemm");
     static const auto gemm_blockscaled_op =
         Op::Get("tl.tileop.gemm_blockscaled");
     if (IsAscendCopyCall(op)) {
-      AscendCopy copy_obj(op->args, op->annotations);
+      AscendCopy copy_obj(op->args, tl::GetCallAnnotations(op));
       const AscendCopyNode *copy = copy_obj.get();
       MteGeometry geometry = InferMteGeometry(copy);
-      features_.copy_infos.push_back({copy->src.scope(), copy->dst.scope(),
-                                      CalculateCopyBytes(copy),
-                                      copy->dual_dst_ctl, geometry.kind,
-                                      geometry.contiguous_bytes_lower_bound,
-                                      /*is_nd2nz_post_copy=*/false});
+      features_.copy_infos.push_back(
+          {copy->src.scope().name(), copy->dst.scope().name(),
+           CalculateCopyBytes(copy), copy->dual_dst_ctl, geometry.kind,
+           geometry.contiguous_bytes_lower_bound,
+           /*is_nd2nz_post_copy=*/false});
     } else if (op->op.same_as(tl::ascend_nd2nz_post_copy())) {
       RecordNd2NzPostCopy(op);
     } else if (op->op.same_as(gemm_op) || op->op.same_as(gemm_blockscaled_op)) {
-      int64_t m = op->args[5].as<IntImmNode>()->value;
-      int64_t n = op->args[6].as<IntImmNode>()->value;
-      int64_t k = op->args[7].as<IntImmNode>()->value;
-      // Both spellings share the leading 13 dense slots. Keep the MX identity
-      // so its compute cost does not fall back to the dense GEMM model.
+      int64_t m = tl::IntImmVal(op->args[5].as<IntImmObj>());
+      int64_t n = tl::IntImmVal(op->args[6].as<IntImmObj>());
+      int64_t k = tl::IntImmVal(op->args[7].as<IntImmObj>());
+      // Both spellings share the leading 13 dense slots. Keep the MX
+      // identity so its compute cost does not fall back to the dense GEMM
+      // model.
       bool blockscaled = op->op.same_as(gemm_blockscaled_op);
-      Gemm gemm = blockscaled ? GemmBlockScaled(op->args, op->annotations)
-                              : Gemm(op->args, op->annotations);
+      OpAnnotations annos = tl::GetCallAnnotations(op);
+      Gemm gemm = blockscaled ? GemmBlockScaled(op->args, annos)
+                              : Gemm(op->args, annos);
       if (IsL0ABuffer(gemm->a_) && IsL0BBuffer(gemm->b_)) {
         // The serialized ints are static tile metadata. A dynamic L0 tail
         // may have a tighter region bound than its padded allocation.
@@ -1646,16 +1704,22 @@ private:
                   mode->second == Hf32ModeAnalyzer::kEnabled;
       if (m > 0 && n > 0 && k > 0)
         features_.cube_shapes.push_back(
-            {m, n, k, gemm->a_->dtype, hf32, blockscaled});
+            {m, n, k, gemm->a_.dtype(), hf32, blockscaled});
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   // Resource analysis treats blocks as atomic scheduler operations. Preserve
   // the same boundary for cost features; VF cost is modeled from the block.
-  void VisitStmt_(const SBlockNode *) final {}
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::code_block()) && op->attrs.defined() &&
+        op->attrs->dict.Get(tl::kBlockNameAttr).has_value()) {
+      return std::nullopt;
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
 
-  arith::Analyzer *arith_analyzer_;
+  AnalyzerContext *arith_analyzer_;
   const Hf32ModeMap &hf32_modes_;
   TaskCostFeatures features_;
 };
@@ -1767,7 +1831,8 @@ PhaseSummary RepeatSummary(const PhaseSummary &body, int64_t trip_count) {
 }
 
 using CandidateCostMap =
-    std::unordered_map<Stmt, PerCoreTaskCost, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Stmt, PerCoreTaskCost, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
 class PhaseAnalyzer {
 public:
@@ -1801,39 +1866,45 @@ private:
   explicit PhaseAnalyzer(const CandidateCostMap &candidate_costs)
       : candidate_costs_(candidate_costs) {}
 
-  static bool IsInterCoreWait(const EvaluateNode *evaluate) {
-    const auto *call = evaluate->value.as<CallNode>();
+  static bool IsInterCoreWait(const EvaluateObj *evaluate) {
+    const auto *call = evaluate->value.as<CallObj>();
     return call && call->op.same_as(tl::ascend_cross_core_wait_flag());
   }
 
   size_t CountWaitMarkers(const Stmt &stmt) const {
     class Counter : public StmtExprVisitor {
     public:
+      using StmtExprVisitor::Visit;
+      using StmtExprVisitor::Visit_;
+
       size_t count{0};
 
     private:
-      void VisitExpr_(const CallNode *op) final {
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
         if (op->op.same_as(tl::ascend_cross_core_wait_flag()))
           ++count;
-        StmtExprVisitor::VisitExpr_(op);
+        return StmtExprVisitor::Visit_(op);
       }
-    } counter;
-    counter(stmt);
-    return counter.count;
+    };
+    auto counter = ffi::make_object<Counter>();
+    counter->Visit(stmt);
+    return counter->count;
   }
 
   PhaseSummary AnalyzeStmt(const Stmt &stmt) const {
     if (!stmt.defined())
       return {};
-    if (const auto *seq = stmt.as<SeqStmtNode>()) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
       PhaseSummary result;
       for (const Stmt &child : seq->seq)
         AppendSummary(&result, AnalyzeStmt(child));
       return result;
     }
-    if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      if (attr->attr_key == tl::attr::kAscendTask) {
-        Stmt marker = GetRef<Stmt>(attr);
+    if (const auto *reg = stmt.as<RegionStmtObj>()) {
+      if (reg->op.same_as(tl::region_op::code_block()) &&
+          reg->attrs.defined() &&
+          reg->attrs->dict.Get(tl::attr::kAscendTask).has_value()) {
+        Stmt marker = GetRef<Stmt>(reg);
         auto it = candidate_costs_.find(marker);
         if (it != candidate_costs_.end()) {
           PhaseSummary result;
@@ -1841,11 +1912,10 @@ private:
           result.candidate_markers = 1;
           return result;
         }
-        return AnalyzeStmt(attr->body);
       }
-      return AnalyzeStmt(attr->body);
+      return AnalyzeStmt(reg->body);
     }
-    if (const auto *evaluate = stmt.as<EvaluateNode>()) {
+    if (const auto *evaluate = stmt.as<EvaluateObj>()) {
       if (IsInterCoreWait(evaluate)) {
         PhaseSummary result;
         result.has_boundary = true;
@@ -1854,22 +1924,23 @@ private:
       }
       return {};
     }
-    if (const auto *loop = stmt.as<ForNode>()) {
-      ICHECK(loop->kind == ForKind::kSerial || loop->kind == ForKind::kUnrolled)
+    if (const auto *loop = stmt.as<ForObj>()) {
+      ICHECK(loop->kind == ForKind::kDefault ||
+             loop->kind == ForKind::kUnrolled)
           << "Control flow selecting T.Task candidates must use a "
              "serial or unrolled loop";
       return RepeatSummary(
           AnalyzeStmt(loop->body),
           GetSerialTripCount(GetRef<For>(loop), &arith_analyzer_));
     }
-    if (const auto *while_loop = stmt.as<WhileNode>()) {
+    if (const auto *while_loop = stmt.as<WhileObj>()) {
       // Match ControlNode::GetTripCount's dynamic-loop fallback.
       return RepeatSummary(AnalyzeStmt(while_loop->body),
                            kDynamicSerialTripCountFallback);
     }
-    if (const auto *branch = stmt.as<IfThenElseNode>()) {
+    if (const auto *branch = stmt.as<IfObj>()) {
       PhaseSummary then_summary = AnalyzeStmt(branch->then_case);
-      PhaseSummary else_summary = branch->else_case
+      PhaseSummary else_summary = branch->else_case.has_value()
                                       ? AnalyzeStmt(branch->else_case.value())
                                       : PhaseSummary{};
       ICHECK(!then_summary.has_boundary && !else_summary.has_boundary)
@@ -1883,36 +1954,31 @@ private:
           then_summary.boundary_markers + else_summary.boundary_markers;
       return result;
     }
-    if (const auto *block = stmt.as<SBlockNode>()) {
-      PhaseSummary result;
-      if (block->init)
-        AppendSummary(&result, AnalyzeStmt(block->init.value()));
-      AppendSummary(&result, AnalyzeStmt(block->body));
-      return result;
-    }
-    if (const auto *realize = stmt.as<SBlockRealizeNode>())
-      return AnalyzeStmt(realize->block);
     return {};
   }
 
   const CandidateCostMap &candidate_costs_;
-  mutable arith::Analyzer arith_analyzer_;
+  mutable AnalyzerContext arith_analyzer_;
 };
 
 bool IsComposedLatencyStmt(const Stmt &stmt) {
-  if (stmt.as<SeqStmtNode>() || stmt.as<AttrStmtNode>() ||
-      stmt.as<IfThenElseNode>() || stmt.as<WhileNode>()) {
+  if (stmt.as<SeqStmtObj>() || stmt.as<IfObj>() || stmt.as<WhileObj>()) {
     return true;
   }
-  if (const auto *loop = stmt.as<ForNode>()) {
-    return loop->kind == ForKind::kSerial || loop->kind == ForKind::kUnrolled;
+  if (const auto *reg = stmt.as<RegionStmtObj>()) {
+    return !reg->op.same_as(tl::region_op::code_block()) ||
+           !reg->attrs.defined() ||
+           !reg->attrs->dict.Get(tl::kBlockNameAttr).has_value();
+  }
+  if (const auto *loop = stmt.as<ForObj>()) {
+    return loop->kind == ForKind::kDefault || loop->kind == ForKind::kUnrolled;
   }
   return false;
 }
 
 void TaskCostEstimator::Estimate(TaskNode *task) {
   ICHECK(task != nullptr);
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
   task->outer_ctx.Populate(analyzer);
   TaskCostFeatures cost_features =
       CostFeatureAnalyzer::Analyze(task->stmt, &analyzer, hf32_modes_);
@@ -1967,51 +2033,63 @@ TaskCostEstimator::EstimateStmtCost(const Stmt &stmt,
         CheckedSerialTaskMultiply(cost.ii, factor, "II")};
   };
 
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
     SerialTaskCost result;
     ConstrSet child_ctx = outer_ctx;
     for (const Stmt &child : seq->seq) {
+      if (auto assume_expr = tl::GetAssumeAlwaysExpr(child)) {
+        child_ctx.AddConstr(assume_expr.value(), /*is_assume=*/true);
+        continue;
+      }
+      if (auto assume_expr = tl::GetAssumeExprInEvaluateForm(child)) {
+        child_ctx.AddConstr(assume_expr.value(), /*is_assume=*/true);
+        continue;
+      }
       result = add_cost(result, EstimateStmtCost(child, child_ctx));
-      if (const auto *bind = child.as<BindNode>())
-        child_ctx.AddConstr(bind->var, bind->value);
+      if (const auto *bind = child.as<BindObj>()) {
+        if (bind->var->ty.as<PrimTypeObj>() != nullptr) {
+          if (auto prim_val = bind->value.as<PrimExpr>()) {
+            child_ctx.AddConstr(bind->var, prim_val.value());
+          }
+        }
+      }
     }
     return result;
   }
-  if (const auto *attr = stmt.as<AttrStmtNode>()) {
-    ConstrSet body_ctx = outer_ctx;
-    if (attr->attr_key == tirx::attr::tilelang_assume) {
-      if (const auto *expr = attr->node.as<PrimExprNode>())
-        body_ctx.AddConstr(GetRef<PrimExpr>(expr), /*is_assume=*/true);
+  if (const auto *reg = stmt.as<RegionStmtObj>()) {
+    if (reg->op.same_as(tl::region_op::code_block()) && reg->attrs.defined() &&
+        reg->attrs->dict.Get(tl::kBlockNameAttr).has_value()) {
+      return EstimateLeafTaskCost(stmt, outer_ctx);
     }
-    return EstimateStmtCost(attr->body, body_ctx);
+    return EstimateStmtCost(reg->body, outer_ctx);
   }
-  if (const auto *loop = stmt.as<ForNode>()) {
-    if (loop->kind != ForKind::kSerial && loop->kind != ForKind::kUnrolled)
+  if (const auto *loop = stmt.as<ForObj>()) {
+    if (loop->kind != ForKind::kDefault && loop->kind != ForKind::kUnrolled)
       return EstimateLeafTaskCost(stmt, outer_ctx);
 
-    arith::Analyzer analyzer;
+    AnalyzerContext analyzer;
     outer_ctx.Populate(analyzer);
     int64_t trip_count = GetSerialTripCount(GetRef<For>(loop), &analyzer);
     ConstrSet body_ctx = outer_ctx;
-    body_ctx.AddConstr(loop->loop_var,
-                       Range::FromMinExtent(loop->min, loop->extent));
-    body_ctx.AddConstr(loop->extent > 0);
+    PrimExpr extent = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
+    body_ctx.AddConstr(loop->var, Range::FromMinExtent(loop->begin, extent));
+    body_ctx.AddConstr(extent > tl::MakeZero(extent.ty()));
     return multiply_cost(EstimateStmtCost(loop->body, body_ctx), trip_count);
   }
-  if (const auto *while_loop = stmt.as<WhileNode>()) {
+  if (const auto *while_loop = stmt.as<WhileObj>()) {
     ConstrSet body_ctx = outer_ctx;
     body_ctx.AddConstr(while_loop->condition);
     return multiply_cost(EstimateStmtCost(while_loop->body, body_ctx),
                          kDynamicSerialTripCountFallback);
   }
-  if (const auto *branch = stmt.as<IfThenElseNode>()) {
+  if (const auto *branch = stmt.as<IfObj>()) {
     ConstrSet then_ctx = outer_ctx;
     then_ctx.AddConstr(branch->condition);
     SerialTaskCost then_cost = EstimateStmtCost(branch->then_case, then_ctx);
     SerialTaskCost else_cost;
-    if (branch->else_case) {
+    if (branch->else_case.has_value()) {
       ConstrSet else_ctx = outer_ctx;
-      else_ctx.AddConstr(Not(branch->condition));
+      else_ctx.AddConstr(prim::Not(branch->condition));
       else_cost = EstimateStmtCost(branch->else_case.value(), else_ctx);
     }
     return {std::max(then_cost.latency, else_cost.latency),
@@ -2050,22 +2128,25 @@ void TaskCostEstimator::EstimatePerCoreTask(
 
 // EstimateLatency pass.
 using TaskCostMap =
-    std::unordered_map<Stmt, TaskCost, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Stmt, TaskCost, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
 
 class TaskCostCollector : public TaskAwareConstrVisitor {
 public:
+  using TaskAwareConstrVisitor::Visit;
+  using TaskAwareConstrVisitor::Visit_;
+
   static TaskCostMap Collect(const Stmt &body, const ConstrSet &outer_ctx) {
-    TaskCostCollector collector(body, outer_ctx);
-    collector(body);
-    return std::move(collector.costs_);
+    auto impl = ffi::make_object<TaskCostCollector>(body, outer_ctx);
+    impl->Visit(body);
+    return std::move(impl->costs_);
   }
 
-private:
   TaskCostCollector(const Stmt &body, const ConstrSet &outer_ctx)
       : estimator_(Hf32ModeAnalyzer::Analyze(body)) {
     constr_stack_ = outer_ctx.constrs_;
   }
 
+private:
   bool InScheduleBody() const { return schedule_body_depth_ > 0; }
 
   std::shared_ptr<TaskNode> NewTask(const Stmt &stmt) const {
@@ -2084,11 +2165,11 @@ private:
     costs_[key] = cost;
   }
 
-  void EstimateMarkedTask(const AttrStmtNode *op) {
-    TaskMetadata metadata = ParseTaskMetadata(op->node);
+  void EstimateMarkedTask(const RegionStmtObj *op, const ffi::Any &node) {
+    TaskMetadata metadata = ParseTaskMetadata(node);
     // Projected tasks describe one AIV's traffic; a collective task
     // describes the same operation on both AIVs.
-    auto attributes = task_metadata_detail::CopyTaskMetadata(op->node);
+    auto attributes = task_metadata_detail::CopyTaskMetadata(node);
     estimator_.SetAivLanes(attributes.count("subcore") ? 1 : 2);
     auto task = NewTask(op->body);
     ApplyTaskResourceUsage(AnalyzeTaskResourceUsage(op->body), task.get());
@@ -2100,15 +2181,15 @@ private:
       per_core_task_candidates_.push_back({marker, task});
   }
 
-  void EstimatePerCoreTask(const AttrStmtNode *op) {
+  void EstimatePerCoreTask(const RegionStmtObj *op, const ffi::Any &node) {
     ICHECK_EQ(per_core_task_depth_, 0)
         << "Nested T.PerCoreTask regions are not supported";
-    TaskMetadata metadata = ParseTaskMetadata(op->node);
+    TaskMetadata metadata = ParseTaskMetadata(node);
 
     std::vector<PerCoreTaskCandidate> saved_candidates;
     saved_candidates.swap(per_core_task_candidates_);
     ++per_core_task_depth_;
-    VisitStmt(op->body);
+    Visit(op->body);
     --per_core_task_depth_;
     std::vector<PerCoreTaskCandidate> candidates;
     candidates.swap(per_core_task_candidates_);
@@ -2145,71 +2226,86 @@ private:
     RecordCost(GetRef<Stmt>(op), task, metadata);
   }
 
-  void VisitStmt_(const ForNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
     if (!InScheduleBody()) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+      return ConstrVisitor::Visit_(op);
     }
-    if (op->kind == ForKind::kSerial || op->kind == ForKind::kUnrolled) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+    if (op->kind == ForKind::kDefault || op->kind == ForKind::kUnrolled) {
+      return ConstrVisitor::Visit_(op);
     }
     FatalUnmarkedTask("EstimateLatency", "parallel loop",
                       "MaterializeScheduleUnits");
+    return std::nullopt;
   }
 
-  void VisitStmt_(const EvaluateNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (tl::IsAssumeAlwaysStmt(GetRef<Stmt>(op)) ||
+        tl::IsAssumeInEvaluateForm(GetRef<Stmt>(op))) {
+      return std::nullopt;
+    }
     if (!InScheduleBody()) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+      return ConstrVisitor::Visit_(op);
     }
     FatalUnmarkedTask("EstimateLatency", "Evaluate",
                       "MaterializeScheduleUnits");
+    return std::nullopt;
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
     if (!InScheduleBody()) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+      return ConstrVisitor::Visit_(op);
     }
-    FatalUnmarkedTask("EstimateLatency", "BufferStore",
+    FatalUnmarkedTask("EstimateLatency", "TensorStore",
                       "MaterializeScheduleUnits");
+    return std::nullopt;
   }
 
-  void VisitStmt_(const BindNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op()) ||
+          call->op.same_as(tirx::decl_tensor_op())) {
+        return std::nullopt;
+      }
+    }
     if (!InScheduleBody()) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+      return ConstrVisitor::Visit_(op);
     }
     FatalUnmarkedTask("EstimateLatency", "Bind", "MaterializeScheduleUnits");
+    return std::nullopt;
   }
 
-  void VisitStmt_(const WhileNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *op) final {
     if (!InScheduleBody()) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+      return ConstrVisitor::Visit_(op);
     }
     FatalUnmarkedTask("EstimateLatency", "While", "MaterializeScheduleUnits");
+    return std::nullopt;
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    FatalUnmarkedTask("EstimateLatency", "block", "MaterializeScheduleUnits");
-  }
-
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (!InScheduleBody()) {
-      ConstrVisitor::VisitStmt_(op);
-      return;
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::code_block())) {
+      if (op->attrs.defined()) {
+        if (auto task_attr = op->attrs->dict.Get(tl::attr::kAscendTask)) {
+          EstimateMarkedTask(op, task_attr.value());
+          return std::nullopt;
+        }
+        if (auto per_core_attr =
+                op->attrs->dict.Get(tl::attr::kAscendPerCoreTask)) {
+          EstimatePerCoreTask(op, per_core_attr.value());
+          return std::nullopt;
+        }
+        if (op->attrs->dict.Get(tl::attr::kScheduleUnit).has_value()) {
+          return ConstrVisitor::Visit_(op);
+        }
+      }
+      FatalUnmarkedTask("EstimateLatency", "block", "MaterializeScheduleUnits");
+      return std::nullopt;
     }
-    if (op->attr_key == tl::attr::kAscendTask) {
-      EstimateMarkedTask(op);
-      return;
+    if (IsScheduleGuardRegion(op) || !InScheduleBody()) {
+      return ConstrVisitor::Visit_(op);
     }
-    if (op->attr_key == tl::attr::kAscendPerCoreTask) {
-      EstimatePerCoreTask(op);
-      return;
-    }
-    ConstrVisitor::VisitStmt_(op);
+    FatalUnmarkedTask("EstimateLatency", "region", "MaterializeScheduleUnits");
+    return std::nullopt;
   }
 
   TaskCostEstimator estimator_;
@@ -2219,29 +2315,52 @@ private:
   std::vector<PerCoreTaskCandidate> per_core_task_candidates_;
 };
 
-class TaskAnnotationRewriter : public StmtMutator {
+class TaskAnnotationRewriter : public StmtExprMutator {
 public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static Stmt Rewrite(const TaskCostMap &costs, const Stmt &stmt) {
+    auto impl = ffi::make_object<TaskAnnotationRewriter>(costs);
+    return impl->Mutate(stmt, ffi::InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
+  }
+
   explicit TaskAnnotationRewriter(const TaskCostMap &costs) : costs_(costs) {}
 
-  Stmt Rewrite(const Stmt &stmt) { return VisitStmt(stmt); }
-
 private:
-  Stmt VisitStmt(const Stmt &stmt) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    Stmt stmt = GetRef<Stmt>(op);
     auto it = costs_.find(stmt);
     if (it == costs_.end())
-      return StmtMutator::VisitStmt(stmt);
+      return StmtExprMutator::Mutate_(op, mode);
 
-    const auto *attr = stmt.as<AttrStmtNode>();
-    ICHECK(attr && (attr->attr_key == tl::attr::kAscendTask ||
-                    attr->attr_key == tl::attr::kAscendPerCoreTask));
-    Stmt body = attr->body;
-    if (attr->attr_key == tl::attr::kAscendPerCoreTask)
-      body = VisitStmt(body);
+    bool is_task = op->op.same_as(tl::region_op::code_block()) &&
+                   op->attrs.defined() &&
+                   op->attrs->dict.Get(tl::attr::kAscendTask).has_value();
+    bool is_per_core =
+        op->op.same_as(tl::region_op::code_block()) && op->attrs.defined() &&
+        op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value();
+    ICHECK(is_task || is_per_core);
+
+    SeqStmt body = op->body;
+    if (is_per_core) {
+      body = Mutate(body, ffi::InplaceMode::kDisallow)
+                 .ValueOrUnchanged(body)
+                 .as_or_throw<SeqStmt>();
+    }
+
+    ffi::String key =
+        is_task ? tl::attr::kAscendTask : tl::attr::kAscendPerCoreTask;
     TaskMetadata metadata;
     metadata.latency = it->second.latency;
     metadata.ii = it->second.ii;
-    return AttrStmt(MergeTaskMetadata(metadata, attr->node), attr->attr_key,
-                    attr->value, std::move(body), attr->span);
+    ffi::Map<ffi::String, ffi::Any> dict = op->attrs->dict;
+    dict.Set(key, MergeTaskMetadata(metadata, dict.Get(key).value()));
+    return RegionStmt(op->op, op->args, op->body_params,
+                      DictAttrs(std::move(dict)), std::move(body),
+                      op->result_vars, op->loc);
   }
 
   const TaskCostMap &costs_;
@@ -2251,25 +2370,27 @@ Stmt RunEstimateLatency(const Stmt &body, const ConstrSet &outer_ctx) {
   TaskCostMap costs = TaskCostCollector::Collect(body, outer_ctx);
   ICHECK(!costs.empty()) << "EstimateLatency found no schedulable tasks inside "
                             "tilelang_root";
-  TaskAnnotationRewriter rewriter(costs);
-  return rewriter.Rewrite(body);
+  return TaskAnnotationRewriter::Rewrite(costs, body);
 }
 
 } // namespace
 
 tvm::transform::Pass EstimateLatency() {
-  auto pass_func = [](PrimFunc func, const IRModule &, const PassContext &) {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const PassContext &) {
     return RewriteTilelangKernels(
         std::move(func), "EstimateLatency",
         [](const TilelangKernelContext &context) {
-          SBlock root = context.root;
-          root.CopyOnWrite()->body =
-              RunEstimateLatency(root->body, context.outer_ctx);
+          RegionStmt root = context.root;
+          Stmt body = RunEstimateLatency(root->body, context.outer_ctx);
+          SeqStmt seq_body = body.as<SeqStmt>().value_or(SeqStmt({body}));
+          root.CopyOnWrite()->body = std::move(seq_body);
           return root;
         },
         /*require_kernel=*/false);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.EstimateLatency", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.EstimateLatency");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

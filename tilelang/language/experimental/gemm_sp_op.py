@@ -1,43 +1,44 @@
 """Sparse GEMM operators exposed on the TileLang language surface."""
 
 from __future__ import annotations
-from tilelang.tileop.base import GemmWarpPolicy
-import tilelang.language as T
-from tvm import tirx
-from tilelang.utils.language import (
-    to_buffer_region,
-    retrieve_shape,
-    prim_expr_equal,
-)
+
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Call, IntImm, Var
+
+from tilelang._typing import BufferLikeType
+from tilelang.language.frame import get_let_value, has_let_value
+from tilelang.language.tir.op import call_intrin
 from tilelang.language.utils import (
     _normalize_annotations,
     buffer_region_to_tile_region,
 )
-from tilelang._typing import BufferLikeType
+from tilelang.tileop.base import GemmWarpPolicy
+from tilelang.utils.language import (
+    prim_expr_equal,
+    retrieve_shape,
+    to_buffer_region,
+)
 
 
 def _gemm_sp_impl(
     op_key: str,
-    A_sparse: BufferLikeType | tirx.Var,
-    E: BufferLikeType | tirx.Var,
-    B: BufferLikeType | tirx.Var,
-    C: BufferLikeType | tirx.Var,
+    A_sparse: BufferLikeType | Var,
+    E: BufferLikeType | Var,
+    B: BufferLikeType | Var,
+    C: BufferLikeType | Var,
     transpose_A: bool = False,
     transpose_E: bool = False,
     transpose_B: bool = False,
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     annotations: dict | None = None,
-) -> tirx.Call:
-    """Shared sparse GEMM implementation.
+) -> Call:
+    """Shared sparse GEMM implementation."""
 
-    Returns a call_intrin handle for the given op key. Backend lowering knobs
-    such as ``wg_wait`` ride in ``annotations``.
-    """
-
-    def legalize_arguments(arg: BufferLikeType | tirx.Var) -> BufferLikeType:
-        if isinstance(arg, tirx.Var) and T.has_let_value(arg):
-            return T.get_let_value(arg).buffer
+    def legalize_arguments(arg: BufferLikeType | Var) -> BufferLikeType:
+        if isinstance(arg, Var) and not tirx.is_tensor_var(arg) and has_let_value(arg):
+            val = get_let_value(arg)
+            return getattr(val, "source", val)
         return arg
 
     annotations = _normalize_annotations(annotations)
@@ -77,16 +78,16 @@ def _gemm_sp_impl(
     assert prim_expr_equal(K, K_B), f"T.gemm_sp K shape check failed: K_A (wo sparse) = {K}, K_B = {K_B}"
 
     for name, dim in (("M", M), ("N", N), ("K", K)):
-        if not isinstance(dim, tirx.IntImm):
+        if not isinstance(dim, (IntImm, int)):
             raise ValueError(f"T.gemm_sp requires static tile dimensions, but {name} is symbolic: {dim}")
 
-    A_arg = buffer_region_to_tile_region(A_region, "r", [r for r in A_shape])
-    E_arg = buffer_region_to_tile_region(E_region, "r", [r for r in E_shape])
-    B_arg = buffer_region_to_tile_region(B_region, "r", [r for r in B_shape])
-    C_arg = buffer_region_to_tile_region(C_region, "rw", [r for r in C_shape])
-    return tirx.call_intrin(
-        "handle",
-        tirx.op.Op.get(op_key),
+    A_arg = buffer_region_to_tile_region(A_region, "r", list(A_shape))
+    E_arg = buffer_region_to_tile_region(E_region, "r", list(E_shape))
+    B_arg = buffer_region_to_tile_region(B_region, "r", list(B_shape))
+    C_arg = buffer_region_to_tile_region(C_region, "rw", list(C_shape))
+    return call_intrin(
+        "void",
+        ir.Op.get(op_key),
         A_arg,
         E_arg,
         B_arg,
@@ -104,45 +105,18 @@ def _gemm_sp_impl(
 
 
 def gemm_sp(
-    A_sparse: BufferLikeType | tirx.Var,
-    E: BufferLikeType | tirx.Var,
-    B: BufferLikeType | tirx.Var,
-    C: BufferLikeType | tirx.Var,
+    A_sparse: BufferLikeType | Var,
+    E: BufferLikeType | Var,
+    B: BufferLikeType | Var,
+    C: BufferLikeType | Var,
     transpose_A: bool = False,
     transpose_E: bool = False,
     transpose_B: bool = False,
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     annotations: dict | None = None,
-) -> tirx.Call:
-    """TileLang sparse GEMM operator.
-
-    This is the default synchronous sparse GEMM interface. On Hopper, if the
-    compiler selects WGMMA SP lowering, TileLang inserts the corresponding wait
-    implicitly.
-
-    For manual asynchronous scheduling, use ``T.wgmma_gemm_sp(...)`` with
-    ``T.wait_wgmma(...)`` on Hopper, or ``T.tcgen05_gemm_sp(...)`` on Blackwell.
-
-    Args:
-        A_sparse: Compressed sparse matrix containing only non-zero elements.
-        E: Metadata tensor encoding the sparsity pattern of A.
-        B: Dense input matrix.
-        C: Output accumulator matrix.
-        transpose_A: Whether to transpose A. Defaults to False.
-        transpose_E: Whether to transpose E. Defaults to False.
-        transpose_B: Whether to transpose B. Defaults to False.
-        policy: Warp partition policy. Defaults to GemmSPWarpPolicy.Square.
-        clear_accum: Whether to zero the accumulator before computation. Defaults to False.
-        annotations: Additional annotations. The CUDA dialect
-            (``tilelang.cuda.language.gemm_sp``) additionally exposes
-            ``wg_wait`` (Hopper warpgroup wait count) as a typed keyword. The
-            former ``k_pack`` parameter was parsed but never consumed by any
-            sparse-GEMM lowering and has been removed.
-
-    Returns:
-        tirx.Call: A handle to the sparse GEMM operation.
-    """
+) -> Call:
+    """TileLang sparse GEMM operator."""
     return _gemm_sp_impl(
         "tl.tileop.gemm_sp",
         A_sparse,
@@ -159,42 +133,18 @@ def gemm_sp(
 
 
 def wgmma_gemm_sp(
-    A_sparse: BufferLikeType | tirx.Var,
-    E: BufferLikeType | tirx.Var,
-    B: BufferLikeType | tirx.Var,
-    C: BufferLikeType | tirx.Var,
+    A_sparse: BufferLikeType | Var,
+    E: BufferLikeType | Var,
+    B: BufferLikeType | Var,
+    C: BufferLikeType | Var,
     transpose_A: bool = False,
     transpose_E: bool = False,
     transpose_B: bool = False,
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     annotations: dict | None = None,
-) -> tirx.Call:
-    """Explicit Hopper WGMMA sparse GEMM without an implicit wait.
-
-    This is the explicit asynchronous Hopper WGMMA counterpart to the default
-    synchronous ``T.gemm_sp(...)`` interface, with two stricter guarantees:
-    - it always requests the WGMMA SP lowering path
-    - it never auto-emits an inlined ``warpgroup_wait``
-
-    If the current target or operand pattern cannot use Hopper WGMMA SP,
-    compilation fails instead of silently falling back to MMA SP.
-
-    Args:
-        A_sparse: Compressed sparse matrix containing only non-zero elements.
-        E: Metadata tensor encoding the sparsity pattern of A.
-        B: Dense input matrix.
-        C: Output accumulator matrix.
-        transpose_A: Whether to transpose A. Defaults to False.
-        transpose_E: Whether to transpose E. Defaults to False.
-        transpose_B: Whether to transpose B. Defaults to False.
-        policy: Warp partition policy. Defaults to GemmSPWarpPolicy.Square.
-        clear_accum: Whether to zero the accumulator before computation. Defaults to False.
-        annotations: Additional annotations.
-
-    Returns:
-        tirx.Call: A handle to the sparse GEMM operation.
-    """
+) -> Call:
+    """Explicit Hopper WGMMA sparse GEMM without an implicit wait."""
     ann = dict(annotations) if annotations is not None else {}
     # Explicit async WGMMA SP: never auto-emit the warpgroup wait.
     ann.setdefault("wg_wait", -1)
@@ -214,44 +164,18 @@ def wgmma_gemm_sp(
 
 
 def tcgen05_gemm_sp(
-    A_sparse: BufferLikeType | tirx.Var,
-    E: BufferLikeType | tirx.Var,
-    B: BufferLikeType | tirx.Var,
-    C: BufferLikeType | tirx.Var,
+    A_sparse: BufferLikeType | Var,
+    E: BufferLikeType | Var,
+    B: BufferLikeType | Var,
+    C: BufferLikeType | Var,
     transpose_A: bool = False,
     transpose_E: bool = False,
     transpose_B: bool = False,
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
     annotations: dict | None = None,
-) -> tirx.Call:
-    """Explicit Blackwell TCGEN05 sparse GEMM without an implicit wait.
-
-    This is the explicit asynchronous Blackwell TCGEN05 counterpart to the
-    default synchronous ``T.gemm_sp(...)`` interface, with two stricter
-    guarantees:
-    - it always requests the TCGEN05 SP lowering path
-    - it never auto-emits an inlined ``mbarrier_wait_parity``
-
-    If the current target or operand pattern cannot use Blackwell TCGEN05 SP,
-    compilation fails instead of silently falling back to another sparse GEMM
-    path.
-
-    Args:
-        A_sparse: Compressed sparse matrix containing only non-zero elements.
-        E: Metadata tensor encoding the sparsity pattern of A.
-        B: Dense input matrix.
-        C: Output accumulator matrix.
-        transpose_A: Whether to transpose A. Defaults to False.
-        transpose_E: Whether to transpose E. Defaults to False.
-        transpose_B: Whether to transpose B. Defaults to False.
-        policy: Warp partition policy. Defaults to GemmSPWarpPolicy.Square.
-        clear_accum: Whether to zero the accumulator before computation. Defaults to False.
-        annotations: Additional annotations.
-
-    Returns:
-        tirx.Call: A handle to the sparse GEMM operation.
-    """
+) -> Call:
+    """Explicit Blackwell TCGEN05 sparse GEMM without an implicit wait."""
     return _gemm_sp_impl(
         "tl.tileop.tcgen05_gemm_sp",
         A_sparse,

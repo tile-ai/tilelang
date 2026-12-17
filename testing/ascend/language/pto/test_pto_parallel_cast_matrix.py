@@ -40,15 +40,21 @@ from contextlib import contextmanager
 
 import pytest
 import torch  # noqa: F401  (torch/torch_npu must import before tilelang/ptodsl)
-import torch_npu  # noqa: F401
+
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    torch_npu = None
 
 import tilelang.ascend.language as T
-from tilelang import tvm
+import tvm_ffi
+import tvm_ffi.libinfo
+import tvm_tirx.libinfo
+from tvm_tirx import ir, prim
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 
-tirx = tvm.tirx
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
 
 INT_TYPES = ["int8", "uint8", "int16", "uint16", "int32", "uint32"]
@@ -163,11 +169,15 @@ def _count(source, needle):
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
+def _annotated_cast(dst, value, annotations):
+    return T.call_intrin(dst, ir.Op.get("tl.cast"), value, annotations=annotations)
+
+
 def _cast_kernel(src, dst, lanes, annotations=None):
     n = 2 * lanes
 
     @T.prim_func
-    def main(A: T.Buffer((n,), src), C: T.Buffer((n,), dst)):
+    def main(A: T.Tensor((n,), src), C: T.Tensor((n,), dst)):
         with T.Kernel(1):
             a = T.alloc_shared((n,), src)
             c = T.alloc_shared((n,), dst)
@@ -177,7 +187,7 @@ def _cast_kernel(src, dst, lanes, annotations=None):
                     if annotations is None:
                         c[i] = T.cast(a[i], dst)
                     else:
-                        c[i] = T.Cast(dst, a[i], annotations=annotations)
+                        c[i] = _annotated_cast(dst, a[i], annotations)
             T.copy(c, C)
 
     return main
@@ -187,7 +197,7 @@ def _ann_kernel(src, dst, lanes, annotations, *, uniform=False):
     n = lanes
 
     @T.prim_func
-    def main(A: T.Buffer((n,), src), C: T.Buffer((n,), dst)):
+    def main(A: T.Tensor((n,), src), C: T.Tensor((n,), dst)):
         with T.Kernel(1):
             a = T.alloc_shared((n,), src)
             c = T.alloc_shared((n,), dst)
@@ -195,7 +205,7 @@ def _ann_kernel(src, dst, lanes, annotations, *, uniform=False):
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
                     value = a[0] if uniform else a[i]
-                    c[i] = T.Cast(dst, value, annotations=annotations)
+                    c[i] = _annotated_cast(dst, value, annotations)
             T.copy(c, C)
 
     return main
@@ -205,7 +215,7 @@ def _alias_kernel(src, dst, lanes, uniform):
     n = lanes
 
     @T.prim_func
-    def main(A: T.Buffer((n,), src), C: T.Buffer((n,), dst)):
+    def main(A: T.Tensor((n,), src), C: T.Tensor((n,), dst)):
         with T.Kernel(1):
             a = T.alloc_shared((n,), src)
             c = T.alloc_shared((n,), dst)
@@ -224,7 +234,7 @@ def _external_scalar_kernel(vl):
     n = vl
 
     @T.prim_func
-    def main(S: T.int8, C: T.Buffer((n,), "int32")):
+    def main(S: T.int8, C: T.Tensor((n,), "int32")):
         with T.Kernel(1):
             c = T.alloc_shared((n,), "int32")
             with T.SimdVF(lanes=vl):
@@ -239,7 +249,7 @@ def _binary_scalar_cast_kernel(vl):
     n = vl
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int16"), B: T.Buffer((n,), "int8"), C: T.Buffer((n,), "int16")):
+    def main(A: T.Tensor((n,), "int16"), B: T.Tensor((n,), "int8"), C: T.Tensor((n,), "int16")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int16")
             b = T.alloc_shared((n,), "int8")
@@ -259,7 +269,7 @@ def _coordinate_kernel(vl, which):
     out = "int16"
 
     @T.prim_func
-    def main(A: T.Buffer((m, n), "int32"), C: T.Buffer((m, n), out)):
+    def main(A: T.Tensor((m, n), "int32"), C: T.Tensor((m, n), out)):
         with T.Kernel(1):
             a = T.alloc_shared((m, n), "int32")
             c = T.alloc_shared((m, n), out)
@@ -279,7 +289,7 @@ def _nested_cast_kernel(vl):
     n = vl
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int16"), C: T.Buffer((n,), "uint32")):
+    def main(A: T.Tensor((n,), "int16"), C: T.Tensor((n,), "uint32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int16")
             c = T.alloc_shared((n,), "uint32")
@@ -296,7 +306,7 @@ def _dead_chain_kernel(vl):
     n = vl
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int8"), C: T.Buffer((n,), "int8")):
+    def main(A: T.Tensor((n,), "int8"), C: T.Tensor((n,), "int8")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int8")
             c = T.alloc_shared((n,), "int8")
@@ -316,7 +326,7 @@ def _fp8_kernel(src, dst, lanes, annotations=None, **kwargs):
     n = lanes
 
     @T.prim_func
-    def main(A: T.Buffer((n,), src), C: T.Buffer((n,), dst)):
+    def main(A: T.Tensor((n,), src), C: T.Tensor((n,), dst)):
         with T.Kernel(1):
             a = T.alloc_shared((n,), src)
             c = T.alloc_shared((n,), dst)
@@ -324,7 +334,7 @@ def _fp8_kernel(src, dst, lanes, annotations=None, **kwargs):
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
                     if annotations is not None:
-                        c[i] = T.Cast(dst, a[i], annotations=annotations)
+                        c[i] = _annotated_cast(dst, a[i], annotations)
                     else:
                         c[i] = T.cast(a[i], dst, **kwargs)
             T.copy(c, C)
@@ -376,10 +386,10 @@ def _count_cast_nodes(module):
     found = []
 
     def visit(node):
-        if isinstance(node, tirx.Cast):
+        if isinstance(node, prim.Cast) or (isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.cast"):
             found.append(node)
 
-    tirx.stmt_functor.post_order_visit(func.body, visit)
+    tvm_ffi.structural_walk(func.body, visit, order="post")
     return found
 
 
@@ -393,7 +403,11 @@ def test_identity_cast_reaches_planner_and_emits_zero_actions(dtype):
     func = _ann_kernel(dtype, dtype, 128, {"sat": True})
     module, error = _lower_capture(func)
     assert error is None, error
-    casts = [node for node in _count_cast_nodes(module) if str(node.dtype) == dtype and str(node.value.dtype) == dtype]
+    casts = [
+        node
+        for node in _count_cast_nodes(module)
+        if str(node.ty) == dtype and str((node.value if isinstance(node, prim.Cast) else node.args[0]).ty) == dtype
+    ]
     assert casts, "the annotated same-dtype Cast must reach Verify"
     source = _lower_source(func)
     assert _cast_lines(source) == []
@@ -607,7 +621,7 @@ def test_scalar_integer_narrowing_keeps_plain_cast():
 
 @pytest.mark.pto
 def test_actual_t_cast_literal_out_of_range_is_rejected_by_frontend():
-    with pytest.raises(Exception, match="exceeds maximum of int8"):
+    with pytest.raises(Exception, match=r"exceeds (?:maximum|range) of int8"):
         T.cast(300, "int8")
 
 
@@ -628,36 +642,43 @@ def test_plan_value_cast_context_matrix_directly(tmp_path):
     vector/scalar plans, without adding a product FFI."""
     binary = tmp_path / "cast_plan_probe"
     source = os.path.join(os.path.dirname(__file__), "cast_plan_context_probe.cc")
+    tvm_inc = tvm_tirx.libinfo.find_include_path()
+    tvm_lib_dir = os.path.dirname(tvm_tirx.libinfo.find_libtvm_runtime())
+    ffi_incs = tvm_ffi.libinfo.include_paths()
+    ffi_lib_dir = os.path.dirname(tvm_ffi.libinfo.find_libtvm_ffi())
+    tl_lib_dir = f"{REPO_ROOT}/build/lib"
     command = [
         "c++",
-        "-std=c++17",
+        "-std=c++20",
         "-O0",
         source,
         "-I",
         f"{REPO_ROOT}/src",
         "-I",
-        f"{REPO_ROOT}/3rdparty/tvm/include",
-        "-I",
-        f"{REPO_ROOT}/3rdparty/tvm/src",
-        "-I",
-        f"{REPO_ROOT}/3rdparty/tvm/3rdparty/dlpack/include",
-        "-I",
-        f"{REPO_ROOT}/3rdparty/tvm/3rdparty/tvm-ffi/include",
-        "-I",
-        f"{REPO_ROOT}/3rdparty/tvm/3rdparty/tvm-ffi/3rdparty/dlpack/include",
+        tvm_inc,
+        *[arg for inc in ffi_incs for arg in ("-I", inc)],
         "-L",
-        f"{REPO_ROOT}/build/lib",
+        tl_lib_dir,
+        "-L",
+        tvm_lib_dir,
+        "-L",
+        ffi_lib_dir,
         "-ltilelang",
-        "-ltvm_compiler",
+        "-ltvm_tirx_compiler",
         "-ltvm_ffi",
         "-ltvm_runtime",
-        f"-Wl,-rpath,{REPO_ROOT}/build/lib",
+        f"-Wl,-rpath,{tl_lib_dir}",
+        f"-Wl,-rpath,{tvm_lib_dir}",
+        f"-Wl,-rpath,{ffi_lib_dir}",
         "-o",
         str(binary),
     ]
     build = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=600)
     assert build.returncode == 0, build.stdout + build.stderr
-    env = dict(os.environ, LD_LIBRARY_PATH=f"{REPO_ROOT}/build/lib")
+    ld_paths = [tl_lib_dir, tvm_lib_dir, ffi_lib_dir]
+    if existing_ld := os.environ.get("LD_LIBRARY_PATH"):
+        ld_paths.append(existing_ld)
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(ld_paths))
     run = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAIL" not in run.stdout, run.stdout
@@ -689,7 +710,7 @@ def _vectorize_capture():
 
 def _span_scalar_kernel(vl, span):
     @T.prim_func
-    def main(S: T.Buffer((32,), "int32"), C: T.Buffer((vl,), "int8")):
+    def main(S: T.Tensor((32,), "int32"), C: T.Tensor((vl,), "int8")):
         with T.Kernel(1):
             s = T.alloc_shared((32,), "int32")
             c = T.alloc_shared((vl,), "int8")
@@ -704,8 +725,8 @@ def _span_scalar_kernel(vl, span):
 
 @pytest.mark.pto
 def test_scalar_rebuild_preserves_span_and_drop_provenance():
-    # Span(source_name, line, end_line, column, end_column).
-    span = tvm.ir.Span(tvm.ir.SourceName("cast_span_probe"), 3, 3, 7, 11)
+    # SourceLoc(source_name, start_line, start_column, end_line, end_column).
+    span = ir.SourceLoc(ir.SourceName("cast_span_probe"), 3, 7, 3, 11)
     with _vectorize_capture() as captured:
         _lower(_span_scalar_kernel(128, span), target=_target())
     module = captured["module"]
@@ -713,22 +734,23 @@ def test_scalar_rebuild_preserves_span_and_drop_provenance():
     rebuilt = []
 
     def visit(node):
-        if isinstance(node, tirx.Cast) and str(node.dtype) == "int8":
+        if (
+            isinstance(node, prim.Cast) or (isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.cast")
+        ) and str(node.ty) == "int8":
             rebuilt.append(node)
 
-    tirx.stmt_functor.post_order_visit(func.body, visit)
+    tvm_ffi.structural_walk(func.body, visit, order="post")
     assert rebuilt, "the rebuilt scalar Cast is missing"
     matches = [
         node
         for node in rebuilt
-        if node.span is not None and node.span.source_name is not None and node.span.source_name.name == "cast_span_probe"
+        if node.loc is not None and node.loc.source_name is not None and node.loc.source_name.name == "cast_span_probe"
     ]
     assert matches, "the rebuilt scalar Cast lost the original span"
     node = matches[0]
-    assert node.span.line == 3 and node.span.column == 7
-    assert node.span.end_line == 3 and node.span.end_column == 11
+    assert node.loc.start_line == 3 and node.loc.start_column == 7
+    assert node.loc.end_line == 3 and node.loc.end_column == 11
     # The validated sat=False marker is proven equivalent to the ordinary
-    # truncating scalar lowering and is normalized away; no new attribute
-    # format is introduced.
-    assert "sat" not in node.annotations
-    assert "round" not in node.annotations
+    # truncating scalar lowering and is normalized away to plain prim.Cast
+    # (which carries no annotations).
+    assert isinstance(node, prim.Cast)

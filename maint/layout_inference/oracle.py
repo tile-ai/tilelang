@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from tilelang import tvm
+import tvm_tirx
 
 
 @dataclass
@@ -39,31 +39,32 @@ def eval_expr_grid(expr, env: dict) -> np.ndarray:
     additive offsets, same convention as the C++ model). Supported node
     family mirrors the model's; anything else raises Unenumerable.
     """
-    tirx = tvm.tirx
-    if isinstance(expr, tirx.IntImm):
+    ir = tvm_tirx.ir
+    prim = ir.prim
+    if isinstance(expr, ir.IntImm):
         return np.int64(expr.value)
-    if isinstance(expr, tirx.Var):
+    if isinstance(expr, ir.Var):
         for var, arr in env.items():
             if expr.same_as(var):
                 return arr
         return np.int64(0)  # foreign additive offset
-    if isinstance(expr, tirx.Cast):
+    if isinstance(expr, prim.Cast):
         return eval_expr_grid(expr.value, env)
     a = lambda: eval_expr_grid(expr.a, env)  # noqa: E731
     b = lambda: eval_expr_grid(expr.b, env)  # noqa: E731
-    if isinstance(expr, tirx.Add):
+    if isinstance(expr, prim.Add):
         return a() + b()
-    if isinstance(expr, tirx.Sub):
+    if isinstance(expr, prim.Sub):
         return a() - b()
-    if isinstance(expr, tirx.Mul):
+    if isinstance(expr, prim.Mul):
         return a() * b()
-    if isinstance(expr, tirx.FloorDiv):
+    if isinstance(expr, prim.FloorDiv):
         return np.floor_divide(a(), b())  # numpy floor semantics match TIR
-    if isinstance(expr, tirx.FloorMod):
+    if isinstance(expr, prim.FloorMod):
         return np.mod(a(), b())
-    if isinstance(expr, tirx.Min):
+    if isinstance(expr, prim.Min):
         return np.minimum(a(), b())
-    if isinstance(expr, tirx.Max):
+    if isinstance(expr, prim.Max):
         return np.maximum(a(), b())
     raise Unenumerable(f"unsupported node {type(expr).__name__}: {expr}")
 

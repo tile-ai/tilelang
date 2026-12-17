@@ -23,6 +23,10 @@ if(NOT USE_ASCEND)
   return()
 endif()
 
+if(WIN32 AND NOT CYGWIN)
+  message(FATAL_ERROR "Ascend backend is not supported on Windows. Configure with -DUSE_ASCEND=OFF.")
+endif()
+
 message(STATUS "Ascend Backend is enabled")
 
 # Native profiling is available when the CANN profiling headers are installed.

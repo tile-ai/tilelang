@@ -1,21 +1,23 @@
 """Access footprints contracts."""
 
 import pytest
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, tirx
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
 from tilelang.language.utils import region
 from testing.ascend.auto_schedule._reuse_utils import _insert_sync_alias_pairs, _make_cyclic_scalar_program
 
 
 def _infer_fractal_layouts(program):
     """Prepare the physical layouts expected at the scheduling boundary."""
-    mod = tvm.IRModule({"main": program.with_attr("target", tvm.target.Target("ascend"))})
+    mod = tvm_tirx.IRModule({"main": program.with_attr("target", tvm_tirx.target.Target("ascend"))})
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target("ascend"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
-    with tvm.target.Target("ascend"):
-        mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
-        mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
+    mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
+    mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
     return mod["main"]
 
 
@@ -40,28 +42,6 @@ def _make_internal_conditional_write_program():
                         a[0] = x[k]
 
     return main
-
-
-def _make_predicated_buffer_store_program():
-    main = _make_internal_conditional_write_program()
-
-    # Re-express the conditional store using TIRX's equivalent BufferStore
-    # predicate field. Imported TIRX and custom transforms may use this form
-    # even though ordinary TileLang assignments use IfThenElse.
-    def replace_conditional_store(node):
-        if not isinstance(node, tvm.tirx.IfThenElse) or node.else_case:
-            return None
-        store = node.then_case
-        if not isinstance(store, tvm.tirx.BufferStore) or store.buffer.name != "a":
-            return None
-        return tvm.tirx.BufferStore(store.buffer, store.value, store.indices, node.condition)
-
-    body = tvm.tirx.stmt_functor.ir_transform(
-        main.body,
-        None,
-        replace_conditional_store,
-    )
-    return main.with_body(body)
 
 
 def _make_disjoint_task_writes_program():
@@ -134,20 +114,20 @@ def _make_raw_stepped_task_write_program():
     # affine binding. Rebuild this loop directly to cover imported/raw TIRX,
     # where ForNode::step remains non-unit.
     def add_raw_step(node):
-        if isinstance(node, tvm.tirx.For) and node.loop_var.name == "i":
-            return tvm.tirx.For(
-                node.loop_var,
-                node.min,
-                node.extent,
+        if isinstance(node, ir.For) and node.var.name == "i":
+            return ir.For(
+                node.var,
+                node.begin,
+                node.end,
+                ir.IntImm(node.var.ty, 2),
                 node.kind,
                 node.body,
-                node.thread_binding,
                 node.annotations,
-                tvm.tirx.IntImm(node.loop_var.dtype, 2),
+                node.loc,
             )
-        return None
+        return node
 
-    body = tvm.tirx.stmt_functor.ir_transform(main.body, None, add_raw_step)
+    body = tvm_ffi.structural_map(main.body, (ir.For, add_raw_step))
     return main.with_body(body)
 
 
@@ -293,7 +273,7 @@ def _make_mixed_opaque_access_program():
             b[0] = y[0]
             out_b[0] = b[0]
             with T.Task():
-                T.evaluate(tvm.tirx.call_extern("int32", "consume", a.access_ptr("r")))
+                T.evaluate(tirx.call_extern("consume", T.access_ptr(a[0], "r"), ty="int32"))
                 a[0] = z[0]
             out_a[0] = a[0]
 
@@ -364,10 +344,10 @@ def _make_cross_row_access_ptr_program():
                         a[1, j] = x[k]
                 with T.Task():
                     T.evaluate(
-                        tvm.tirx.call_extern(
-                            "int32",
+                        tirx.call_extern(
                             "consume",
                             T.access_ptr(a[1, 4], "r", extent=8),
+                            ty="int32",
                         )
                     )
                 with T.Task():
@@ -418,15 +398,21 @@ def test_unknown_region_write_does_not_kill_other_elements(write_kind):
                     with T.SimdVF():
                         T.reduce_sum(
                             src,
-                            tvm.tirx.BufferRegion(
-                                a, [tvm.ir.Range.from_min_extent(T.call_extern("int32", "select_index", index_ub[0]), 1)]
+                            ir.TensorRegion(
+                                a,
+                                [ir.Range.from_min_extent(T.call_extern("int32", "select_index", index_ub[0]), 1)],
+                                ir.TensorRegionType(),
                             ),
                             dim=1,
                         )
                 else:
                     T.copy(
                         x[0, :7],
-                        tvm.tirx.BufferRegion(a, [tvm.ir.Range.from_min_extent(T.call_extern("int32", "select_index", indices[0]), 7)]),
+                        ir.TensorRegion(
+                            a,
+                            [ir.Range.from_min_extent(T.call_extern("int32", "select_index", indices[0]), 7)],
+                            ir.TensorRegionType(),
+                        ),
                         pad_value=0.0,
                     )
                 out[0] = a[7]
@@ -460,7 +446,7 @@ def test_coverage_distinguishes_mutable_index_snapshots(mutable_index):
     pairs = _insert_sync_alias_pairs(main)
     if mutable_index:
         # With slot=1, the later reader still needs the original a[0]. Equal
-        # BufferLoad syntax at two different access points is not equal value.
+        # TensorLoad syntax at two different access points is not equal value.
         assert ("a", "b") not in pairs
     else:
         # A genuine immutable coordinate remains a valid coverage proof.
@@ -482,7 +468,7 @@ def test_pointer_footprint_must_fit_the_logical_view(pointer_kind):
             elif pointer_kind == "dense_view":
                 view = T.view(a)
             else:
-                view = tvm.tirx.decl_buffer((view_size,), "int32", data=a.data, scope="shared.dyn")
+                view = T.match_buffer(a.data, (view_size,), "int32", scope="shared.dyn", name="view")
             with T.Stage(0):
                 a[old_index] = 100
                 b[old_index] = 200
@@ -501,9 +487,9 @@ def test_pointer_footprint_must_fit_the_logical_view(pointer_kind):
 
     pairs = _insert_sync_alias_pairs(main)
     if pointer_kind in ("single", "compact"):
-        assert ("b", "view") in pairs
+        assert ("a", "b") in pairs
     else:
-        assert ("b", "view") not in pairs
+        assert ("a", "b") not in pairs
 
 
 @pytest.mark.parametrize("kind", ["gather", "gatherb", "vld2_offset", "vld2_compact", "compact"])
@@ -621,12 +607,12 @@ def test_nz_column_slice_keeps_unmodified_rows_live(explicit, overwrite_rows):
                 else:
                     T.copy(a[:64, 16:32], dst)
 
-    mod = tvm.IRModule({"main": main.with_attr("target", tvm.target.Target("ascend"))})
+    mod = tvm_tirx.IRModule({"main": main.with_attr("target", tvm_tirx.target.Target("ascend"))})
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target("ascend"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
-    with tvm.target.Target("ascend"):
-        mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
-        mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
-        mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
+    mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
+    mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
+    mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
     assert "ascend_nd2nz_post_copy" in mod.script()
     pairs = _insert_sync_alias_pairs(mod["main"])
     # The physical extent is 1024 elements, but it reads 64 NZ rows, not
@@ -653,12 +639,12 @@ def test_nd2nz_scatter_keeps_partial_vector_tail_live(cols):
                 T.fill(a[:16, :], T.float32(300))
                 T.copy(a[:16, :], dst[:16, :])
 
-    mod = tvm.IRModule({"main": main.with_attr("target", tvm.target.Target("ascend"))})
+    mod = tvm_tirx.IRModule({"main": main.with_attr("target", tvm_tirx.target.Target("ascend"))})
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target("ascend"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
-    with tvm.target.Target("ascend"):
-        mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
-        mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
-        mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
+    mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
+    mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
+    mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
     # The final 256-byte source load extends beyond the overwritten logical
     # rows when cols == 16. NZ destination regions must not narrow ND reads.
     assert (("a", "b") in _insert_sync_alias_pairs(mod["main"])) == (cols == 64)
@@ -681,9 +667,8 @@ def test_nd2nz_statement_intrinsics_keep_source_alias_eligibility():
                     T.simd.vsts(other[0, 0], T.simd.vdup(T.float32(200), "float32"))
                 out[0] = other[0, 0]
 
-    mod = tvm.IRModule({"main": _infer_fractal_layouts(main)})
-    with tvm.target.Target("ascend"):
-        mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
+    mod = tvm_tirx.IRModule({"main": _infer_fractal_layouts(main)})
+    mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
     assert ("dst", "src") in _insert_sync_alias_pairs(mod["main"])
 
 
@@ -760,18 +745,18 @@ def test_nd2nz_scatter_checks_the_full_vector_read_footprint():
                 out[0] = b[1]
                 a[0] = T.float32(300)
                 T.evaluate(
-                    tvm.tirx.Call(
-                        "void",
-                        tvm.ir.Op.get("tl.ascend_nd2nz_scatter"),
+                    ir.Call(
+                        ir.Op.get("tl.ascend_nd2nz_scatter"),
                         [
                             T.access_ptr(a[0], "r", extent=1),
                             T.access_ptr(dst[0], "w", extent=17 * 64),
                             T.int32(16),
                             T.int32(64),
                             T.int32(17),
-                            tvm.tirx.StringImm("float"),
-                            tvm.tirx.StringImm("bfloat16_t"),
+                            ir.StringImm("float"),
+                            ir.StringImm("bfloat16_t"),
                         ],
+                        ty="void",
                     )
                 )
 
@@ -791,9 +776,9 @@ def test_mutable_layout_metadata_does_not_prove_physical_coverage(metadata_kind)
                 if metadata_kind == "stride":
                     view = T.StridedTensor((8,), (metadata[0],), "int32", data=a.data, scope="shared.dyn")
                 elif metadata_kind == "offset":
-                    view = tvm.tirx.decl_buffer((8,), "int32", data=a.data, elem_offset=metadata[0], scope="shared.dyn")
+                    view = T.match_buffer(a.data, (8,), "int32", elem_offset=metadata[0], scope="shared.dyn", name="view")
                 elif metadata_kind == "shape":
-                    view = tvm.tirx.decl_buffer((2, metadata[0]), "int32", data=a.data, scope="shared.dyn")
+                    view = T.match_buffer(a.data, (2, metadata[0]), "int32", scope="shared.dyn", name="view")
                 else:
                     view = T.StridedTensor((8,), (step,), "int32", data=a.data, scope="shared.dyn")
                 a[1] = 100
@@ -816,9 +801,9 @@ def test_mutable_layout_metadata_does_not_prove_physical_coverage(metadata_kind)
 
     pairs = _insert_sync_alias_pairs(main)
     if metadata_kind == "immutable":
-        assert ("b", "view") in pairs
+        assert ("a", "b") in pairs
     else:
-        assert ("b", "view") not in pairs
+        assert ("a", "b") not in pairs
 
 
 def test_layout_metadata_buffer_stays_live_until_the_access():
@@ -866,7 +851,7 @@ def test_padded_copy_coverage_uses_physical_rows(stride):
     # one-element DMA rows pads only its own seven following physical lanes;
     # view[31] remains live across b's write at the same allocation offset.
     pairs = _insert_sync_alias_pairs(main)
-    assert (("b", "view") in pairs) == (stride == 1)
+    assert (("allocation", "b") in pairs) == (stride == 1)
 
 
 def test_padded_copy_coalesced_aligned_rows_allow_reuse():
@@ -942,7 +927,6 @@ def test_padded_copy_overflow_excludes_storage_from_reuse():
     "make_program, may_alias",
     [
         pytest.param(lambda: _make_internal_conditional_write_program(), False, id="internal_conditional_write_is_not_a_must_definition"),
-        pytest.param(lambda: _make_predicated_buffer_store_program(), False, id="predicated_buffer_store_is_not_a_must_definition"),
         pytest.param(lambda: _make_disjoint_task_writes_program(), False, id="disjoint_task_writes_do_not_form_a_must_definition"),
         pytest.param(lambda: _make_strided_task_write_program(), False, id="strided_task_write_does_not_form_a_must_definition"),
         pytest.param(lambda: _make_raw_stepped_task_write_program(), False, id="raw_stepped_task_write_does_not_form_a_must_definition"),

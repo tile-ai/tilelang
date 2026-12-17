@@ -2,25 +2,26 @@
 """Tests for SplitHostDevice pass."""
 # ruff: noqa
 
-from tilelang import tvm as tvm
+import tvm_ffi
+
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 
-def run_split_host_device_passes(func: tvm.tirx.PrimFunc):
+def run_split_host_device_passes(func: tirx.Function):
     """Run the necessary passes before and including SplitHostDevice."""
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda", "c"))(mod)
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda", "c"))(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     mod = tl.transform.InjectAssumes()(mod)
-    mod = tl.transform.AnnotateDeviceRegions()(mod)
     mod = tl.transform.SplitHostDevice()(mod)
     return mod
 
 
-def get_device_func(mod: tvm.IRModule):
+def get_device_func(mod: tvm_tirx.IRModule):
     """Get the device kernel function from the module."""
     for gvar, func in mod.functions.items():
         if "kernel" in gvar.name_hint:
@@ -28,7 +29,7 @@ def get_device_func(mod: tvm.IRModule):
     return None
 
 
-def get_host_func(mod: tvm.IRModule):
+def get_host_func(mod: tvm_tirx.IRModule):
     """Get the host function from the module."""
     for gvar, func in mod.functions.items():
         if "kernel" not in gvar.name_hint:
@@ -36,47 +37,43 @@ def get_host_func(mod: tvm.IRModule):
     return None
 
 
-def collect_assume_vars(func: tvm.tirx.PrimFunc):
+def _collect_assume_calls(func: tirx.Function):
+    calls = []
+
+    def visit(node):
+        if isinstance(node, ir.Evaluate) and isinstance(node.value, ir.Call):
+            call = node.value
+            if isinstance(call.op, ir.Op) and call.op.name == "tirx.assume_always" and call.args:
+                calls.append(call)
+
+    tvm_ffi.structural_walk(func.body, visit, order="post")
+    return calls
+
+
+def collect_assume_vars(func: tirx.Function):
     """Collect all variables used in assume statements."""
     assume_vars = set()
-    in_assume = [False]  # Use list to allow mutation in nested function
-    assume_nodes = []
 
-    def collect_assumes(stmt):
-        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == "tl.assume":
-            assume_nodes.append(stmt.node)
-
-    tirx.stmt_functor.post_order_visit(func.body, collect_assumes)
-
-    # Now collect variables from assume nodes
     def collect_vars_from_expr(expr):
-        if isinstance(expr, tirx.Var):
+        if isinstance(expr, ir.Var):
             assume_vars.add(expr)
 
-    for node in assume_nodes:
-        tirx.stmt_functor.post_order_visit(node, collect_vars_from_expr)
+    for cond in collect_assume_conditions(func):
+        tvm_ffi.structural_walk(cond, collect_vars_from_expr, order="post")
 
     return assume_vars
 
 
-def collect_attr_conditions(func: tvm.tirx.PrimFunc, attr_key: str):
-    """Collect conditions stored in attributes with the requested key."""
-    conditions = []
-
-    def collect_attrs(stmt):
-        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == attr_key:
-            conditions.append(stmt.node)
-
-    tirx.stmt_functor.post_order_visit(func.body, collect_attrs)
-    return conditions
+def collect_assume_conditions(func: tirx.Function):
+    return [call.args[0] for call in _collect_assume_calls(func)]
 
 
-def collect_assume_conditions(func: tvm.tirx.PrimFunc):
-    return collect_attr_conditions(func, "tl.assume")
-
-
-def collect_runtime_check_conditions(func: tvm.tirx.PrimFunc):
-    return collect_attr_conditions(func, "tl.assume_requires_runtime_check")
+def collect_runtime_check_conditions(func: tirx.Function):
+    return [
+        call.args[0]
+        for call in _collect_assume_calls(func)
+        if call.attrs and bool(call.attrs.dict.get("tl.assume_requires_runtime_check", False))
+    ]
 
 
 def get_var_name(var):
@@ -90,7 +87,7 @@ def get_var_name(var):
         return str(var).split(":")[0].strip()
 
 
-def get_param_by_name(func: tvm.tirx.PrimFunc, name: str):
+def get_param_by_name(func: tirx.Function, name: str):
     """Get a parameter by name_hint."""
     for param in func.params:
         if get_var_name(param) == name:
@@ -132,7 +129,7 @@ def test_split_host_device_with_user_assume():
 
     # Check that device function has assume statements
     device_str = str(device_func)
-    assert "tl.assume" in device_str, "Device function should have assume statements"
+    assert "assume_always" in device_str, "Device function should have assume statements"
 
     # Check that assume variables are the same objects as function parameters
     # (not dangling variables like n_1)
@@ -175,7 +172,7 @@ def test_split_host_device_with_buffer_shape_assume():
 
     # Check that assumes exist
     device_str = str(device_func)
-    assert "tl.assume" in device_str, "Device function should have assume statements"
+    assert "assume_always" in device_str, "Device function should have assume statements"
 
     # Check that assume variables match parameters
     assume_vars = collect_assume_vars(device_func)
@@ -210,7 +207,7 @@ def test_split_host_device_multiple_assumes():
 
     device_str = str(device_func)
     # Should have multiple assume statements
-    assert device_str.count("tl.assume") >= 3, "Should have at least 3 assume statements"
+    assert device_str.count("assume_always") >= 3, "Should have at least 3 assume statements"
 
     # All assumes should use the parameter, not dangling variables
     assume_vars = collect_assume_vars(device_func)
@@ -249,7 +246,7 @@ def test_split_host_device_no_dangling_vars():
     import re
 
     # Look for patterns like "n_1 = T.int32()" which indicate dangling vars
-    dangling_pattern = r"\bn_\d+\s*=\s*T\.int32\(\)"
+    dangling_pattern = r"\bn_\d+\s*(?:=\s*T\.int32\(\)|:\s*T\.int32\b)"
     matches = re.findall(dangling_pattern, device_str)
 
     # Filter out legitimate uses (like in blocks that might have their own scope)
@@ -260,20 +257,22 @@ def test_split_host_device_no_dangling_vars():
         # Check if this is a top-level dangling declaration
         # (not inside a block's T.reads()/T.writes())
         stripped = line.strip()
-        if re.match(r"^n_\d+\s*=\s*T\.int32\(\)$", stripped):
+        if re.match(r"^n_\d+\s*(?:=\s*T\.int32\(\)|:\s*T\.int32\b)$", stripped):
             dangling_decls.append(stripped)
 
     # If assume is immediately followed by a dangling var declaration, that's the bug
-    assume_indices = [i for i, line in enumerate(lines) if "tl.assume" in line]
+    assume_indices = [i for i, line in enumerate(lines) if "assume_always" in line]
     for idx in assume_indices:
         # Check if line before assume has dangling var
         if idx > 0:
             prev_line = lines[idx - 1].strip()
-            if re.match(r"^n_\d+\s*=\s*T\.int32\(\)$", prev_line):
+            if re.match(r"^n_\d+\s*(?:=\s*T\.int32\(\)|:\s*T\.int32\b)$", prev_line):
                 raise AssertionError(
                     f"Found dangling variable declaration '{prev_line}' before assume. "
                     "This indicates SplitHostDevice did not properly substitute variables."
                 )
+
+    assert not tirx.analysis.undefined_vars(device_func.body, list(device_func.params))
 
 
 @tilelang.testing.requires_cuda
@@ -291,9 +290,9 @@ def test_split_host_device_lifts_host_evaluable_device_assume():
     assert device_func is not None
 
     expected = main.params[1] % 4 == 0
-    assert any(tvm.ir.structural_equal(condition, expected) for condition in collect_assume_conditions(host_func))
-    assert any(tvm.ir.structural_equal(condition, expected, map_free_vars=True) for condition in collect_assume_conditions(device_func))
-    assert any(tvm.ir.structural_equal(condition, expected) for condition in collect_runtime_check_conditions(host_func))
+    assert any(tvm_ffi.structural_equal(condition, expected) for condition in collect_assume_conditions(host_func))
+    assert any(tvm_ffi.structural_equal(condition, expected, map_free_vars=True) for condition in collect_assume_conditions(device_func))
+    assert any(tvm_ffi.structural_equal(condition, expected) for condition in collect_runtime_check_conditions(host_func))
     assert not collect_runtime_check_conditions(device_func)
 
 

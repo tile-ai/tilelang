@@ -1,6 +1,5 @@
-import sys
-import inspect
 import contextlib
+import importlib.util
 import pytest
 import random
 import torch
@@ -10,10 +9,134 @@ from tilelang.backend.target import determine_target
 from tilelang.cuda.target import target_is_cuda
 from tilelang.env import CacheState
 from tilelang.rocm.target import target_is_cdna, target_is_gfx950
-from tvm.testing.utils import Feature, requires_cuda, requires_package, requires_llvm, requires_metal, requires_rocm, _compose
+import tvm_tirx.runtime as _tvm_runtime
+from tvm_tirx.testing import env as _tvm_testing_env, main as main
 
 from tilelang.utils.tensor import torch_assert_close as torch_assert_close
 from .perf_regression import process_func, regression
+
+
+def _compose(args, decs):
+    """Apply a list of pytest decorators/marks to a function or return a composite decorator."""
+
+    def _apply(func):
+        for dec in reversed(decs):
+            func = dec(func)
+        return func
+
+    if args:
+        return _apply(args[0])
+    return _apply
+
+
+class Feature:
+    """Pytest marker and availability check helper backed by ``tvm_tirx.testing.env``."""
+
+    _all_features: dict[str, "Feature"] = {}
+
+    def __init__(
+        self,
+        name: str,
+        long_name: str,
+        compile_time_check=None,
+        run_time_check=None,
+        parent_features=None,
+    ):
+        self.name = name
+        self.long_name = long_name
+        self.compile_time_check = compile_time_check
+        self.run_time_check = run_time_check
+        if parent_features is None:
+            self.parent_features: list[str] = []
+        elif isinstance(parent_features, str):
+            self.parent_features = [parent_features]
+        else:
+            self.parent_features = list(parent_features)
+        self._all_features[self.name] = self
+
+    def _check_compile_time(self) -> tuple[bool, str | None]:
+        if self.compile_time_check is not None:
+            res = self.compile_time_check()
+            if isinstance(res, str):
+                return False, res
+            if not res:
+                return False, f"{self.long_name} compile-time support is not available"
+        return True, None
+
+    def _check_run_time(self) -> tuple[bool, str | None]:
+        if self.run_time_check is not None:
+            res = self.run_time_check()
+            if isinstance(res, str):
+                return False, res
+            if not res:
+                return False, f"{self.long_name} runtime support is not available"
+        return True, None
+
+    def marks(self, support_required: str = "compile-and-run") -> list:
+        marks = []
+        for parent_name in self.parent_features:
+            parent = self._all_features.get(parent_name)
+            if parent is not None:
+                marks.extend(parent.marks(support_required=support_required))
+        marks.append(getattr(pytest.mark, self.name))
+        ok, reason = self._check_compile_time()
+        if not ok:
+            marks.append(pytest.mark.skipif(True, reason=reason or f"Requires {self.long_name}"))
+        elif support_required == "compile-and-run":
+            ok_rt, reason_rt = self._check_run_time()
+            if not ok_rt:
+                marks.append(pytest.mark.skipif(True, reason=reason_rt or f"Requires {self.long_name}"))
+        return marks
+
+    def __call__(self, *args, support_required: str = "compile-and-run"):
+        return _compose(args, self.marks(support_required=support_required))
+
+    def enabled(self) -> bool:
+        for parent_name in self.parent_features:
+            parent = self._all_features.get(parent_name)
+            if parent is not None and not parent.enabled():
+                return False
+        ok_ct, _ = self._check_compile_time()
+        ok_rt, _ = self._check_run_time()
+        return ok_ct and ok_rt
+
+
+def requires_package(*packages: str):
+    """Skip test if any required Python package is unavailable."""
+    missing = [pkg for pkg in packages if importlib.util.find_spec(pkg) is None]
+    return pytest.mark.skipif(bool(missing), reason=f"Requires package(s): {', '.join(missing)}")
+
+
+def rocm_backend_compiled() -> bool:
+    """Whether this build includes the ROCm/HIP backend (USE_ROCM)."""
+    import tvm_ffi
+
+    return tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is not None
+
+
+requires_cuda = Feature(
+    "cuda",
+    "CUDA",
+    compile_time_check=lambda: _tvm_runtime.enabled("cuda"),
+    run_time_check=_tvm_testing_env.has_cuda,
+)
+requires_rocm = Feature(
+    "rocm",
+    "ROCm",
+    compile_time_check=rocm_backend_compiled,
+    run_time_check=_tvm_testing_env.has_rocm,
+)
+requires_metal = Feature(
+    "metal",
+    "Metal",
+    compile_time_check=lambda: _tvm_runtime.enabled("metal"),
+    run_time_check=_tvm_testing_env.has_metal,
+)
+requires_llvm = Feature(
+    "llvm",
+    "LLVM",
+    compile_time_check=_tvm_testing_env.has_llvm,
+)
 
 __all__ = [
     "requires_package",
@@ -25,6 +148,7 @@ __all__ = [
     "requires_cuda_or_cdna",
     "requires_gfx950",
     "main",
+    "rocm_backend_compiled",
     "ascend_backend_compiled",
     "requires_ascend",
     "requires_cutedsl",
@@ -102,11 +226,11 @@ def ascend_backend_compiled() -> bool:
     cheapest reliable probe: it is registered from src/ascend.
     """
     try:
-        import tvm
+        import tvm_tirx
 
         from tilelang.transform import PassConfigKey
 
-        with tvm.transform.PassContext(config={PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True}):
+        with tvm_tirx.transform.PassContext(config={PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True}):
             pass
         return True
     except Exception:
@@ -124,15 +248,10 @@ def _ascend_device_available() -> bool:
 
 
 # Registered on the same open registry as requires_cuda/requires_rocm: the
-# Feature constructor publishes itself into Feature._all_features, which is what
-# gives the `ascend` pytest marker, the compile/run split, and `-m ascend`.
-#
-# target_kind_enabled is deliberately unset. For CUDA/Metal/ROCm it gates on
-# TVM_TEST_TARGETS, whose default list has no ascend entry, so setting it would
-# skip every Ascend test unless that variable named ascend. target_kind_hardware
-# is unset too: it would call tvm.device("ascend").exist, and ascend is a
-# TileLang target kind, not a registered TVM runtime ("Unknown optional runtime
-# ascend"). Device availability is checked through torch_npu instead.
+# Feature constructor publishes itself into Feature._all_features, which gives
+# the `ascend` pytest marker, the compile/run split, and `-m ascend`.
+# Compile-time availability probes the Ascend pass-config registry, and runtime
+# device availability goes through torch_npu rather than TVM's runtime registry.
 requires_ascend = Feature(
     "ascend",
     "Ascend",
@@ -143,9 +262,9 @@ requires_ascend = Feature(
 
 def _cutedsl_compile_available() -> bool | str:
     """Whether this build and Python environment can lower/compile CuTeDSL targets."""
-    import tvm
+    import tvm_ffi
 
-    if tvm.ffi.get_global_func("target.build.tilelang_cutedsl_without_compile", allow_missing=True) is None:
+    if tvm_ffi.get_global_func("target.build.tilelang_cutedsl_without_compile", allow_missing=True) is None:
         return "TileLang CuTeDSL backend is not enabled in this build"
     try:
         from tilelang.jit.adapter.cutedsl.checks import check_cutedsl_available
@@ -200,12 +319,6 @@ def requires_gfx950(func):
         *requires_rocm.marks(),
     ]
     return _compose([func], marks)
-
-
-# pytest.main() wrapper to allow running single test file
-def main():
-    test_file = inspect.getsourcefile(sys._getframe(1))
-    sys.exit(pytest.main([test_file] + sys.argv[1:]))
 
 
 def set_random_seed(seed: int = 42) -> None:

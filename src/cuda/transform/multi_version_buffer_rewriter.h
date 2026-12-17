@@ -8,10 +8,12 @@
 
 #include <tvm/tirx/function.h>
 
+#include "support/tl_export.h"
+
 namespace tvm {
 namespace tl {
 
-tirx::PrimFunc ApplyMultiVersionBufferRewriter(tirx::PrimFunc f);
+TL_DLL tirx::Function ApplyMultiVersionBufferRewriter(tirx::Function f);
 
 } // namespace tl
 } // namespace tvm

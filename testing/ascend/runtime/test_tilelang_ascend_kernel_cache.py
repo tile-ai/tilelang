@@ -6,7 +6,7 @@ import torch
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.cache import _resolve_cache_dispatch
 
 
@@ -69,7 +69,9 @@ def test_cython_scalar_output_shape_disk_cache(tmp_path, monkeypatch):
         pytest.fail("Expected disk-cache hit, not recompilation")
 
     monkeypatch.setattr(JITKernel, "_compile_and_create_adapter", fail_compile)
-    restored = tilelang.compile(tvm.ir.load_json(tvm.ir.save_json(main)), target="ascend", execution_backend="cython", out_idx=[0])
+    restored = tilelang.compile(
+        tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(main)), target="ascend", execution_backend="cython", out_idx=[0]
+    )
     assert restored is not fresh
     for rows in (0, 3, 5):
         torch.testing.assert_close(restored(rows, source).cpu(), torch.arange(7, 7 + rows, dtype=torch.int32))

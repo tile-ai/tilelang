@@ -8,8 +8,10 @@
 
 #include <cstdint>
 
-#include <tvm/runtime/data_type.h>
+#include <tvm/ir/type.h>
 #include <tvm/target/target.h>
+
+#include "support/tl_export.h"
 
 namespace tvm {
 namespace tl {
@@ -27,11 +29,11 @@ constexpr int64_t kAscendL0ABMemoryBytes = 64 * 1024;
 constexpr int64_t kAscendL0CMemoryBytes = 256 * 1024;
 constexpr int64_t kAscendSSMemoryBytes = 3 * 1024;
 
-bool TargetIsAscend(Target target);
+TL_DLL bool TargetIsAscend(Target target);
 // Whether the target selects PTO codegen within the Ascend architecture
 // ("ascend" kind + "pto" in target keys). Mirrors Python target_is_pto.
-bool TargetIsPTO(Target target);
-bool IsAscendVectorizableFP8(DataType dtype);
+TL_DLL bool TargetIsPTO(Target target);
+TL_DLL bool IsAscendVectorizableFP8(PrimType dtype);
 
 /*!
  * \brief Bytes added to the default UB budget by the current compile flags.
@@ -41,7 +43,7 @@ bool IsAscendVectorizableFP8(DataType dtype);
  * whitespace-separated token in `tl.device_compile_flags`. An absent config
  * releases nothing.
  */
-int64_t AscendReleasedUBReserveBytes();
+TL_DLL int64_t AscendReleasedUBReserveBytes();
 
 } // namespace tl
 } // namespace tvm

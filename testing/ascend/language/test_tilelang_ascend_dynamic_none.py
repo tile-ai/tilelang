@@ -7,7 +7,7 @@ import tilelang.ascend.language as T
 import tilelang.testing
 
 
-@tilelang.jit(execution_backend="cython")
+@tilelang.jit(target="ascend", execution_backend="cython")
 def kernel_tl(use_a: bool, use_b: bool) -> Any:
     n = T.dynamic("n")
 
@@ -27,6 +27,7 @@ def kernel_tl(use_a: bool, use_b: bool) -> Any:
     return kernel
 
 
+@tilelang.testing.requires_ascend
 def test_dynamic_none():
     n_val = 64
     a = torch.randn((n_val,), device="npu", dtype=torch.float16)

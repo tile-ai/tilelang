@@ -6,6 +6,7 @@
 #ifndef TVM_TL_BACKEND_METAL_OP_UTILS_H_
 #define TVM_TL_BACKEND_METAL_OP_UTILS_H_
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -16,12 +17,12 @@ namespace tvm {
 namespace tl {
 namespace metal {
 
-inline bool IsSIMDGroupBuffer(const Buffer &buffer) {
-  return buffer.defined() && buffer.scope() == "metal.simdgroup";
+inline bool IsSIMDGroupBuffer(const tirx::TensorVar &buffer) {
+  return buffer.scope() == memory_scope::MetalSimdgroup();
 }
 
-inline bool IsCooperativeTensorBuffer(const Buffer &buffer) {
-  return buffer.defined() && buffer.scope() == "metal.cooperative_tensor";
+inline bool IsCooperativeTensorBuffer(const tirx::TensorVar &buffer) {
+  return buffer.scope() == memory_scope::MetalCooperativeTensor();
 }
 
 inline std::pair<int, int> ComputeSquareWarpPartition(int num_warps, int M,

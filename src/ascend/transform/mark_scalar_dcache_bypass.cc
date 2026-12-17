@@ -8,14 +8,28 @@
  */
 
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/type.h>
+#include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
-#include "../../../3rdparty/tvm/src/tirx/transform/ir_utils.h"
+#include <unordered_map>
+#include <unordered_set>
+
 #include "ascend/op/builtin.h"
+#include "ascend/transform/vf_regions.h"
+#include "op/builtin.h"
+#include "op/tl_ops.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
@@ -29,138 +43,241 @@ namespace {
  * \brief Check whether a Var points to a global-memory buffer.
  */
 bool IsGlobalBufferVar(const Var &var) {
-  std::string scope = GetPtrStorageScope(var);
-  return scope == "global";
+  auto scope = tl::GetVarMemoryScope(var.get());
+  return scope.has_value() && scope.value().name() == "global";
 }
 
+const VarObj *ResolveRootVar(
+    const VarObj *v,
+    const std::unordered_map<const VarObj *, const VarObj *> &alias_parent) {
+  std::unordered_set<const VarObj *> visited;
+  while (v != nullptr && visited.insert(v).second) {
+    auto it = alias_parent.find(v);
+    if (it == alias_parent.end()) {
+      break;
+    }
+    v = it->second;
+  }
+  return v;
+}
+
+struct GlobalWriteInfo {
+  std::unordered_set<const VarObj *> write_roots;
+  std::unordered_map<const VarObj *, const VarObj *> alias_parent;
+};
+
 /*!
- * \brief Collect the set of global-buffer data Vars that have writes.
+ * \brief Collect the set of global-buffer root Vars that have writes.
  *
- * Walks the PrimFunc body and records:
- *  - BufferStore to a global buffer
+ * Walks the Function body and records:
+ *  - TensorStore / masked_store to a global buffer
  *  - MTE copy ops (ascend_copy_ubuf_to_gm / ascend_copy_matrix_cc_to_gm)
  *    whose destination is a global buffer.
  */
-std::unordered_set<const VarNode *>
-CollectGlobalWriteBufferVars(const PrimFunc &f) {
-  std::unordered_set<const VarNode *> write_vars;
+class GlobalWriteCollector : public StmtExprVisitor {
+public:
+  GlobalWriteInfo info;
 
-  PostOrderVisit(f->body, [&](const ObjectRef &n) {
-    if (const auto *store = n.as<BufferStoreNode>()) {
-      if (IsGlobalBufferVar(store->buffer->data)) {
-        write_vars.insert(store->buffer->data.get());
+  static GlobalWriteInfo Collect(const tirx::Function &f) {
+    auto collector = ffi::make_object<GlobalWriteCollector>();
+    collector->Visit(f->body);
+    return std::move(collector->info);
+  }
+
+private:
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
+        if (auto root = tl::ExtractPointerRootVar(call->args[0])) {
+          info.alias_parent[op->var.get()] = root.value().get();
+        }
       }
     }
-    if (const auto *call = n.as<CallNode>()) {
-      if (!call->op.same_as(ascend_copy_ubuf_to_gm()) &&
-          !call->op.same_as(ascend_copy_matrix_cc_to_gm())) {
-        return;
-      }
-      // First arg is tvm_access_ptr(TypeAnnotation, data_var, offset, ...)
-      if (call->args.empty())
-        return;
-      const auto *access_ptr = call->args[0].as<CallNode>();
-      if (!access_ptr || !access_ptr->op.same_as(builtin::tvm_access_ptr())) {
-        return;
-      }
-      if (access_ptr->args.size() < 2)
-        return;
-      const auto *data_var = access_ptr->args[1].as<VarNode>();
-      if (!data_var)
-        return;
-      if (IsGlobalBufferVar(GetRef<Var>(data_var))) {
-        write_vars.insert(data_var);
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto var = tl::ExtractPointerRootVar(op->dest)) {
+      if (IsGlobalBufferVar(var.value())) {
+        info.write_roots.insert(
+            ResolveRootVar(var.value().get(), info.alias_parent));
       }
     }
-  });
+    return StmtExprVisitor::Visit_(op);
+  }
 
-  return write_vars;
-}
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tirx::masked_store_op()) && !op->args.empty()) {
+      if (auto var = tl::ExtractPointerRootVar(op->args[0])) {
+        if (IsGlobalBufferVar(var.value())) {
+          info.write_roots.insert(
+              ResolveRootVar(var.value().get(), info.alias_parent));
+        }
+      }
+    } else if (op->op.same_as(ascend_copy_ubuf_to_gm()) ||
+               op->op.same_as(ascend_copy_matrix_cc_to_gm())) {
+      if (!op->args.empty()) {
+        if (auto var = tl::ExtractPointerRootVar(op->args[0])) {
+          if (IsGlobalBufferVar(var.value())) {
+            info.write_roots.insert(
+                ResolveRootVar(var.value().get(), info.alias_parent));
+          }
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+};
 
 } // namespace
 
 class ScalarDcacheBypassRewriter : public StmtExprMutator {
 public:
-  explicit ScalarDcacheBypassRewriter(
-      std::unordered_set<const VarNode *> bypass_vars)
-      : bypass_vars_(std::move(bypass_vars)) {}
+  explicit ScalarDcacheBypassRewriter(GlobalWriteInfo info)
+      : info_(std::move(info)) {}
 
-  static PrimFunc Rewrite(PrimFunc f) {
-    auto write_vars = CollectGlobalWriteBufferVars(f);
-    if (write_vars.empty()) {
-      // No global buffers have writes → nothing to do.
+  static tirx::Function Rewrite(tirx::Function f) {
+    auto info = GlobalWriteCollector::Collect(f);
+    if (info.write_roots.empty()) {
+      // No global buffers have writes -> nothing to do.
       return f;
     }
-    ScalarDcacheBypassRewriter rewriter(std::move(write_vars));
-    f.CopyOnWrite()->body = rewriter(f->body);
+    auto rewriter =
+        ffi::make_object<ScalarDcacheBypassRewriter>(std::move(info));
+    auto res = rewriter->Mutate(f->body, ffi::InplaceMode::kDisallow);
+    if (!res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+    }
     return f;
   }
 
 private:
-  std::unordered_set<const VarNode *> bypass_vars_;
+  using StmtExprMutator::Mutate_;
+
+  GlobalWriteInfo info_;
   bool inside_vf_{false};
 
-  bool ShouldBypass(const Buffer &buffer) const {
+  bool ShouldBypass(const TensorVar &buffer) const {
     if (inside_vf_)
       return false;
-    if (!IsGlobalBufferVar(buffer->data))
+    if (!IsGlobalBufferVar(buffer))
       return false;
-    return bypass_vars_.count(buffer->data.get()) > 0;
+    return info_.write_roots.count(
+               ResolveRootVar(buffer.get(), info_.alias_parent)) > 0;
   }
 
-  PrimExpr MakeAddressOf(PrimExpr load) const {
-    return Call(DataType::Handle(), tirx::builtin::address_of(), {load});
+  Expr MakeAddressOf(const TensorLoad &load) const {
+    TensorVar tv = load->source.as_or_throw<TensorVar>();
+    return Call(tv.ty()->DataPtrType(), tirx::address_of_op(), {load});
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    bool is_vf = (op->name_hint == "SIMT_VF" || op->name_hint == "SIMD_VF");
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode mode) final {
+    if ((op->op.same_as(tirx::address_of_op()) ||
+         op->op.same_as(tl::access_ptr())) &&
+        !op->args.empty()) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        ffi::Array<PrimExpr> new_indices;
+        bool indices_changed = false;
+        new_indices.reserve(load->indices.size());
+        for (const PrimExpr &idx : load->indices) {
+          auto res = Mutate(idx, mode);
+          if (!res.IsUnchanged()) {
+            indices_changed = true;
+          }
+          new_indices.push_back(std::move(res).ValueOrUnchanged(idx));
+        }
+        Expr new_arg0 =
+            indices_changed
+                ? Expr(TensorLoad(load->source, std::move(new_indices),
+                                  load->loc))
+                : op->args[0];
+        ffi::Array<Expr> new_args;
+        bool args_changed = indices_changed;
+        new_args.reserve(op->args.size());
+        new_args.push_back(std::move(new_arg0));
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          auto res = Mutate(op->args[i], mode);
+          if (!res.IsUnchanged()) {
+            args_changed = true;
+          }
+          new_args.push_back(std::move(res).ValueOrUnchanged(op->args[i]));
+        }
+        if (!args_changed) {
+          return ffi::Unchanged();
+        }
+        return Expr(Call(op->ty, op->op, std::move(new_args), op->attrs,
+                         op->ty_args, op->loc));
+      }
+    }
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    bool is_vf = ascend::IsVFRegion(op);
+    bool prev_inside_vf = inside_vf_;
     if (is_vf)
       inside_vf_ = true;
-    Stmt ret = StmtExprMutator::VisitStmt_(op);
-    if (is_vf)
-      inside_vf_ = false;
+    auto ret = StmtExprMutator::Mutate_(op, mode);
+    inside_vf_ = prev_inside_vf;
     return ret;
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    if (op->indices.size() == 1 && op->dtype.is_scalar() &&
-        ShouldBypass(op->buffer)) {
-      ICHECK(!op->predicate.defined())
-          << "ScalarDcacheBypass: predicated buffer load not implemented";
-      // Replace with: ascend_read_gm_bypass_dcache(address_of(BufferLoad))
-      return Call(op->dtype, ascend_read_gm_bypass_dcache(),
-                  {MakeAddressOf(GetRef<PrimExpr>(op))});
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     ffi::InplaceMode mode) final {
+    auto tv = op->source.as<TensorVar>();
+    if (tv.has_value() && op->indices.size() == 1U &&
+        op->ty.as<PrimTypeObj>() &&
+        op->ty.as<PrimTypeObj>()->dtype.lanes == 1 &&
+        ShouldBypass(tv.value())) {
+      auto mutated = StmtExprMutator::Mutate_(op, mode);
+      TensorLoad load = std::move(mutated)
+                            .ValueOrUnchanged(GetRef<PrimExpr>(op))
+                            .as_or_throw<TensorLoad>();
+      return Call(load.ty(), ascend_read_gm_bypass_dcache(),
+                  {MakeAddressOf(load)})
+          .as_or_throw<PrimExpr>();
     }
-    return StmtExprMutator::VisitExpr_(op);
+    return StmtExprMutator::Mutate_(op, mode);
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    if (op->indices.size() == 1 && op->buffer->dtype.is_scalar() &&
-        ShouldBypass(op->buffer)) {
-      ICHECK(!op->predicate.defined())
-          << "ScalarDcacheBypass: predicated buffer store not implemented";
-      ICHECK(op->value.dtype().is_scalar())
-          << "ScalarDcacheBypass: vector-valued buffer store not implemented";
-      // Replace with:
-      //   Evaluate(ascend_write_gm_bypass_dcache(address_of(BufferLoad),
-      //                                           value))
-      auto addr =
-          MakeAddressOf(BufferLoad(op->buffer, op->indices, op->predicate));
-      auto call = Call(DataType::Void(), ascend_write_gm_bypass_dcache(),
-                       {addr, VisitExpr(op->value)});
-      return Evaluate(call);
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto tv = op->dest.as<TensorVar>();
+    if (tv.has_value() && op->indices.size() == 1U &&
+        tv.value().dtype().IsScalar() && ShouldBypass(tv.value())) {
+      ICHECK(op->value.ty().IsScalar())
+          << "ScalarDcacheBypass: vector-valued tensor store not implemented";
+      ffi::Array<PrimExpr> new_indices;
+      new_indices.reserve(op->indices.size());
+      for (const PrimExpr &idx : op->indices) {
+        new_indices.push_back(Mutate(idx, mode).ValueOrUnchanged(idx));
+      }
+      PrimExpr new_value = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+      auto addr = MakeAddressOf(
+          TensorLoad(tv.value(), std::move(new_indices), op->loc));
+      auto call = Call(PrimType::Void(), ascend_write_gm_bypass_dcache(),
+                       {std::move(addr), std::move(new_value)}, std::nullopt,
+                       {}, op->loc);
+      return Evaluate(std::move(call), op->loc);
     }
-    return StmtExprMutator::VisitStmt_(op);
+    return StmtExprMutator::Mutate_(op, mode);
   }
 };
 
 using namespace tirx::transform;
 
 tvm::transform::Pass MarkScalarDcacheBypass() {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    return ScalarDcacheBypassRewriter::Rewrite(f);
+  auto pass_func = [=](tirx::Function f, const IRModule &m,
+                       const PassContext &ctx) {
+    (void)m;
+    (void)ctx;
+    return ScalarDcacheBypassRewriter::Rewrite(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.MarkScalarDcacheBypass", {});
+  return CreateFunctionPass(pass_func, 0, "tl.MarkScalarDcacheBypass");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

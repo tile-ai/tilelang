@@ -4,12 +4,13 @@ import pytest
 
 import tilelang.language as language
 import tilelang.testing
-from tilelang import tvm
-from tvm.script.ir_builder import IRBuilder
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx.script.ir_builder import IRBuilder
 
 
 def _make_persistent(domain, wave_size, **options):
-    worker = tvm.tirx.Var("worker", "int32")
+    worker = tvm_tirx.ir.Var("worker", "int32")
     with IRBuilder() as builder, language.Persistent(domain, wave_size, worker, **options) as coordinates:
         if len(domain) == 1:
             coordinates = [coordinates]
@@ -19,43 +20,55 @@ def _make_persistent(domain, wave_size, **options):
     bindings = {}
     loops = []
 
-    def collect(statement):
-        if isinstance(statement, tvm.tirx.Bind):
-            bindings[statement.var] = statement.value
-        elif isinstance(statement, tvm.tirx.For):
-            loops.append(statement)
+    def collect_bind(statement):
+        bindings[statement.var] = statement.value
 
-    tvm.tirx.stmt_functor.post_order_visit(builder.get(), collect)
+    def collect_for(statement):
+        loops.append(statement)
+
+    tvm_ffi.structural_walk(builder.get(), [(tvm_tirx.ir.Bind, collect_bind), (tvm_tirx.ir.For, collect_for)])
     assert len(loops) == 1
     loop = loops[0]
-    return loop, worker, tvm.tirx.stmt_functor.substitute(loop.body, bindings)
+    substituted = tvm_ffi.structural_map(
+        loop.body,
+        with_def_region_kind=(
+            tvm_tirx.ir.Var,
+            lambda v, kind: bindings.get(v, v) if kind == tvm_ffi.DefRegionKind.NONE else v,
+        ),
+    )
+    return loop, worker, substituted
 
 
 def _trace_persistent(loop, worker, body, wave_size, parameters):
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
 
     def evaluate(expression, values):
-        result = analyzer.simplify(tvm.tirx.stmt_functor.substitute(expression, values))
-        assert isinstance(result, tvm.tirx.IntImm)
+        mapped = tvm_ffi.structural_map(
+            expression,
+            (tvm_tirx.ir.Var, lambda v: tvm_tirx.ir.const(values[v], v.ty) if v in values else v),
+        )
+        result = analyzer.simplify(mapped)
+        assert isinstance(result, tvm_tirx.ir.IntImm)
         return int(result)
 
     def execute(statement, values, coordinates):
-        if isinstance(statement, tvm.tirx.SeqStmt):
+        if isinstance(statement, tvm_tirx.ir.SeqStmt):
             return any(execute(child, values, coordinates) for child in statement.seq)
-        if isinstance(statement, tvm.tirx.IfThenElse):
+        if isinstance(statement, tvm_tirx.ir.If):
             branch = statement.then_case if evaluate(statement.condition, values) else statement.else_case
             return execute(branch, values, coordinates) if branch is not None else False
-        assert isinstance(statement, tvm.tirx.Evaluate)
-        if isinstance(statement.value, tvm.tirx.Call):
-            assert statement.value.op.name == "tl.loop_break"
+        if isinstance(statement, tvm_tirx.ir.Bind):
+            return False
+        if isinstance(statement, tvm_tirx.ir.Break):
             return True
+        assert isinstance(statement, tvm_tirx.ir.Evaluate)
         coordinates.append(evaluate(statement.value, values))
         return False
 
     events = []
     for worker_index in range(wave_size):
-        for wave_index in range(evaluate(loop.extent, parameters)):
-            values = {**parameters, worker: worker_index, loop.loop_var: wave_index}
+        for wave_index in range(evaluate(loop.begin, parameters), evaluate(loop.end, parameters)):
+            values = {**parameters, worker: worker_index, loop.var: wave_index}
             coordinates = []
             if execute(body, values, coordinates):
                 assert not coordinates
@@ -73,12 +86,12 @@ def test_persistent_group_order_and_tail_coverage(domain, wave_size, group_size,
     options = {} if group_size is None else {"group_size": group_size}
     parameters = {}
     if symbolic:
-        extents = [tvm.tirx.Var(f"extent_{axis}", "int32") for axis in range(len(domain))]
-        workers = tvm.tirx.Var("workers", "int32")
+        extents = [tvm_tirx.ir.Var(f"extent_{axis}", "int32") for axis in range(len(domain))]
+        workers = tvm_tirx.ir.Var("workers", "int32")
         parameters = dict(zip(extents, domain))
         parameters[workers] = wave_size
         if group_size is not None:
-            group = tvm.tirx.Var("group", "int32")
+            group = tvm_tirx.ir.Var("group", "int32")
             parameters[group] = group_size
             options["group_size"] = group
     else:
@@ -103,16 +116,16 @@ def test_persistent_group_order_and_tail_coverage(domain, wave_size, group_size,
 
 @pytest.mark.parametrize("wave_size", [1, 5, 128, None])
 def test_persistent_guards_body_without_loop_break(wave_size):
-    workers = tvm.tirx.Var("workers", "int32") if wave_size is None else wave_size
+    workers = tvm_tirx.ir.Var("workers", "int32") if wave_size is None else wave_size
     _, _, body = _make_persistent([2, 3, 10], workers, group_size=3, num_stages=2)
 
     def check_no_loop_break(node):
-        if isinstance(node, tvm.tirx.Call):
-            assert node.op.name != "tl.loop_break"
+        raise AssertionError(f"Unexpected Break in persistent loop body: {node}")
 
-    tvm.tirx.stmt_functor.post_order_visit(body, check_no_loop_break)
-    assert isinstance(body, tvm.tirx.IfThenElse)
-    assert body.else_case is None
+    tvm_ffi.structural_walk(body, (tvm_tirx.ir.Break, check_no_loop_break))
+    guard = body.seq[0] if isinstance(body, tvm_tirx.ir.SeqStmt) and len(body.seq) == 1 else body
+    assert isinstance(guard, tvm_tirx.ir.If)
+    assert guard.else_case is None
 
 
 @pytest.mark.parametrize("domain", [(2, 4), (3, 10), (2, 3, 10)])

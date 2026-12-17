@@ -59,10 +59,12 @@ if REPO_ROOT not in sys.path:
 
 os.environ["TILELANG_DISABLE_DATA_RACE_CHECK"] = "1"
 
-import torch_npu  # noqa: E402,F401  (must import before tilelang/ptodsl)
+torch_npu = pytest.importorskip("torch_npu")  # noqa: E402,F401  (must import before tilelang/ptodsl)
+import tvm_ffi  # noqa: E402
+from tvm_tirx import ir  # noqa: E402
+
 import tilelang  # noqa: E402
 import tilelang.ascend.language as T  # noqa: E402
-from tvm import tirx  # noqa: E402
 
 F16 = "float16"
 F32 = "float32"
@@ -367,7 +369,7 @@ def _runtime_branch_kernel():
     def main(A: T.Tensor((256,), F32), k: T.int32, C: T.Tensor((64,), F32)):
         with T.Kernel(1):
             work = T.alloc_shared((256,), F32)
-            view = tirx.decl_buffer((2, 128), F32, data=work.data, scope="shared.dyn")
+            view = T.match_buffer(work.data, (2, 128), F32, scope="shared.dyn")
             T.copy(A, work)
             with T.SimdVF():
                 mask = T.vmi.create_mask(64, size=64)
@@ -453,8 +455,8 @@ def _fp4_view_kernel(explicit_pointer):
             T.copy(B, raw_in)
             T.copy(Z, raw_out)
             with T.SimdVF():
-                f4_in = tirx.decl_buffer((256,), FP4, data=raw_in.data, scope="shared.dyn")
-                f4_out = tirx.decl_buffer((256,), FP4, data=raw_out.data, scope="shared.dyn")
+                f4_in = T.match_buffer(raw_in.data, (256,), FP4, scope="shared.dyn")
+                f4_out = T.match_buffer(raw_out.data, (256,), FP4, scope="shared.dyn")
                 mask = T.vmi.create_mask(64, size=64)
                 if explicit_pointer:
                     ptr = T.access_ptr(f4_in[0], "r", extent=256)
@@ -473,15 +475,20 @@ def test_fp4_nonzero_logical_start_raw_bytes(npu, explicit_pointer):
     kernel, source = _compile(_fp4_view_kernel(explicit_pointer))
     if explicit_pointer:
         # Logical extra offset 64 is packed once to 32 bytes.  The pointer
-        # variable name is not assumed: resolve the actual definition/use.
+        # variable name is not assumed: resolve the actual definition/use
+        # (following a simple alias if the typed buffer cast was bound earlier).
         import re
 
         match = re.search(r"v = pto\.vmi\.vload\((\w+), 32, size=\(128 // 2\)\)", source)
         assert match is not None, source
         pointer_name = match.group(1)
-        assert re.search(rf"\b{pointer_name} = pto\.(?:addptr|castptr)\(", source), source
+        alias_match = re.search(rf"\b{pointer_name} = (\w+)\s*$", source, re.MULTILINE)
+        resolved_name = alias_match.group(1) if alias_match is not None else pointer_name
+        assert re.search(rf"\b{resolved_name} = pto\.(?:addptr|castptr)\(", source), source
     else:
-        assert "addptr" in source and "), 32)" in source, source
+        import re
+
+        assert re.search(r"pto\.addptr\([^)]+, 32\)", source), source
 
     def make_case(trial):
         generator = torch.Generator().manual_seed(2000 + trial)
@@ -583,11 +590,12 @@ def _padded_group_kernel():
 
 
 def _assert_padded_group_same_view(func):
-    """Both input DMAs and the VMI read must name the same view Buffer object."""
+    """Both input DMAs and the VMI read must name the same view Tensor object."""
     calls = []
-    tirx.stmt_functor.post_order_visit(
+    tvm_ffi.structural_walk(
         func.body,
-        lambda node: calls.append(node) if isinstance(node, tirx.Call) else None,
+        lambda node: calls.append(node) if isinstance(node, ir.Call) else None,
+        order="post",
     )
     vload_buffers = []
     dma_destinations = []
@@ -595,23 +603,23 @@ def _assert_padded_group_same_view(func):
         name = getattr(call.op, "name", "")
         if name == "tl.vmi.vload":
             source = call.args[0]
-            if isinstance(source, tirx.Call) and getattr(source.op, "name", "") == "tl.access_ptr":
-                vload_buffers.append(source.args[0].buffer)
+            if isinstance(source, ir.Call) and getattr(source.op, "name", "") == "tl.access_ptr":
+                vload_buffers.append(source.args[0].source)
             else:
                 # Ordinary automatic addresses stay raw in the frontend; the
                 # descriptor is built by LegalizePTOVMIMemoryAccess.
-                assert isinstance(source, tirx.BufferLoad), source
-                vload_buffers.append(source.buffer)
+                assert isinstance(source, ir.TensorLoad), source
+                vload_buffers.append(source.source)
         elif name == "tl.tileop.ascend_copy":
             dma_destinations.append(call.args[1].args[0])
     assert len(vload_buffers) == 1, vload_buffers
     view = vload_buffers[0]
-    same_view = [destination for destination in dma_destinations if destination.buffer.same_as(view)]
+    same_view = [destination for destination in dma_destinations if destination.source.same_as(view)]
     assert len(same_view) == 2, f"expected two DMAs into the VMI view, got {len(same_view)} of {len(dma_destinations)}"
     indices = sorted(tuple(int(index) for index in destination.indices) for destination in same_view)
     assert indices == [(0, 0), (1, 0)], indices
     assert tuple(int(dim) for dim in view.shape) == (2, 128), view.shape
-    assert tuple(int(stride) for stride in view.strides) == (256, 1), view.strides
+    assert tuple(int(it.stride) for it in view.ty.effective_layout().shard) == (256, 1), view.ty.effective_layout().shard
 
 
 @pytest.mark.pto
@@ -626,7 +634,7 @@ def test_padded_group_negative_stride_20_trials(npu):
     _assert_mte2_to_v_then_load(
         lines,
         lambda line: "mte_gm_ub" in line and "addptr" not in line,
-        "), 256, group=2, size=128, stride=-256)",
+        ", 256, group=2, size=128, stride=-256)",
     )
     vload_line = next(line for line in lines if "vmi.vload" in line)
     assert "addptr" not in vload_line, vload_line
@@ -879,7 +887,7 @@ def _dtype_view_gather_versioned_kernel():
             index = T.alloc_shared((64,), "uint16")
             out = T.alloc_shared((64,), "uint16")
             T.annotate_buffer_versions({owner: 2})
-            words = tirx.decl_buffer((64,), "uint16", data=owner.data, elem_offset=8, scope="shared.dyn")
+            words = T.match_buffer(owner.data, (64,), "uint16", elem_offset=8, scope="shared.dyn")
             T.copy(I, index)
             for w in T.serial(2):
                 T.copy(A[w, :], owner)
@@ -898,7 +906,7 @@ def test_dtype_view_gather_versioned_numeric(npu):
     kernel, source = _compile(_dtype_view_gather_versioned_kernel())
     lines = source.splitlines()
     line = next(line for line in lines if "vmi.vgather" in line)
-    assert 'pto.ptr(pto.ui16, "ub")' in line and ", 11)" in line
+    assert 'pto.ptr(pto.ui16, "ub")' in source and ", 11)" in line
     assert "w * 128" in line, line
     _assert_mte2_to_v_then_indexed(
         lines,
@@ -926,7 +934,7 @@ def _dtype_view_scatter_versioned_kernel():
             owner = T.alloc_shared((256,), "uint8")
             index = T.alloc_shared((64,), "uint16")
             T.annotate_buffer_versions({owner: 2})
-            words = tirx.decl_buffer((96,), "uint16", data=owner.data, elem_offset=8, scope="shared.dyn")
+            words = T.match_buffer(owner.data, (96,), "uint16", elem_offset=8, scope="shared.dyn")
             T.copy(I, index)
             for w in T.serial(2):
                 T.copy(A[w, :], value)
@@ -946,7 +954,7 @@ def test_dtype_view_scatter_versioned_numeric_and_canary(npu):
     kernel, source = _compile(_dtype_view_scatter_versioned_kernel())
     lines = source.splitlines()
     line = next(line for line in lines if "vmi.vscatter" in line)
-    assert 'pto.ptr(pto.ui16, "ub")' in line and ", 11)" in line
+    assert 'pto.ptr(pto.ui16, "ub")' in source and ", 11)" in line
     assert "w * 128" in line, line
     _assert_indexed_then_v_to_mte3(
         lines,
@@ -979,8 +987,8 @@ def _fp4_pair_numeric_kernel():
             T.copy(B, raw_in)
             T.copy(Z, raw_out)
             with T.SimdVF():
-                f4_in = tirx.decl_buffer((8,), FP4, data=raw_in.data, scope="shared.dyn")
-                f4_out = tirx.decl_buffer((8,), FP4, data=raw_out.data, scope="shared.dyn")
+                f4_in = T.match_buffer(raw_in.data, (8,), FP4, scope="shared.dyn")
+                f4_out = T.match_buffer(raw_out.data, (8,), FP4, scope="shared.dyn")
                 mask = T.vmi.create_mask(1, size=1)
                 value = T.vmi.vload(f4_in[2], size=2)
                 T.vmi.vstore(value, f4_out[4], mask)

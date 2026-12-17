@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from tilelang.layout import make_ascend_sf_layout, try_extract_fractal_layout
+from tilelang.language.tir.op import call_intrin
 from tilelang.tileop.gemm_blockscaled.gemm_blockscaled_base import GemmBlockScaledMixin
 from tilelang.transform.simplify import _Simplify
-from tvm import tirx
-from tvm.ir import Range
-from tvm.target import Target
+from tvm_tirx import ir
+from tvm_tirx.ir import Expr, Range, StringImm
+from tvm_tirx.target import Target
 
 from tilelang.ascend import language as T
 
@@ -45,8 +46,8 @@ class GemmMADBlockScaled(GemmBlockScaledMixin, GemmMAD):
         # addressing is fixed by the ISA to the bound data tile's address,
         # so they carry no layout.
         for sf_region in (self.SFARegion, self.SFBRegion):
-            if sf_region.buffer.scope() == "shared.l1":
-                layouts[sf_region.buffer] = make_ascend_sf_layout(sf_region.buffer)
+            if str(sf_region.source.scope()) == "shared.l1":
+                layouts[sf_region.source] = make_ascend_sf_layout(sf_region.source)
         return layouts
 
     def lower(
@@ -54,8 +55,8 @@ class GemmMADBlockScaled(GemmBlockScaledMixin, GemmMAD):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         self._prepare_lower(layout_map)
 
@@ -72,12 +73,12 @@ class GemmMADBlockScaled(GemmBlockScaledMixin, GemmMAD):
         # the scaling is implicit in the hardware MX slots, so no SF pointer
         # is passed here.
         m, n, k = self._l0_operation_extents()
-        c_ptr = _make_access_ptr(self.CRegion.buffer, self.CRegion, 2)
-        a_ptr = _make_access_ptr(self.ARegion.buffer, self.ARegion, 1)
-        b_ptr = _make_access_ptr(self.BRegion.buffer, self.BRegion, 1)
-        call = tirx.call_intrin(
+        c_ptr = _make_access_ptr(self.CRegion.source, self.CRegion, 2)
+        a_ptr = _make_access_ptr(self.ARegion.source, self.ARegion, 1)
+        b_ptr = _make_access_ptr(self.BRegion.source, self.BRegion, 1)
+        call = call_intrin(
             "void",
-            tirx.op.Op.get("tl.ascend_mad_mx"),
+            ir.Op.get("tl.ascend_mad_mx"),
             c_ptr,
             a_ptr,
             b_ptr,
@@ -98,15 +99,15 @@ class GemmMADBlockScaled(GemmBlockScaledMixin, GemmMAD):
 
     def _lower_l1_blockscaled(self):
         tile_k_sub = self._compute_tile_k_sub()
-        c_ptr = _make_access_ptr(self.CRegion.buffer, self.CRegion, 2)
+        c_ptr = _make_access_ptr(self.CRegion.source, self.CRegion, 2)
 
-        a_ptr = _make_access_ptr(self.ARegion.buffer, self.ARegion, 1, exclude_last=True)
-        b_ptr = _make_access_ptr(self.BRegion.buffer, self.BRegion, 1, exclude_last=True)
+        a_ptr = _make_access_ptr(self.ARegion.source, self.ARegion, 1, exclude_last=True)
+        b_ptr = _make_access_ptr(self.BRegion.source, self.BRegion, 1, exclude_last=True)
 
         sfa_region = self.SFARegion
         sfb_region = self.SFBRegion
-        sfa_buf = sfa_region.buffer
-        sfb_buf = sfb_region.buffer
+        sfa_buf = sfa_region.source
+        sfb_buf = sfb_region.source
         sfa_ptr = _make_access_ptr(sfa_buf, sfa_region, 1, exclude_last=True)
         sfb_ptr = _make_access_ptr(sfb_buf, sfb_region, 1, exclude_last=True)
 
@@ -134,11 +135,11 @@ class GemmMADBlockScaled(GemmBlockScaledMixin, GemmMAD):
         assert sfa_info is not None and sfa_info.kind == 2, f"gemm_blockscaled SFA buffer {sfa_buf.name} must carry an Ascend SF_K layout"
         assert sfa_info.c0_axis == 1, f"gemm_blockscaled SFA buffer {sfa_buf.name}: SF K axis must be col, got c0_axis={sfa_info.c0_axis}"
         sf_nz_stride = sfa_info.outer1
-        sf_k_offset = _to_int32(sfa_region.region[-1].min // sfa_info.c0)
+        sf_k_offset = _to_int32(sfa_region.region[-1].begin // sfa_info.c0)
 
-        call = tirx.call_intrin(
+        call = call_intrin(
             "void",
-            tirx.op.Op.get("tl.ascend_blockscaled_gemm_l1"),
+            ir.Op.get("tl.ascend_blockscaled_gemm_l1"),
             c_ptr,
             a_ptr,
             b_ptr,
@@ -150,9 +151,9 @@ class GemmMADBlockScaled(GemmBlockScaledMixin, GemmMAD):
             _to_int32(tile_k_sub),
             _to_int32(1 if self.trans_B else 0),
             self.clear_accum,
-            tirx.StringImm(in_dtype_str),
-            tirx.StringImm(sf_dtype_str),
-            tirx.StringImm("float"),
+            StringImm(in_dtype_str),
+            StringImm(sf_dtype_str),
+            StringImm("float"),
             _to_int32(0),  # buf_offset
             sf_k_offset,  # sf_k_offset (auto from region slice)
             _to_int32(sf_nz_stride),

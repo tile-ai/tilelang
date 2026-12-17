@@ -17,14 +17,17 @@
 #ifndef TVM_TL_CPU_OP_ATOMIC_RMW_H_
 #define TVM_TL_CPU_OP_ATOMIC_RMW_H_
 
+#include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/stmt.h>
 
 #include <string>
 
 #include "op/atomic_reduce.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 #include "transform/loop_partition.h"
 
 namespace tvm {
@@ -42,12 +45,12 @@ inline PrimExpr MakeAtomicCombine(AtomicCombine combine, const PrimExpr &old,
   case AtomicCombine::kAdd:
     return old + value;
   case AtomicCombine::kMax:
-    return Max(old, value);
+    return prim::Max(old, value);
   case AtomicCombine::kMin:
-    return Min(old, value);
+    return prim::Min(old, value);
   }
   LOG(FATAL) << "Unreachable atomic combine kind";
-  return PrimExpr();
+  return old;
 }
 
 /*!
@@ -68,18 +71,18 @@ inline Stmt LowerAtomicRMW(const AtomicOpBaseNode &op, AtomicCombine combine,
   }
 
   // buffer_remap resolution (mirror src/cpu/op/reduce.cc).
-  auto get_buffer = [&](const Buffer &buffer) {
+  auto get_buffer = [&](const tirx::TensorVar &buffer) {
     auto it = lower_args.buffer_remap.find(buffer);
     return it == lower_args.buffer_remap.end() ? buffer : (*it).second;
   };
-  Buffer dst_buffer = get_buffer(op.dst);
+  tirx::TensorVar dst_buffer = get_buffer(op.dst);
 
   // The dst of a CPU atomic is a global output tensor or a local buffer;
   // shared/fragment scopes do not exist on CPU.
   if (!IsGlobalBuffer(op.dst) && !IsLocalBuffer(op.dst, /*allow_var=*/true)) {
     LOG(FATAL) << "CPU " << op_name
                << " only supports global/local dst buffers, got dst scope `"
-               << op.dst.scope() << "`.";
+               << op.dst.scope().name() << "`.";
   }
 
   // One loop var per non-unit dst extent, in order; the k-th non-unit dst
@@ -87,30 +90,33 @@ inline Stmt LowerAtomicRMW(const AtomicOpBaseNode &op, AtomicCombine combine,
   // the GPU MakeIterVars/MakeIndices (backend/common/op/atomic_reduce.h),
   // and matches the frontend's legalize_pairwise_extents, which may leave
   // src/dst ranges with different ndim but an equal count of non-unit dims.
-  Array<Var> loop_vars;
-  Array<PrimExpr> loop_extents;
-  Array<PrimExpr> dst_indices;
+  ffi::Array<PrimVar> loop_vars;
+  ffi::Array<PrimExpr> loop_extents;
+  ffi::Array<PrimExpr> dst_indices;
   for (size_t k = 0; k < op.dst_range.size(); ++k) {
     const Range &range = op.dst_range[k];
-    if (is_one(range->extent)) {
-      dst_indices.push_back(range->min);
+    if (prim::IsOne(range->extent)) {
+      dst_indices.push_back(range->begin);
     } else {
-      Var var("i" + std::to_string(loop_vars.size()), range->extent->dtype);
+      PrimVar var("i" + std::to_string(loop_vars.size()), range->extent.ty());
       loop_vars.push_back(var);
       loop_extents.push_back(range->extent);
-      dst_indices.push_back(range->min + var);
+      dst_indices.push_back(range->begin + var);
     }
   }
 
-  PrimExpr value = op.src_value;
-  if (!op.src_value.defined()) {
-    Buffer src_buffer = get_buffer(op.src);
-    Array<PrimExpr> src_indices;
+  PrimExpr value = MakeZero(dst_buffer.dtype());
+  if (op.src_value.has_value()) {
+    value = op.src_value.value();
+  } else {
+    ICHECK(op.src.has_value());
+    tirx::TensorVar src_buffer = get_buffer(op.src.value());
+    ffi::Array<PrimExpr> src_indices;
     size_t var_idx = 0;
     for (size_t k = 0; k < op.src_range.size(); ++k) {
       const Range &range = op.src_range[k];
-      if (is_one(range->extent)) {
-        src_indices.push_back(range->min);
+      if (prim::IsOne(range->extent)) {
+        src_indices.push_back(range->begin);
       } else {
         ICHECK_LT(var_idx, loop_vars.size())
             << "CPU " << op_name
@@ -118,7 +124,7 @@ inline Stmt LowerAtomicRMW(const AtomicOpBaseNode &op, AtomicCombine combine,
                "(src ndim="
             << op.src_range.size() << ", dst ndim=" << op.dst_range.size()
             << ").";
-        src_indices.push_back(range->min + loop_vars[var_idx]);
+        src_indices.push_back(range->begin + loop_vars[var_idx]);
         ++var_idx;
       }
     }
@@ -127,28 +133,28 @@ inline Stmt LowerAtomicRMW(const AtomicOpBaseNode &op, AtomicCombine combine,
         << ": src and dst regions must have the same number of non-unit "
            "extents after frontend extent legalization, got "
         << var_idx << " vs " << loop_vars.size() << ".";
-    value = BufferLoad(src_buffer, src_indices);
+    value = TensorLoad(src_buffer, src_indices);
   }
-  if (value->dtype != dst_buffer->dtype) {
-    value = Cast(dst_buffer->dtype, value);
+  if (value.ty() != dst_buffer.dtype()) {
+    value = prim::cast(value, dst_buffer.dtype());
   }
 
-  // Serial read-modify-write: plain BufferStore, no atomic intrinsic.
-  Stmt body = BufferStore(
-      dst_buffer,
-      MakeAtomicCombine(combine, BufferLoad(dst_buffer, dst_indices), value),
-      dst_indices);
+  // Serial read-modify-write: plain TensorStore, no atomic intrinsic.
+  Stmt body = TensorStore(
+      dst_buffer, dst_indices,
+      MakeAtomicCombine(combine, TensorLoad(dst_buffer, dst_indices), value));
 
-  // kSerial loops wrapped with PragmaUnrollLoop, matching the fill.cc /
-  // reduce.cc CPU op convention (transpose.cc does not use it); under the
-  // default UnrollLoopConfig (explicit_unroll=false) the tag is a no-op
-  // marker.
+  // kDefault (serial) loops wrapped with PragmaUnrollLoop, matching the
+  // fill.cc / reduce.cc CPU op convention (transpose.cc does not use it);
+  // under the default UnrollLoopConfig (explicit_unroll=false) the tag is a
+  // no-op marker.
   for (int i = static_cast<int>(loop_vars.size()) - 1; i >= 0; --i) {
-    body = For(loop_vars[i], 0, loop_extents[i], ForKind::kSerial, body,
-               std::nullopt);
+    const PrimVar &lv = loop_vars[i];
+    body = For(lv, MakeZero(lv.ty()), loop_extents[i], MakeOne(lv.ty()),
+               ForKind::kDefault, SeqStmt({body}));
   }
   if (!loop_vars.empty()) {
-    body = PragmaUnrollLoop(Downcast<For>(body));
+    body = PragmaUnrollLoop(body.as_or_throw<For>());
   }
   return body;
 }

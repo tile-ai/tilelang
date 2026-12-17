@@ -58,7 +58,7 @@ def lower_trace(
 
     Parameters
     ----------
-    func_or_mod : PrimFunc or IRModule
+    func_or_mod : tirx.Function or IRModule
         The starting IR.
     passes : Pass or list[Pass] or list[tuple[str, Pass]]
         A single pass, a list of passes, or a list of (name, pass) pairs.
@@ -76,17 +76,17 @@ def lower_trace(
         ``name``, ``before_script``, ``after_script``, ``diff_lines``,
         ``insertions``, ``deletions``, ``changed``.
     """
-    from tilelang import tvm
+    import tvm_tirx
     from .diff import unified_diff
 
     mode = str(mode).strip().lower()
     if mode not in ("terminal", "html", "both"):
         raise ValueError(f"mode must be one of 'terminal', 'html', 'both', got {mode!r}")
 
-    if isinstance(func_or_mod, tvm.IRModule):
+    if isinstance(func_or_mod, tvm_tirx.IRModule):
         mod = func_or_mod
     else:
-        mod = tvm.IRModule({"main": func_or_mod})
+        mod = tvm_tirx.IRModule({"main": func_or_mod})
 
     # A bare ``(name, pass)`` tuple is a single named pass, not an iterable of
     # passes; wrap it so the loop below treats it as one entry. A non-list/tuple

@@ -3,10 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import tilelang.language as T
-from tilelang import tvm as tvm
 from tilelang.utils.language import is_fragment, is_shared
-from tvm.runtime import convert
-from tvm.tirx import Buffer, BufferRegion, PrimExpr, Var
+from tvm_ffi import convert
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Expr as PrimExpr, TensorRegion, Var
 
 from ..layout.mma_layout import (
     ldmatrix_32x16_to_shared_8x64_layout_b,
@@ -413,7 +413,7 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
             forward_index_fn=lambda row, k: (row % warp_tile) // 8 * words + k,
         )
 
-    def ldmatrix_a(self, A_local_buf: Buffer, A_shared_buf: Buffer | BufferRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
+    def ldmatrix_a(self, A_local_buf: Var, A_shared_buf: Var | TensorRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
         if not self.is_blockscaled:
             return super().ldmatrix_a(A_local_buf, A_shared_buf, ki, rk)
         warp_row_tiles = self.warp_row_tiles
@@ -426,10 +426,10 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
 
         thread_binding = self.get_thread_binding()
         A_region = self._legalize_to_buffer_region(A_shared_buf)
-        A_buf = A_region.buffer
-        A_base0 = A_region.region[-2].min
-        A_base1 = A_region.region[-1].min
-        A_other = [r.min for r in A_region.region[:-2]]
+        A_buf = A_region.source
+        A_base0 = A_region.region[-2].begin
+        A_base1 = A_region.region[-1].begin
+        A_other = [r.begin for r in A_region.region[:-2]]
 
         @T.macro
         def _warp_ld_a_e2m1(A_local_buf, A_shared_buf, ki, thread_binding, rk=0):
@@ -463,7 +463,7 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
 
         return _warp_ld_a_e2m1(A_local_buf, A_region, ki, thread_binding, rk)
 
-    def ldmatrix_b(self, B_local_buf: Buffer, B_shared_buf: Buffer | BufferRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
+    def ldmatrix_b(self, B_local_buf: Var, B_shared_buf: Var | TensorRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
         if not self.is_blockscaled:
             return super().ldmatrix_b(B_local_buf, B_shared_buf, ki, rk)
         warp_col_tiles = self.warp_col_tiles
@@ -477,10 +477,10 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
 
         thread_binding = self.get_thread_binding()
         B_region = self._legalize_to_buffer_region(B_shared_buf)
-        B_buf = B_region.buffer
-        B_base0 = B_region.region[-2].min
-        B_base1 = B_region.region[-1].min
-        B_other = [r.min for r in B_region.region[:-2]]
+        B_buf = B_region.source
+        B_base0 = B_region.region[-2].begin
+        B_base1 = B_region.region[-1].begin
+        B_other = [r.begin for r in B_region.region[:-2]]
 
         @T.macro
         def _warp_ld_b_e2m1(B_local_buf, B_shared_buf, ki, thread_binding, rk=0):
@@ -517,18 +517,18 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
 
         return _warp_ld_b_e2m1(B_local_buf, B_region, ki, thread_binding, rk)
 
-    def _scale_region_parts(self, scale_buf: Buffer | BufferRegion):
-        if isinstance(scale_buf, BufferRegion):
+    def _scale_region_parts(self, scale_buf: Var | TensorRegion):
+        if isinstance(scale_buf, TensorRegion):
             scale_region = scale_buf
-        elif isinstance(scale_buf, Buffer):
+        elif tirx.is_tensor_var(scale_buf):
             scale_region = self._legalize_to_buffer_region(scale_buf)
         else:
             raise ValueError(f"Unsupported scale buffer type: {type(scale_buf)}")
         return (
-            scale_region.buffer,
-            [r.min for r in scale_region.region[:-2]],
-            scale_region.region[-2].min,
-            scale_region.region[-1].min,
+            scale_region.source,
+            [r.begin for r in scale_region.region[:-2]],
+            scale_region.region[-2].begin,
+            scale_region.region[-1].begin,
         )
 
     @staticmethod
@@ -550,7 +550,7 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
                 f"{self.kind} expects packed scale words covering {self.sf_vec_size * 4} K elements, "
                 f"got sf_granularity_k={sf_granularity_k}"
             )
-        _k_start = tvm.tirx.const(k_start, "int32") if isinstance(k_start, int) else k_start
+        _k_start = ir.const(k_start, "int32") if isinstance(k_start, int) else k_start
         # SFA/SFB hold this K tile's scales, starting at the packed word that contains k_start.
         return (_k_start % packed_word_k + self.micro_size_k * ki) // packed_word_k
 
@@ -919,11 +919,11 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
 
     def mma_blockscaled_fulltile(
         self,
-        A_shared_buf: Buffer | BufferRegion,
-        B_shared_buf: Buffer | BufferRegion,
-        C_local_buf: Buffer,
-        SFA_buf: Buffer | BufferRegion,
-        SFB_buf: Buffer | BufferRegion,
+        A_shared_buf: Var | TensorRegion,
+        B_shared_buf: Var | TensorRegion,
+        C_local_buf: Var,
+        SFA_buf: Var | TensorRegion,
+        SFB_buf: Var | TensorRegion,
         sf_layout: str = "rowmajor",
     ):
         """Emit an SM120 full-tile block-scaled MMA register micro-pipeline."""

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from tvm import tirx
-from tvm.tirx.script.builder import frame
+from tvm_tirx import ir
+from tvm_tirx.script.ir_builder import frame
 
 from tilelang.language.loop import (
     Parallel as _common_Parallel,
@@ -16,7 +16,7 @@ __all__ = ["Parallel", "Unroll", "unroll"]
 
 
 def Parallel(
-    *extents: int | tirx.PrimExpr,
+    *extents: int | ir.Expr,
     coalesced_width: int | None = None,
     loop_layout: Any | None = None,
     prefer_async: bool | None = None,
@@ -55,9 +55,9 @@ def Parallel(
 
 
 def unroll(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: ir.Expr,
+    stop: ir.Expr | None = None,
+    step: ir.Expr | None = None,
     *,
     explicit: bool = False,
     unroll_factor: int | None = None,
@@ -88,9 +88,9 @@ def unroll(
 
 
 def Unroll(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: ir.Expr,
+    stop: ir.Expr | None = None,
+    step: ir.Expr | None = None,
     *,
     explicit: bool = False,
     unroll_factor: int | None = None,

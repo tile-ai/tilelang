@@ -26,8 +26,7 @@ def matmul(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.fl
             for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=0):
                 # Copy tile of A
                 # This is a sugar syntax for parallelized copy
-                aliased_offset = T.int32()
-                T.let(aliased_offset, ko * block_K)
+                aliased_offset: T.let = ko * block_K
                 T.copy(A[by * block_M, aliased_offset], X_shared)
 
                 # Demonstrate parallelized copy from global to shared for B

@@ -15,7 +15,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from tvm.ir import _ffi_instrument_api
+import tvm_ffi
 
 from tilelang.instrumentation import (
     PassInstrumentationTool,
@@ -180,8 +180,13 @@ class TileLangPassTimingInstrument:
 
     @staticmethod
     def _create_tvm_instrument(state: _PassTimingState):
-        """Create an instrument whose callbacks do not retain the wrapper."""
-        return _ffi_instrument_api.PassInstrument(
+        """Create an instrument whose callbacks do not retain the wrapper.
+
+        Uses ``transform.PassInstrument`` directly with bound methods on
+        ``state`` rather than ``@pass_instrument`` to avoid a C++/Python
+        reference cycle through ``self``.
+        """
+        return tvm_ffi.get_global_func("transform.PassInstrument")(
             "TileLangPassTimingInstrument",
             state.enter_pass_ctx,
             state.exit_pass_ctx,

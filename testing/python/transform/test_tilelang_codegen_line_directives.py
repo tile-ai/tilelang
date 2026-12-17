@@ -9,12 +9,15 @@ device source paths, and the environment -> pass-config bridge.
 import re
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.transform.pass_config import normalize_pass_configs
+
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
 N = 128
 TILE = 256
@@ -67,20 +70,20 @@ def cond_add(A: T.Tensor((4 * TILE,), "float32"), B: T.Tensor((4 * TILE,), "floa
 
 
 def _lowered_source(func, level: int) -> str:
-    with tvm.target.Target("c"), tvm.transform.PassContext(opt_level=3, config={LEVEL: level}):
-        artifact = tilelang.lower(func)
+    with tvm_tirx.transform.PassContext(opt_level=3, config={LEVEL: level}):
+        artifact = tilelang.lower(func, target="c")
     assert artifact.kernel_source is not None, "CPU C codegen produced no kernel source"
     return artifact.kernel_source
 
 
 def _host_source(func_or_module, config) -> str:
     """Lower with the C host codegen and return the generated source."""
-    build = tvm.get_global_func("target.build.tilelang_c_host", allow_missing=True)
+    build = tvm_ffi.get_global_func("target.build.tilelang_c_host", allow_missing=True)
     if build is None:
         pytest.skip("c_host codegen is not built")
-    module = func_or_module if isinstance(func_or_module, tvm.IRModule) else tvm.IRModule.from_expr(func_or_module)
-    with tvm.transform.PassContext(config=config):
-        return build(module, tvm.target.Target("c")).inspect_source()
+    module = func_or_module if isinstance(func_or_module, tvm_tirx.IRModule) else tvm_tirx.IRModule.from_expr(func_or_module)
+    with tvm_tirx.transform.PassContext(config=config):
+        return build(module, tvm_tirx.target.Target("c")).inspect_source()
 
 
 def _marker_line(marker: str) -> int:
@@ -117,17 +120,17 @@ def _location_of(source: str, needle: str) -> tuple[str, int]:
 
 def _spanless_tail_source(config) -> str:
     """Host source whose second and third statements have no span."""
-    source_name = tvm.ir.SourceName(__file__)
-    entry_span = tvm.ir.Span(source_name, 10, 10, 0, 1)
-    stmt_span = tvm.ir.Span(source_name, 20, 20, 0, 1)
-    body = tvm.tirx.SeqStmt(
+    source_name = ir.SourceName(__file__)
+    entry_loc = ir.SourceLoc(source_name, 10, 0, 10, 1)
+    stmt_loc = ir.SourceLoc(source_name, 20, 0, 20, 1)
+    body = ir.SeqStmt(
         [
-            tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 1), span=stmt_span),
-            tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 2)),
-            tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 3)),
+            ir.Evaluate(tirx.call_extern("consume", 1, ty="int32"), loc=stmt_loc),
+            ir.Evaluate(tirx.call_extern("consume", 2, ty="int32")),
+            ir.Evaluate(tirx.call_extern("consume", 3, ty="int32")),
         ]
     )
-    func = tvm.tirx.PrimFunc([], body, span=entry_span).with_attr("global_symbol", "line_kernel")
+    func = tirx.Function([], body, None, ir.DictAttrs({"global_symbol": "line_kernel"}), loc=entry_loc)
     return _host_source(func, config)
 
 
@@ -152,13 +155,13 @@ def test_statements_are_mapped():
 def test_line_directives_disabled():
     """Level 0 and an absent config key both emit nothing."""
     assert "#line" not in _lowered_source(vec_add, 0)
-    with tvm.target.Target("c"), tvm.transform.PassContext(opt_level=3):
-        source = tilelang.lower(vec_add).kernel_source
+    with tvm_tirx.transform.PassContext(opt_level=3):
+        source = tilelang.lower(vec_add, target="c").kernel_source
     assert source is not None and "#line" not in source, source
 
 
 def _device_directives(target) -> list[tuple[int, str]]:
-    with tvm.transform.PassContext(opt_level=3, config={LEVEL: 1}), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext(opt_level=3, config={LEVEL: 1}):
         artifact = tilelang.lower(vec_add_device, target=target)
     assert artifact.kernel_source is not None, f"{target} codegen produced no kernel source"
     return _line_directives(artifact.kernel_source)
@@ -171,7 +174,7 @@ def test_cuda_source_maps_statements():
 
 @tilelang.testing.requires_rocm
 def test_hip_source_maps_statements():
-    assert (_marker_line("line_marker_store_device"), __file__) in _device_directives({"kind": "hip"})
+    assert (_marker_line("line_marker_store_device"), __file__) in _device_directives({"kind": "rocm"})
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, 1), (2, 3)], ids=["statement", "per_line"])
@@ -233,16 +236,23 @@ def test_invalid_level_is_rejected(monkeypatch):
 def test_functions_do_not_inherit_anchors():
     """A function without a span must be re-anchored explicitly: printing no
     directive leaves the last one in effect through the next function."""
-    source_name = tvm.ir.SourceName("/tmp/first.py")
-    entry_span = tvm.ir.Span(source_name, 10, 10, 0, 1)
-    stmt_span = tvm.ir.Span(source_name, 23, 23, 0, 1)
-    first = tvm.tirx.PrimFunc(
-        [], tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 1), span=stmt_span), span=entry_span
-    ).with_attr("global_symbol", "first_kernel")
-    second = tvm.tirx.PrimFunc([], tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 2))).with_attr(
-        "global_symbol", "second_kernel"
+    source_name = ir.SourceName("/tmp/first.py")
+    entry_loc = ir.SourceLoc(source_name, 10, 0, 10, 1)
+    stmt_loc = ir.SourceLoc(source_name, 23, 0, 23, 1)
+    first = tirx.Function(
+        [],
+        ir.SeqStmt([ir.Evaluate(tirx.call_extern("consume", 1, ty="int32"), loc=stmt_loc)]),
+        None,
+        ir.DictAttrs({"global_symbol": "first_kernel"}),
+        loc=entry_loc,
     )
-    source = _host_source(tvm.IRModule({"first_kernel": first, "second_kernel": second}), {LEVEL: 2})
+    second = tirx.Function(
+        [],
+        ir.SeqStmt([ir.Evaluate(tirx.call_extern("consume", 2, ty="int32"))]),
+        None,
+        ir.DictAttrs({"global_symbol": "second_kernel"}),
+    )
+    source = _host_source(tvm_tirx.IRModule({"first_kernel": first, "second_kernel": second}), {LEVEL: 2})
 
     assert _location_of(source, "consume(1);") == ("/tmp/first.py", 23), source
     tail = source[source.index("first_kernel() {") :]
@@ -253,15 +263,15 @@ def test_functions_do_not_inherit_anchors():
 def test_spanless_function_returns_to_generated_source():
     """A function without a span remaps lines after a spanned statement to the
     generated pseudo-source, including its closing brace."""
-    source_name = tvm.ir.SourceName("/tmp/body.py")
-    body_span = tvm.ir.Span(source_name, 23, 23, 0, 1)
-    body = tvm.tirx.SeqStmt(
+    source_name = ir.SourceName("/tmp/body.py")
+    body_loc = ir.SourceLoc(source_name, 23, 0, 23, 1)
+    body = ir.SeqStmt(
         [
-            tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 1), span=body_span),
-            tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 2)),
+            ir.Evaluate(tirx.call_extern("consume", 1, ty="int32"), loc=body_loc),
+            ir.Evaluate(tirx.call_extern("consume", 2, ty="int32")),
         ]
     )
-    func = tvm.tirx.PrimFunc([], body).with_attr("global_symbol", "no_span_kernel")
+    func = tirx.Function([], body, None, ir.DictAttrs({"global_symbol": "no_span_kernel"}))
     source = _host_source(func, {LEVEL: 2})
 
     locations = _effective_locations(source)
@@ -274,21 +284,22 @@ def test_spanless_function_returns_to_generated_source():
 def test_closing_braces_keep_their_owning_block():
     """Closing lines keep their block's position: a loop's back edge must not
     map one line past the body, and the function brace keeps its span."""
-    source_name = tvm.ir.SourceName("/tmp/loop.py")
-    entry_span = tvm.ir.Span(source_name, 5, 5, 0, 1)
-    loop_span = tvm.ir.Span(source_name, 10, 10, 0, 1)
-    body_span = tvm.ir.Span(source_name, 23, 23, 0, 1)
-    index = tvm.tirx.Var("i", "int32")
-    body = tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", index), span=body_span)
-    loop = tvm.tirx.For(
+    source_name = ir.SourceName("/tmp/loop.py")
+    entry_loc = ir.SourceLoc(source_name, 5, 0, 5, 1)
+    loop_loc = ir.SourceLoc(source_name, 10, 0, 10, 1)
+    body_loc = ir.SourceLoc(source_name, 23, 0, 23, 1)
+    index = ir.Var("i", "int32")
+    body = ir.Evaluate(tirx.call_extern("consume", index, ty="int32"), loc=body_loc)
+    loop = ir.For(
         index,
-        tvm.tirx.IntImm("int32", 0),
-        tvm.tirx.IntImm("int32", 4),
-        tvm.tirx.ForKind.SERIAL,
-        body,
-        span=loop_span,
+        ir.IntImm("int32", 0),
+        ir.IntImm("int32", 4),
+        ir.IntImm("int32", 1),
+        ir.ForKind.DEFAULT,
+        ir.SeqStmt([body]),
+        loc=loop_loc,
     )
-    func = tvm.tirx.PrimFunc([], loop, span=entry_span).with_attr("global_symbol", "loop_kernel")
+    func = tirx.Function([], ir.SeqStmt([loop]), None, ir.DictAttrs({"global_symbol": "loop_kernel"}), loc=entry_loc)
     source = _host_source(func, {LEVEL: 2})
 
     locations = _effective_locations(source)
@@ -306,20 +317,21 @@ def test_closing_braces_keep_their_owning_block():
 def test_function_span_anchors_signature_and_closing_brace(codegen):
     """The function span anchors the lines outside statements. Backends that
     override InitFuncState must chain to the TileLang base or this is lost."""
-    build = tvm.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
+    build = tvm_ffi.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
     if build is None:
         pytest.skip(f"{codegen} codegen is not built")
     target = "c" if codegen == "c_host" else "metal"
-    source_name = tvm.ir.SourceName("/tmp/one.py")
-    entry_span = tvm.ir.Span(source_name, 10, 10, 0, 1)
-    stmt_span = tvm.ir.Span(source_name, 20, 20, 0, 1)
-    body = tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 1), span=stmt_span)
-    func = tvm.tirx.PrimFunc([], body, span=entry_span).with_attr("global_symbol", "line_kernel")
+    source_name = ir.SourceName("/tmp/one.py")
+    entry_loc = ir.SourceLoc(source_name, 10, 0, 10, 1)
+    stmt_loc = ir.SourceLoc(source_name, 20, 0, 20, 1)
+    body = ir.SeqStmt([ir.Evaluate(tirx.call_extern("consume", 1, ty="int32"), loc=stmt_loc)])
+    attrs = {"global_symbol": "line_kernel"}
     if target == "metal":
-        func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-        func = func.with_attr("tirx.kernel_launch_params", [])
-    with tvm.transform.PassContext(config={LEVEL: 2}):
-        source = build(tvm.IRModule.from_expr(func), tvm.target.Target(target)).inspect_source()
+        attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+        attrs["tirx.kernel_launch_params"] = []
+    func = tirx.Function([], body, None, ir.DictAttrs(attrs), loc=entry_loc)
+    with tvm_tirx.transform.PassContext(config={LEVEL: 2}):
+        source = build(tvm_tirx.IRModule.from_expr(func), tvm_tirx.target.Target(target)).inspect_source()
 
     locations = _effective_locations(source)
     signature = next(i for i, (_, _, text) in enumerate(locations) if "line_kernel(" in text and ";" not in text)
@@ -336,7 +348,7 @@ def test_every_line_anchors_multiline_cuda_statements(kernel):
     """One TIR statement can print several CUDA lines (a packed binary op or a
     lowered conditional store); each line needs its own directive."""
     target = {"kind": "cuda"}
-    with tvm.transform.PassContext(opt_level=3, config={LEVEL: 2}), tvm.target.Target(target):
+    with tvm_tirx.transform.PassContext(opt_level=3, config={LEVEL: 2}):
         artifact = tilelang.lower(kernel, target=target)
     assert artifact.kernel_source is not None, "CUDA codegen produced no kernel source"
     unanchored = _unanchored_statement_lines(artifact.kernel_source)
@@ -358,19 +370,20 @@ def test_every_line_anchors_multiline_cuda_statements(kernel):
 )
 @pytest.mark.parametrize("emit", [False, True], ids=["disabled", "enabled"])
 def test_host_and_metal_line_directives(codegen, target, emit):
-    build = tvm.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
+    build = tvm_ffi.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
     if build is None:
         pytest.skip(f"{codegen} codegen is not built")
-    source_name = tvm.ir.SourceName(__file__)
-    entry_span = tvm.ir.Span(source_name, 10, 10, 0, 1)
-    stmt_span = tvm.ir.Span(source_name, 20, 20, 0, 1)
-    body = tvm.tirx.SeqStmt([tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", value), span=stmt_span) for value in (1, 2)])
-    func = tvm.tirx.PrimFunc([], body, span=entry_span).with_attr("global_symbol", "line_kernel")
+    source_name = ir.SourceName(__file__)
+    entry_loc = ir.SourceLoc(source_name, 10, 0, 10, 1)
+    stmt_loc = ir.SourceLoc(source_name, 20, 0, 20, 1)
+    body = ir.SeqStmt([ir.Evaluate(tirx.call_extern("consume", value, ty="int32"), loc=stmt_loc) for value in (1, 2)])
+    attrs = {"global_symbol": "line_kernel"}
     if target == "metal":
-        func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-        func = func.with_attr("tirx.kernel_launch_params", [])
-    with tvm.transform.PassContext(config={LEVEL: emit}):
-        source = build(tvm.IRModule.from_expr(func), tvm.target.Target(target)).inspect_source()
+        attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+        attrs["tirx.kernel_launch_params"] = []
+    func = tirx.Function([], body, None, ir.DictAttrs(attrs), loc=entry_loc)
+    with tvm_tirx.transform.PassContext(config={LEVEL: emit}):
+        source = build(tvm_tirx.IRModule.from_expr(func), tvm_tirx.target.Target(target)).inspect_source()
 
     directives = _line_directives(source)
     if emit:

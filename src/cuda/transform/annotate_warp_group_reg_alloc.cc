@@ -3,20 +3,26 @@
  * \brief Annotate warp group reg alloc for warp specialization
  */
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
-#include "cuda/op/builtin.h"
-#include "runtime/thread_storage_scope.h"
-#include "tir/transforms/ir_utils.h"
 #include <functional>
-#include <unordered_set>
-#include <vector>
+#include <utility>
+
+#include "cuda/op/builtin.h"
+#include "op/tl_ops.h"
+#include "support/check.h"
+#include "support/memory_scope.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -33,12 +39,12 @@ Stmt RewriteWarpSpecializationBody(const Stmt &stmt, F &&rewrite_if,
     return stmt;
   }
 
-  if (const auto *if_node = stmt.as<IfThenElseNode>()) {
+  if (const auto *if_node = stmt.as<IfObj>()) {
     *rewrote = true;
-    return rewrite_if(GetRef<IfThenElse>(if_node));
+    return rewrite_if(GetRef<If>(if_node));
   }
 
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
     Array<Stmt> new_seq;
     bool changed = false;
     for (const auto &sub_stmt : seq->seq) {
@@ -50,45 +56,22 @@ Stmt RewriteWarpSpecializationBody(const Stmt &stmt, F &&rewrite_if,
     if (!changed) {
       return stmt;
     }
-    return new_seq.size() == 1 ? new_seq[0] : SeqStmt(new_seq);
+    return SeqStmt(std::move(new_seq), seq->loc);
   }
 
-  if (const auto *attr = stmt.as<AttrStmtNode>()) {
+  if (const auto *region = stmt.as<RegionStmtObj>()) {
     Stmt new_body =
-        RewriteWarpSpecializationBody(attr->body, rewrite_if, rewrote);
-    if (new_body.same_as(attr->body)) {
+        RewriteWarpSpecializationBody(region->body, rewrite_if, rewrote);
+    if (new_body.same_as(region->body)) {
       return stmt;
     }
-    return AttrStmt(attr->node, attr->attr_key, attr->value, new_body);
+    return RegionStmt(region->op, region->args, region->body_params,
+                      region->attrs, SeqStmt(std::move(new_body)),
+                      region->result_vars, region->loc);
   }
 
-  if (stmt.as<BindNode>()) {
+  if (stmt.as<BindObj>()) {
     return stmt;
-  }
-
-  if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-    const SBlock &block = realize->block;
-    Stmt new_body =
-        RewriteWarpSpecializationBody(block->body, rewrite_if, rewrote);
-    if (new_body.same_as(block->body)) {
-      return stmt;
-    }
-    SBlock new_block(block->iter_vars, block->reads, block->writes,
-                     block->name_hint, new_body, block->init,
-                     block->alloc_buffers, block->match_buffers,
-                     block->annotations);
-    return SBlockRealize(realize->iter_values, realize->predicate, new_block);
-  }
-
-  if (const auto *block = stmt.as<SBlockNode>()) {
-    Stmt new_body =
-        RewriteWarpSpecializationBody(block->body, rewrite_if, rewrote);
-    if (new_body.same_as(block->body)) {
-      return stmt;
-    }
-    return SBlock(block->iter_vars, block->reads, block->writes,
-                  block->name_hint, new_body, block->init, block->alloc_buffers,
-                  block->match_buffers, block->annotations);
   }
 
   return stmt;
@@ -98,85 +81,90 @@ Stmt RewriteWarpSpecializationBody(const Stmt &stmt, F &&rewrite_if,
 
 class SetMaxNRegCollector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   struct Result {
     Array<IntImm> nreg;
     bool preserve_explicit_set_max_nreg{false};
   };
 
-  static Result Collect(const PrimFunc &f) {
-    SetMaxNRegCollector collector;
-    collector(f->body);
-    if (collector.warp_specialized_) {
+  static Result Collect(const tirx::Function &f) {
+    auto collector = ffi::make_object<SetMaxNRegCollector>();
+    collector->Visit(f->body);
+    if (collector->warp_specialized_) {
       return {Array<IntImm>({}), true};
     }
-    Array<IntImm> nreg = collector.has_no_set_max_nreg_
-                             ? Array<IntImm>({IntImm(DataType::Int(32), -1),
-                                              IntImm(DataType::Int(32), -1)})
-                             : collector.nreg_;
+    Array<IntImm> nreg =
+        collector->has_no_set_max_nreg_
+            ? Array<IntImm>({IntImm::Int32(-1), IntImm::Int32(-1)})
+            : collector->nreg_;
     return {nreg, false};
   }
 
 private:
-  void VisitStmt_(const EvaluateNode *op) final {
-    if (const CallNode *call = op->value.as<CallNode>()) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(set_max_nreg())) {
-        return;
+        return std::nullopt;
       } else if (call->op.same_as(annotate_producer_reg_dealloc())) {
-        auto reg_hint = call->args[0].as<IntImmNode>()->value;
-        ICHECK(reg_hint <= 240 && reg_hint >= 24)
-            << "Invalid reg hint: " << reg_hint;
-        nreg_.Set(0, IntImm(DataType::Int(32), reg_hint));
+        auto reg_hint = AsConstInt(call->args[0].as_or_throw<PrimExpr>());
+        ICHECK(reg_hint.has_value() && *reg_hint <= 240 && *reg_hint >= 24)
+            << "Invalid reg hint: " << call->args[0];
+        nreg_.Set(0, IntImm::Int32(static_cast<int>(*reg_hint)));
       } else if (call->op.same_as(annotate_consumer_reg_alloc())) {
-        auto reg_hint = call->args[0].as<IntImmNode>()->value;
-        ICHECK(reg_hint <= 240 && reg_hint >= 24)
-            << "Invalid reg hint: " << reg_hint;
-        nreg_.Set(1, IntImm(DataType::Int(32), reg_hint));
+        auto reg_hint = AsConstInt(call->args[0].as_or_throw<PrimExpr>());
+        ICHECK(reg_hint.has_value() && *reg_hint <= 240 && *reg_hint >= 24)
+            << "Invalid reg hint: " << call->args[0];
+        nreg_.Set(1, IntImm::Int32(static_cast<int>(*reg_hint)));
       } else if (call->op.same_as(no_set_max_nreg())) {
         has_no_set_max_nreg_ = true;
       }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == attr::kCustomWarpSpecialization) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(region_op::warp_specialize()) && op->attrs.defined() &&
+        op->attrs->dict.count(attr::kCustomWarpSpecialization)) {
       warp_specialized_ = true;
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  Array<IntImm> nreg_{IntImm(DataType::Int(32), 0),
-                      IntImm(DataType::Int(32), 0)};
+  Array<IntImm> nreg_{IntImm::Int32(0), IntImm::Int32(0)};
   bool has_no_set_max_nreg_ = false;
   bool warp_specialized_ = false;
 };
 
 class SimtCopyDetector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static bool Detect(const Stmt &stmt) {
-    SimtCopyDetector detector;
-    detector.VisitStmt(stmt);
-    return detector.has_simt_copy_;
+    auto detector = ffi::make_object<SimtCopyDetector>();
+    detector->Visit(stmt);
+    return detector->has_simt_copy_;
   }
 
 private:
-  void VisitStmt_(const EvaluateNode *op) final {
-    if (const CallNode *call = op->value.as<CallNode>()) {
-      if (call->op.same_as(builtin::ptx_cp_async()) ||
-          call->op.same_as(tl::ptx_cp_async())) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tl::ptx_cp_async())) {
         has_simt_copy_ = true;
       }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    auto scope =
-        runtime::StorageScope::Create(GetPtrStorageScope(op->buffer->data));
-    if (scope.to_string() != "global") {
-      has_simt_copy_ = true;
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      if (tv.value().scope() != memory_scope::Global()) {
+        has_simt_copy_ = true;
+      }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   bool has_simt_copy_{false};
@@ -184,24 +172,33 @@ private:
 
 class SetMaxNRegInjector : public StmtExprMutator {
 public:
-  static PrimFunc Inject(PrimFunc f) {
-    auto T = SetMaxNRegInjector();
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Inject(tirx::Function f) {
     SetMaxNRegCollector::Result result = SetMaxNRegCollector::Collect(f);
-    T.nreg_ = result.nreg;
-    T.preserve_explicit_set_max_nreg_ = result.preserve_explicit_set_max_nreg;
-    if (T.nreg_.empty()) {
+    if (result.nreg.empty()) {
       return f;
     }
-    f.CopyOnWrite()->body = T(f->body);
+    auto injector = ffi::make_object<SetMaxNRegInjector>();
+    injector->nreg_ = std::move(result.nreg);
+    injector->preserve_explicit_set_max_nreg_ =
+        result.preserve_explicit_set_max_nreg;
+    auto new_body = injector->Mutate(
+        f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    if (!new_body.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(new_body).ValueUnchecked();
+    }
     return f;
   }
 
 private:
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    if (const CallNode *call = op->value.as<CallNode>()) {
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (!preserve_explicit_set_max_nreg_ &&
           call->op.same_as(set_max_nreg())) {
-        return StmtExprMutator::VisitStmt_(op);
+        return StmtExprMutator::Mutate_(op, inplace_mode);
       }
       if (call->op.same_as(annotate_producer_reg_dealloc()) ||
           call->op.same_as(annotate_consumer_reg_alloc()) ||
@@ -210,70 +207,57 @@ private:
         return Evaluate(0);
       }
     }
-    return StmtExprMutator::VisitStmt_(op);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent &&
-        Downcast<IterVar>(op->node)->thread_tag == "threadIdx.x") {
-      thread_iv_ = Downcast<IterVar>(op->node);
-      need_update_thread_extent_ = false;
-      AttrStmt attr_stmt = Downcast<AttrStmt>(StmtExprMutator::VisitStmt_(op));
-      if (need_update_thread_extent_) {
-        thread_iv_.CopyOnWrite()->dom = {0, updated_thread_extent_.value()};
-        attr_stmt.CopyOnWrite()->node = thread_iv_;
-        attr_stmt.CopyOnWrite()->value = updated_thread_extent_.value();
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U) {
+      if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
+        if (tag_imm->value == "threadIdx.x") {
+          Optional<PrimExpr> prev_extent = thread_extent_;
+          thread_extent_ = op->args[1].as<PrimExpr>();
+          auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+          thread_extent_ = std::move(prev_extent);
+          return res;
+        }
       }
-      thread_iv_ = {};
-      return attr_stmt;
-    } else if (op->attr_key == attr::kWarpSpecializationScope) {
+    }
+    if (op->op.same_as(region_op::warp_specialize()) && op->attrs.defined() &&
+        op->attrs->dict.count(attr::kWarpSpecializationScope)) {
       bool rewrote_ws_body = false;
-      auto rewrite_if = [&](const IfThenElse &if_then_else) -> Stmt {
-        auto producer_body = if_then_else->then_case;
-        Optional<Stmt> consumer_body = if_then_else->else_case;
-        // In some degenerate warp-specialized patterns (e.g., producer-only),
-        // the consumer body may be absent. Handle gracefully by only
-        // annotating the producer side when consumer is missing.
+      auto rewrite_if = [&](const If &if_then_else) -> Stmt {
+        SeqStmt producer_body = if_then_else->then_case;
+        Optional<SeqStmt> consumer_body = if_then_else->else_case;
 
-        auto dec_reg = nreg_[0].as<IntImmNode>()->value;
-        auto inc_reg = nreg_[1].as<IntImmNode>()->value;
+        int64_t dec_reg = IntImmVal(nreg_[0]);
+        int64_t inc_reg = IntImmVal(nreg_[1]);
 
-        auto inc_reg_stmt = Evaluate(0);
-        auto dec_reg_stmt = Evaluate(0);
+        Stmt inc_reg_stmt = Evaluate(0);
+        Stmt dec_reg_stmt = Evaluate(0);
 
-        // Default hints stay conservative: skip auto-injection when producer
-        // contains SIMT copy-like statements. Explicit user hints should still
-        // be honored even in that case.
         bool has_simt_copy = SimtCopyDetector::Detect(producer_body);
         bool has_explicit_hints = dec_reg != 0 || inc_reg != 0;
 
         if (dec_reg != -1 && inc_reg != -1 &&
             (has_explicit_hints || !has_simt_copy)) {
-          int final_dec_reg = has_explicit_hints ? dec_reg : 24;
-          int final_inc_reg = has_explicit_hints ? inc_reg : 240;
+          int final_dec_reg =
+              has_explicit_hints ? static_cast<int>(dec_reg) : 24;
+          int final_inc_reg =
+              has_explicit_hints ? static_cast<int>(inc_reg) : 240;
           bool inject_set_max_nreg = true;
 
-          // The hard-coded 24/240 default pair only fits the canonical
-          // 1-producer + 2-consumer warpgroup layout (<=384 threads):
-          //   128*24 + 256*240 = 64512 max regs/SM.
-          // Wider warp-specialized layouts over-subscribe the register file
-          // and the consumer's setmaxnreg.inc deadlocks. When no explicit
-          // hint is given, derive the producer/consumer split from the
-          // warp-specialization guard and pick a consumer request so that
-          // producer_threads*dec + consumer_threads*inc <= 64512; only a
-          // handful of layouts have a known-good pair, any other layout falls
-          // back to no register reallocation at all.
           if (!has_explicit_hints) {
             int producer_threads = -1;
             int total_threads = -1;
-            if (const auto *lt = if_then_else->condition.as<LTNode>()) {
-              if (const auto *imm = lt->b.as<IntImmNode>()) {
-                producer_threads = static_cast<int>(imm->value);
+            if (const auto *lt = if_then_else->condition.as<prim::LTObj>()) {
+              if (auto imm = AsConstInt(lt->b)) {
+                producer_threads = static_cast<int>(*imm);
               }
             }
-            if (thread_iv_.defined()) {
-              if (const auto *imm = thread_iv_->dom->extent.as<IntImmNode>()) {
-                total_threads = static_cast<int>(imm->value);
+            if (thread_extent_.has_value()) {
+              if (auto imm = AsConstInt(thread_extent_.value())) {
+                total_threads = static_cast<int>(*imm);
               }
             }
             int producer_wg =
@@ -282,11 +266,8 @@ private:
                                   ? (total_threads - producer_threads) / 128
                                   : -1;
             if (producer_wg == 1 && consumer_wg <= 2) {
-              // 1P + 1C (128 threads): 128*24 + 128*240 = 32256 <= 64512.
-              // 1P + 2C (384 threads): 128*24 + 256*240 = 64512.
-              // Original pair is good.
+              // Original 24/240 pair fits within 64512 regs/SM.
             } else if (producer_wg == 2 && consumer_wg == 2) {
-              // 2P + 2C (512 threads): 256*24 + 256*224 = 63488 <= 64512.
               final_inc_reg = 224;
               LOG(WARNING)
                   << "AnnotateWarpGroupRegAlloc: 2-producer + 2-consumer "
@@ -297,7 +278,6 @@ private:
                      "T.annotate_consumer_reg_alloc() hint or a different "
                      "warpgroup layout.";
             } else if (producer_wg == 1 && consumer_wg == 3) {
-              // 1P + 3C (512 threads): 128*24 + 384*160 = 64512.
               final_inc_reg = 160;
               LOG(WARNING)
                   << "AnnotateWarpGroupRegAlloc: 1-producer + 3-consumer "
@@ -308,8 +288,6 @@ private:
                      "T.annotate_consumer_reg_alloc() hint or a different "
                      "warpgroup layout.";
             } else {
-              // Unknown / unsupported layout: skip register reallocation
-              // entirely rather than risk over-subscribing the register file.
               inject_set_max_nreg = false;
               LOG(WARNING)
                   << "AnnotateWarpGroupRegAlloc: unsupported warp-specialized "
@@ -323,60 +301,65 @@ private:
             }
           }
           if (inject_set_max_nreg) {
-            dec_reg_stmt =
-                Evaluate(Call(DataType::Handle(), set_max_nreg(),
-                              {IntImm(DataType::Int(32), final_dec_reg),
-                               IntImm(DataType::Int(32), 0)}));
-            inc_reg_stmt =
-                Evaluate(Call(DataType::Handle(), set_max_nreg(),
-                              {IntImm(DataType::Int(32), final_inc_reg),
-                               IntImm(DataType::Int(32), 1)}));
+            dec_reg_stmt = Evaluate(
+                Call(PrimType::Void(), set_max_nreg(),
+                     {IntImm::Int32(final_dec_reg), IntImm::Int32(0)}));
+            inc_reg_stmt = Evaluate(
+                Call(PrimType::Void(), set_max_nreg(),
+                     {IntImm::Int32(final_inc_reg), IntImm::Int32(1)}));
           }
         }
 
         Array<Stmt> producer_stmts;
         producer_stmts.push_back(dec_reg_stmt);
-        producer_stmts.push_back(producer_body);
-        auto new_producer_body = SeqStmt(producer_stmts);
+        for (const Stmt &s : producer_body->seq) {
+          producer_stmts.push_back(s);
+        }
+        SeqStmt new_producer_body(std::move(producer_stmts),
+                                  producer_body->loc);
 
-        if (consumer_body.defined()) {
+        if (consumer_body.has_value()) {
           Array<Stmt> consumer_stmts;
           consumer_stmts.push_back(inc_reg_stmt);
-          consumer_stmts.push_back(consumer_body.value());
-          auto new_consumer_body = SeqStmt(consumer_stmts);
-          return IfThenElse(if_then_else->condition, new_producer_body,
-                            new_consumer_body);
+          for (const Stmt &s : consumer_body.value()->seq) {
+            consumer_stmts.push_back(s);
+          }
+          SeqStmt new_consumer_body(std::move(consumer_stmts),
+                                    consumer_body.value()->loc);
+          return If(if_then_else->condition, std::move(new_producer_body),
+                    std::move(new_consumer_body), if_then_else->loc);
         }
 
-        return IfThenElse(if_then_else->condition, new_producer_body);
+        return If(if_then_else->condition, std::move(new_producer_body),
+                  std::nullopt, if_then_else->loc);
       };
 
       Stmt new_body =
           RewriteWarpSpecializationBody(op->body, rewrite_if, &rewrote_ws_body);
       if (!rewrote_ws_body) {
-        return StmtExprMutator::VisitStmt_(op);
+        return StmtExprMutator::Mutate_(op, inplace_mode);
       }
-      return AttrStmt(op->node, op->attr_key, op->value, new_body);
-    } else {
-      return StmtExprMutator::VisitStmt_(op);
+      return RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                        SeqStmt(std::move(new_body)), op->result_vars, op->loc);
     }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
   Array<IntImm> nreg_;
   bool preserve_explicit_set_max_nreg_{false};
-  IterVar thread_iv_;
-  Optional<PrimExpr> updated_thread_extent_;
-  bool need_update_thread_extent_ = false;
+  Optional<PrimExpr> thread_extent_;
 };
 
 using namespace tirx::transform;
 
 tvm::transform::Pass AnnotateWarpGroupRegAlloc() {
-  auto pass_func = [](PrimFunc f, const IRModule &m,
-                      const PassContext &ctx) -> PrimFunc {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      const PassContext &ctx) -> tirx::Function {
+    (void)m;
+    (void)ctx;
     return SetMaxNRegInjector::Inject(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.AnnotateWarpGroupRegAlloc", {});
+  return CreateFunctionPass(pass_func, 0, "tl.AnnotateWarpGroupRegAlloc");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

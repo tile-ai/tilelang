@@ -39,18 +39,19 @@
 #include <utility>
 #include <vector>
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
 #include <tvm/ir/function.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/target/target.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/buffer.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -65,15 +66,17 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
 #include "ascend/op/utils.h"
+#include "ascend/target_utils.h"
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_version.h"
 #include "ascend/transform/onchip_memory_limits.h"
 #include "backend/common/target_utils.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
-#include "runtime/thread_storage_scope.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
-#include "tir/transforms/ir_utils.h"
-#include "transform/common/collector.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
 
 namespace tvm {
@@ -245,7 +248,8 @@ private:
   std::map<std::string, int64_t> memory_limits_;
   AivStorageMap aiv_storages_;
   BufferVersionMap buffer_version_overrides_;
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> write_counters_;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      write_counters_;
   BufferVersionMap manual_buffer_versions_;
   MultiBufferOwnerMap multi_buffer_owners_;
   ConflictHintList root_conflict_hints_;
@@ -347,21 +351,21 @@ constexpr uint16_t kConfigurationRegisters =
 using PhaseDependency = std::tuple<int64_t, int64_t, int64_t, int64_t>;
 
 uint16_t MustWriteConfigurationRegisters(const Stmt &stmt) {
-  if (const auto *attr = stmt.as<AttrStmtNode>())
-    return MustWriteConfigurationRegisters(attr->body);
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+  if (const auto *region = stmt.as<RegionStmtObj>())
+    return MustWriteConfigurationRegisters(region->body);
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
     uint16_t mask = 0;
     for (const Stmt &child : seq->seq)
       mask |= MustWriteConfigurationRegisters(child);
     return mask;
   }
-  if (const auto *branch = stmt.as<IfThenElseNode>())
-    return branch->else_case.defined()
+  if (const auto *branch = stmt.as<IfObj>())
+    return branch->else_case.has_value()
                ? MustWriteConfigurationRegisters(branch->then_case) &
                      MustWriteConfigurationRegisters(branch->else_case.value())
                : 0;
-  const auto *evaluate = stmt.as<EvaluateNode>();
-  const auto *call = evaluate ? evaluate->value.as<CallNode>() : nullptr;
+  const auto *evaluate = stmt.as<EvaluateObj>();
+  const auto *call = evaluate ? evaluate->value.as<CallObj>() : nullptr;
   if (!call)
     return 0;
   uint16_t mask = AnalyzeSpecialRegisterWrites(stmt) & kConfigurationRegisters;
@@ -369,7 +373,7 @@ uint16_t MustWriteConfigurationRegisters(const Stmt &stmt) {
     return 0;
   // Only an executed setter kills the old value. A setter nested in an
   // argument (for example if_then_else) need not execute.
-  for (const PrimExpr &arg : call->args)
+  for (const Expr &arg : call->args)
     mask &= ~AnalyzeSpecialRegisterWrites(Evaluate(arg));
   return mask;
 }
@@ -410,8 +414,11 @@ ConfigurationEffects SummarizeConfigurationEffects(const IRStructure *node,
       result.write_mask |= effects.write_mask;
       result.must_write_mask |= effects.must_write_mask;
     }
-    const auto *extent = control->control->extent.as<IntImmNode>();
-    if (!extent || extent->value <= 0)
+    AnalyzerContext ana;
+    PrimExpr extent_expr =
+        ana.Simplify(control->control->end - control->control->begin);
+    auto extent = tl::AsConstInt(extent_expr);
+    if (!extent.has_value() || *extent <= 0)
       result.must_write_mask = 0;
   }
   if (node->HasConditions())
@@ -420,20 +427,29 @@ ConfigurationEffects SummarizeConfigurationEffects(const IRStructure *node,
 }
 
 bool HasUnknownConfigurationEffects(const IRStructure *node) {
-  auto opaque = [](const ObjectRef &ir) {
-    bool found = false;
-    PostOrderVisit(ir, [&](const ObjectRef &object) {
-      if (const auto *call = object.as<CallNode>()) {
-        found |= !call->op.as<OpNode>() ||
-                 call->op.same_as(builtin::call_extern()) ||
-                 call->op.same_as(builtin::tvm_call_packed()) ||
-                 call->op.same_as(builtin::tvm_call_packed_lowered()) ||
-                 call->op.same_as(builtin::tvm_call_cpacked()) ||
-                 call->op.same_as(builtin::tvm_call_cpacked_lowered()) ||
-                 call->op.same_as(builtin::call_llvm_intrin());
+  class OpaqueCallDetector : public tirx::StmtExprVisitor {
+  public:
+    bool found{false};
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *call) final {
+      bool is_opaque = !call->op.as<OpObj>() ||
+                       call->op.same_as(tirx::call_extern_op()) ||
+                       call->op.same_as(tirx::call_packed_op()) ||
+                       call->op.same_as(tirx::call_packed_lowered_op()) ||
+                       call->op.same_as(tirx::call_cpacked_op()) ||
+                       call->op.same_as(tirx::call_cpacked_lowered_op()) ||
+                       call->op.same_as(tirx::call_llvm_intrin_op());
+      if (is_opaque) {
+        found = true;
+        return ffi::VisitInterrupt{};
       }
-    });
-    return found;
+      return tirx::StmtExprVisitor::Visit_(call);
+    }
+  };
+  auto opaque = [](const auto &ir) {
+    auto detector = ffi::make_object<OpaqueCallDetector>();
+    detector->Visit(ir);
+    return detector->found;
   };
   if (node->ContainsLoopBreak())
     return true;
@@ -445,8 +461,8 @@ bool HasUnknownConfigurationEffects(const IRStructure *node) {
       const auto *attr = static_cast<const AttributeGuard *>(guard.get());
       if (opaque(attr->value))
         return true;
-      if (const auto *expr = attr->node.as<PrimExprNode>()) {
-        if (opaque(GetRef<PrimExpr>(expr)))
+      if (auto expr = attr->node.as<PrimExpr>()) {
+        if (opaque(expr.value()))
           return true;
       }
     }
@@ -543,7 +559,7 @@ ScheduleBuilder::CollectLetDependencyClosure_(
   result.is_declaration.resize(nodes.size(), false);
   result.dependencies.resize(nodes.size());
 
-  std::unordered_map<Var, size_t, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_map<Var, size_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       declaration_by_var;
   for (size_t i = 0; i < nodes.size(); ++i) {
     const IRStructure *node = nodes[i];
@@ -551,7 +567,7 @@ ScheduleBuilder::CollectLetDependencyClosure_(
       continue;
     const auto *task = static_cast<const TaskNode *>(node);
     if (ffi::Optional<Bind> bind = GetFlatTaskBind(task->stmt);
-        bind.defined()) {
+        bind.has_value()) {
       result.is_declaration[i] = true;
       declaration_by_var[bind.value()->var] = i;
     }
@@ -897,10 +913,16 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
     max_manual_stage = std::max(max_manual_stage, stage);
   }
 
-  auto num_stages = 1;
+  int64_t num_stages = 1;
   auto num_stages_val = ctrl->control.get()->annotations.Get("num_stages");
   if (num_stages_val.has_value()) {
-    num_stages = num_stages_val.value().cast<IntImm>()->value;
+    if (const auto *imm = num_stages_val.value().as<IntImmObj>()) {
+      num_stages = tl::IntImmVal(imm);
+    } else if (auto i = num_stages_val.value().try_cast<int64_t>()) {
+      num_stages = *i;
+    } else {
+      LOG(FATAL) << "num_stages annotation must be an integer";
+    }
   }
 
   // When false, the Z3 loop scheduler keeps each resource's tasks within a
@@ -910,7 +932,13 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
   auto enable_offset_val =
       ctrl->control.get()->annotations.Get("enable_offset");
   if (enable_offset_val.has_value()) {
-    enable_offset = enable_offset_val.value().cast<bool>();
+    if (auto b = enable_offset_val.value().try_cast<bool>()) {
+      enable_offset = *b;
+    } else if (const auto *imm = enable_offset_val.value().as<IntImmObj>()) {
+      enable_offset = tl::IntImmVal(imm) != 0;
+    } else {
+      LOG(FATAL) << "enable_offset annotation must be a boolean";
+    }
   }
 
   if (manual_schedule) {
@@ -964,16 +992,17 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
     resource_flags.push_back(NodeResourceMask(node));
   }
 
-  // Keep one representative Buffer per storage for shape/scope accounting.
+  // Keep one representative TensorVar per storage for shape/scope accounting.
   // Version variables and dependency distances are keyed directly by storage.
   struct StorageResource {
     Var storage;
-    Buffer representative;
+    TensorVar representative;
   };
   std::vector<int64_t> storage_sizes;
   std::vector<StorageResource> storage_resources;
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> seen_storages;
-  std::unordered_map<Var, size_t, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      seen_storages;
+  std::unordered_map<Var, size_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       storage_version_id;
   // Build memory groups from memory_limits_ map.
   // std::map iteration is ordered by key: "shared" then "shared.l1".
@@ -989,43 +1018,50 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
       group_indices.push_back({});
     }
   }
-  std::unordered_map<Var, int, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_map<Var, int, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       annotated_storage_versions;
-  auto get_buffer_size = [](const Buffer &buffer) -> int64_t {
+  auto get_buffer_size = [](const TensorVar &buffer) -> int64_t {
     // Bits-based: dtype.bits()*lanes()/8 truncates sub-byte dtypes to 0
     // (fp4 -> 0). Accumulate elements, then ceil(elements*bits/8).
-    int64_t elem_bits = buffer->dtype.bits() * buffer->dtype.lanes();
-    PrimExpr elems = IntImm(DataType::Int(64), 1);
-    for (const auto &dim : buffer->shape) {
+    PrimType dtype = buffer.dtype();
+    int64_t elem_bits = dtype.bits() * dtype.lanes();
+    PrimExpr elems = IntImm(PrimType::Int(64), 1);
+    for (const auto &dim : buffer.shape()) {
       elems *= dim;
     }
-    PrimExpr size = FloorDiv(elems * IntImm(DataType::Int(64), elem_bits) +
-                                 IntImm(DataType::Int(64), 7),
-                             IntImm(DataType::Int(64), 8));
-    arith::Analyzer analyzer;
+    PrimExpr size = tvm::floordiv(elems * IntImm(PrimType::Int(64), elem_bits) +
+                                      IntImm(PrimType::Int(64), 7),
+                                  IntImm(PrimType::Int(64), 8));
+    AnalyzerContext analyzer;
     auto size_val = analyzer.Simplify(size);
-    if (const auto *int_imm = size_val.as<IntImmNode>()) {
-      return int_imm->value;
+    if (const auto *int_imm = size_val.as<IntImmObj>()) {
+      return tl::IntImmVal(int_imm);
     }
     return 0;
   };
   auto enumerate_buffers = [&](auto &&visit) {
-    for (const auto &r : ctrl->GetReadRegions())
-      visit(r->buffer);
-    for (const auto &r : ctrl->GetWriteRegions())
-      visit(r->buffer);
+    for (const auto &r : ctrl->GetReadRegions()) {
+      if (auto tv = r->source.as<TensorVar>())
+        visit(*tv);
+    }
+    for (const auto &r : ctrl->GetWriteRegions()) {
+      if (auto tv = r->source.as<TensorVar>())
+        visit(*tv);
+    }
   };
-  enumerate_buffers([&](const Buffer &buffer) {
+  enumerate_buffers([&](const TensorVar &buffer) {
     if (!IsAscendOnChipBuffer(buffer)) {
       return; // Only consider on-chip buffers for multi-buffer
     }
-    if (seen_storages.insert(buffer->data).second)
-      storage_resources.push_back({buffer->data, buffer});
+    Var storage = ctrl->StorageRoot(buffer);
+    TensorVar rep = storage.as<TensorVar>().value_or(buffer);
+    if (seen_storages.insert(storage).second)
+      storage_resources.push_back({storage, rep});
   });
 
   for (const StorageResource &resource : storage_resources) {
     const Var &storage = resource.storage;
-    const Buffer &buffer = resource.representative;
+    const TensorVar &buffer = resource.representative;
     std::string scope;
     if (IsL1Buffer(buffer)) {
       scope = "shared.l1";
@@ -1042,7 +1078,7 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
     }
     if (scope == "shared") {
       if (auto sid = aiv_storages_.Get(storage))
-        scope += ".aiv" + std::to_string(sid.value()->value);
+        scope += ".aiv" + std::to_string(tl::IntImmVal(sid.value()));
     }
     int group_id = scope_to_group.at(scope);
     std::vector<int> groups{group_id};
@@ -1472,12 +1508,12 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
       ICHECK(let_closure.is_declaration[d]);
       auto *decl_task = static_cast<TaskNode *>(ctrl->children[d].get());
       ffi::Optional<Bind> decl_bind = GetFlatTaskBind(decl_task->stmt);
-      ICHECK(decl_bind.defined());
-      auto new_var = decl_bind.value()->var.copy_with_suffix("");
+      ICHECK(decl_bind.has_value());
+      auto new_var = decl_bind.value()->var.CopyWithSuffix("");
       auto cloned_task = std::static_pointer_cast<TaskNode>(decl_task->Clone());
       cloned_task->stmt = ReplaceFlatTaskBind(
           decl_task->stmt,
-          Bind(new_var, decl_bind.value()->value, decl_bind.value()->span));
+          Bind(new_var, decl_bind.value()->value, decl_bind.value()->loc));
       cloned_task->SetReadVars(decl_task->GetReadVars());
       auto write_vars = decl_task->GetWriteVars();
       for (auto &v : write_vars) {
@@ -1501,12 +1537,13 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
         ctrl->children[u]->SubstituteVar(old_var, new_var);
     }
     // Emit the clones defs-before-uses
-    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> clone_writes;
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+        clone_writes;
     for (auto &c : stage_clones)
       for (auto &w : c->GetWriteVars())
         clone_writes.insert(w);
     std::vector<bool> emitted(stage_clones.size(), false);
-    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> available;
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> available;
     size_t done = 0;
     while (done < stage_clones.size()) {
       bool progress = false;
@@ -1578,7 +1615,7 @@ static void WarnOnUnappliedBufferVersionOverrides(
     if (num_versions > 1 && !selected_buffer_versions.count(buffer_var)) {
       LOG(WARNING) << "Ascend AutoSchedule did not enable multi-buffering for "
                       "buffer \""
-                   << buffer_var->name_hint
+                   << buffer_var->name
                    << "\" although T.annotate_buffer_versions requested "
                    << num_versions
                    << " versions. The buffer must be eligible in a scheduled "
@@ -1589,7 +1626,8 @@ static void WarnOnUnappliedBufferVersionOverrides(
 
 // Build and schedule one kernel segment, leaving core assignment/resolution
 // and final lowering to the downstream passes.
-static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
+static void ScheduleSingleKernel(const Stmt &kernel_body,
+                                 const ffi::Optional<Target> &target,
                                  ScheduledTIR *scheduled_tir) {
   auto &ir_structure = scheduled_tir->tree;
   ScheduledTIRMetadata &metadata = scheduled_tir->metadata;
@@ -1616,7 +1654,7 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   int64_t shared_mem_limit =
       GetOnChipMemoryPoolSpec("shared", target, has_simt_vf)->capacity;
   unit_builder.SetMemoryLimit("shared", shared_mem_limit);
-  if (auto value = metadata.kernel_root->annotations.Get(kAivStorageMap)) {
+  if (auto value = metadata.kernel_root->attrs->dict.Get(kAivStorageMap)) {
     unit_builder.SetAivStorages(value.value().cast<AivStorageMap>());
     unit_builder.SetMemoryLimit("shared.aiv0", shared_mem_limit);
     unit_builder.SetMemoryLimit("shared.aiv1", shared_mem_limit);
@@ -1628,7 +1666,7 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
         scope, GetOnChipMemoryPoolSpec(scope, target)->capacity);
   }
   constexpr int64_t kUnlimitedMemory = 1LL << 40;
-  for (const String &scope : metadata.unlimit_memory_scopes) {
+  for (const ffi::String &scope : metadata.unlimit_memory_scopes) {
     unit_builder.SetMemoryLimit(scope, kUnlimitedMemory);
     if (scope == "shared") {
       unit_builder.SetMemoryLimit("shared.aiv0", kUnlimitedMemory);
@@ -1642,10 +1680,11 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
   unit_builder.ScheduleList(ir_structure);
 
   for (const auto &[sf, data] : groups.Bindings()) {
+    (void)sf;
     auto requested = metadata.buffer_versions.Get(data);
     ICHECK(!requested.has_value() || requested.value() <= 1 ||
            unit_builder.GetSelectedBufferVersions().count(data))
-        << "Bound L0 data/SF group " << data->name_hint
+        << "Bound L0 data/SF group " << data->name
         << " has no common multi-buffer owner. Load scales and data under a "
            "common owner, or request one version for the group.";
   }
@@ -1657,16 +1696,14 @@ static void ScheduleSingleKernel(const Stmt &kernel_body, Target target,
 // Build and schedule each kernel, serializing the tree into ordinary TIR
 // markers for the downstream scheduled-TIR passes.
 tvm::transform::Pass AutoSchedule() {
-  using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) -> PrimFunc {
-    // Get target from PrimFunc attribute for GemmInst determination
-    auto target_opt = func->GetAttr<Target>(tvm::attr::kTarget);
-    Target target;
-    if (target_opt.defined()) {
-      target = target_opt.value();
-      ICHECK(TargetIsAscend(target))
-          << "tl.AutoSchedule requires an Ascend target, got " << target;
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const tvm::transform::PassContext &) -> tirx::Function {
+    // Get target from tirx::Function attribute for GemmInst determination
+    ffi::Optional<Target> target = func->GetAttr(tvm::attr::kTarget);
+    if (target.has_value()) {
+      ICHECK(TargetIsAscend(target.value()))
+          << "tl.AutoSchedule requires an Ascend target, got "
+          << target.value();
     }
     return RewriteTilelangKernels(
         std::move(func), "AutoSchedule",
@@ -1676,12 +1713,13 @@ tvm::transform::Pass AutoSchedule() {
           BufferVersionMap buffer_version_overrides =
               scheduled_tir.metadata.buffer_versions;
           BufferAddresses addresses;
-          if (auto value = context.root->annotations.Get(kBufferAddresses)) {
+          if (auto value = context.root->attrs->dict.Get(kBufferAddresses)) {
             addresses = ParseBufferAddresses(value.value(), target);
             // Validate before AutoSchedule replaces frontend overrides with
             // inferred counts. A mode-only annotation does not fix storage
             // size.
             for (const auto &[storage, address] : addresses) {
+              (void)address;
               auto versions = buffer_version_overrides.Get(storage);
               ICHECK(versions.has_value() && versions.value() > 0)
                   << kBufferAddresses
@@ -1691,6 +1729,7 @@ tvm::transform::Pass AutoSchedule() {
           }
           ScheduleSingleKernel(context.root->body, target, &scheduled_tir);
           for (const auto &[storage, address] : addresses) {
+            (void)address;
             int requested = buffer_version_overrides.at(storage);
             int selected =
                 scheduled_tir.metadata.buffer_versions.Get(storage).value_or(1);
@@ -1706,7 +1745,7 @@ tvm::transform::Pass AutoSchedule() {
         });
   };
 
-  return CreatePrimFuncPass(pass_func, 0, "tl.AutoSchedule", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.AutoSchedule");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from tvm import tirx
+from tvm_tirx import ir
+from tvm_tirx.ir import IntImm, StringImm
+
+from tilelang.language.tir.op import call_intrin
 
 
 def set_mmad_direction(direction: str):
@@ -14,10 +17,10 @@ def set_mmad_direction(direction: str):
     """
     if direction not in ("m", "n"):
         raise ValueError(f"mmad direction must be 'm' or 'n', got {direction!r}")
-    return tirx.call_intrin(
+    return call_intrin(
         "void",
-        tirx.op.Op.get("tl.ascend_set_mmad_direction"),
-        tirx.StringImm(direction),
+        ir.Op.get("tl.ascend_set_mmad_direction"),
+        StringImm(direction),
     )
 
 
@@ -46,10 +49,10 @@ def set_hf32_mode(mode=None):
     _HF32_MODE_INT = {None: 0, "nearest_zero": 1, "nearest_even": 2}
     if mode not in _HF32_MODE_INT:
         raise ValueError(f"hf32 mode must be None, 'nearest_zero', or 'nearest_even', got {mode!r}")
-    return tirx.call_intrin(
+    return call_intrin(
         "void",
-        tirx.op.Op.get("tl.ascend_set_hf32_mode"),
-        tirx.IntImm("int32", _HF32_MODE_INT[mode]),
+        ir.Op.get("tl.ascend_set_hf32_mode"),
+        IntImm("int32", _HF32_MODE_INT[mode]),
     )
 
 
@@ -89,11 +92,11 @@ def set_atomic(op="add", dtype="float32"):
     if dtype not in _ATOMIC_DTYPES:
         raise ValueError(f"set_atomic dtype must be one of {_ATOMIC_DTYPES}, got {dtype!r}")
     # Pass a typed zero so codegen reads its dtype to instantiate SetAtomic*<T>().
-    return tirx.call_intrin(
+    return call_intrin(
         "void",
-        tirx.op.Op.get("tl.ascend_set_atomic"),
-        tirx.StringImm(op),
-        tirx.const(0, dtype),
+        ir.Op.get("tl.ascend_set_atomic"),
+        StringImm(op),
+        ir.const(0, dtype),
     )
 
 
@@ -102,7 +105,7 @@ def set_atomic_none():
 
     Call once to undo :func:`set_atomic`.
     """
-    return tirx.call_intrin("void", tirx.op.Op.get("tl.ascend_set_atomic_none"))
+    return call_intrin("void", ir.Op.get("tl.ascend_set_atomic_none"))
 
 
 __all__ = [

@@ -23,19 +23,35 @@
  */
 #include "support/check.h"
 
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/scope_stack.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <cstdint>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "ascend/transform/attr.h"
-#include "ascend/transform/vmi_alloc.h"
-#include "tir/transforms/ir_utils.h"
+#include "ascend/transform/vf_regions.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -48,173 +64,177 @@ namespace {
 /*! \brief Context label used in every diagnostic of this pass. */
 constexpr const char *kContext = "UnrollLoopSkipVF";
 
-// Renames Var and Buffer definitions in each unrolled body copy so every
-// iteration gets a fresh SSA identity.
-class UnrolledBodyDefFreshener : public StmtExprMutator {
-public:
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    Var var = GetRef<Var>(op);
-    auto it = var_remap_.find(var);
-    if (it != var_remap_.end()) {
-      return (*it).second;
-    }
-    return var;
-  }
-
-  Buffer VisitBufferDef(const Buffer &buffer, bool alloc_data) final {
-    Var data;
-    if (alloc_data) {
-      data = FreshVar(buffer->data);
-    } else {
-      PrimExpr remapped_data = VisitExpr(buffer->data);
-      ICHECK(remapped_data.as<VarNode>())
-          << "Buffer data must remain a Var after freshening definitions";
-      data = Downcast<Var>(remapped_data);
-    }
-
-    auto visit_expr = [this](const PrimExpr &expr) {
-      return this->VisitExpr(expr);
-    };
-    Buffer new_buffer = buffer;
-    auto writer = new_buffer.CopyOnWrite();
-    writer->data = std::move(data);
-    writer->shape = buffer->shape.Map(visit_expr);
-    writer->strides = buffer->strides.Map(visit_expr);
-    writer->elem_offset = visit_expr(buffer->elem_offset);
-    buffer_remap_.Set(buffer, new_buffer);
-    return new_buffer;
-  }
-
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key != tl::attr::kVmiAllocKind) {
-      return StmtExprMutator::VisitStmt_(op);
-    }
-    // The default AttrStmt mutator visits only value and body, so the carrier
-    // node must be remapped explicitly from the same map used for Buffer
-    // data Vars.  A carrier whose allocation was not rebuilt by this clone
-    // keeps its original Var intact.
-    ffi::String kind;
-    Var data = vmi::DecodeAllocKindCarrier(op, &kind, kContext);
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    const auto *attr = stmt.as<AttrStmtNode>();
-    ICHECK(attr != nullptr);
-    auto it = var_remap_.find(data);
-    ffi::Any node =
-        it == var_remap_.end() ? ffi::Any(data) : ffi::Any((*it).second);
-    return AttrStmt(std::move(node), attr->attr_key, attr->value, attr->body,
-                    attr->span);
-  }
-
-private:
-  Var FreshVar(const Var &var) {
-    Var new_var = Var(make_object<VarNode>(*var.get()));
-    var_remap_.Set(var, new_var);
-    return new_var;
-  }
-
-  Map<Var, Var> var_remap_;
-};
-
 class ExplicitLoopUnroller : public StmtExprMutator {
 public:
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    // VF bodies are consumed by their dedicated lowering.  Returning the block
-    // itself also preserves explicit unroll loops nested anywhere in the body.
-    if (op->name_hint == "SIMD_VF" || op->name_hint == "SIMT_VF") {
-      return GetRef<Stmt>(op);
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit ExplicitLoopUnroller(
+      std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr)
+      : out_var_remaps_(out_var_remaps) {}
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    // VF bodies are consumed by their dedicated lowering. Returning the region
+    // unchanged also preserves explicit unroll loops nested anywhere in the
+    // body.
+    if (ascend::IsVFRegion(op) || ascend::IsVFScopeMarker(op)) {
+      return ffi::Unchanged();
     }
-    return StmtExprMutator::VisitStmt_(op);
+    size_t remap_mark = var_remaps_.size();
+    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (var_remaps_.size() > remap_mark) {
+      RegionStmt reg = std::move(base)
+                           .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                           .as_or_throw<RegionStmt>();
+      if (reg->attrs.defined() && !reg->attrs->dict.empty()) {
+        std::vector<std::pair<Var, Var>> scope_remaps(
+            var_remaps_.begin() + static_cast<ptrdiff_t>(remap_mark),
+            var_remaps_.end());
+        Map<String, Any> updated_attrs = reg->attrs->dict;
+        if (PropagateRenewedVarAnnotations(scope_remaps, &updated_attrs)) {
+          return RegionStmt(reg->op, reg->args, reg->body_params,
+                            DictAttrs(std::move(updated_attrs)), reg->body,
+                            reg->result_vars, reg->loc);
+        }
+      }
+      return reg.same_as(ffi::GetRef<Stmt>(op))
+                 ? UnchangedOr<Stmt>(ffi::Unchanged())
+                 : UnchangedOr<Stmt>(std::move(reg));
+    }
+    return base;
   }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    // Keep the scope-marker check as a fallback for already-normalized IR in
-    // which a VF marker is present without its named SBlock wrapper.
-    if (op->attr_key == "tl.simdvf_scope" ||
-        op->attr_key == "tl.simtvf_scope") {
-      return GetRef<Stmt>(op);
-    }
-    return StmtExprMutator::VisitStmt_(op);
+  static bool HasDirectLoopControl(const Stmt &body) {
+    bool has_control = false;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        body,
+        [](const ForObj *) -> ffi::Expected<ffi::WalkResult> {
+          return ffi::WalkResult::Skip();
+        },
+        [](const WhileObj *) -> ffi::Expected<ffi::WalkResult> {
+          return ffi::WalkResult::Skip();
+        },
+        [&](const BreakObj *) -> ffi::Expected<ffi::WalkResult> {
+          has_control = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const ContinueObj *) -> ffi::Expected<ffi::WalkResult> {
+          has_control = true;
+          return ffi::WalkResult::Interrupt();
+        });
+    return has_control;
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     // Process nested loops first so every explicit request outside a VF block
     // is materialized, including requests nested under a preserved loop.
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    const auto *loop = stmt.as<ForNode>();
+    auto result = StmtExprMutator::Mutate_(op, inplace_mode);
+    const ForObj *loop =
+        result.IsUnchanged() ? op : ffi::AnyView(result).as<ForObj>();
     ICHECK(loop != nullptr);
-    if (!IsExplicitUnroll(loop)) {
-      return stmt;
+    if (!IsExplicitUnroll(loop) || HasDirectLoopControl(loop->body)) {
+      return result;
     }
     return Unroll(loop);
   }
 
 private:
-  static bool IsExplicitUnroll(const ForNode *op) {
-    if (op->kind != ForKind::kUnrolled) {
-      return false;
-    }
-    auto it = op->annotations.find(tirx::attr::pragma_unroll_explicit);
-    if (it == op->annotations.end()) {
-      return false;
-    }
-    if (auto explicit_unroll = (*it).second.as<bool>()) {
+  static bool ParseBoolAnnotation(const Any &val, const char *key_name) {
+    if (auto explicit_unroll = val.try_cast<bool>()) {
       return explicit_unroll.value();
     }
-    if (auto explicit_unroll = (*it).second.as<Bool>()) {
-      return explicit_unroll.value();
+    if (const auto *imm = val.as<IntImmObj>()) {
+      int64_t v = IntImmVal(imm);
+      ICHECK(v == 0 || v == 1) << key_name << " must be a boolean";
+      return v != 0;
     }
-    if (auto explicit_unroll = (*it).second.as<IntImm>()) {
-      ICHECK(explicit_unroll.value()->value == 0 ||
-             explicit_unroll.value()->value == 1)
-          << "pragma_unroll_explicit must be a boolean";
-      return explicit_unroll.value()->value != 0;
+    if (auto v = val.try_cast<int64_t>()) {
+      ICHECK(v.value() == 0 || v.value() == 1)
+          << key_name << " must be a boolean";
+      return v.value() != 0;
     }
-    ICHECK(false) << "pragma_unroll_explicit must be a boolean";
+    ICHECK(false) << key_name << " must be a boolean";
     return false;
   }
 
-  int GetExtent(const ForNode *op) {
-    PrimExpr extent = analyzer_.Simplify(op->extent);
-    const auto *value = extent.as<IntImmNode>();
-    ICHECK(value != nullptr)
-        << "T.unroll(..., explicit=True) requires a constant loop extent";
-    ICHECK_GE(value->value, 0)
-        << "T.unroll(..., explicit=True) requires a non-negative loop extent";
-    ICHECK_LE(value->value, std::numeric_limits<int>::max())
-        << "T.unroll(..., explicit=True) loop extent is too large";
-    return static_cast<int>(value->value);
+  static bool IsExplicitUnroll(const ForObj *op) {
+    if (op->kind != ForKind::kUnrolled) {
+      return false;
+    }
+    if (auto it = op->annotations.find(tvm::tirx::attr::kUnrollExplicit.name);
+        it != op->annotations.end()) {
+      return ParseBoolAnnotation((*it).second,
+                                 tvm::tirx::attr::kUnrollExplicit.name);
+    }
+    return false;
   }
 
-  Stmt Unroll(const ForNode *op) {
-    int extent = GetExtent(op);
+  int64_t GetExtent(const ForObj *op) {
+    PrimExpr extent =
+        analyzer_->Simplify(Range::GetExtentFromBeginEnd(op->begin, op->end));
+    auto value = AsConstInt(extent);
+    ICHECK(value.has_value())
+        << "T.unroll(..., explicit=True) requires a constant loop extent";
+    ICHECK_GE(*value, 0)
+        << "T.unroll(..., explicit=True) requires a non-negative loop extent";
+    ICHECK_LE(*value, std::numeric_limits<int>::max())
+        << "T.unroll(..., explicit=True) loop extent is too large";
+    return *value;
+  }
+
+  int64_t GetStep(const ForObj *op) {
+    PrimExpr step_expr = analyzer_->Simplify(op->step);
+    auto step = AsConstInt(step_expr);
+    ICHECK(step.has_value())
+        << "T.unroll(..., explicit=True) requires a constant loop step";
+    ICHECK_GT(*step, 0)
+        << "T.unroll(..., explicit=True) requires a positive loop step";
+    return *step;
+  }
+
+  Stmt Unroll(const ForObj *op) {
+    int64_t extent = GetExtent(op);
     if (extent == 0) {
-      return Evaluate(0);
+      return Evaluate(IntImm::Int32(0), op->loc);
     }
+    int64_t step = GetStep(op);
+    int64_t trip_count = 1 + (extent - 1) / step;
 
     Map<Var, PrimExpr> substitutions;
     Array<Stmt> unrolled;
-    for (int i = 0; i < extent; ++i) {
-      PrimExpr iteration;
-      if (op->step.defined() && !is_one(op->step.value())) {
-        iteration =
-            op->min + make_const(op->loop_var.dtype(), i) * op->step.value();
-      } else {
-        iteration = op->min + make_const(op->loop_var.dtype(), i);
+    unrolled.reserve(static_cast<size_t>(trip_count));
+    for (int64_t i = 0; i < trip_count; ++i) {
+      PrimExpr iteration =
+          op->begin + MakeConst(op->var.ty(), i * step, op->loc);
+      substitutions.Set(op->var, std::move(iteration));
+      Stmt body = SubstituteMap(op->body, substitutions);
+      size_t mark = var_remaps_.size();
+      body = RenewStmtDefs(body, &var_remaps_);
+      if (var_remaps_.size() > mark && out_var_remaps_ != nullptr) {
+        out_var_remaps_->insert(out_var_remaps_->end(),
+                                var_remaps_.begin() +
+                                    static_cast<ptrdiff_t>(mark),
+                                var_remaps_.end());
       }
-      substitutions.Set(op->loop_var, iteration);
-      Stmt body = Substitute(op->body, substitutions);
-      body = UnrolledBodyDefFreshener()(std::move(body));
-      unrolled.push_back(body);
+      FlattenSeqAppend(body, &unrolled);
     }
-    return SeqStmt::Flatten(unrolled);
+    return SeqStmt(std::move(unrolled), op->loc);
   }
 
-  arith::Analyzer analyzer_;
+  sym::Analyzer analyzer_;
+  std::vector<std::pair<Var, Var>> var_remaps_;
+  std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
 };
 
-Stmt UnrollLoopSkipVF(Stmt stmt) {
-  Stmt result = ExplicitLoopUnroller()(stmt);
-  return result.same_as(stmt) ? result : ConvertSSA(result);
+Stmt UnrollLoopSkipVF(
+    Stmt stmt, std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
+  auto unroller = ffi::make_object<ExplicitLoopUnroller>(out_var_remaps);
+  auto result = unroller->Mutate(stmt, InplaceMode::kDisallow);
+  if (!result.UnchangedOrSameAs(stmt)) {
+    return MakeStmtUnique(std::move(result).ValueUnchecked());
+  }
+  return stmt;
 }
 
 } // namespace
@@ -224,12 +244,24 @@ namespace transform {
 using namespace tirx::transform;
 
 Pass UnrollLoopSkipVF() {
-  auto pass_func = [](PrimFunc func, const IRModule &, PassContext) {
-    auto *node = func.CopyOnWrite();
-    node->body = tl::UnrollLoopSkipVF(func->body);
-    return func;
+  auto pass_func = [](tirx::Function f, IRModule, PassContext) {
+    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+      return f;
+    }
+    std::vector<std::pair<Var, Var>> var_remaps;
+    Stmt new_body = tl::UnrollLoopSkipVF(f->body, &var_remaps);
+    if (!new_body.same_as(f->body)) {
+      f.CopyOnWrite()->body = SeqStmt(std::move(new_body));
+    }
+    if (!var_remaps.empty() && f->attrs.defined() && !f->attrs->dict.empty()) {
+      Map<String, Any> func_attrs = f->attrs->dict;
+      if (PropagateRenewedVarAnnotations(var_remaps, &func_attrs)) {
+        f.CopyOnWrite()->attrs = DictAttrs(std::move(func_attrs));
+      }
+    }
+    return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.UnrollLoopSkipVF", {});
+  return CreateFunctionPass(pass_func, 0, "tl.UnrollLoopSkipVF");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

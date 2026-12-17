@@ -7,9 +7,9 @@ choose any legal numbering or reuse strategy.
 import pytest
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.ascend import transform as ascend_transform
-from tvm import tirx
+from tvm_tirx import ir
 from testing.ascend._ir import calls, schedule, statements
 
 
@@ -183,7 +183,7 @@ def _make_bound_flag_spill_program():
         with T.Kernel(1):
             for outer in T.serial(2):
                 for inner in T.serial(2):
-                    event_id = T.bind(outer * 2 + inner)
+                    event_id = outer * 2 + inner
                     T.ascend_set_flag("MTE2_V", event_id)
                     T.ascend_wait_flag("MTE2_V", event_id)
             T.ascend_set_flag("MTE2_V", 8)
@@ -291,22 +291,24 @@ def _events(mod, operation, hard_event):
 
 
 def _constant_ids(mod, operation, hard_event):
-    return {int(expr) for expr in _events(mod, operation, hard_event) if isinstance(expr, tirx.IntImm)}
+    return {int(expr) for expr in _events(mod, operation, hard_event) if isinstance(expr, ir.IntImm)}
 
 
 def _event_ranges(mod, operation, hard_event):
     ranges = []
     op_name = "tl.ascend_" + operation + "_flag"
     for stmt, ancestors in statements(mod):
-        if not isinstance(stmt, tirx.Evaluate) or not isinstance(stmt.value, tirx.Call):
+        if not isinstance(stmt, ir.Evaluate) or not isinstance(stmt.value, ir.Call):
             continue
         call = stmt.value
-        if not isinstance(call.op, tvm.ir.Op) or call.op.name != op_name or str(call.args[0].value) != hard_event:
+        if not isinstance(call.op, ir.Op) or call.op.name != op_name or str(call.args[0].value) != hard_event:
             continue
-        analyzer = tvm.arith.Analyzer()
+        analyzer = tvm_tirx.sym.Analyzer()
+        ctx = tvm_tirx.sym.ConstraintContext()
         for ancestor in ancestors:
-            if isinstance(ancestor, tirx.For):
-                analyzer.bind(ancestor.loop_var, tvm.ir.Range.from_min_extent(ancestor.min, ancestor.extent))
+            if isinstance(ancestor, ir.For):
+                ctx.append(tvm_tirx.sym.RangeConstraint(ancestor.var, ir.Range(ancestor.begin, ancestor.end)))
+        analyzer.sync_constraint_context(ctx)
         bound = analyzer.const_int_bound(call.args[1])
         ranges.append((bound.min_value, bound.max_value))
     return sorted(ranges)
@@ -320,17 +322,17 @@ def test_serial_protocols_fit_hardware_flag_budget(count):
         waits = _events(mod, "wait", event)
         assert sets and waits
         assert sorted(str(expr) for expr in sets) == sorted(str(expr) for expr in waits)
-        analyzer = tvm.arith.Analyzer()
+        analyzer = tvm_tirx.sym.Analyzer()
         assert all(analyzer.can_prove(expr >= 0) and analyzer.can_prove(expr < 8) for expr in [*sets, *waits])
 
 
 def test_sibling_counter_owners_share_one_release_ring():
     mod = _insert_sync(_make_cross_iter_reuse_program())
     for operation in ("set", "wait"):
-        dynamic = [expr for expr in _events(mod, operation, "MTE3_MTE2") if not isinstance(expr, tirx.IntImm)]
+        dynamic = [expr for expr in _events(mod, operation, "MTE3_MTE2") if not isinstance(expr, ir.IntImm)]
         assert len(dynamic) == 4
         for expr in dynamic[1:]:
-            tvm.ir.assert_structural_equal(expr, dynamic[0])
+            tvm_tirx.ir.assert_structural_equal(expr, dynamic[0])
         assert len(_constant_ids(mod, operation, "MTE3_MTE2")) == 2
 
 
@@ -346,7 +348,7 @@ def test_distinct_counter_channels_keep_exclusive_rings_and_spill():
 
 
 def test_flag_spill_preserves_bound_dynamic_ids():
-    mod = tvm.IRModule({"main": _make_bound_flag_spill_program()})
+    mod = tvm_tirx.IRModule({"main": _make_bound_flag_spill_program()})
     rewritten = ascend_transform.RewriteFlagToBuf()(mod)
     assert calls(rewritten, "tl.ascend_get_buf")
     assert calls(rewritten, "tl.ascend_rls_buf")
@@ -355,7 +357,7 @@ def test_flag_spill_preserves_bound_dynamic_ids():
 
 
 def test_sparse_out_of_range_flags_are_compacted_without_spill():
-    mod = tvm.IRModule({"main": _make_sparse_out_of_range_flag_program()})
+    mod = tvm_tirx.IRModule({"main": _make_sparse_out_of_range_flag_program()})
     expected_before = [(0, 1), (2, 3), (4, 4), (6, 6), (8, 8)]
     for operation in ("set", "wait"):
         assert _event_ranges(mod, operation, "V_MTE3") == expected_before
@@ -369,9 +371,9 @@ def test_sparse_out_of_range_flags_are_compacted_without_spill():
 
 
 def test_legal_sparse_flags_remain_unchanged():
-    mod = tvm.IRModule({"main": _make_legal_sparse_flag_program()})
+    mod = tvm_tirx.IRModule({"main": _make_legal_sparse_flag_program()})
     rewritten = ascend_transform.RewriteFlagToBuf()(mod)
-    tvm.ir.assert_structural_equal(rewritten, mod)
+    tvm_tirx.ir.assert_structural_equal(rewritten, mod)
     assert not calls(rewritten, "tl.ascend_get_buf")
     assert not calls(rewritten, "tl.ascend_rls_buf")
     for operation in ("set", "wait"):
@@ -389,7 +391,7 @@ def test_cross_core_rings_fit_available_slots(versions, counter, vector_stage, r
     for operation in ("set", "wait"):
         generated = [call.args[2] for call in calls(mod, "tl.ascend_cross_core_" + operation + "_flag") if int(call.args[0]) == 4]
         assert generated
-        constants = {int(expr) % 16 for expr in generated if isinstance(expr, tirx.IntImm)}
+        constants = {int(expr) % 16 for expr in generated if isinstance(expr, ir.IntImm)}
         assert len(constants) == versions
         assert constants <= set(range(15 if reserve_slot else 16))
 

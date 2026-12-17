@@ -16,13 +16,21 @@ Key design:
 from __future__ import annotations
 from typing import Any, ClassVar
 
-from tvm import IRModule
-from tvm.target import Target
-from tvm.tirx.stmt_functor import post_order_visit
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import IRModule, ir, tirx
+from tvm_tirx.target import Target
 
-from tilelang import tvm as tvm
 from tilelang.jit.adapter.wrapper import TLCUDASourceWrapper
-from tilelang.jit.adapter.utils import pythonic_expr, parse_tma_descriptor_args
+from tilelang.jit.adapter.utils import (
+    collect_host_var_aliases,
+    parse_tma_descriptor_args,
+    pythonic_expr,
+    unwrap_tensor_var,
+)
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.utils import get_tensor_strides
+
 
 PREDEF_HOST_FUNC_PY = """
 from cuda.bindings.driver import (
@@ -282,7 +290,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
         """Allow setting generated host function code."""
         self._generated_host_func = value
 
-    def _pythonic_expr(self, expr: tvm.tirx.PrimExpr) -> str:
+    def _pythonic_expr(self, expr: ir.Expr) -> str:
         """Convert TVM expression to Python string, ignoring casts.
 
         Casts are noise in generated Python code - Python is dynamically typed.
@@ -304,24 +312,28 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             if var in self._argument_names:
                 return
             # Do not reuse user names: these can collide with wrapper locals,
-            # imported modules, or another Var with the same name_hint.
+            # imported modules, or another Var with the same name.
             name = f"_tl_arg_{len(function_args)}"
             self._argument_names[var] = name
             function_args.append({"name": name, "type": arg_type, "var": var})
 
         for param in self.prim_func.params:
-            if param in self.prim_func.buffer_map:
-                append(self.prim_func.buffer_map[param].data, "ctypes.c_void_p")
+            if tirx.is_tensor_var(param):
+                append(param, "ctypes.c_void_p")
             else:
-                append(param, self._lookup_type(param.dtype))
+                append(param, self._lookup_type(expr_dtype(param)))
 
         # Shapes precede strides, matching NVRTCKernelAdapter's runtime ABI.
-        for field in ("shape", "strides"):
-            for param in self.prim_func.params:
-                if param in self.prim_func.buffer_map:
-                    for value in getattr(self.prim_func.buffer_map[param], field):
-                        if isinstance(value, tvm.tirx.Var):
-                            append(value, self._lookup_type(value.dtype))
+        for param in self.prim_func.params:
+            if tirx.is_tensor_var(param):
+                for value in param.shape:
+                    if isinstance(value, ir.Var):
+                        append(value, self._lookup_type(expr_dtype(value)))
+        for param in self.prim_func.params:
+            if tirx.is_tensor_var(param):
+                for value in get_tensor_strides(param):
+                    if isinstance(value, ir.Var):
+                        append(value, self._lookup_type(expr_dtype(value)))
         return function_args
 
     def _collect_kernel_call_args(self, function_params, function_args, desc_name_map, desc_name_var_map):
@@ -329,7 +341,9 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
         by_var = {arg["var"]: arg for arg in function_args}
         descriptor_names = {var: name for name, var in desc_name_var_map.items()}
         call_args = []
-        for param in function_params:
+        for raw_param in function_params:
+            param = unwrap_tensor_var(raw_param)
+            param = getattr(self, "_host_var_aliases", {}).get(param, param)
             if param in by_var:
                 arg = by_var[param]
                 value = arg["name"]
@@ -344,10 +358,10 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
                     desc_name_var_map[name] = param
                     desc_name_map[name] = self._pythonic_expr(self.tma_descriptor_args[param][4])
                 call_args.append((name, "None"))
-            elif str(param.dtype) != "handle":
-                call_args.append((self._pythonic_expr(param), self._lookup_type(param.dtype)))
+            elif str(expr_dtype(raw_param)) != "handle":
+                call_args.append((self._pythonic_expr(raw_param), self._lookup_type(expr_dtype(raw_param))))
             else:
-                raise ValueError(f"Cannot resolve NVRTC kernel argument by identity: {param}")
+                raise ValueError(f"Cannot resolve NVRTC kernel argument by identity: {raw_param}")
         return call_args
 
     def create_dispatch_func(self, code, function_informations):
@@ -373,6 +387,10 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             4. Resets L2 cache policies (if needed)
         """
         function_args = self._collect_function_args()
+        self._host_var_aliases = collect_host_var_aliases(self.host_func, self.prim_func)
+        for alias_var, canon_var in self._host_var_aliases.items():
+            if alias_var not in self._argument_names and canon_var in self._argument_names:
+                self._argument_names[alias_var] = self._argument_names[canon_var]
 
         # Format the function arguments for declaration
         def_args = ", ".join(["kernels", *[arg["name"] for arg in function_args], "stream=0"])
@@ -385,7 +403,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
                 break
 
         desc_name_map: dict[str, str] = {}
-        desc_name_var_map: dict[str, tvm.tirx.Var] = {}
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var] = {}
         device_index = 0
         kernel_launch_code = """"""
         if has_l2_persistent_map:
@@ -403,7 +421,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             # Launch extents refer to device Vars, whose identities differ from
             # the original host Vars. Bind them through this exact call site.
             for device_param, host_param in zip(self.device_mod[function_name].params, function_params, strict=True):
-                if str(device_param.dtype) != "handle":
+                if not tirx.is_tensor_var(device_param) and str(expr_dtype(device_param)) != "handle":
                     self._argument_names[device_param] = f"({self._pythonic_expr(host_param)})"
 
             for arg_name, arg_type in call_args:
@@ -487,7 +505,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             return ""
         init_l2_persistent_map = ""
         for buffer_name, (hit_ratio, size_in_bytes) in self.l2_persistent_map[function_name].items():
-            matches = [buffer.data for buffer in self.prim_func.buffer_map.values() if buffer.data.name == buffer_name]
+            matches = [param for param in self.prim_func.params if tirx.is_tensor_var(param) and param.name == buffer_name]
             if len(matches) != 1:
                 raise ValueError(f"Ambiguous L2 persistent buffer name: {buffer_name}")
             buffer_name = self._argument_names[matches[0]]
@@ -513,7 +531,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
 
         return PDL_SYNC_PY
 
-    def generate_tma_descriptor_args(self, desc_name_map: dict[str, str], desc_name_var_map: dict[str, tvm.tirx.Var]) -> str:
+    def generate_tma_descriptor_args(self, desc_name_map: dict[str, str], desc_name_var_map: dict[str, tvm_tirx.tirx.Var]) -> str:
         """Generate Python code to initialize TMA descriptors.
 
         TMA (Tensor Memory Accelerator) descriptors are opaque CUDA objects
@@ -607,19 +625,21 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             kernel_params_cnt = len(device_func.params)
             function_params: list[str] | None = None
 
-            def visitor(node, fn=function_name, param_cnt=kernel_params_cnt):
+            call_packed_op = ir.Op.get("tirx.call_packed")
+
+            def visitor(node, fn=function_name, param_cnt=kernel_params_cnt, op=call_packed_op):
                 nonlocal function_params
-                if isinstance(node, tvm.tirx.Call):
-                    if not (hasattr(node, "op") and node.op == tvm.ir.Op.get("tirx.tvm_call_packed")):
+                if isinstance(node, ir.Call):
+                    if node.op != op:
                         return
                     args = node.args
                     if not args or args[0] != fn:
                         return
                     if len(args) < 1 + param_cnt:
-                        raise AssertionError("tvm_call_packed should have at least 1 argument and match device function parameters")
+                        raise AssertionError("tirx.call_packed should have at least 1 argument and match device function parameters")
                     function_params = args[1 : 1 + param_cnt]
 
-            post_order_visit(self.host_func.body, visitor)
+            tvm_ffi.structural_walk(self.host_func.body, visitor)
             assert function_params is not None, "function_params should not be None"
 
             function_informations[function_name] = {

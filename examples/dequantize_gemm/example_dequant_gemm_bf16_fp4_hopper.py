@@ -1,8 +1,6 @@
 import tilelang
 import tilelang.language as T
-from tilelang import tvm as tvm
-from tvm import DataType
-from tvm import tirx
+from tvm_tirx import tirx
 import torch
 from dequantize_utils import torch_convert_bit_twiddling, torch_convert
 
@@ -141,7 +139,7 @@ def matmul(
 
         # Some variables for dequantization in each thread
         MAX_TRANSACTION_SIZE_BITS = 128
-        local_size = MAX_TRANSACTION_SIZE_BITS // DataType(out_dtype).bits
+        local_size = MAX_TRANSACTION_SIZE_BITS // T.dtype(out_dtype).bits
         local_compress_size = local_size // num_elems_per_byte
 
         @T.macro
@@ -214,7 +212,7 @@ def matmul(
         assert in_dtype in ["fp4"]
         assert out_dtype in [T.bfloat16]
 
-        def _tir_u8_to_f4_to_bf16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, scale: tirx.PrimExpr, dtype: str):
+        def _tir_u8_to_f4_to_bf16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, scale: T.PrimExpr, dtype: str):
             """
             Convert a 4-bit FP4 value packed in a uint8 byte into a bfloat16 value.
 
@@ -240,7 +238,7 @@ def matmul(
             """
             assert nbit == 4
             assert dtype == T.bfloat16
-            assert val.dtype == T.uint8
+            assert val.ty.dtype == T.uint8
             mask = tirx.const((1 << nbit) - 1, T.uint16)
             f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
             s = f4 >> tirx.const(3, T.uint16)
@@ -251,7 +249,7 @@ def matmul(
             # To handle the overflow, we use the max function to limit the exponential part to 8 bits
             e_bf16 = T.min(e_bf16 + scale, tirx.const((1 << 8) - 1, T.uint16))
             m_f4 = f4 & tirx.const(1, T.uint16)
-            val_bf16 = tirx.reinterpret(
+            val_bf16 = T.reinterpret(
                 T.bfloat16,
                 ((((s << tirx.const(8, T.uint16)) | e_bf16) << tirx.const(7, T.uint16)) | (m_f4 << tirx.const(6, T.uint16))).astype(
                     T.uint16

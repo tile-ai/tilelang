@@ -4,24 +4,26 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 
-from tilelang import tvm
-from tvm import tirx
+import tvm_tirx
+import tvm_ffi
+
+tirx = tvm_tirx.tirx
 
 
 def _make_vector_not_module(lanes, bitwise=False):
     value = tirx.Var("value", f"boolx{lanes}")
     negated = ~value if bitwise else tirx.Not(value)
-    func = tirx.PrimFunc([value], tirx.Evaluate(negated))
+    func = tirx.Function([value], tvm_tirx.ir.Evaluate(negated))
     func = func.with_attr("global_symbol", "vector_not")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    return tvm.IRModule({"vector_not": func})
+    func = func.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    return tvm_tirx.IRModule({"vector_not": func})
 
 
 def _build_vector_not_source(lanes):
-    build = tvm.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True)
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the CUDA code generator")
-    return build(_make_vector_not_module(lanes), tvm.target.Target("cuda")).inspect_source()
+    return build(_make_vector_not_module(lanes), tvm_tirx.target.Target("cuda")).inspect_source()
 
 
 @pytest.mark.parametrize(
@@ -43,8 +45,8 @@ def test_vector_not_is_scalarized(lanes, carrier_type):
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("lanes", [2, 3, 4])
 def test_vector_not_compiles(lanes):
-    build = tvm.get_global_func("target.build.tilelang_cuda")
-    build(_make_vector_not_module(lanes), tvm.target.Target("cuda"))
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda")
+    build(_make_vector_not_module(lanes), tvm_tirx.target.Target("cuda"))
 
 
 @tilelang.testing.requires_cuda
@@ -62,8 +64,8 @@ def test_boolean_bitwise_not_values():
 
 @tilelang.testing.requires_cuda
 def test_vector_boolean_bitwise_not_compiles():
-    build = tvm.get_global_func("target.build.tilelang_cuda")
-    build(_make_vector_not_module(2, bitwise=True), tvm.target.Target("cuda"))
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda")
+    build(_make_vector_not_module(2, bitwise=True), tvm_tirx.target.Target("cuda"))
 
 
 @tilelang.testing.requires_cuda

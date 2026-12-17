@@ -9,14 +9,17 @@
 #include <cstddef>
 #include <string>
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/optional.h>
+#include <tvm/ir/expr.h>
 #include <tvm/ir/op.h>
-#include <tvm/tirx/buffer.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/tirx/expr.h>
 
+#include "op/operator.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -24,89 +27,87 @@ namespace backend {
 
 /*! \brief Validated loop variables and operand indices for a SIMT atomic. */
 struct AtomicSIMTIndexMap {
-  ffi::Array<tirx::IterVar> loop_vars;
+  LoopVarRanges loop_vars;
   ffi::Array<PrimExpr> src_indices;
   ffi::Array<PrimExpr> dst_indices;
 };
 
 /*!
  * \brief Build destination-driven loops and validate operand index mappings.
- *
- * Each non-unit extent consumes one loop variable. A single-element region
- * consumes none and may share the sole loop variable, including the dummy
- * extent-1 loop used when the destination is a single element. An absent source
- * region denotes a scalar expression whose indices do not need mapping.
- * Each consumed extent must match its corresponding destination loop domain.
  */
 inline AtomicSIMTIndexMap
-MakeAtomicSIMTIndexMap(const Op &operation, const tirx::BufferRegion &dst,
-                       const ffi::Optional<tirx::BufferRegion> &src,
-                       arith::Analyzer *analyzer) {
+MakeAtomicSIMTIndexMap(const Op &operation, const TensorRegion &dst,
+                       const ffi::Optional<TensorRegion> &src,
+                       AnalyzerContext *analyzer) {
   AtomicSIMTIndexMap result;
   for (const Range &range : dst->region) {
-    if (tirx::is_one(range->extent)) {
+    if (prim::IsOne(range->extent)) {
       continue;
     }
-    tirx::Var var(std::string{char('i' + result.loop_vars.size())},
-                  range->extent.dtype());
-    result.loop_vars.push_back(
-        {Range(0, range->extent), var, tirx::IterVarType::kDataPar});
+    PrimVar var(std::string{static_cast<char>('i' + result.loop_vars.size())},
+                range->extent.ty());
+    result.loop_vars.emplace_back(
+        var, Range::FromMinExtent(MakeZero(var.ty()), range->extent));
   }
   if (result.loop_vars.empty()) {
-    result.loop_vars.push_back(
-        {Range(0, 1), tirx::Var("i"), tirx::IterVarType::kDataPar});
+    PrimVar var("i", PrimType::Int(32));
+    result.loop_vars.emplace_back(
+        var, Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)));
   }
 
-  auto make_indices = [&](const tirx::BufferRegion &region) {
+  auto region_name = [](const TensorRegion &reg) -> ffi::String {
+    return reg->source.as_or_throw<tirx::TensorVar>()->name;
+  };
+
+  auto make_indices = [&](const TensorRegion &region) {
     const ffi::Array<Range> &ranges = region->region;
     size_t non_unit_dims = 0;
     for (const Range &range : ranges) {
-      non_unit_dims += !tirx::is_one(range->extent);
+      non_unit_dims += !prim::IsOne(range->extent);
     }
 
     const size_t num_loop_vars = result.loop_vars.size();
-    // Validate before indexing, preserving the existing single-element case.
     CHECK(num_loop_vars <= ranges.size() &&
               (non_unit_dims == num_loop_vars ||
                (non_unit_dims == 0 && num_loop_vars == 1)),
           ValueError)
         << "Cannot map atomic region to SIMT loop variables for "
-        << operation->name << ": buffer " << region->buffer->name << " has "
+        << operation->name << ": buffer " << region_name(region) << " has "
         << non_unit_dims << " non-unit dimensions, but there are "
         << num_loop_vars << " loop variables; src="
-        << (src.defined() ? src.value()->buffer->name
-                          : ffi::String("<scalar expression>"))
-        << ", dst=" << dst->buffer->name << ", src_range="
-        << (src.defined() ? src.value()->region : ffi::Array<Range>{})
+        << (src.has_value() ? region_name(src.value())
+                            : ffi::String("<scalar expression>"))
+        << ", dst=" << region_name(dst) << ", src_range="
+        << (src.has_value() ? src.value()->region : ffi::Array<Range>{})
         << ", dst_range=" << dst->region;
 
     ffi::Array<PrimExpr> indices;
     size_t idx = 0;
     for (const Range &range : ranges) {
-      if (tirx::is_one(range->extent)) {
-        indices.push_back(range->min);
+      if (prim::IsOne(range->extent)) {
+        indices.push_back(range->begin);
         continue;
       }
-      const tirx::IterVar &loop = result.loop_vars[idx++];
-      CHECK(analyzer->CanProveEqual(range->extent, loop->dom->extent),
+      const LoopVarRange &loop = result.loop_vars[idx++];
+      CHECK(analyzer->CanProveEqual(range->extent, loop.second->extent),
             ValueError)
           << "Cannot map atomic region to SIMT loop variables for "
-          << operation->name << ": buffer " << region->buffer->name
+          << operation->name << ": buffer " << region_name(region)
           << " has extent " << range->extent
-          << " that does not match loop extent " << loop->dom->extent
+          << " that does not match loop extent " << loop.second->extent
           << "; src="
-          << (src.defined() ? src.value()->buffer->name
-                            : ffi::String("<scalar expression>"))
-          << ", dst=" << dst->buffer->name << ", src_range="
-          << (src.defined() ? src.value()->region : ffi::Array<Range>{})
+          << (src.has_value() ? region_name(src.value())
+                              : ffi::String("<scalar expression>"))
+          << ", dst=" << region_name(dst) << ", src_range="
+          << (src.has_value() ? src.value()->region : ffi::Array<Range>{})
           << ", dst_range=" << dst->region;
-      indices.push_back(range->min + loop->var);
+      indices.push_back(range->begin + loop.first);
     }
     return indices;
   };
 
   result.dst_indices = make_indices(dst);
-  if (src.defined()) {
+  if (src.has_value()) {
     result.src_indices = make_indices(src.value());
   }
   return result;

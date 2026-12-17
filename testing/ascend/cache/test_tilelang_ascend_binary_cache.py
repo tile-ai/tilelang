@@ -17,7 +17,7 @@ import pytest
 import tilelang
 from tilelang.cache.ascend_binary_cache import AscendBinaryCache
 from tilelang.env import env
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 AIBIN = AscendBinaryCache.binary_format
 
@@ -33,7 +33,7 @@ def _set_cache_dirs(monkeypatch, tmp_path):
 
 
 def _fake_bisheng_compile(compile_calls):
-    def fake_compile_ascend(code, npu_arch=None, options=None, verbose=False):
+    def fake_compile_ascend(code, npu_arch=None, options=None, verbose=False, target=None):
         compile_calls.append((code, npu_arch, tuple(options or ())))
         return bytearray(b"fake-aibin")
 
@@ -118,11 +118,11 @@ def test_ascend_binary_cache_separates_bisheng_builds(monkeypatch, tmp_path):
 def test_full_kernel_cache_tracks_ascend_toolchain(monkeypatch, tmp_path, backend):
     from tilelang.cache import _resolve_cache_dispatch
     from tilelang.contrib import bisheng
-    from tvm import tirx
+    from tvm_tirx import ir, tirx
 
     _set_cache_dirs(monkeypatch, tmp_path)
     cache, context, _ = _resolve_cache_dispatch("ascend", None, backend, False)
-    func = tirx.PrimFunc([], tirx.Evaluate(0))
+    func = tirx.Function([], ir.SeqStmt([ir.Evaluate(0)]), None, ir.DictAttrs({"global_symbol": "main"}))
     monkeypatch.setattr(bisheng, "get_bisheng_version", lambda: version)
 
     def lookup_key():

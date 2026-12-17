@@ -18,9 +18,9 @@ from hashlib import sha256
 from typing import Literal
 from collections.abc import Callable
 
-from tvm.target import Target
-from tvm.tirx import PrimFunc
-from tvm.runtime import Executable
+from tvm_tirx.target import Target
+from tvm_tirx.tirx import Function
+from tvm_tirx.codegen import Executable
 from tilelang.backend.module import BackendContext, create_backend_context
 from tilelang.engine.param import KernelParam, dump_kernel_params, load_kernel_params
 from tilelang.utils.language import get_prim_func_name
@@ -67,12 +67,7 @@ class KernelCache:
 
             return {"fcompile": msvc_create_shared}
 
-        if sys.platform != "darwin":
-            return {}
-
-        from torch.utils import cpp_extension
-
-        return {"options": ["-x", "objective-c++", "-g", "-std=gnu++17"] + ["-I" + i for i in cpp_extension.include_paths()]}
+        return {}
 
     @staticmethod
     @functools.cache
@@ -109,16 +104,16 @@ class KernelCache:
             pass
 
         if sys.platform == "win32":
-            lib_names = ["tvm_runtime.dll", "tvm_compiler.dll", "tvm_ffi.dll"]
+            lib_names = ["tvm_runtime.dll", "tvm_tirx_compiler.dll", "tvm_ffi.dll"]
         elif sys.platform == "darwin":
             lib_names = [
                 "libtilelang.dylib",
                 "libtilelang.so",
                 "libtvm_runtime.dylib",
-                "libtvm_compiler.dylib",
+                "libtvm_tirx_compiler.dylib",
             ]
         else:
-            lib_names = ["libtilelang.so", "libtvm_runtime.so", "libtvm_compiler.so"]
+            lib_names = ["libtilelang.so", "libtvm_runtime.so", "libtvm_tirx_compiler.so"]
 
         stamps: list[str] = []
         seen_names: set[str] = set()
@@ -335,7 +330,7 @@ class KernelCache:
 
     def cached(
         self,
-        func: PrimFunc = None,
+        func: Function = None,
         out_idx: list[int] = None,
         *args,
         target: str | Target | None = None,
@@ -466,7 +461,7 @@ class KernelCache:
     def lookup(
         self,
         *,
-        func: PrimFunc,
+        func: Function,
         out_idx: list[int] | int | None,
         args: tuple = (),
         backend_context: BackendContext,
@@ -526,7 +521,7 @@ class KernelCache:
 
     def compile_to_disk(
         self,
-        func: PrimFunc,
+        func: Function,
         *,
         key: str,
         out_idx: list[int] | int | None,
@@ -576,7 +571,7 @@ class KernelCache:
         key: str,
         cache_path: str,
         *,
-        func: PrimFunc,
+        func: Function,
         out_idx: list[int] | int | None,
         backend_context: BackendContext,
         pass_configs: dict | None,

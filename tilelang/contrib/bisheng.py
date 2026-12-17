@@ -1,7 +1,7 @@
 # pylint: disable=invalid-name
 """Utility to invoke bisheng compiler for Ascend NPU targets."""
 
-from __future__ import absolute_import as _abs
+from __future__ import annotations
 
 import os
 import shlex
@@ -11,10 +11,12 @@ from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
 
+from tvm_tirx.support import utils
+from tvm_tirx.target import Target
+
 from tilelang.env import env
-from tvm.base import py_str
-from tvm.contrib import utils
-from tvm.target import Target
+
+from .cc import _py_str as py_str
 
 
 def find_bisheng_path() -> str:
@@ -141,12 +143,13 @@ def get_npu_arch(npu_arch: str | None = None) -> str:
     return npu_arch or os.environ.get("ASCEND_NPU_ARCH", "dav-3510")
 
 
-def get_target_npu_arch(target: Target) -> str:
+def get_target_npu_arch(target: Target | None = None) -> str:
     """Resolve the Bisheng NPU architecture from an Ascend target."""
-    for attr_name in ("arch", "mcpu"):
-        value = target.attrs.get(attr_name)
-        if value is not None:
-            return get_npu_arch(str(value))
+    if target is not None:
+        for attr_name in ("arch", "mcpu"):
+            value = target.attrs.get(attr_name)
+            if value is not None:
+                return get_npu_arch(str(value))
     return get_npu_arch()
 
 
@@ -183,6 +186,7 @@ def compile_ascend(
     options=None,
     path_target=None,
     verbose=False,
+    target: Target | None = None,
 ):
     """Compile Ascend source code into a linked executable ELF (aibin).
 
@@ -193,7 +197,8 @@ def compile_ascend(
 
     npu_arch : str, optional
         NPU architecture string passed via ``--npu-arch=<arch>`` (e.g.
-        ``"dav-3510"``).  If *None*, ``ASCEND_NPU_ARCH`` env-var is used.
+        ``"dav-3510"``).  If *None*, ``target`` (when provided) or the
+        ``ASCEND_NPU_ARCH`` env-var is used.
 
     options : str or list of str, optional
         Extra flags forwarded to bisheng.
@@ -204,11 +209,16 @@ def compile_ascend(
     verbose : bool
         Print compiler output.
 
+    target : Target, optional
+        Explicit Ascend target used as fallback when ``npu_arch`` is None.
+
     Returns
     -------
     data : bytearray
         Contents of the compiled output file.
     """
+    if npu_arch is None and target is not None:
+        npu_arch = get_target_npu_arch(target)
 
     temp = utils.tempdir(keep_for_debug=not env.should_cleanup_temp_files())
     # Use .asc suffix so bisheng auto-detects the language without ``-x asc``

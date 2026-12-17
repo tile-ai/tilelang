@@ -4,14 +4,17 @@
  */
 
 #include "cuda/op/copy.h"
+#include "op/tl_ops.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
 #include "op/utils.h"
-
-#include <tvm/tirx/transform.h>
 
 #include <optional>
 #include <sstream>
@@ -26,39 +29,55 @@ using namespace ffi;
 
 namespace {
 
-int TMAPayloadElementBits(DataType dtype) {
-  if (dtype.is_float4_e2m1_unpacked()) {
+Optional<String> GetSrcDtypeTag(const CopyNode &op,
+                                const CopyAnalysisContext &ctx) {
+  if (op.src_dtype_tag.has_value()) {
+    return op.src_dtype_tag;
+  }
+  return GetTensorDtypeTag(ctx.dtype_tags, op.src);
+}
+
+Optional<String> GetDstDtypeTag(const CopyNode &op,
+                                const CopyAnalysisContext &ctx) {
+  if (op.dst_dtype_tag.has_value()) {
+    return op.dst_dtype_tag;
+  }
+  return GetTensorDtypeTag(ctx.dtype_tags, op.dst);
+}
+
+int TMAPayloadElementBits(PrimType dtype,
+                          const Optional<String> &dtype_tag = std::nullopt) {
+  if (IsFloat4E2M1UnpackedTag(dtype_tag)) {
     return 4;
   }
   return dtype.bits();
 }
 
 PrimExpr TMABytesFromElements(PrimExpr elements, int bits) {
-  PrimExpr elements_i64 = cast(DataType::Int(64), elements);
+  PrimExpr elements_i64 = prim::cast(elements, PrimType::Int(64));
   if (bits % 8 == 0) {
-    return elements_i64 * IntImm(DataType::Int(64), bits / 8);
+    return elements_i64 * IntImm::Int64(bits / 8);
   }
-  return FloorDiv(elements_i64 * IntImm(DataType::Int(64), bits) +
-                      IntImm(DataType::Int(64), 7),
-                  IntImm(DataType::Int(64), 8));
+  return prim::FloorDiv(elements_i64 * IntImm::Int64(bits) + IntImm::Int64(7),
+                        IntImm::Int64(8));
 }
 
-PrimExpr TMAGlobalBytesFromElements(PrimExpr elements, DataType dtype) {
-  return TMABytesFromElements(elements, TMAPayloadElementBits(dtype));
+PrimExpr
+TMAGlobalBytesFromElements(PrimExpr elements, PrimType dtype,
+                           const Optional<String> &dtype_tag = std::nullopt) {
+  return TMABytesFromElements(elements,
+                              TMAPayloadElementBits(dtype, dtype_tag));
 }
 
-PrimExpr TMAGlobalBitsFromElements(PrimExpr elements, DataType dtype) {
-  return cast(DataType::Int(64), elements) *
-         IntImm(DataType::Int(64), TMAPayloadElementBits(dtype));
+PrimExpr
+TMAGlobalBitsFromElements(PrimExpr elements, PrimType dtype,
+                          const Optional<String> &dtype_tag = std::nullopt) {
+  return prim::cast(elements, PrimType::Int(64)) *
+         IntImm::Int64(TMAPayloadElementBits(dtype, dtype_tag));
 }
 
 bool GetBoolAnnotation(const CopyNode &op, const char *key) {
-  if (auto val = op.annotations.Get(key)) {
-    if (auto int_val = val->as<IntImmNode>()) {
-      return int_val->value != 0;
-    }
-  }
-  return false;
+  return TryGetBoolAnnotation(op.annotations, key).value_or(false);
 }
 
 bool GetDisableTMA(const CopyNode &op) {
@@ -70,12 +89,7 @@ bool GetIsTmaCopy(const CopyNode &op) {
 }
 
 int64_t GetClusterMask(const CopyNode &op) {
-  if (auto val = op.annotations.Get("cluster_mask")) {
-    if (auto int_val = val->as<IntImmNode>()) {
-      return int_val->value;
-    }
-  }
-  return 0;
+  return TryGetIntAnnotation(op.annotations, "cluster_mask").value_or(0);
 }
 
 bool GetIsAsyncCopy(const CopyNode &op) {
@@ -112,13 +126,18 @@ constexpr std::pair<const char *, PreferredCopyInstruction>
 std::optional<std::string> GetStringAnnotation(const CopyNode &op,
                                                const char *key) {
   auto val = op.annotations.Get(key);
-  if (!val) {
+  if (!val.has_value()) {
     return std::nullopt;
   }
-  auto str = val->as<StringImmNode>();
-  ICHECK(str) << "T.copy " << key << " annotation must be a string, but got "
-              << val.value().GetTypeKey();
-  return str->value;
+  if (auto s = val.value().try_cast<String>()) {
+    return std::string(s.value());
+  }
+  if (const auto *str = val.value().as<StringImmObj>()) {
+    return std::string(str->value);
+  }
+  LOG(FATAL) << "T.copy " << key << " annotation must be a string, but got "
+             << val.value().GetTypeKey();
+  return std::nullopt;
 }
 
 PreferredCopyInstruction
@@ -140,21 +159,23 @@ PreferredCopyInstruction GetPreferredInstruction(const CopyNode &op) {
   return PreferredCopyInstruction::kAuto;
 }
 
-bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
-                        bool emit_diagnostics) {
-  Array<PrimExpr> strides = buffer->strides;
-  if (strides.empty()) {
-    PrimExpr stride = 1;
-    strides.resize(buffer->shape.size());
-    for (int i = static_cast<int>(buffer->shape.size()) - 1; i >= 0; --i) {
-      strides.Set(i, stride);
-      stride *= buffer->shape[i];
+bool CheckGlobalStrides(const TensorVar &buffer,
+                        const Optional<String> &dtype_tag,
+                        AnalyzerContext *analyzer, bool emit_diagnostics) {
+  auto pattern = tirx::MatchShapeStridePattern(buffer.ty());
+  if (!pattern.has_value()) {
+    if (emit_diagnostics) {
+      DLOG(WARNING) << "TMA bulk copy requires a strided layout for buffer "
+                    << buffer->name << ", fallback to normal copy.";
     }
+    return false;
   }
+  const Array<PrimExpr> &strides = pattern.value().get<1>();
 
   if (!strides.empty() &&
-      analyzer->CanProve(strides[strides.size() - 1] != 1,
-                         arith::ProofStrength::kSymbolicBound)) {
+      analyzer->CanProve(strides[strides.size() - 1] !=
+                             MakeOne(strides[strides.size() - 1].ty()),
+                         sym::ProofStrength::kSymbolicBound)) {
     if (emit_diagnostics) {
       DLOG(WARNING)
           << "TMA bulk copy requires contiguous innermost global stride"
@@ -166,10 +187,10 @@ bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
 
   for (size_t i = 0; i + 1 < strides.size(); ++i) {
     PrimExpr stride_bytes =
-        TMAGlobalBytesFromElements(strides[i], buffer->dtype);
-    if (analyzer->CanProve(
-            FloorMod(stride_bytes, IntImm(DataType::Int(64), 16)) != 0,
-            arith::ProofStrength::kSymbolicBound)) {
+        TMAGlobalBytesFromElements(strides[i], buffer.dtype(), dtype_tag);
+    if (analyzer->CanProve(prim::FloorMod(stride_bytes, IntImm::Int64(16)) !=
+                               IntImm::Int64(0),
+                           sym::ProofStrength::kSymbolicBound)) {
       if (emit_diagnostics) {
         DLOG(WARNING) << "TMA bulk copy cannot support a global stride of "
                       << stride_bytes << " for buffer " << buffer->name
@@ -177,8 +198,7 @@ bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
       }
       return false;
     }
-    if (const int64_t *stride =
-            as_const_int(analyzer->Simplify(stride_bytes))) {
+    if (auto stride = AsConstInt(analyzer->Simplify(stride_bytes))) {
       if (*stride >= (int64_t{1} << 40)) {
         if (emit_diagnostics) {
           DLOG(WARNING) << "TMA bulk copy cannot support a global stride of "
@@ -192,85 +212,92 @@ bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
   return true;
 }
 
-bool CheckBulkLoad(const CopyNode &op, Target target, arith::Analyzer *analyzer,
-                   bool check_last_dim, bool emit_diagnostics) {
-  if (!TargetHasBulkCopy(target)) {
+bool CheckBulkLoad(const CopyNode &op, const CopyAnalysisContext &ctx,
+                   AnalyzerContext *analyzer, bool check_last_dim,
+                   bool emit_diagnostics) {
+  if (!TargetHasBulkCopy(ctx.target)) {
     return false;
   }
-  if (op.src.scope() != "global" ||
-      (op.dst.scope() != "shared.dyn" && op.dst.scope() != "shared")) {
+  if (!IsGlobalBuffer(op.src) || !IsSharedBuffer(op.dst)) {
     return false;
   }
+  Optional<String> src_tag = GetSrcDtypeTag(op, ctx);
+  Optional<String> dst_tag = GetDstDtypeTag(op, ctx);
   if (check_last_dim &&
       analyzer->CanProve(
-          FloorMod(
-              TMAGlobalBitsFromElements(
-                  op.src_range[op.src_range.size() - 1]->extent, op.src->dtype),
-              IntImm(DataType::Int(64), 128)) != 0,
-          arith::ProofStrength::kSymbolicBound)) {
+          prim::FloorMod(TMAGlobalBitsFromElements(
+                             op.src_range[op.src_range.size() - 1]->extent,
+                             op.src.dtype(), src_tag),
+                         IntImm::Int64(128)) != IntImm::Int64(0),
+          sym::ProofStrength::kSymbolicBound)) {
     if (emit_diagnostics) {
       DLOG(WARNING)
           << "src range must have last dim multiple of 16 for tma bulk load "
           << op.src->name << " range "
           << op.src_range[op.src_range.size() - 1]->extent << " * "
-          << op.src->dtype.bits() << " bits % 128 != 0";
+          << TMAPayloadElementBits(op.src.dtype(), src_tag)
+          << " bits % 128 != 0";
     }
     return false;
   }
 
-  if (!IsValidTMALoadDtypePair(op.src->dtype, op.dst->dtype)) {
+  if (!IsValidTMALoadDtypePair(op.src.dtype(), op.dst.dtype(), src_tag,
+                               dst_tag)) {
     if (emit_diagnostics) {
       DLOG(WARNING) << "src and dst must have compatible dtypes for tma load "
                     << op.src->name << " vs. " << op.dst->name << " dtype "
-                    << op.src->dtype << " vs. " << op.dst->dtype
+                    << op.src.dtype() << " vs. " << op.dst.dtype()
                     << " will be fallback to normal copy";
     }
     return false;
   }
-  return CheckGlobalStrides(op.src, analyzer, emit_diagnostics);
+  return CheckGlobalStrides(op.src, src_tag, analyzer, emit_diagnostics);
 }
 
-bool CheckBulkStore(const CopyNode &op, Target target,
-                    arith::Analyzer *analyzer, bool check_last_dim,
+bool CheckBulkStore(const CopyNode &op, const CopyAnalysisContext &ctx,
+                    AnalyzerContext *analyzer, bool check_last_dim,
                     bool emit_diagnostics) {
-  if (!TargetHasBulkCopy(target)) {
+  if (!TargetHasBulkCopy(ctx.target)) {
     return false;
   }
-  if ((op.src.scope() != "shared.dyn" && op.src.scope() != "shared") ||
-      op.dst.scope() != "global") {
+  if (!IsSharedBuffer(op.src) || !IsGlobalBuffer(op.dst)) {
     return false;
   }
+  Optional<String> src_tag = GetSrcDtypeTag(op, ctx);
+  Optional<String> dst_tag = GetDstDtypeTag(op, ctx);
   if (check_last_dim &&
       analyzer->CanProve(
-          FloorMod(
-              TMAGlobalBitsFromElements(
-                  op.dst_range[op.dst_range.size() - 1]->extent, op.dst->dtype),
-              IntImm(DataType::Int(64), 128)) != 0,
-          arith::ProofStrength::kSymbolicBound)) {
+          prim::FloorMod(TMAGlobalBitsFromElements(
+                             op.dst_range[op.dst_range.size() - 1]->extent,
+                             op.dst.dtype(), dst_tag),
+                         IntImm::Int64(128)) != IntImm::Int64(0),
+          sym::ProofStrength::kSymbolicBound)) {
     if (emit_diagnostics) {
       DLOG(WARNING)
           << "dst range must have last dim multiple of 16 for tma bulk store "
           << op.dst->name << " range "
           << op.dst_range[op.dst_range.size() - 1]->extent << " * "
-          << op.dst->dtype.bits() << " bits % 128 != 0";
+          << TMAPayloadElementBits(op.dst.dtype(), dst_tag)
+          << " bits % 128 != 0";
     }
     return false;
   }
-  if (!IsValidTMAStoreDtypePair(op.dst->dtype, op.src->dtype)) {
+  if (!IsValidTMAStoreDtypePair(op.dst.dtype(), op.src.dtype(), dst_tag,
+                                src_tag)) {
     if (emit_diagnostics) {
       DLOG(WARNING) << "src and dst must have compatible dtypes for tma store "
                     << op.src->name << " vs. " << op.dst->name << " dtype "
-                    << op.src->dtype << " vs. " << op.dst->dtype
+                    << op.src.dtype() << " vs. " << op.dst.dtype()
                     << " will be fallback to normal copy";
     }
     return false;
   }
-  return CheckGlobalStrides(op.dst, analyzer, emit_diagnostics);
+  return CheckGlobalStrides(op.dst, dst_tag, analyzer, emit_diagnostics);
 }
 
 bool IsSemanticallyLinearLayout(const Layout &layout,
                                 const Array<PrimExpr> &shape,
-                                arith::Analyzer *analyzer) {
+                                AnalyzerContext *analyzer) {
   Array<PrimExpr> input_shape = layout->InputShape();
   if (input_shape.size() != shape.size()) {
     return false;
@@ -284,40 +311,49 @@ bool IsSemanticallyLinearLayout(const Layout &layout,
   Layout linear_layout = MakeLinearLayout(shape);
   Array<PrimExpr> input_vars;
   input_vars.reserve(layout->InputDim());
-  for (const Var &v : layout->InputVars()) {
+  for (const PrimVar &v : layout->InputVars()) {
     input_vars.push_back(v);
   }
   return analyzer->CanProveEqual(layout->GetLinearizedForwardIndex(),
                                  linear_layout->ForwardLinearized(input_vars));
 }
 
-bool IsContiguousGlobalRegion(const Buffer &global_tensor,
+bool IsContiguousGlobalRegion(const TensorVar &global_tensor,
                               const Array<Range> &global_range,
-                              arith::Analyzer *analyzer) {
-  ICHECK_EQ(global_range.size(), global_tensor->shape.size());
-  ICHECK(global_tensor->strides.empty() ||
-         global_tensor->strides.size() == global_tensor->shape.size());
+                              AnalyzerContext *analyzer) {
+  const Array<PrimExpr> &shape = global_tensor.shape();
+  ICHECK_EQ(global_range.size(), shape.size());
+  auto pattern = tirx::MatchShapeStridePattern(global_tensor.ty());
+  if (!pattern.has_value()) {
+    return false;
+  }
+  const Array<PrimExpr> &strides = pattern.value().get<1>();
+  ICHECK_EQ(strides.size(), shape.size());
 
   // Pointer-based 1D TMA can coalesce multiple logical dimensions only when
   // every varying dimension is packed directly after its contiguous suffix.
   bool non_full_dim_encountered = false;
-  PrimExpr expected_stride = 1;
+  PrimExpr expected_stride = MakeOne(global_tensor.ty()->DefaultIndexType());
   for (int i = static_cast<int>(global_range.size()) - 1; i >= 0; --i) {
     bool is_singleton = analyzer->CanProve(
-        global_range[i]->extent == 1, arith::ProofStrength::kSymbolicBound);
+        global_range[i]->extent == MakeOne(global_range[i]->extent.ty()),
+        sym::ProofStrength::kSymbolicBound);
     if (!non_full_dim_encountered) {
-      if (!is_singleton && !global_tensor->strides.empty() &&
-          !analyzer->CanProveEqual(global_tensor->strides[i],
-                                   expected_stride)) {
+      if (!is_singleton &&
+          !analyzer->CanProveEqual(strides[i], expected_stride)) {
         return false;
       }
 
       bool is_full_dim = analyzer->CanProve(
-          global_range[i]->extent == global_tensor->shape[i] &&
-              global_range[i]->min == 0,
-          arith::ProofStrength::kSymbolicBound);
+          (global_range[i]->extent == shape[i]) &&
+              (global_range[i]->begin == MakeZero(global_range[i]->begin.ty())),
+          sym::ProofStrength::kSymbolicBound);
       if (is_full_dim) {
-        expected_stride *= global_tensor->shape[i];
+        PrimExpr dim_ext = shape[i];
+        if (expected_stride.ty() != dim_ext.ty()) {
+          dim_ext = prim::cast(dim_ext, expected_stride.ty());
+        }
+        expected_stride = expected_stride * dim_ext;
       } else {
         non_full_dim_encountered = true;
       }
@@ -328,85 +364,97 @@ bool IsContiguousGlobalRegion(const Buffer &global_tensor,
   return true;
 }
 
-bool CheckBulkCopy1D(const Buffer &global_tensor, const Buffer &shared_tensor,
+bool CheckBulkCopy1D(const TensorVar &global_tensor,
+                     const TensorVar &shared_tensor,
+                     const Optional<String> &shared_tag,
                      const Array<Range> &global_range,
                      const Array<Range> &shared_range,
-                     const LayoutMap &layout_map, arith::Analyzer *analyzer) {
+                     const LayoutMap &layout_map, AnalyzerContext *analyzer) {
+  // FP4 packed->unpacked conversion requires a TensorMap descriptor
+  // (16U4_ALIGN16B), so it cannot use descriptorless 1D bulk copy.
+  if (IsFloat4E2M1UnpackedTag(shared_tag)) {
+    return false;
+  }
   bool shared_is_contiguous = true;
   if (layout_map.count(shared_tensor)) {
-    Layout existing =
-        layout_map.Get(shared_tensor).value().as<Layout>().value();
+    Layout existing = layout_map.Get(shared_tensor).value();
     shared_is_contiguous =
-        IsSemanticallyLinearLayout(existing, shared_tensor->shape, analyzer);
+        IsSemanticallyLinearLayout(existing, shared_tensor.shape(), analyzer);
   }
 
   bool global_is_contiguous =
       IsContiguousGlobalRegion(global_tensor, global_range, analyzer);
 
-  PrimExpr shared_elements = 1;
+  PrimExpr shared_elements = IntImm::Int64(1);
   for (size_t i = 0; i < shared_range.size(); i++) {
-    shared_elements *= shared_range[i]->extent;
+    shared_elements = shared_elements *
+                      prim::cast(shared_range[i]->extent, PrimType::Int(64));
   }
 
-  PrimExpr global_elements = 1;
+  PrimExpr global_elements = IntImm::Int64(1);
   for (size_t i = 0; i < global_range.size(); i++) {
-    global_elements *= global_range[i]->extent;
+    global_elements = global_elements *
+                      prim::cast(global_range[i]->extent, PrimType::Int(64));
   }
 
   bool element_match =
       analyzer->CanProveEqual(shared_elements, global_elements);
 
-  PrimExpr total_bits = shared_elements * shared_tensor->dtype.bits();
+  PrimExpr total_bits =
+      shared_elements * IntImm::Int64(shared_tensor.dtype().bits());
 
   // Reject only when the total transfer size is provably not 16-byte
   // aligned (e.g. constant shapes like 63 x fp32). Symbolic shapes stay on
   // the 1D TMA path, consistent with the last-dim check in CheckBulkLoad.
   bool total_16b_aligned = !analyzer->CanProve(
-      FloorMod(total_bits, 128) != 0, arith::ProofStrength::kSymbolicBound);
+      prim::FloorMod(total_bits, IntImm::Int64(128)) != IntImm::Int64(0),
+      sym::ProofStrength::kSymbolicBound);
 
   return shared_is_contiguous && global_is_contiguous && element_match &&
          total_16b_aligned;
 }
 
-bool CanProveRegionInBounds(const Buffer &buffer, const Array<Range> &region,
-                            arith::Analyzer *analyzer) {
-  if (buffer->shape.size() != region.size()) {
+bool CanProveRegionInBounds(const TensorVar &buffer, const Array<Range> &region,
+                            AnalyzerContext *analyzer) {
+  const Array<PrimExpr> &shape = buffer.shape();
+  if (shape.size() != region.size()) {
     return false;
   }
   for (size_t i = 0; i < region.size(); ++i) {
-    PrimExpr min = region[i]->min;
+    PrimExpr min = region[i]->begin;
     PrimExpr extent = region[i]->extent;
-    if (!analyzer->CanProve(min >= 0 && min + extent <= buffer->shape[i],
-                            arith::ProofStrength::kSymbolicBound)) {
+    if (!analyzer->CanProve((min >= MakeZero(min.ty())) &&
+                                (min + extent <= shape[i]),
+                            sym::ProofStrength::kSymbolicBound)) {
       return false;
     }
   }
   return true;
 }
 
-bool CanProveCopyInBounds(const CopyNode &op, arith::Analyzer *analyzer) {
+bool CanProveCopyInBounds(const CopyNode &op, AnalyzerContext *analyzer) {
   return CanProveRegionInBounds(op.src, op.src_range, analyzer) &&
          CanProveRegionInBounds(op.dst, op.dst_range, analyzer);
 }
 
-bool CheckBulkLoad1D(const CopyNode &op, Target target,
-                     const LayoutMap &layout_map, arith::Analyzer *analyzer,
+bool CheckBulkLoad1D(const CopyNode &op, const CopyAnalysisContext &ctx,
+                     const LayoutMap &layout_map, AnalyzerContext *analyzer,
                      bool emit_diagnostics) {
-  if (!CheckBulkLoad(op, target, analyzer, false, emit_diagnostics)) {
+  if (!CheckBulkLoad(op, ctx, analyzer, false, emit_diagnostics)) {
     return false;
   }
-  return CheckBulkCopy1D(op.src, op.dst, op.src_range, op.dst_range, layout_map,
-                         analyzer);
+  return CheckBulkCopy1D(op.src, op.dst, GetDstDtypeTag(op, ctx), op.src_range,
+                         op.dst_range, layout_map, analyzer);
 }
 
-bool CheckBulkStore1D(const CopyNode &op, Target target,
-                      const LayoutMap &layout_map, arith::Analyzer *analyzer,
+bool CheckBulkStore1D(const CopyNode &op, const CopyAnalysisContext &ctx,
+                      const LayoutMap &layout_map, AnalyzerContext *analyzer,
                       bool emit_diagnostics) {
-  if (!CheckBulkStore(op, target, analyzer, false, emit_diagnostics)) {
+  if (!CheckBulkStore(op, ctx, analyzer, false, emit_diagnostics)) {
     return false;
   }
-  return CheckBulkCopy1D(op.dst, op.src, op.dst_range, op.src_range, layout_map,
-                         analyzer);
+  return CheckBulkCopy1D(op.dst, op.src, GetSrcDtypeTag(op, ctx), op.dst_range,
+                         op.src_range, layout_map, analyzer);
 }
 
 bool CheckLDSMCopy(const CopyNode &op, Target target) {
@@ -429,17 +477,21 @@ bool CheckTMemStore(const CopyNode &op, Target target) {
          IsTmemBuffer(op.dst);
 }
 
-bool CheckCPAsyncCopyPreconditions(const CopyNode &op) {
+bool CheckCPAsyncCopyPreconditions(const CopyNode &op,
+                                   const CopyAnalysisContext &ctx) {
   return IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst) &&
-         op.src->dtype == op.dst->dtype;
+         op.src.dtype() == op.dst.dtype() &&
+         GetSrcDtypeTag(op, ctx) == GetDstDtypeTag(op, ctx);
 }
 
-bool CheckCPAsyncCopy(const CopyNode &op, Target target,
-                      const LayoutMap &layout_map, arith::Analyzer *analyzer) {
-  if (!TargetCudaHasAsyncCopy(target)) {
+bool CheckCPAsyncCopy(const CopyNode &op, const CopyAnalysisContext &ctx,
+                      const LayoutMap &layout_map, AnalyzerContext *analyzer) {
+  (void)layout_map;
+  (void)analyzer;
+  if (!TargetCudaHasAsyncCopy(ctx.target)) {
     return false;
   }
-  if (!CheckCPAsyncCopyPreconditions(op)) {
+  if (!CheckCPAsyncCopyPreconditions(op, ctx)) {
     return false;
   }
   // Skip vectorize size checks here because the layout is not stable during
@@ -533,26 +585,28 @@ CopyInstSelection Unsupported(std::string reason) {
   return CopyInstSelection{CopyInst::kInvalid, false, std::move(reason)};
 }
 
-std::string MakeTmaUnavailableReason(const CopyNode &op) {
+std::string MakeTmaUnavailableReason(const CopyNode &op,
+                                     const CopyAnalysisContext &ctx) {
   std::ostringstream oss;
   if (GetTmaDescriptorBaseIsDeviceBound(op)) {
-    const Buffer &global_buffer = IsGlobalBuffer(op.src) ? op.src : op.dst;
+    const TensorVar &global_buffer = IsGlobalBuffer(op.src) ? op.src : op.dst;
     oss << "Descriptor-based TMA cannot use global base pointer `"
-        << global_buffer->data->name_hint
+        << global_buffer->name
         << "` because it is bound inside the device function body. "
            "TensorMap descriptors are encoded on the host; use plain T.copy "
            "to allow a descriptorless or synchronous fallback.";
     return oss.str();
   }
-  if (op.src->dtype.is_float4_e2m1_unpacked() ||
-      op.dst->dtype.is_float4_e2m1_unpacked()) {
+  Optional<String> src_tag = GetSrcDtypeTag(op, ctx);
+  Optional<String> dst_tag = GetDstDtypeTag(op, ctx);
+  if (IsFloat4E2M1UnpackedTag(src_tag) || IsFloat4E2M1UnpackedTag(dst_tag)) {
     oss << "T.tma_copy() only supports float4_e2m1_unpacked as an FP4 unpack "
            "load from packed global float4_e2m1fn to unpacked shared memory. "
            "The reverse unpacked shared -> packed global TMA store is not "
            "supported. Got src="
         << op.src->name << " (scope=" << op.src.scope()
-        << ", dtype=" << op.src->dtype << "), dst=" << op.dst->name
-        << " (scope=" << op.dst.scope() << ", dtype=" << op.dst->dtype << ").";
+        << ", dtype=" << op.src.dtype() << "), dst=" << op.dst->name
+        << " (scope=" << op.dst.scope() << ", dtype=" << op.dst.dtype() << ").";
     return oss.str();
   }
   oss << "T.tma_copy() requires TMA-capable target and global<->shared copy "
@@ -561,29 +615,31 @@ std::string MakeTmaUnavailableReason(const CopyNode &op) {
   return oss.str();
 }
 
-std::string MakeAsyncUnavailableReason(const CopyNode &op, Target target) {
+std::string MakeAsyncUnavailableReason(const CopyNode &op,
+                                       const CopyAnalysisContext &ctx) {
   std::ostringstream oss;
-  if (!target.defined()) {
+  if (!ctx.target.defined()) {
     oss << "T.async_copy requires a defined target.";
-  } else if (!TargetCudaHasAsyncCopy(target)) {
+  } else if (!TargetCudaHasAsyncCopy(ctx.target)) {
     oss << "T.async_copy is only supported on targets with cp.async support "
            "(SM80+). Got target="
-        << target;
+        << ctx.target->str();
   } else if (!IsGlobalBuffer(op.src) || !IsSharedBuffer(op.dst)) {
     oss << "T.async_copy only supports global->shared/shared.dyn copies. "
            "Got src="
         << op.src->name << " (scope=" << op.src.scope()
         << "), dst=" << op.dst->name << " (scope=" << op.dst.scope() << ").";
-  } else if (op.src->dtype != op.dst->dtype) {
+  } else if (op.src.dtype() != op.dst.dtype() ||
+             GetSrcDtypeTag(op, ctx) != GetDstDtypeTag(op, ctx)) {
     oss << "T.async_copy requires equal byte-addressable dtypes. Got src "
            "dtype="
-        << op.src->dtype << ", dst dtype=" << op.dst->dtype << ".";
+        << op.src.dtype() << ", dst dtype=" << op.dst.dtype() << ".";
   } else {
     oss << "Explicit async copy semantics require cp.async lowering, but "
            "constraints were not satisfied. Got src="
         << op.src->name << " (scope=" << op.src.scope()
-        << ", dtype=" << op.src->dtype << "), dst=" << op.dst->name
-        << " (scope=" << op.dst.scope() << ", dtype=" << op.dst->dtype << ").";
+        << ", dtype=" << op.src.dtype() << "), dst=" << op.dst->name
+        << " (scope=" << op.dst.scope() << ", dtype=" << op.dst.dtype() << ").";
   }
   return oss.str();
 }
@@ -591,8 +647,7 @@ std::string MakeAsyncUnavailableReason(const CopyNode &op, Target target) {
 bool IsAutoAsyncCopyEnabled(bool default_enabled) {
   using namespace tvm::transform;
   PassContext pass_ctx = PassContext::Current();
-  return pass_ctx->GetConfig<Bool>(kEnableAsyncCopy, Bool(default_enabled))
-      .value();
+  return pass_ctx->GetConfig<bool>(kEnableAsyncCopy).value_or(default_enabled);
 }
 
 CopyInst SelectTmaInst(const CopyFacts &facts, bool allow_load,
@@ -642,19 +697,18 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   facts.prefer_instruction = GetPreferredInstruction(op);
   facts.disable_tma = GetDisableTMA(op);
   facts.cluster_mask = GetClusterMask(op);
-  facts.tma_unavailable_reason = MakeTmaUnavailableReason(op);
-  facts.async_unavailable_reason = MakeAsyncUnavailableReason(op, ctx.target);
-  facts.pass_context_disables_tma =
-      tvm::transform::PassContext::Current()
-          ->GetConfig<Bool>(kDisableTMALower, Bool(false))
-          .value();
+  facts.tma_unavailable_reason = MakeTmaUnavailableReason(op, ctx);
+  facts.async_unavailable_reason = MakeAsyncUnavailableReason(op, ctx);
+  facts.pass_context_disables_tma = tvm::transform::PassContext::Current()
+                                        ->GetConfig<bool>(kDisableTMALower)
+                                        .value_or(false);
 
   if (!facts.cuda_like_target) {
     return facts;
   }
 
-  arith::Analyzer local_analyzer;
-  arith::Analyzer *analyzer =
+  AnalyzerContext local_analyzer;
+  AnalyzerContext *analyzer =
       ctx.analyzer != nullptr ? ctx.analyzer : &local_analyzer;
   static const LayoutMap empty_layout_map;
   const LayoutMap &layout_map =
@@ -664,43 +718,39 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
       facts.has_layout_map && !is_cutedsl && CanProveCopyInBounds(op, analyzer);
 
   if (facts.layout_dependent_tma_available) {
-    facts.can_bulk_load_1d =
-        CheckBulkLoad1D(op, ctx.target, layout_map, analyzer,
-                        /*emit_diagnostics=*/false);
-    facts.can_bulk_store_1d =
-        CheckBulkStore1D(op, ctx.target, layout_map, analyzer,
-                         /*emit_diagnostics=*/false);
+    facts.can_bulk_load_1d = CheckBulkLoad1D(op, ctx, layout_map, analyzer,
+                                             /*emit_diagnostics=*/false);
+    facts.can_bulk_store_1d = CheckBulkStore1D(op, ctx, layout_map, analyzer,
+                                               /*emit_diagnostics=*/false);
   }
 
   if (facts.can_bulk_load_1d) {
     facts.can_bulk_load_ignore_last_dim = true;
     facts.can_bulk_load =
-        CheckBulkLoad(op, ctx.target, analyzer, /*check_last_dim=*/true,
-                      ctx.emit_diagnostics);
+        CheckBulkLoad(op, ctx, analyzer,
+                      /*check_last_dim=*/true, ctx.emit_diagnostics);
   } else {
-    facts.can_bulk_load_ignore_last_dim =
-        CheckBulkLoad(op, ctx.target, analyzer, /*check_last_dim=*/false,
-                      ctx.emit_diagnostics);
+    facts.can_bulk_load_ignore_last_dim = CheckBulkLoad(
+        op, ctx, analyzer, /*check_last_dim=*/false, ctx.emit_diagnostics);
     facts.can_bulk_load =
-        CheckBulkLoad(op, ctx.target, analyzer, /*check_last_dim=*/true,
-                      ctx.emit_diagnostics);
+        CheckBulkLoad(op, ctx, analyzer,
+                      /*check_last_dim=*/true, ctx.emit_diagnostics);
   }
 
   if (facts.can_bulk_store_1d) {
     facts.can_bulk_store_ignore_last_dim = true;
     facts.can_bulk_store =
-        CheckBulkStore(op, ctx.target, analyzer,
+        CheckBulkStore(op, ctx, analyzer,
                        /*check_last_dim=*/true, ctx.emit_diagnostics);
   } else {
-    facts.can_bulk_store_ignore_last_dim =
-        CheckBulkStore(op, ctx.target, analyzer,
-                       /*check_last_dim=*/false, ctx.emit_diagnostics);
+    facts.can_bulk_store_ignore_last_dim = CheckBulkStore(
+        op, ctx, analyzer, /*check_last_dim=*/false, ctx.emit_diagnostics);
     facts.can_bulk_store =
-        CheckBulkStore(op, ctx.target, analyzer,
+        CheckBulkStore(op, ctx, analyzer,
                        /*check_last_dim=*/true, ctx.emit_diagnostics);
   }
 
-  facts.can_cp_async = CheckCPAsyncCopy(op, ctx.target, layout_map, analyzer);
+  facts.can_cp_async = CheckCPAsyncCopy(op, ctx, layout_map, analyzer);
   facts.can_ldsm = CheckLDSMCopy(op, ctx.target);
   facts.can_stsm = CheckSTSMCopy(op, ctx.target);
   facts.can_tmem_load = CheckTMemLoad(op, ctx.target);
@@ -725,13 +775,13 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
   // lowered through LowerBulkCopyGather4 (no fallback path makes sense).
   if (GetBoolAnnotation(op, "is_gather4")) {
     if (GetTmaDescriptorBaseIsDeviceBound(op)) {
-      return Unsupported(MakeTmaUnavailableReason(op));
+      return Unsupported(MakeTmaUnavailableReason(op, ctx));
     }
     return Supported(CopyInst::kBulkLoadGather4);
   }
   if (GetBoolAnnotation(op, "is_scatter4")) {
     if (GetTmaDescriptorBaseIsDeviceBound(op)) {
-      return Unsupported(MakeTmaUnavailableReason(op));
+      return Unsupported(MakeTmaUnavailableReason(op, ctx));
     }
     return Supported(CopyInst::kBulkStoreScatter4);
   }

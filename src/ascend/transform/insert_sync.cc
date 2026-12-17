@@ -39,19 +39,25 @@
 #include <variant>
 #include <vector>
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/function.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/buffer.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include "./auto_schedule/buffer_alias_analysis.h"
 #include "./auto_schedule/dependency_analysis.h"
@@ -62,10 +68,15 @@
 #include "./auto_schedule/task_annotations.h"
 #include "ascend/op/builtin.h"
 #include "ascend/transform/attr.h"
+#include "auto_schedule/for_attr_utils.h"
 #include "buffer_alias.h"
 #include "buffer_version.h"
-#include "runtime/thread_storage_scope.h"
-#include "tir/transforms/ir_utils.h"
+#include "op/tl_ops.h"
+#include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/assume.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -76,6 +87,24 @@ using namespace ascend;
 using ffi::GetRef;
 
 namespace {
+
+inline Stmt FlattenStmts(ffi::Array<Stmt> statements) {
+  ffi::Array<Stmt> defined;
+  defined.reserve(statements.size());
+  for (const Stmt &stmt : statements) {
+    if (stmt.defined()) {
+      defined.push_back(stmt);
+    }
+  }
+  return tl::UnwrapSingleSeq(SeqStmt(std::move(defined)));
+}
+
+inline std::string GetVarMemoryScope(const Var &var) {
+  auto scope = tl::GetVarMemoryScope(var.get());
+  ICHECK(scope.has_value()) << "Expected TensorType or PtrType for storage var "
+                            << var << ", got " << var->ty.GetTypeKey();
+  return std::string(scope.value().name());
+}
 
 // ============================================================================
 // Synchronization site/edge model, collection, and lookup
@@ -88,7 +117,7 @@ struct SyncInsertionSite {
   CoreMask core;
   std::string pipe;
   int domain_id;
-  PrimExpr guard{Bool(true)};
+  PrimExpr guard{IntImm::Bool(true)};
 
   SyncInsertionSite(IRStructure *path_begin, TaskNode *task, bool at_beginning,
                     CoreMask core, const EpochDomain &domain)
@@ -108,10 +137,10 @@ struct SyncInsertionSite {
           << "Lexical-domain site must be a direct child of its owner";
     }
     PrimExpr active_guard = domain.active_guard;
-    bool active_guard_is_enclosed = is_one(active_guard);
+    bool active_guard_is_enclosed = prim::IsOne(active_guard);
     bool path_begin_guard_matches_active = false;
     auto append = [&](PrimExpr term) {
-      guard = is_one(guard) ? std::move(term) : guard && term;
+      guard = prim::IsOne(guard) ? std::move(term) : guard && term;
     };
     std::vector<IRStructure *> path = task->PathFrom(path_begin);
     for (size_t path_index = 0; path_index < path.size(); ++path_index) {
@@ -119,7 +148,7 @@ struct SyncInsertionSite {
       bool has_conditions = path_end->HasConditions();
       if (has_conditions) {
         // Only a guard scope's direct child may absorb its active guard.
-        if (path_end != path_begin || is_one(active_guard) ||
+        if (path_end != path_begin || prim::IsOne(active_guard) ||
             path_begin->GetParent() != domain.owner)
           break;
         PrimExpr condition_guard = path_end->GetConditionGuard();
@@ -135,19 +164,18 @@ struct SyncInsertionSite {
       auto *control = static_cast<ControlNode *>(path_end);
       if (control->BodyHasLoopBreak())
         break;
-      PrimExpr nonempty = control->control->extent >
-                          make_zero(control->control->extent.dtype());
+      PrimExpr extent = Range::GetExtentFromBeginEnd(control->control->begin,
+                                                     control->control->end);
+      PrimExpr nonempty = extent > tl::MakeZero(extent.ty());
       bool can_enter = control->task->outer_ctx.CanProve(nonempty);
       if (!can_enter)
         break;
       if (path_end == path_begin && has_conditions)
         active_guard_is_enclosed = path_begin_guard_matches_active;
-      const ForNode *for_node = control->control.get();
-      PrimExpr loop_var = for_node->loop_var;
-      PrimExpr min = for_node->min;
-      PrimExpr extent = for_node->extent;
-      PrimExpr step = for_node->step.has_value() ? for_node->step.value()
-                                                 : IntImm(DataType::Int(32), 1);
+      const ForObj *for_node = control->control.get();
+      PrimExpr loop_var = for_node->var;
+      PrimExpr min = for_node->begin;
+      PrimExpr step = for_node->step;
       if (at_beginning) {
         append(loop_var == min);
       } else {
@@ -880,23 +908,41 @@ struct SyncAnalysisResult {
 bool HasUnitFlagCtrl(const Stmt &stmt) {
   class Detector : public StmtExprVisitor {
   public:
+    using StmtExprVisitor::Visit;
+    using StmtExprVisitor::Visit_;
+
     bool found{false};
 
   private:
-    void VisitExpr_(const CallNode *op) final {
-      if (auto ann = op->annotations.Get("unit_flag_ctrl")) {
-        if (const auto *imm = ann->as<IntImmNode>()) {
-          found = imm->value != 0;
-        } else {
-          found = true;
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+      OpAnnotations annotations = tl::GetCallAnnotations(op);
+      auto is_nonzero = [](const ffi::Any &val) -> bool {
+        if (const auto *imm = val.as<IntImmObj>()) {
+          return tl::IntImmVal(imm) != 0;
+        }
+        if (auto raw = val.try_cast<int64_t>()) {
+          return *raw != 0;
+        }
+        if (auto flag = val.try_cast<bool>()) {
+          return *flag;
+        }
+        return true;
+      };
+      if (auto ann = annotations.Get("unit_flag_ctrl")) {
+        found = is_nonzero(*ann);
+      } else if (auto has_uf = annotations.Get("has_unit_flag_ctrl")) {
+        if (is_nonzero(*has_uf) && !op->args.empty()) {
+          found = is_nonzero(op->args.back());
         }
       }
       if (!found)
-        StmtExprVisitor::VisitExpr_(op);
+        return StmtExprVisitor::Visit_(op);
+      return std::nullopt;
     }
-  } detector;
-  detector(stmt);
-  return detector.found;
+  };
+  auto detector = ffi::make_object<Detector>();
+  detector->Visit(stmt);
+  return detector->found;
 }
 
 std::string GetHardEvent(const std::string &producer_pipe,
@@ -929,11 +975,11 @@ struct FlagAction {
   size_t sync_point;
   bool set;
   // An absent iteration seeds/drains every slot of the channel.
-  Optional<PrimExpr> iteration;
+  ffi::Optional<PrimExpr> iteration;
 };
 
 struct SyncAcquisition {
-  Buffer acquired;
+  tirx::TensorVar acquired{ffi::UnsafeInit{}};
   std::string pipe;
   std::optional<size_t> ready;
   std::optional<size_t> free;
@@ -949,7 +995,7 @@ struct AcquisitionAction {
 
 struct PipeBarrierAction {
   std::string pipe;
-  PrimExpr condition{Bool(true)};
+  PrimExpr condition{IntImm::Bool(true)};
 };
 
 using SyncAction =
@@ -960,7 +1006,7 @@ struct SyncActionInsertion {
   SyncAction action;
   bool at_beginning;
   CoreMask core;
-  PrimExpr guard;
+  ffi::Optional<PrimExpr> guard;
 };
 
 struct SyncActionPlan {
@@ -982,7 +1028,7 @@ class SyncAnalyzer : public BufferAliasAnalysisContext {
   struct Consumer {
     Lane lane;
     std::vector<TaskNode *> readers;
-    Buffer acquired;
+    ffi::Optional<tirx::TensorVar> acquired;
     std::optional<size_t> ready;
     std::optional<size_t> free;
     std::optional<size_t> join;
@@ -1031,10 +1077,9 @@ public:
   SyncAnalyzer &operator=(const SyncAnalyzer &) = delete;
 
   void Analyze(const std::vector<std::shared_ptr<IRStructure>> &root) {
-    disable_buffer_reuse_ =
-        tvm::transform::PassContext::Current()
-            ->GetConfig<Bool>(kDisableSharedMemoryReuse, Bool(false))
-            .value();
+    disable_buffer_reuse_ = tvm::transform::PassContext::Current()
+                                ->GetConfig<bool>(kDisableSharedMemoryReuse)
+                                .value_or(false);
     std::vector<IRStructure *> nodes;
     nodes.reserve(root.size());
     for (const std::shared_ptr<IRStructure> &child : root)
@@ -1162,8 +1207,8 @@ private:
       return std::nullopt;
     const EpochDomain &domain = site_registry_.Domain(sites[src]);
     if (domain.IsCounter() || domain.owner != scope ||
-        UsesVar(domain.active_guard, [&](const VarNode *var) {
-          return scope->control->loop_var.same_as(GetRef<Var>(var));
+        tl::UsesVar(domain.active_guard, [&](const VarObj *var) {
+          return scope->control->var.same_as(GetRef<Var>(var));
         }))
       return std::nullopt;
     auto order = lifetime_orders_.find(scope);
@@ -1534,7 +1579,7 @@ private:
     std::vector<SyncPoint> sync_points;
     for (const DepInfo &dep : deps) {
       if (dep.storage.has_value()) {
-        std::string storage_scope = GetPtrStorageScope(dep.storage.value());
+        std::string storage_scope = GetVarMemoryScope(dep.storage.value());
         if (storage_scope == "local" || storage_scope == "local.var" ||
             storage_scope == "local.fragment") {
           continue;
@@ -1646,8 +1691,8 @@ private:
                                      consumer_core, pair_domain_id});
             DepEdge edge(producer_site, consumer_site, distance, true);
             if (counter_info != nullptr) {
-              PrimExpr iteration = BufferLoad(counter_info->counter,
-                                              {IntImm(DataType::Int(32), 0)});
+              PrimExpr iteration =
+                  TensorLoad(counter_info->counter.value(), {IntImm::Int32(0)});
               sync_points.emplace_back(std::move(edge), dep.kind, num_versions,
                                        iteration, counter_owner->loop,
                                        counter_info->counter_group_id);
@@ -1847,15 +1892,15 @@ private:
       // If the loop trip count is no larger than the ring, no version is
       // reused.
       if (loop != nullptr) {
-        const ForNode *inner = loop->control.get();
-        PrimExpr step = inner->step.has_value()
-                            ? inner->step.value()
-                            : IntImm(inner->extent.dtype(), 1);
+        const ForObj *inner = loop->control.get();
+        PrimExpr extent =
+            Range::GetExtentFromBeginEnd(inner->begin, inner->end);
+        PrimExpr step = inner->step;
         // Bound only this loop's trip count; outer context may help prove its
         // symbolic extent without flattening any enclosing iterations.
         if (loop->task->outer_ctx.CanProve(
-                inner->extent <=
-                IntImm(inner->extent.dtype(), innermost_num_versions) * step)) {
+                extent <=
+                tl::MakeConst(extent.ty(), innermost_num_versions) * step)) {
           continue;
         }
       }
@@ -2083,7 +2128,7 @@ private:
                          lane.core) != site_registry_.Cores().end())
             << "write_counter requires one uniform core lane per Task; "
                "split an AIC/AIV task or use uniform AIV placement for "
-            << group.info->storage->name_hint;
+            << group.info->storage->name;
         accesses.emplace_back(task, lane);
         IRStructure *anchor = ChildAtScope(task, nullptr);
         if (!group.begin || anchor->GetIndex() < group.begin->GetIndex())
@@ -2103,7 +2148,7 @@ private:
         for (TaskNode *task : tasks) {
           if (!task->IsWithin(owner.loop))
             continue;
-          if (task->WritesStorage(group.info->counter->data)) {
+          if (task->WritesStorage(group.info->counter.value())) {
             epoch.advances.push_back(task);
             IRStructure *child = ChildAtScope(task, owner.loop);
             if (!epoch.begin || child->GetIndex() < epoch.begin->GetIndex())
@@ -2150,20 +2195,22 @@ private:
         if (consumer.lane == protocol.producer &&
             HasImplicitSamePipeOrder(consumer.lane.pipe))
           continue;
-        consumer.acquired = decl_buffer(
-            {1}, protocol.info->counter->dtype,
-            protocol.info->storage->name_hint + "_acquired_" +
+        TensorType acquired_ty({IntImm::Int32(1)},
+                               protocol.info->counter.value().dtype(),
+                               runtime::MemoryScope("local.var"));
+        consumer.acquired = tirx::TensorVar(
+            protocol.info->storage->name + "_acquired_" +
                 std::to_string(protocol.producer.core) + "_" +
                 protocol.producer.pipe + "_" +
                 std::to_string(consumer.lane.core) + "_" + consumer.lane.pipe,
-            "local.var");
+            std::move(acquired_ty));
         if (consumer.lane == protocol.producer)
           continue;
         ICHECK(consumer.lane.core == protocol.producer.core ||
                consumer.lane.core == kCoreCube ||
                protocol.producer.core == kCoreCube)
             << "write_counter does not support AIV0/AIV1 synchronization for "
-            << protocol.info->storage->name_hint;
+            << protocol.info->storage->name;
         consumer.ready = AddChannel(protocol, consumer, /*free=*/false);
         consumer.free = AddChannel(protocol, consumer, /*free=*/true);
       }
@@ -2189,7 +2236,7 @@ private:
         TaskNode *scalar = nullptr;
         for (TaskNode *task : tasks)
           if (!task->GetParent() &&
-              task->WritesStorage(protocol.info->counter->data))
+              task->WritesStorage(protocol.info->counter.value()))
             scalar = task;
         ICHECK(scalar);
         TaskNode *writer = protocol.writers.front();
@@ -2274,12 +2321,13 @@ private:
 
   void BuildGenerationActions() {
     for (const Protocol &protocol : protocols_) {
-      PrimExpr generation = BufferLoad(protocol.info->counter, {0});
+      PrimExpr generation =
+          TensorLoad(protocol.info->counter.value(), {IntImm::Int32(0)});
       for (const Consumer &consumer : protocol.consumers) {
-        if (!consumer.acquired.defined())
+        if (!consumer.acquired.has_value())
           continue;
         size_t acquisition = action_plan_.acquisitions.size();
-        action_plan_.acquisitions.push_back({consumer.acquired,
+        action_plan_.acquisitions.push_back({consumer.acquired.value(),
                                              consumer.lane.pipe, consumer.ready,
                                              consumer.free});
         QueueSyncAction(protocol.begin,
@@ -2341,11 +2389,11 @@ private:
             // Waiting on S fences subsequent issue on the consumer core.
             QueueSyncAction(
                 protocol.end,
-                FlagAction{*consumer.join, true, make_zero(generation.dtype())},
+                FlagAction{*consumer.join, true, tl::MakeZero(generation.ty())},
                 false, protocol.producer.core);
             QueueSyncAction(protocol.end,
                             FlagAction{*consumer.join, false,
-                                       make_zero(generation.dtype())},
+                                       tl::MakeZero(generation.ty())},
                             false, consumer.lane.core);
           }
         }
@@ -2415,7 +2463,8 @@ private:
     const MultiBufferInfo &info = *protocol.info;
     sync_points_.emplace_back(
         DepEdge(src, dst, free ? info.num_versions : 0, true),
-        DependencyKind::kData, info.num_versions, BufferLoad(info.counter, {0}),
+        DependencyKind::kData, info.num_versions,
+        TensorLoad(info.counter.value(), {IntImm::Int32(0)}),
         info.owners.front().loop, info.counter_group_id);
     sync_points_.back().has_planned_actions = true;
     sync_points_.back().lifetime_begin = protocol.begin;
@@ -2464,8 +2513,10 @@ private:
             return false;
           if (node->IsControl()) {
             auto *control = static_cast<ControlNode *>(node);
+            PrimExpr extent = Range::GetExtentFromBeginEnd(
+                control->control->begin, control->control->end);
             if (control->BodyHasLoopBreak() ||
-                !context.CanProve(control->control->extent > 0))
+                !context.CanProve(extent > tl::MakeZero(extent.ty())))
               return false;
           }
         }
@@ -2501,19 +2552,21 @@ private:
         continue;
       bool published = false;
       for (TaskNode *writer : protocol.writers) {
-        Map<Var, PrimExpr> first;
+        ffi::Map<Var, PrimExpr> first;
         bool guaranteed = true;
         for (IRStructure *node : writer->PathFrom()) {
-          arith::Analyzer analyzer;
-          guaranteed &= is_one(
-              analyzer.Simplify(Substitute(node->GetConditionGuard(), first)));
+          AnalyzerContext analyzer;
+          guaranteed &= prim::IsOne(analyzer.Simplify(
+              tl::SubstituteMap(node->GetConditionGuard(), first)));
           if (node->IsControl()) {
             auto *control = static_cast<ControlNode *>(node);
+            PrimExpr extent = Range::GetExtentFromBeginEnd(
+                control->control->begin, control->control->end);
             guaranteed &= !control->BodyHasLoopBreak() &&
-                          is_one(analyzer.Simplify(
-                              Substitute(control->control->extent > 0, first)));
-            first.Set(control->control->loop_var,
-                      Substitute(control->control->min, first));
+                          prim::IsOne(analyzer.Simplify(tl::SubstituteMap(
+                              extent > tl::MakeZero(extent.ty()), first)));
+            first.Set(control->control->var,
+                      tl::SubstituteMap(control->control->begin, first));
           }
         }
         published |= guaranteed;
@@ -2546,7 +2599,8 @@ private:
   }
 
   void QueueSyncAction(IRStructure *node, SyncAction action, bool at_beginning,
-                       CoreMask core, PrimExpr guard = PrimExpr()) {
+                       CoreMask core,
+                       ffi::Optional<PrimExpr> guard = std::nullopt) {
     action_plan_.insertions.push_back(
         {node, std::move(action), at_beginning, core, std::move(guard)});
   }
@@ -2599,54 +2653,61 @@ struct FlagAllocation {
 // assumptions so ConstIntBound can resolve dynamic flag expressions. Mode
 // semantics are user-controlled; allocation conservatively reserves the ID
 // range regardless of mode.
-class ExplicitCrossCoreFlagCollector : public TaskAwareConstrVisitor {
+class ExplicitCrossCoreFlagCollector {
 public:
-  CrossCoreFlagReservation Collect(const Stmt &stmt) {
-    operator()(stmt);
-    return std::move(reservation_);
+  static CrossCoreFlagReservation Collect(const Stmt &stmt) {
+    auto impl = ffi::make_object<Impl>();
+    impl->Visit(stmt);
+    return std::move(impl->reservation_);
   }
 
 private:
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(tl::ascend_cross_core_set_flag()) ||
-        op->op.same_as(tl::ascend_cross_core_wait_flag())) {
-      ICHECK_EQ(op->args.size(), 3)
-          << "ascend_cross_core_set_flag/wait_flag expects exactly 3 "
-             "arguments";
+  class Impl : public TaskAwareConstrVisitor {
+  public:
+    using TaskAwareConstrVisitor::Visit;
+    using TaskAwareConstrVisitor::Visit_;
 
-      const PrimExpr &flag_id = op->args[2];
-      arith::Analyzer analyzer;
-      GetConstrSet().Populate(analyzer);
-      arith::ConstIntBound bound = analyzer.const_int_bound(flag_id);
-      arith::Analyzer unconstrained_analyzer;
-      Var unconstrained_flag_id("unconstrained_cross_core_flag_id",
-                                flag_id.dtype());
-      arith::ConstIntBound unconstrained_bound =
-          unconstrained_analyzer.const_int_bound(unconstrained_flag_id);
-      if (bound->min_value == arith::ConstIntBound::kNegInf ||
-          bound->max_value == arith::ConstIntBound::kPosInf ||
-          (bound->min_value == unconstrained_bound->min_value &&
-           bound->max_value == unconstrained_bound->max_value)) {
-        reservation_.has_unbounded_id = true;
-      } else {
-        ICHECK_LE(bound->min_value, bound->max_value)
-            << "Ascend AutoSchedule inferred an invalid explicit cross-core "
-               "flag range ["
-            << bound->min_value << ", " << bound->max_value << "]";
-        reservation_.explicit_id_ranges.emplace_back(bound->min_value,
-                                                     bound->max_value);
+    CrossCoreFlagReservation reservation_;
+
+  private:
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+      if (op->op.same_as(tl::ascend_cross_core_set_flag()) ||
+          op->op.same_as(tl::ascend_cross_core_wait_flag())) {
+        ICHECK_EQ(op->args.size(), 3U)
+            << "ascend_cross_core_set_flag/wait_flag expects exactly 3 "
+               "arguments";
+
+        PrimExpr flag_id = op->args[2].as_or_throw<PrimExpr>();
+        AnalyzerContext analyzer;
+        GetConstrSet().Populate(analyzer);
+        sym::ConstIntBound bound = analyzer.ConstIntBound(flag_id);
+        AnalyzerContext unconstrained_analyzer;
+        PrimVar unconstrained_flag_id("unconstrained_cross_core_flag_id",
+                                      flag_id.ty());
+        sym::ConstIntBound unconstrained_bound =
+            unconstrained_analyzer.ConstIntBound(unconstrained_flag_id);
+        if (bound->min_value == sym::ConstIntBound::kNegInf ||
+            bound->max_value == sym::ConstIntBound::kPosInf ||
+            (bound->min_value == unconstrained_bound->min_value &&
+             bound->max_value == unconstrained_bound->max_value)) {
+          reservation_.has_unbounded_id = true;
+        } else {
+          ICHECK_LE(bound->min_value, bound->max_value)
+              << "Ascend AutoSchedule inferred an invalid explicit cross-core "
+                 "flag range ["
+              << bound->min_value << ", " << bound->max_value << "]";
+          reservation_.explicit_id_ranges.emplace_back(bound->min_value,
+                                                       bound->max_value);
+        }
       }
+      return ConstrVisitor::Visit_(op);
     }
-    ConstrVisitor::VisitExpr_(op);
-  }
-
-  CrossCoreFlagReservation reservation_;
+  };
 };
 
 CrossCoreFlagReservation
 CollectExplicitCrossCoreFlags(const Stmt &kernel_body) {
-  ExplicitCrossCoreFlagCollector collector;
-  return collector.Collect(kernel_body);
+  return ExplicitCrossCoreFlagCollector::Collect(kernel_body);
 }
 
 class FlagAllocator {
@@ -2954,11 +3015,11 @@ public:
   const SyncInsertionMap &After() const { return after_; }
 
   void SubstituteVar(const Var &old_var, const Var &new_var) final {
+    ir_structure_detail::SingleVarSubstitutor sub(old_var, new_var);
     for (SyncInsertionMap *insertions : {&before_, &after_})
       for (auto &[_, statements] : *insertions)
         for (SyncInsertion &insertion : statements)
-          insertion.statement =
-              Substitute(insertion.statement, {{old_var, new_var}});
+          insertion.statement = sub.SubstituteStmt(insertion.statement);
   }
 
 private:
@@ -2974,12 +3035,16 @@ std::unique_ptr<IRExtraInfo> MakeSyncInsertionExtraInfo() {
   return std::make_unique<SyncInsertionExtraInfo>();
 }
 
-Stmt MakeSyncTask(const Stmt &body, CoreMask core_mask) {
+RegionStmt MakeSyncTask(const Stmt &body, CoreMask core_mask) {
   ICHECK(IsCoreLocalMask(core_mask));
   TaskMetadata metadata;
   metadata.core_mask = core_mask;
-  return AttrStmt(MergeTaskMetadata(metadata, IntImm(DataType::Int(32), 0)),
-                  attr::kAscendTask, Integer(1), body, body->span);
+  ffi::Map<ffi::String, ffi::Any> attrs;
+  attrs.Set(attr::kAscendTask, MergeTaskMetadata(metadata, IntImm::Int32(0)));
+  SeqStmt seq_body = body.as<SeqStmt>().value_or(SeqStmt({body}, body->loc));
+  return RegionStmt(tl::region_op::code_block(), {}, {},
+                    DictAttrs(std::move(attrs)), std::move(seq_body), {},
+                    body->loc);
 }
 
 std::shared_ptr<TaskNode> MakeSyncTaskNode(const Stmt &body, CoreMask core_mask,
@@ -2992,46 +3057,65 @@ std::shared_ptr<TaskNode> MakeSyncTaskNode(const Stmt &body, CoreMask core_mask,
   return task;
 }
 
-class PerCoreTaskSyncMigrator : public StmtMutator {
+class PerCoreTaskSyncMigrator {
 public:
   PerCoreTaskSyncMigrator(std::vector<Stmt> before, std::vector<Stmt> after,
                           CoreMask core_mask)
-      : before_(std::move(before)), after_(std::move(after)),
-        core_mask_(core_mask) {
-    ICHECK(IsCoreLocalMask(core_mask_));
+      : impl_(ffi::make_object<Impl>(std::move(before), std::move(after),
+                                     core_mask)) {
+    ICHECK(IsCoreLocalMask(core_mask));
   }
 
   Stmt Rewrite(Stmt body) {
-    Stmt result = VisitStmt(std::move(body));
-    ICHECK_GT(num_candidates_, 0)
+    Stmt result =
+        impl_->Mutate(body, ffi::InplaceMode::kDisallow).ValueOrUnchanged(body);
+    ICHECK_GT(impl_->num_candidates_, 0)
         << "Cannot find a T.Task marker in normalized T.PerCoreTask";
     return result;
   }
 
 private:
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key != attr::kAscendTask)
-      return StmtMutator::VisitStmt_(op);
-    Stmt candidate_body = VisitStmt(op->body);
-    Stmt candidate =
-        AttrStmt(op->node, op->attr_key, op->value, candidate_body, op->span);
-    if (!HasTaskBufferAccess(candidate_body))
-      return candidate;
-    ++num_candidates_;
-    Array<Stmt> sequence;
-    sequence.reserve(before_.size() + 1 + after_.size());
-    for (const Stmt &stmt : before_)
-      sequence.push_back(MakeSyncTask(stmt, core_mask_));
-    sequence.push_back(std::move(candidate));
-    for (const Stmt &stmt : after_)
-      sequence.push_back(MakeSyncTask(stmt, core_mask_));
-    return SeqStmt::Flatten(sequence);
-  }
+  class Impl : public StmtExprMutator {
+  public:
+    using StmtExprMutator::Mutate;
+    using StmtExprMutator::Mutate_;
 
-  std::vector<Stmt> before_;
-  std::vector<Stmt> after_;
-  CoreMask core_mask_;
-  int num_candidates_{0};
+    Impl(std::vector<Stmt> before, std::vector<Stmt> after, CoreMask core_mask)
+        : before_(std::move(before)), after_(std::move(after)),
+          core_mask_(core_mask) {}
+
+    ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                   ffi::InplaceMode mode) final {
+      if (!op->op.same_as(tl::region_op::code_block()) ||
+          !op->attrs.defined() ||
+          !op->attrs->dict.Get(attr::kAscendTask).has_value()) {
+        return StmtExprMutator::Mutate_(op, mode);
+      }
+      SeqStmt candidate_body = Mutate(op->body, mode)
+                                   .ValueOrUnchanged(op->body)
+                                   .as_or_throw<SeqStmt>();
+      RegionStmt candidate(op->op, op->args, op->body_params, op->attrs,
+                           candidate_body, op->result_vars, op->loc);
+      if (!HasTaskBufferAccess(candidate_body))
+        return Stmt(std::move(candidate));
+      ++num_candidates_;
+      ffi::Array<Stmt> sequence;
+      sequence.reserve(before_.size() + 1 + after_.size());
+      for (const Stmt &stmt : before_)
+        sequence.push_back(MakeSyncTask(stmt, core_mask_));
+      sequence.push_back(std::move(candidate));
+      for (const Stmt &stmt : after_)
+        sequence.push_back(MakeSyncTask(stmt, core_mask_));
+      return FlattenStmts(std::move(sequence));
+    }
+
+    std::vector<Stmt> before_;
+    std::vector<Stmt> after_;
+    CoreMask core_mask_;
+    int num_candidates_{0};
+  };
+
+  ffi::ObjectPtr<Impl> impl_;
 };
 
 std::vector<Stmt> GetCoreStatements(const SyncInsertionMap &insertions,
@@ -3057,46 +3141,50 @@ void AppendSyncTaskNodes(std::vector<std::shared_ptr<IRStructure>> *result,
 
 inline Stmt MakeAscendSetFlag(const std::string &hard_event,
                               PrimExpr event_id) {
-  return Evaluate(Call(DataType::Handle(), ascend_set_flag(),
+  return Evaluate(Call(PrimType::Void(), ascend_set_flag(),
                        {StringImm(hard_event), event_id}));
 }
 
 inline Stmt MakeAscendWaitFlag(const std::string &hard_event,
                                PrimExpr event_id) {
-  return Evaluate(Call(DataType::Handle(), ascend_wait_flag(),
+  return Evaluate(Call(PrimType::Void(), ascend_wait_flag(),
                        {StringImm(hard_event), event_id}));
 }
 
 inline Stmt MakeAscendPipeBarrier(const std::string &pipe) {
   return Evaluate(
-      Call(DataType::Handle(), ascend_pipe_barrier(), {StringImm(pipe)}));
+      Call(PrimType::Void(), ascend_pipe_barrier(), {StringImm(pipe)}));
 }
 
 inline Stmt MakeAscendCrossCoreSetFlag(int mode_id, const std::string &pipe,
                                        PrimExpr flag_id) {
-  return Evaluate(Call(DataType::Handle(), ascend_cross_core_set_flag(),
-                       {Integer(mode_id), StringImm(pipe), flag_id}));
+  return Evaluate(Call(PrimType::Void(), ascend_cross_core_set_flag(),
+                       {IntImm::Int32(mode_id), StringImm(pipe), flag_id}));
 }
 
 inline Stmt MakeAscendCrossCoreWaitFlag(int mode_id, const std::string &pipe,
                                         PrimExpr flag_id) {
-  return Evaluate(Call(DataType::Handle(), ascend_cross_core_wait_flag(),
-                       {Integer(mode_id), StringImm(pipe), flag_id}));
+  return Evaluate(Call(PrimType::Void(), ascend_cross_core_wait_flag(),
+                       {IntImm::Int32(mode_id), StringImm(pipe), flag_id}));
 }
 
 PrimExpr MakeFlagEventId(const PrimExpr &iteration, int num_versions,
                          int base_id) {
-  DataType dtype = iteration.dtype();
-  PrimExpr event_id = num_versions == 1
-                          ? IntImm(dtype, base_id)
-                          : indexmod(iteration, IntImm(dtype, num_versions)) +
-                                IntImm(dtype, base_id);
-  return dtype == DataType::Int(32) ? event_id
-                                    : cast(DataType::Int(32), event_id);
+  PrimType dtype = iteration.ty();
+  PrimExpr event_id =
+      num_versions == 1
+          ? tl::MakeConst(dtype, base_id)
+          : tvm::indexmod(iteration, tl::MakeConst(dtype, num_versions)) +
+                tl::MakeConst(dtype, base_id);
+  return (dtype.MatchesCode(DLDataTypeCode::kDLInt) && dtype.bits() == 32 &&
+          dtype.lanes() == 1)
+             ? event_id
+             : prim::cast(event_id, PrimType::Int(32));
 }
 
 void InsertStatement(IRStructure *node, Stmt stmt, bool at_beginning,
-                     CoreMask core, const PrimExpr &guard = PrimExpr()) {
+                     CoreMask core,
+                     const ffi::Optional<PrimExpr> &guard = std::nullopt) {
   ICHECK(node != nullptr);
   ICHECK(IsCoreLocalMask(core));
   bool at_candidate = false;
@@ -3106,7 +3194,8 @@ void InsertStatement(IRStructure *node, Stmt stmt, bool at_beginning,
     if (task->IsPerCoreTask() && task->GetCoreMask() == core) {
       ConstrSet outer_ctx = task->GetContextBeforeConditionGuards();
       PrimExpr task_guard = task->GetConditionGuard();
-      PrimExpr sync_guard = guard.defined() ? guard : Bool(true);
+      PrimExpr sync_guard =
+          guard.has_value() ? guard.value() : PrimExpr(IntImm::Bool(true));
       // Projection can make a PerCoreTask optional on a block while its
       // storage protocol remains shared. Keep wider events outside the group
       // so candidate selection cannot suppress a required wait or set.
@@ -3115,8 +3204,8 @@ void InsertStatement(IRStructure *node, Stmt stmt, bool at_beginning,
           at_candidate && GuardsEquivalent(sync_guard, task_guard, outer_ctx);
     }
   }
-  if (guard.defined() && !elide_guard)
-    stmt = WrapWithGuard(std::move(stmt), guard);
+  if (guard.has_value() && !elide_guard)
+    stmt = WrapWithGuard(std::move(stmt), guard.value());
   SyncInsertionExtraInfo *insertions = GetSyncInsertionExtraInfo(node);
   if (at_beginning) {
     std::vector<SyncInsertion> &before = insertions->Before()[core];
@@ -3144,7 +3233,7 @@ public:
 
 private:
   std::vector<Stmt> MakeFlagActions(const SyncPoint &point, bool set,
-                                    const Array<PrimExpr> &iterations,
+                                    const ffi::Array<PrimExpr> &iterations,
                                     int num_versions) const {
     const auto &src = site_registry_.Src(point);
     const auto &dst = site_registry_.Dst(point);
@@ -3183,14 +3272,15 @@ private:
 
   std::vector<Stmt> MakeFlagActions(const SyncPoint &point, bool set,
                                     const PrimExpr &iteration) const {
-    return MakeFlagActions(point, set, Array<PrimExpr>{iteration},
+    return MakeFlagActions(point, set, ffi::Array<PrimExpr>{iteration},
                            point.num_versions);
   }
 
   Stmt MakeChannelAction(size_t point_id, bool set,
                          const PrimExpr &iteration) const {
-    return SeqStmt::Flatten(
-        MakeFlagActions(sync_points_[point_id], set, iteration));
+    std::vector<Stmt> stmts =
+        MakeFlagActions(sync_points_[point_id], set, iteration);
+    return FlattenStmts(ffi::Array<Stmt>(stmts.begin(), stmts.end()));
   }
 
   Stmt MakeAcquire(const SyncAcquisition &acquisition,
@@ -3199,22 +3289,22 @@ private:
                     ? MakeChannelAction(*acquisition.ready, false, generation)
                     : MakeAscendPipeBarrier("PIPE_" + acquisition.pipe);
     return WrapWithGuard(
-        SeqStmt::Flatten(wait,
-                         BufferStore(acquisition.acquired, generation, {0})),
-        BufferLoad(acquisition.acquired, {0}) != generation);
+        FlattenStmts({wait, TensorStore(acquisition.acquired,
+                                        {IntImm::Int32(0)}, generation)}),
+        TensorLoad(acquisition.acquired, {IntImm::Int32(0)}) != generation);
   }
 
   Stmt MaterializeAction(const FlagAction &action) const {
-    if (action.iteration.defined())
+    if (action.iteration.has_value())
       return MakeChannelAction(action.sync_point, action.set,
                                action.iteration.value());
     const SyncPoint &point = sync_points_[action.sync_point];
-    std::vector<Stmt> statements;
+    ffi::Array<Stmt> statements;
     for (int i = 0; i < point.num_versions; ++i)
       statements.push_back(
           MakeChannelAction(action.sync_point, action.set,
-                            make_const(point.flag_iteration.dtype(), i)));
-    return SeqStmt::Flatten(statements);
+                            tl::MakeConst(point.flag_iteration.ty(), i)));
+    return FlattenStmts(std::move(statements));
   }
 
   Stmt MaterializeAction(const AcquisitionAction &action) const {
@@ -3223,20 +3313,19 @@ private:
     const PrimExpr &generation = action.generation;
     switch (action.kind) {
     case AcquisitionActionKind::kInitialize:
-      return BufferStore(acquisition.acquired,
-                         make_const(generation.dtype(), -1), {0});
+      return TensorStore(acquisition.acquired, {IntImm::Int32(0)},
+                         tl::MakeConst(generation.ty(), -1));
     case AcquisitionActionKind::kAcquire:
       return MakeAcquire(acquisition, generation);
     case AcquisitionActionKind::kRetire:
       ICHECK(acquisition.free);
-      return WrapWithGuard(
-          SeqStmt::Flatten(
-              MakeAcquire(acquisition, generation),
-              MakeChannelAction(*acquisition.free, true, generation)),
-          generation >= 0);
+      return WrapWithGuard(FlattenStmts({MakeAcquire(acquisition, generation),
+                                         MakeChannelAction(*acquisition.free,
+                                                           true, generation)}),
+                           generation >= 0);
     }
     LOG(FATAL) << "Unknown synchronization acquisition action";
-    return Stmt();
+    return Stmt(ffi::UnsafeInit{});
   }
 
   Stmt MaterializeAction(const PipeBarrierAction &action) const {
@@ -3248,24 +3337,76 @@ private:
     if (actions_.insertions.empty())
       return;
     class Simplifier : public StmtExprMutator {
-      PrimExpr VisitExpr(const PrimExpr &expr) final {
-        return analyzer_.Simplify(StmtExprMutator::VisitExpr(expr));
+    public:
+      using StmtExprMutator::Mutate;
+      using StmtExprMutator::Mutate_;
+
+      static Stmt Simplify(const Stmt &stmt) {
+        auto impl = ffi::make_object<Simplifier>();
+        return impl->Mutate(stmt, ffi::InplaceMode::kDisallow)
+            .ValueOrUnchanged(stmt);
       }
-      arith::Analyzer analyzer_;
-    } simplify;
+
+    private:
+      ffi::UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
+                                        ffi::InplaceMode inplace_mode) final {
+        auto res = StmtExprMutator::Mutate(input, inplace_mode);
+        if (input.as<ExprObj>() != nullptr) {
+          Expr orig = input.cast<Expr>();
+          Expr cur = res.IsUnchanged()
+                         ? orig
+                         : std::move(res).ValueUnchecked().cast<Expr>();
+          if (auto pe = cur.as<PrimExpr>()) {
+            if (!pe.value().as<IntImmObj>() && !pe.value().as<VarObj>()) {
+              PrimExpr simplified = analyzer_.Simplify(pe.value());
+              if (!simplified.same_as(orig)) {
+                return ffi::Any(Expr(std::move(simplified)));
+              }
+              return ffi::Unchanged();
+            }
+          }
+          if (!cur.same_as(orig)) {
+            return ffi::Any(std::move(cur));
+          }
+          return ffi::Unchanged();
+        }
+        return res;
+      }
+
+      ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                     ffi::InplaceMode mode) final {
+        auto base = StmtExprMutator::Mutate_(op, mode);
+        return ascend::MutateForWithAnnotations(
+            std::move(base), op,
+            [this, mode](const Expr &e) {
+              return Mutate(e, mode).ValueOrUnchanged(e);
+            },
+            [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
+      }
+
+      ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                     ffi::InplaceMode mode) final {
+        return tl::MutateRegionStmtWithAttrs(
+            StmtExprMutator::Mutate_(op, mode), op,
+            [this, mode](const Expr &e) {
+              return Mutate(e, mode).ValueOrUnchanged(e);
+            },
+            [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
+      }
+
+      AnalyzerContext analyzer_;
+    };
     for (const SyncActionInsertion &insertion : actions_.insertions) {
       Stmt statement = std::visit(
           [&](const auto &action) { return MaterializeAction(action); },
           insertion.action);
-      InsertStatement(insertion.node, simplify(std::move(statement)),
+      InsertStatement(insertion.node, Simplifier::Simplify(statement),
                       insertion.at_beginning, insertion.core, insertion.guard);
     }
-    SBlock root = scheduled->metadata.kernel_root;
-    Array<Buffer> buffers = root->alloc_buffers;
-    for (const SyncAcquisition &acquisition : actions_.acquisitions)
-      buffers.push_back(acquisition.acquired);
-    root.CopyOnWrite()->alloc_buffers = std::move(buffers);
-    scheduled->metadata.kernel_root = std::move(root);
+    for (const SyncAcquisition &acquisition : actions_.acquisitions) {
+      scheduled->metadata.tensor_allocs.push_back(
+          tl::MakeAllocTensorStmt(acquisition.acquired).as_or_throw<Bind>());
+    }
   }
 
   void InsertSyncPoints() {
@@ -3351,9 +3492,9 @@ private:
         continue;
       // Seed/drain the whole allocation once, even when several sync points
       // share it. Batched actions preserve the Cube's bank-major slot order.
-      Array<PrimExpr> iterations;
+      ffi::Array<PrimExpr> iterations;
       for (int version = 0; version < allocation.num_versions; ++version)
-        iterations.push_back(Integer(version));
+        iterations.push_back(IntImm::Int32(version));
       for (const Stmt &statement :
            MakeFlagActions(point, true, iterations, allocation.num_versions))
         prefix.push_back(
@@ -3380,7 +3521,8 @@ private:
 // ============================================================================
 // Kernel-level validation and scheduled-TIR rewrite
 // ============================================================================
-SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
+RegionStmt InsertKernelSync(const Stmt &kernel_body,
+                            ScheduledTIR scheduled_tir) {
   std::vector<std::shared_ptr<IRStructure>> &root = scheduled_tir.tree;
   int num_aiv_subcores = scheduled_tir.metadata.num_aiv_subcores.value_or(2);
   CoreMask vector_mask = VectorCoreMask(num_aiv_subcores);
@@ -3441,8 +3583,8 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
 // ============================================================================
 tvm::transform::Pass InsertSync() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) -> PrimFunc {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const tvm::transform::PassContext &) -> tirx::Function {
     return RewriteTilelangKernels(
         std::move(func), "InsertSync",
         [](const TilelangKernelContext &context) {
@@ -3451,7 +3593,7 @@ tvm::transform::Pass InsertSync() {
           return InsertKernelSync(context.root->body, std::move(scheduled_tir));
         });
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.InsertSync", {});
+  return CreateFunctionPass(pass_func, 0, "tl.InsertSync");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

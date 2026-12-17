@@ -2,296 +2,380 @@
  *  Lower allreduce to device implementable ir.
  * \file lower_thread_allreduce.cc
  */
-#include "op/builtin.h"
-#include "support/check.h"
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/cast.h>
-#include <tvm/s_tir/stmt.h>
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/support/gpu_thread_tag.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/target/target.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/tile/thread_scope.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
+#include <algorithm>
+#include <map>
+#include <string>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
-#include "runtime/thread_storage_scope.h"
-#include "tir/transforms/ir_utils.h"
-#include "tir/transforms/update_pointer_storage_scope.h"
+#include "op/builtin.h"
+#include "support/check.h"
+#include "support/memory_scope.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
+
 using namespace tirx;
 using namespace ffi;
 
-using runtime::StorageRank;
-using runtime::StorageScope;
+namespace {
+
+inline Optional<Var> GetBufferDataVar(const Any &data) {
+  if (auto var = data.as<Var>()) {
+    return var;
+  }
+  if (const auto *call = data.as<CallObj>();
+      call != nullptr && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+      call->args.size() == 1U) {
+    return call->args[0].as<Var>();
+  }
+  return std::nullopt;
+}
+
+inline bool IsSharedMemoryScope(const runtime::MemoryScope &scope) {
+  return scope == memory_scope::Shared() || scope == memory_scope::SharedDyn();
+}
 
 /*!
- * \brief collect the mapping from the buffer var to its allocate
+ * \brief Collect the mapping from shared tensor vars to their alloc_tensor
+ * bind.
  */
 class AllocateCollector : public StmtExprVisitor {
-
-private:
-  bool IsDynamicSharedMemory(Var buffer_var) {
-    StorageScope storage_scope = runtime::StorageScope::Create(
-        GetPtrStorageScope(std::move(buffer_var)));
-    return storage_scope.rank == runtime::StorageRank::kShared &&
-           storage_scope.tag == ".dyn";
-  }
-
-  bool IsStaticSharedMemory(Var buffer_var) {
-    StorageScope storage_scope = runtime::StorageScope::Create(
-        GetPtrStorageScope(std::move(buffer_var)));
-    return storage_scope.rank == runtime::StorageRank::kShared &&
-           storage_scope.tag.empty();
-  }
-
 public:
-  void VisitStmt_(const AllocBufferNode *op) final {
-    if (op->buffer.scope() == "metal.cooperative_tensor") {
-      StmtExprVisitor::VisitStmt_(op);
-      return;
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
+      if (auto tv = op->var.as<TensorVar>()) {
+        const runtime::MemoryScope &scope = tv.value().scope();
+        if (scope == memory_scope::MetalCooperativeTensor()) {
+          return StmtExprVisitor::Visit_(op);
+        }
+        if (scope == memory_scope::SharedDyn()) {
+          dyn_shmem_allocs_[tv.value().get()] = op;
+        }
+      }
     }
-    if (IsDynamicSharedMemory(op->buffer->data)) {
-      dyn_shmem_allocs_[op->buffer->data.get()] = op;
-    } else if (IsStaticSharedMemory(op->buffer->data)) {
-      static_shmem_allocs_[op->buffer->data.get()] = op;
-    }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
-  // The dynamic mapping from the original buffer var to its allocate
-  std::unordered_map<const VarNode *, const AllocBufferNode *>
-      dyn_shmem_allocs_;
-  // The static mapping from the original buffer var to its allocate
-  std::unordered_map<const VarNode *, const AllocBufferNode *>
-      static_shmem_allocs_;
+
+  // The dynamic mapping from the original tensor var to its alloc bind.
+  std::unordered_map<const VarObj *, const BindObj *> dyn_shmem_allocs_;
 };
 
 class ThreadAllreduceBuilder final : public StmtExprMutator {
 public:
-  explicit ThreadAllreduceBuilder(const TargetNode *target,
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit ThreadAllreduceBuilder(const TargetObj *target,
+                                  const Array<Var> &params,
                                   bool is_dynamic = false)
-      : target_(target),
-        warp_size_(
-            target->GetAttr<Integer>("thread_warp_size", 1).value().IntValue()),
-        max_num_threads_(target->GetAttr<Integer>("max_num_threads", -1)
-                             .value()
-                             .IntValue()) {
-    if (is_dynamic) {
-      shared_scope = "shared.dyn";
+      : target_(target), is_rocm_target_(target->kind->name == "rocm"),
+        warp_size_(static_cast<int>(
+            target->GetAttr<int64_t>("thread_warp_size", 1).value())),
+        max_num_threads_(static_cast<int>(
+            target->GetAttr<int64_t>("max_num_threads", -1).value())) {
+    shared_scope_ =
+        is_dynamic ? memory_scope::SharedDyn() : memory_scope::Shared();
+    shared_scope_name_ = shared_scope_.name();
+    for (const Var &param : params) {
+      if (param->ty.as<TensorTypeObj>() != nullptr) {
+        tensor_aliases_.Set(param, param);
+      }
     }
   }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent) {
-      thread_extents_.push_back(op);
-      Stmt ret = StmtExprMutator::VisitStmt_(op);
-      thread_extents_.pop_back();
-      return ret;
-    } else if (op->attr_key == s_tir::attr::reduce_scope) {
-      const CommReducerNode *combiner = op->node.as<CommReducerNode>();
-      ICHECK(combiner);
-      reduce_combiner_.push_back(combiner);
-      Stmt ret = StmtExprMutator::VisitStmt_(op);
-      reduce_combiner_.pop_back();
-      return ret;
-    } else {
-      return StmtExprMutator::VisitStmt_(op);
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (!op->op.same_as(tirx::launch_thread_op()) || op->args.empty()) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
+    const auto *tag_imm = op->args[0].as<StringImmObj>();
+    if (tag_imm == nullptr || tag_imm->value.starts_with("vthread")) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+    thread_extents_.push_back(op);
+    auto result = StmtExprMutator::Mutate_(op, inplace_mode);
+    thread_extents_.pop_back();
+    return result;
   }
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    op = stmt.as<EvaluateNode>();
-    const CallNode *call = op->value.as<CallNode>();
-    if (call && call->op.same_as(builtin::tvm_thread_allreduce())) {
+
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    Stmt stmt = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op));
+    op = stmt.as<EvaluateObj>();
+    const CallObj *call = op->value.as<CallObj>();
+    if (call != nullptr && call->op.same_as(tirx::gpu_thread_allreduce_op())) {
       return MakeAllreduce(call);
-    } else {
-      return stmt;
     }
-  }
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    auto node = Downcast<AllocBuffer>(StmtExprMutator::VisitStmt_(op));
-
-    if (auto it = alloc_remap_.find(node->buffer->data.get());
-        it != alloc_remap_.end()) {
-      Buffer buf = Downcast<Buffer>(it->second);
-      auto write_ptr = node.CopyOnWrite();
-      write_ptr->buffer = buf;
-
-      // Use volatile access to shared buffer.
-      // In the flat model, we emit an AttrStmt separately after this node
-      // rather than wrapping a body.
-    }
-    return std::move(node);
+    return stmt;
   }
 
-  Optional<Buffer> GetRemappedBuffer(const Buffer &buf) {
-    if (auto it = buf_remap_.find(buf.get()); it != buf_remap_.end()) {
-      return it->second;
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>(); call != nullptr) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return MutateAllocTensor(op, inplace_mode);
+      }
+      if (call->op.same_as(tirx::decl_tensor_op())) {
+        return MutateDeclTensor(op, call, inplace_mode);
+      }
     }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
 
-    if (auto it = var_remap_.find(buf->data.get()); it != var_remap_.end()) {
-      Buffer new_buf = buf;
-      new_buf.CopyOnWrite()->data = it->second;
-      buf_remap_[buf.get()] = new_buf;
-      return new_buf;
+  UnchangedOr<Stmt> MutateAllocTensor(const BindObj *op,
+                                      InplaceMode inplace_mode) {
+    tensor_aliases_.Set(op->var, op->var);
+    const VarObj *orig_data_ptr = op->var.get();
+    auto node = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op))
+                    .as_or_throw<Bind>();
+
+    if (auto it = alloc_remap_.find(orig_data_ptr); it != alloc_remap_.end()) {
+      return RemapAllocTensor(node, it->second);
     }
+    pending_alloc_tensors_.emplace_back(orig_data_ptr);
+    return node;
+  }
 
+  Stmt RemapAllocTensor(Bind node, const TensorVar &replacement) {
+    const CallObj *call = node->value.as<CallObj>();
+    DictAttrs annotations = call->attrs.has_value()
+                                ? call->attrs.value().as_or_throw<DictAttrs>()
+                                : DictAttrs();
+    if (IsSharedMemoryScope(replacement.scope())) {
+      annotations.CopyOnWrite()->dict.Set(tvm::tirx::attr::kVolatile.name,
+                                          true);
+    }
+    Array<Expr> args = call->args;
+    return Bind(replacement,
+                Call(replacement.ty(), tirx::alloc_tensor_op(), args,
+                     annotations, {replacement.ty()}, call->loc),
+                node->loc);
+  }
+
+  Optional<TensorVar> GetRemappedTensor(const TensorVar &buf) {
+    Var root = tensor_aliases_.Get(buf).value_or(buf);
+    if (auto it = allreduce_var_remap_.find(root.get());
+        it != allreduce_var_remap_.end()) {
+      return it->second.as_or_throw<TensorVar>();
+    }
     return std::nullopt;
   }
 
-  Stmt VisitStmt_(const DeclBufferNode *op) final {
-    auto node = Downcast<DeclBuffer>(StmtExprMutator::VisitStmt_(op));
-    if (auto buf = GetRemappedBuffer(node->buffer)) {
-      node.CopyOnWrite()->buffer = buf.value();
-    }
-    return std::move(node);
+  UnchangedOr<Stmt> MutateDeclTensor(const BindObj *op,
+                                     const CallObj *tensor_call,
+                                     InplaceMode inplace_mode) {
+    RegisterTensorAlias(op->var.as_or_throw<TensorVar>(), tensor_call->args[0]);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    if (auto it = load_remap_.find(op->buffer->data.get());
-        it != load_remap_.end()) {
-      for (const auto &index : op->indices) {
-        ICHECK(is_zero(index))
-            << "The index of buffer " << op->buffer << " is " << index;
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                InplaceMode inplace_mode) final {
+    const VarObj *allocation =
+        GetAllocationKey(op->source.as_or_throw<TensorVar>().get());
+    if (auto it = load_remap_.find(allocation); it != load_remap_.end()) {
+      for (const PrimExpr &index : op->indices) {
+        ICHECK(prim::IsZero(index))
+            << "The index of tensor " << op->source << " is " << index;
       }
       return it->second;
     }
 
-    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
+    TensorLoad load = StmtExprMutator::Mutate_(op, inplace_mode)
+                          .ValueOrUnchanged(GetRef<PrimExpr>(op))
+                          .as_or_throw<TensorLoad>();
 
-    if (auto opt = GetRemappedBuffer(load->buffer)) {
-      load.CopyOnWrite()->buffer = opt.value();
+    if (auto opt = GetRemappedTensor(load->source.as_or_throw<TensorVar>())) {
+      return TensorLoad(opt.value(), load->indices, load->loc);
     }
-    return std::move(load);
+    return load;
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                            InplaceMode inplace_mode) final {
+    const VarObj *allocation =
+        GetAllocationKey(op->dest.as_or_throw<TensorVar>().get());
+    TensorStore store = StmtExprMutator::Mutate_(op, inplace_mode)
+                            .ValueOrUnchanged(GetRef<Stmt>(op))
+                            .as_or_throw<TensorStore>();
 
-    if (auto opt = GetRemappedBuffer(store->buffer)) {
-      store.CopyOnWrite()->buffer = opt.value();
+    if (auto it = load_remap_.find(allocation); it != load_remap_.end()) {
+      const auto *replacement = it->second.as<TensorLoadObj>();
+      ICHECK(replacement != nullptr);
+      for (const PrimExpr &index : store->indices) {
+        ICHECK(prim::IsZero(index))
+            << "The index of tensor " << store->dest << " is " << index;
+      }
+      auto *writer = store.CopyOnWrite();
+      writer->dest = replacement->source.as_or_throw<TensorVar>();
+      writer->indices = replacement->indices;
+    } else if (auto opt =
+                   GetRemappedTensor(store->dest.as_or_throw<TensorVar>())) {
+      store.CopyOnWrite()->dest = opt.value();
     }
-    return std::move(store);
+    return store;
   }
 
 private:
-  // Thread entry
   struct ThreadEntry {
-    runtime::ThreadScope scope;
-    IterVar iv;
-    int extent{};
-    // comparator
+    support::GPUThreadTag scope;
+    Optional<PrimVar> var;
+    int extent{1};
+
     bool operator<(const ThreadEntry &other) const {
       return scope.dim_index < other.scope.dim_index;
     }
   };
 
-  // make allreduce.
-  Stmt MakeAllreduce(const CallNode *call) {
-    ICHECK(!reduce_combiner_.empty());
-    const CommReducerNode *combiner = reduce_combiner_.back();
-    size_t size = combiner->result.size();
-
-    const IntImmNode *size_of_args = call->args[0].as<IntImmNode>();
-    ICHECK(size_of_args) << call->args[0]->GetTypeKey();
-    ICHECK_EQ(size, size_of_args->value);
-    Array<PrimExpr> inits = combiner->identity_element;
-    std::vector<PrimExpr> values(size);
-    std::vector<DataType> types(size);
-    PrimExpr cond = call->args[size + 1];
-    for (size_t idx = 0; idx < size; ++idx) {
-      values[idx] = call->args[1 + idx];
-      if (!is_one(cond)) {
-        values[idx] = Select(cond, values[idx], inits[idx]);
-      }
-      types[idx] = values[idx].dtype();
+  static Array<PrimExpr> ApplyCombiner(const LambdaExpr &combiner,
+                                       const Array<PrimExpr> &lhs,
+                                       const Array<PrimExpr> &rhs) {
+    Array<Expr> arguments;
+    arguments.reserve(lhs.size() + rhs.size());
+    for (const PrimExpr &value : lhs) {
+      arguments.push_back(value);
     }
-    std::vector<Buffer> buffers(size);
+    for (const PrimExpr &value : rhs) {
+      arguments.push_back(value);
+    }
+    Expr result = combiner->Apply(arguments);
+    const auto *tuple = result.as<TupleObj>();
+    Array<Expr> fields = tuple != nullptr ? tuple->fields : Array<Expr>{result};
+    return fields.Map(
+        [](const Expr &value) { return value.as_or_throw<PrimExpr>(); });
+  }
+
+  Stmt MakeAllreduce(const CallObj *call) {
+    ICHECK_EQ(call->args.size(), 6U)
+        << "gpu_thread_allreduce expects 6 arguments, got "
+        << call->args.size();
+    LambdaExpr combiner = call->args[0].as_or_throw<LambdaExpr>();
+    const auto *inits_tuple = call->args[1].as<TupleObj>();
+    Array<Expr> inits = inits_tuple != nullptr ? inits_tuple->fields
+                                               : Array<Expr>{call->args[1]};
+    const auto *inputs_tuple = call->args[2].as<TupleObj>();
+    Array<Expr> inputs = inputs_tuple != nullptr ? inputs_tuple->fields
+                                                 : Array<Expr>{call->args[2]};
+    PrimExpr cond = call->args[3].as_or_throw<PrimExpr>();
+    const auto *destinations_tuple = call->args[4].as<TupleObj>();
+    Array<Expr> destinations = destinations_tuple != nullptr
+                                   ? destinations_tuple->fields
+                                   : Array<Expr>{call->args[4]};
+    const auto *thread_axes_tuple = call->args[5].as<TupleObj>();
+    Array<Expr> thread_axes = thread_axes_tuple != nullptr
+                                  ? thread_axes_tuple->fields
+                                  : Array<Expr>{call->args[5]};
+
+    size_t size = inputs.size();
+    ICHECK_EQ(inits.size(), size);
+    ICHECK_EQ(destinations.size(), size);
+
+    std::vector<PrimExpr> values;
+    values.reserve(size);
+    std::vector<PrimType> dtypes;
+    dtypes.reserve(size);
     for (size_t idx = 0; idx < size; ++idx) {
-      PrimExpr arg = call->args[2 + size + idx];
-      // Loads from boolean buffers may have cast nodes inserted by
-      // earlier passes.
-      if (auto cast = arg.as<CastNode>()) {
+      PrimExpr val = inputs[idx].as_or_throw<PrimExpr>();
+      if (!prim::IsOne(cond)) {
+        val = prim::Select(cond, val, inits[idx].as_or_throw<PrimExpr>());
+      }
+      dtypes.push_back(val.ty());
+      values.push_back(std::move(val));
+    }
+
+    std::vector<TensorVar> tensors;
+    tensors.reserve(size);
+    for (size_t idx = 0; idx < size; ++idx) {
+      PrimExpr arg = destinations[idx].as_or_throw<PrimExpr>();
+      // Loads from boolean tensors may have cast nodes inserted by earlier
+      // passes.
+      if (const auto *cast = arg.as<prim::CastObj>()) {
         arg = cast->value;
       }
-      buffers[idx] = Downcast<BufferLoad>(arg)->buffer;
+      tensors.push_back(
+          arg.as_or_throw<TensorLoad>()->source.as_or_throw<TensorVar>());
     }
 
-    std::unordered_set<const VarNode *> reduce_set;
-    for (size_t i = 2 + 2 * size; i < call->args.size(); ++i) {
-      const VarNode *v = call->args[i].as<VarNode>();
-      // The simply optimization replace a iteration variable with a constant
-      // when extent of the iteration is 1. As threaded IterVar always started
-      // from 0, we can just ignore this variable in this case.
-      if (v) {
-        reduce_set.insert(v);
+    std::unordered_set<const VarObj *> reduce_set;
+    for (const Expr &axis : thread_axes) {
+      if (auto var = axis.as<PrimVar>()) {
+        reduce_set.insert(var.value().get());
       } else {
-        ICHECK(call->args[i].as<IntImmNode>() &&
-               call->args[i].as<IntImmNode>()->value == 0)
-            << "arg" << i << "should be a VarNode or IntImmNode "
-            << "while it is " << call->args[i];
+        auto imm = axis.as<IntImmObj>();
+        ICHECK(imm != nullptr && IntImmVal(imm) == 0)
+            << "Reduction thread axis should be a PrimVar or zero IntImm, "
+               "while it is "
+            << axis;
       }
     }
 
     size_t nmatch = 0;
     std::vector<ThreadEntry> vred, vpar;
-    int reduce_dim_index = -1;
-    for (const AttrStmtNode *attr : thread_extents_) {
+    std::map<int, std::pair<ThreadEntry, bool>> thread_axes_by_dim;
+    for (const RegionStmtObj *launch : thread_extents_) {
       ThreadEntry e;
-      IterVar iv = Downcast<IterVar>(attr->node);
-      e.scope = runtime::ThreadScope::Create(iv->thread_tag);
-      e.iv = iv;
+      PrimVar var = launch->body_params[0].as_or_throw<PrimVar>();
+      String tag = launch->args[0].as_or_throw<StringImm>()->value;
+      ICHECK(!tag.starts_with("vthread"))
+          << "vthread do not work with cross thread reduction";
+      e.scope = support::GPUThreadTag::Parse(tag);
+      e.var = var;
       ICHECK_LE(e.scope.rank, 1);
       ICHECK_GE(e.scope.dim_index, 0)
           << "vthread do not work with cross thread reduction";
       if (e.scope.rank == 1) {
-        const auto *ptr = attr->value.as<IntImmNode>();
-        ICHECK(ptr) << "Need constant extent for reduce set " << iv;
-        e.extent = static_cast<int>(ptr->value);
-        // ignore variables equal to 0
-        if (e.extent == 1) {
-          continue;
-        }
-
-        if (reduce_set.count(iv->var.get())) {
-          bool already_exists = false;
-          for (const auto &entry : vred) {
-            if (entry.scope.dim_index == e.scope.dim_index) {
-              already_exists = true;
-              break;
-            }
-          }
-          if (!already_exists) {
-            vred.push_back(e);
-            ++nmatch;
-            reduce_dim_index = e.scope.dim_index;
-          }
-        } else {
-          bool already_exists = false;
-          for (const auto &entry : vpar) {
-            if (entry.scope.dim_index == e.scope.dim_index) {
-              already_exists = true;
-              break;
-            }
-          }
-          if (!already_exists) {
-            vpar.push_back(e);
-          }
+        auto ext_opt = AsConstInt(launch->args[1].as_or_throw<PrimExpr>());
+        ICHECK(ext_opt.has_value())
+            << "Need constant extent for reduce set " << var;
+        e.extent = static_cast<int>(*ext_opt);
+        bool is_reduce = reduce_set.count(var.get()) > 0;
+        nmatch += is_reduce ? 1U : 0U;
+        auto [it, inserted] = thread_axes_by_dim.emplace(
+            e.scope.dim_index, std::make_pair(e, is_reduce));
+        if (!inserted) {
+          ICHECK_EQ(it->second.first.extent, e.extent)
+              << "Incompatible extents for nested bindings of " << tag;
+          it->second.first = e;
+          it->second.second |= is_reduce;
         }
       }
     }
 
-    // remove reduce thread from parallel thread
-    if (reduce_dim_index != -1) {
-      for (size_t i = 0; i < vpar.size(); ++i) {
-        if (vpar[i].scope.dim_index == reduce_dim_index) {
-          vpar.erase(vpar.begin() + i);
-          break;
-        }
+    for (const auto &[dim, entry] : thread_axes_by_dim) {
+      (void)dim;
+      if (entry.first.extent != 1) {
+        (entry.second ? vred : vpar).push_back(entry.first);
       }
     }
 
@@ -299,30 +383,29 @@ private:
         << "Not all reduce index are presented in the context";
     std::sort(vred.begin(), vred.end());
     std::sort(vpar.begin(), vpar.end());
-    // the size of each index.
-    int reduce_extent, group_extent;
+
+    int reduce_extent = 1;
+    int group_extent = 1;
     PrimExpr reduce_index = FlattenThread(vred, &reduce_extent);
     PrimExpr group_index = FlattenThread(vpar, &group_extent);
 
-    // the longest contiguous reduce extent after flattening
+    // Longest contiguous reduce extent after flattening.
     int contiguous_reduce_extent = 1;
-    std::vector<std::tuple<int, int, bool>>
-        block_threads; // tuple(dim_index, extent, is_reduce)
+    std::vector<std::tuple<int, int, bool>> block_threads;
     for (const ThreadEntry &thr : vred) {
-      if (thr.scope.rank == 1) { // threadIdx
+      if (thr.scope.rank == 1) {
         block_threads.emplace_back(thr.scope.dim_index, thr.extent, true);
       }
     }
     for (const ThreadEntry &thr : vpar) {
-      if (thr.scope.rank == 1) { // threadIdx
+      if (thr.scope.rank == 1) {
         block_threads.emplace_back(thr.scope.dim_index, thr.extent, false);
       }
     }
-    // sort according to dim_index
     std::sort(block_threads.begin(), block_threads.end());
     for (auto &&thr_attr : block_threads) {
       auto [dim_index, extent, is_reduce] = thr_attr;
-      (void)dim_index; // https://gcc.gnu.org/bugzilla/show_bug.cgi?id=81767
+      (void)dim_index;
       if (is_reduce) {
         contiguous_reduce_extent *= extent;
       } else {
@@ -331,261 +414,235 @@ private:
     }
 
     std::vector<Stmt> seq;
-    std::vector<Buffer> new_alloc_bufs;
-    std::unordered_set<const BufferNode *> new_alloc_buf_set;
-    auto push_alloc_buf = [&](const Buffer &buf) {
+    std::vector<TensorVar> new_alloc_bufs;
+    std::unordered_set<const VarObj *> new_alloc_buf_set;
+    auto push_alloc_buf = [&](const TensorVar &buf) {
       if (new_alloc_buf_set.insert(buf.get()).second) {
         new_alloc_bufs.push_back(buf);
       }
     };
-    auto append_alloc_bufs = [&](const std::vector<Buffer> &bufs) {
-      for (const Buffer &buf : bufs) {
+    auto append_alloc_bufs = [&](const std::vector<TensorVar> &bufs) {
+      for (const TensorVar &buf : bufs) {
         push_alloc_buf(buf);
       }
     };
-    //
-    // This is an optimization. For small reduction sizes, it may be beneficial
-    // for a single warp to performance the entire reduction. No trips to shared
-    // memory and no cross warp synchronizations are required.
-    // The following code emits the reduction as follows:
-    //
-    // Allocate reduction vars v[i], i = 0..size-1
-    //
-    // for offset from WARP_SIZE to 1 by 2
-    //
-    //   a    <- load(v[i])
-    //   b    <- shuffle_down(load(v[i], offset))
-    //   v[i] <- reduction(a, b)
-    //
-    // broadcast results from lane 0 to all other lanes and store
-    // the final reduction result to the proper location.
-    //
-    // When the thread extent is multiple of warp size, we can use a two-stage
-    // warp-level reduction to optimize. This is implemented by applying the
-    // algorithm above twice.
-    //
-    // For example, suppose we want to use 512 threads to reduce 512 elements
-    // and the warp size is 32. In this case there are (512 / 32) = 16 warps.
-    // In the first stage, each of the 16 warps reduces 32 elements. So after
-    // the stage, we have 16 remaining elements to be reduced, one for each
-    // warp. We store the 16 elements in shared memory, and start the second
-    // stage. In the second stage we use the first 16 lanes of the first warp to
-    // reduce the remaining elements, and this reduction can also be optimized
-    // by shuffle_down warp-level primitives.
-    PrimExpr zero_index = make_const(reduce_index->dtype, 0);
 
-    if (IsWarpReduction(types, group_extent, reduce_extent,
+    PrimExpr zero_index = MakeZero(reduce_index.ty());
+
+    if (IsWarpReduction(dtypes, group_extent, reduce_extent,
                         contiguous_reduce_extent)) {
       std::vector<PrimExpr> reduce_results;
-      DataType mask_dtype = DataType::UInt(32);
-      PrimExpr mask = Call(mask_dtype, builtin::tvm_warp_activemask(), {});
+      PrimType mask_dtype =
+          is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32);
+      PrimExpr mask = Call(mask_dtype, tirx::gpu_warp_activemask_op(), {})
+                          .as_or_throw<PrimExpr>();
 
       if (reduce_extent <= warp_size_) {
-        std::tie(reduce_results, new_alloc_bufs) = MakeWarpAllreduce(
-            values, types, combiner, reduce_index, reduce_extent, group_index,
+        std::vector<TensorVar> local_bufs;
+        std::tie(reduce_results, local_bufs) = MakeWarpAllreduce(
+            values, dtypes, combiner, reduce_index, reduce_extent, group_index,
             mask, std::nullopt, &seq);
+        append_alloc_bufs(local_bufs);
+
+        Optional<TensorVar> mask_tensor =
+            (need_warp_shuffle_mask_ && !local_bufs.empty())
+                ? Optional<TensorVar>(local_bufs.back())
+                : std::nullopt;
 
         // Broadcast the reduction result from lane 0 to all other lanes.
-        // This avoids to emit predicated stores, as all threads are
-        // uniformly writing the same result.
         for (size_t i = 0; i < size; ++i) {
-          Buffer buf = Downcast<BufferLoad>(reduce_results[i])->buffer;
-          PrimExpr val = BufferLoad(buf, {zero_index});
-          ICHECK_EQ(val->dtype, types[i]);
-          PrimExpr splat =
-              WarpShuffle(builtin::tvm_warp_shuffle(), new_alloc_bufs.back(),
-                          val, reduce_extent * group_index);
-          seq.push_back(BufferStore(buf, splat, {zero_index}));
+          TensorVar buf = reduce_results[i]
+                              .as_or_throw<TensorLoad>()
+                              ->source.as_or_throw<TensorVar>();
+          PrimExpr val = TensorLoad(buf, {zero_index});
+          ICHECK_EQ(val.ty(), dtypes[i]);
+          PrimExpr splat = WarpShuffle(tirx::gpu_warp_shuffle_op(), mask_tensor,
+                                       val, reduce_extent * group_index);
+          seq.push_back(TensorStore(buf, {zero_index}, splat));
         }
       } else {
         int n_warps = reduce_extent / warp_size_;
-        std::vector<Buffer> local_bufs;
+        std::vector<TensorVar> local_bufs;
 
-        // 1. Create the staging buffer in shared memory.
-        std::vector<Buffer> staging_shared_bufs;
+        // 1. Create the staging tensor in shared memory.
+        std::vector<TensorVar> staging_shared_bufs;
         staging_shared_bufs.reserve(size);
         for (size_t i = 0; i < size; ++i) {
-          Buffer staging_shared_buf = decl_buffer(
-              /*shape=*/{make_const(reduce_index->dtype,
-                                    n_warps * group_extent)},
-              /*dtype=*/buffers[i]->dtype, /*name=*/"red_buf_staging",
-              /*storage_scope=*/shared_scope);
+          TensorVar staging_shared_buf(
+              "red_buf_staging",
+              TensorType({MakeConst(reduce_index.ty(), n_warps * group_extent)},
+                         tensors[i].dtype(), shared_scope_));
           staging_shared_bufs.push_back(staging_shared_buf);
           push_alloc_buf(staging_shared_buf);
         }
 
         // 2. First round of allreduce.
-        std::tie(reduce_results, local_bufs) =
-            MakeWarpAllreduce(values, types, combiner, reduce_index, warp_size_,
-                              group_index, mask, std::nullopt, &seq);
+        std::tie(reduce_results, local_bufs) = MakeWarpAllreduce(
+            values, dtypes, combiner, reduce_index, warp_size_, group_index,
+            mask, std::nullopt, &seq);
         append_alloc_bufs(local_bufs);
 
-        // 3. Write allreduce results to staging buffer.
-        std::vector<Stmt> write_staging_buf;
+        // 3. Write allreduce results to staging tensor.
+        Array<Stmt> write_staging_buf;
         write_staging_buf.reserve(size);
         for (size_t i = 0; i < size; ++i) {
-          push_alloc_buf(Downcast<BufferLoad>(reduce_results[i])->buffer);
-          write_staging_buf.push_back(BufferStore(
-              /*buffer=*/staging_shared_bufs[i],
-              /*value=*/reduce_results[i],
-              /*indices=*/
-              {group_index * n_warps + floordiv(reduce_index, warp_size_)}));
+          push_alloc_buf(reduce_results[i]
+                             .as_or_throw<TensorLoad>()
+                             ->source.as_or_throw<TensorVar>());
+          write_staging_buf.push_back(TensorStore(
+              staging_shared_bufs[i],
+              {group_index * n_warps + tvm::floordiv(reduce_index, warp_size_)},
+              reduce_results[i]));
         }
-        PrimExpr cond = floormod(reduce_index, warp_size_) == zero_index;
-        seq.push_back(IfThenElse(cond, SeqStmt::Flatten(write_staging_buf)));
-        seq.push_back(SyncThread(shared_scope));
+        PrimExpr cond = tvm::floormod(reduce_index, warp_size_) == zero_index;
+        seq.push_back(If(cond, SeqStmt(std::move(write_staging_buf))));
+        seq.push_back(SyncThread(shared_scope_name_));
 
-        // 4. Load staging buffer.
-        //    Second round of allreduce.
+        // 4. Load staging tensor and run second round of allreduce.
         for (size_t i = 0; i < size; ++i) {
-          values[i] =
-              BufferLoad(/*buffer=*/staging_shared_bufs[i],
-                         /*indices=*/{group_index * n_warps + reduce_index});
+          values[i] = TensorLoad(staging_shared_bufs[i],
+                                 {group_index * n_warps + reduce_index});
         }
         std::tie(reduce_results, local_bufs) = MakeWarpAllreduce(
-            values, types, combiner, reduce_index, n_warps, group_index, mask,
-            /*predicate=*/reduce_index <
-                make_const(reduce_index->dtype, n_warps),
-            &seq);
+            values, dtypes, combiner, reduce_index, n_warps, group_index, mask,
+            reduce_index < MakeConst(reduce_index.ty(), n_warps), &seq);
         append_alloc_bufs(local_bufs);
 
-        // 5. Create shared memory buffer(s) of `group_extent` elements, storing
-        // the allreduce results so each thread can access.
-        std::vector<Stmt> write_result;
+        // 5. Create shared memory tensor(s) of `group_extent` elements so each
+        // thread can access the allreduce result.
+        Array<Stmt> write_result;
         write_result.reserve(size);
         for (size_t i = 0; i < size; ++i) {
-          push_alloc_buf(Downcast<BufferLoad>(reduce_results[i])->buffer);
-          Buffer broadcast_shared_buf = decl_buffer(
-              /*shape=*/{make_const(reduce_index->dtype, group_extent)},
-              /*dtype=*/buffers[i]->dtype, /*name=*/"red_result",
-              /*storage_scope=*/shared_scope);
-          push_alloc_buf(broadcast_shared_buf);
-          write_result.push_back(BufferStore(broadcast_shared_buf,
-                                             reduce_results[i], {group_index}));
-          // Update `reduce_results`, pointing to the value loaded from the
-          // shared memory buffer.
-          reduce_results[i] = BufferLoad(broadcast_shared_buf, {group_index});
+          push_alloc_buf(reduce_results[i]
+                             .as_or_throw<TensorLoad>()
+                             ->source.as_or_throw<TensorVar>());
+          TensorVar broadcast_shared_buf(
+              "red_result",
+              TensorType({MakeConst(reduce_index.ty(), group_extent)},
+                         tensors[i].dtype(), shared_scope_));
+          write_result.push_back(TensorStore(broadcast_shared_buf,
+                                             {group_index}, reduce_results[i]));
+          reduce_results[i] = TensorLoad(broadcast_shared_buf, {group_index});
         }
-        seq.push_back(IfThenElse(reduce_index == zero_index,
-                                 SeqStmt::Flatten(write_result)));
-        seq.push_back(SyncThread(shared_scope));
+        seq.push_back(
+            If(reduce_index == zero_index, SeqStmt(std::move(write_result))));
+        seq.push_back(SyncThread(shared_scope_name_));
       }
 
       // Write back allreduce results and update existing allocations.
       for (size_t i = 0; i < size; ++i) {
-        ICHECK(!load_remap_.count(buffers[i]->data.get()));
-        Buffer buf = Downcast<BufferLoad>(reduce_results[i])->buffer;
-        ICHECK_EQ(reduce_results[i]->dtype, types[i]);
-        load_remap_[buffers[i]->data.get()] = reduce_results[i];
-
-        alloc_remap_[buffers[i]->data.get()] = buf;
-        var_remap_[buffers[i]->data.get()] = buf->data;
-        buf_remap_[buffers[i].get()] = buf;
+        const VarObj *alloc_key = GetAllocationKey(tensors[i].get());
+        ICHECK(!load_remap_.count(alloc_key));
+        TensorVar buf = reduce_results[i]
+                            .as_or_throw<TensorLoad>()
+                            ->source.as_or_throw<TensorVar>();
+        ICHECK_EQ(reduce_results[i].ty(), dtypes[i]);
+        load_remap_.insert_or_assign(alloc_key, reduce_results[i]);
+        alloc_remap_.insert_or_assign(alloc_key, buf);
+        allreduce_var_remap_.insert_or_assign(alloc_key, buf);
+        allreduce_var_remap_.insert_or_assign(tensors[i].get(), buf);
       }
     } else {
-      std::vector<Buffer> shared_bufs(size);
+      Array<TensorVar> shared_bufs;
+      shared_bufs.reserve(size);
       if (reduce_extent == 1) {
-        // special case, no reduction is needed.
-        std::vector<Stmt> stores;
+        // Special case: no reduction is needed.
+        Array<Stmt> stores;
         stores.reserve(size);
         for (size_t i = 0; i < size; ++i) {
-          stores.emplace_back(BufferStore(buffers[i], values[i], {0}));
+          stores.push_back(
+              TensorStore(tensors[i], {IntImm::Int32(0)}, values[i]));
         }
-        return SeqStmt::Flatten(stores);
+        return SeqStmt(std::move(stores));
       }
-      // This sync is necessary because there might be incomplete read of
-      // previous iteration on the same buffer.
-      seq.emplace_back(SyncThread(shared_scope));
+      // Sync before writing to prevent hazards with prior iterations.
+      seq.emplace_back(SyncThread(shared_scope_name_));
       for (size_t idx = 0; idx < size; ++idx) {
-        shared_bufs[idx] = decl_buffer(
-            {IntImm(group_index->dtype, group_extent * reduce_extent)},
-            types[idx], "red_buf" + std::to_string(idx), shared_scope);
-        push_alloc_buf(shared_bufs[idx]);
-        seq.emplace_back(
-            BufferStore(shared_bufs[idx], values[idx],
-                        {BufIndex(reduce_index, group_index, reduce_extent)}));
+        TensorVar shared_buf(
+            "red_buf" + std::to_string(idx),
+            TensorType(
+                {MakeConst(group_index.ty(), group_extent * reduce_extent)},
+                dtypes[idx], shared_scope_));
+        shared_bufs.push_back(shared_buf);
+        seq.emplace_back(TensorStore(
+            shared_buf, {BufIndex(reduce_index, group_index, reduce_extent)},
+            values[idx]));
       }
-      seq.emplace_back(SyncThread(shared_scope));
+      seq.emplace_back(SyncThread(shared_scope_name_));
       seq.emplace_back(MakeBufAllreduce(
-          combiner, types, shared_bufs, reduce_index, group_index,
+          combiner, dtypes, shared_bufs, reduce_index, group_index,
           reduce_extent, group_extent, contiguous_reduce_extent));
       for (size_t idx = 0; idx < size; ++idx) {
-        ICHECK(!load_remap_.count(buffers[idx]->data.get()));
-        BufferLoad load(shared_bufs[idx],
-                        {BufIndex(make_zero(reduce_index.dtype()), group_index,
+        const VarObj *alloc_key = GetAllocationKey(tensors[idx].get());
+        ICHECK(!load_remap_.count(alloc_key));
+        TensorLoad load(shared_bufs[idx],
+                        {BufIndex(MakeZero(reduce_index.ty()), group_index,
                                   reduce_extent)});
-        ICHECK_EQ(load->dtype, types[idx]);
-        load_remap_[buffers[idx]->data.get()] = load;
-        alloc_remap_[buffers[idx]->data.get()] = shared_bufs[idx];
-        var_remap_[buffers[idx]->data.get()] = shared_bufs[idx]->data;
-        buf_remap_[buffers[idx].get()] = shared_bufs[idx];
+        ICHECK_EQ(load.ty(), dtypes[idx]);
+        load_remap_.insert_or_assign(alloc_key, load);
+        alloc_remap_.insert_or_assign(alloc_key, shared_bufs[idx]);
+        allreduce_var_remap_.insert_or_assign(alloc_key, shared_bufs[idx]);
+        allreduce_var_remap_.insert_or_assign(tensors[idx].get(),
+                                              shared_bufs[idx]);
       }
     }
 
-    // Fix all local allocations as all statements are built.
-    Stmt body = SeqStmt::Flatten(seq);
-    std::vector<Stmt> alloc_stmts;
-    for (const Buffer &buf : new_alloc_bufs) {
-      alloc_stmts.push_back(AllocBuffer(buf));
+    Array<Stmt> alloc_stmts;
+    alloc_stmts.reserve(new_alloc_bufs.size() + seq.size());
+    for (const TensorVar &buf : new_alloc_bufs) {
+      alloc_stmts.push_back(Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(),
+                                           {}, DictAttrs(), {buf.ty()})));
     }
-    alloc_stmts.push_back(body);
-    body = SeqStmt::Flatten(alloc_stmts);
-
-    return body;
+    for (const Stmt &s : seq) {
+      alloc_stmts.push_back(s);
+    }
+    return SeqStmt(std::move(alloc_stmts));
   }
 
-  std::pair<std::vector<PrimExpr>, std::vector<Buffer>>
-  MakeWarpAllreduce(std::vector<PrimExpr> src_values,                //
-                    std::vector<DataType> dtypes,                    //
-                    const CommReducerNode *combiner,                 //
-                    const PrimExpr &reduce_index, int reduce_extent, //
-                    const PrimExpr &group_index,                     //
-                    const PrimExpr &mask,
-                    const Optional<PrimExpr> &predicate, //
-                    std::vector<Stmt> *seq) {
-    int n_buffers = src_values.size();
+  std::pair<std::vector<PrimExpr>, std::vector<TensorVar>> MakeWarpAllreduce(
+      std::vector<PrimExpr> src_values, std::vector<PrimType> dtypes,
+      const LambdaExpr &combiner, const PrimExpr &reduce_index,
+      int reduce_extent, const PrimExpr &group_index, const PrimExpr &mask,
+      const Optional<PrimExpr> &predicate, std::vector<Stmt> *seq) {
+    (void)group_index;
+    static const auto local_scope = runtime::MemoryScope::Get("local");
+    size_t n_tensors = src_values.size();
 
-    std::vector<Buffer> shared_bufs;
-    std::vector<Buffer> local_bufs;
-    shared_bufs.reserve(n_buffers);
+    std::vector<TensorVar> shared_bufs;
+    std::vector<TensorVar> local_bufs;
+    shared_bufs.reserve(n_tensors);
 
-    // This is the index to the reduction variable, one reduction
-    // variable per warp. Local scope seems easier to reason without
-    // relying on a pattern match pass to fix it later.
-    Array<PrimExpr> zero_indices = {0};
-    Array<PrimExpr> shape = {1};
+    Array<PrimExpr> zero_indices = {IntImm::Int32(0)};
+    Array<PrimExpr> shape = {IntImm::Int32(1)};
 
-    std::vector<Stmt> load_values;
-    load_values.reserve(n_buffers);
-    for (int idx = 0; idx < n_buffers; ++idx) {
-      shared_bufs.push_back(decl_buffer(
-          shape, dtypes[idx], "red_buf" + std::to_string(idx), "local"));
+    Array<Stmt> load_values;
+    load_values.reserve(n_tensors);
+    for (size_t idx = 0; idx < n_tensors; ++idx) {
+      shared_bufs.emplace_back("red_buf" + std::to_string(idx),
+                               TensorType(shape, dtypes[idx], local_scope));
       load_values.push_back(
-          BufferStore(shared_bufs[idx], src_values[idx], zero_indices));
+          TensorStore(shared_bufs[idx], zero_indices, src_values[idx]));
 
-      // Uses a local variable to store the shuffled data.  Later
-      // on, an allocation will be built for this local variable.
-      local_bufs.push_back(
-          decl_buffer(shape, dtypes[idx], "t" + std::to_string(idx), "local"));
+      // Uses a local variable to store the shuffled data.
+      local_bufs.emplace_back("t" + std::to_string(idx),
+                              TensorType(shape, dtypes[idx], local_scope));
     }
 
-    if (predicate.defined()) {
-      seq->push_back(
-          IfThenElse(predicate.value(), SeqStmt::Flatten(load_values)));
+    if (predicate.has_value()) {
+      seq->push_back(If(predicate.value(), SeqStmt(std::move(load_values))));
     } else {
-      seq->insert(seq->end(), load_values.begin(), load_values.end());
+      for (const Stmt &s : load_values) {
+        seq->push_back(s);
+      }
     }
 
-    // The mask for this reducer, as this reducer may sit inside
-    // a divergent control flow. Here it uses a variable to cache the current
-    // active channels.
-    Optional<Buffer> mask_buffer;
+    // Cache active lane mask before divergent control flow.
+    Optional<TensorVar> mask_tensor;
     if (need_warp_shuffle_mask_) {
-      mask_buffer = decl_buffer(shape, mask->dtype, "mask", "local");
-      seq->emplace_back(BufferStore(mask_buffer.value(), mask, zero_indices));
-      // Push the buffer description.  Later this will have an
-      // allocation built for it.
-      local_bufs.push_back(mask_buffer.value());
+      mask_tensor =
+          TensorVar("mask", TensorType(shape, mask.ty(), local_scope));
+      seq->emplace_back(TensorStore(mask_tensor.value(), zero_indices, mask));
+      local_bufs.push_back(mask_tensor.value());
     }
 
     // Emit reductions within a warp.
@@ -594,130 +651,106 @@ private:
       start_offset *= 2;
     }
     for (int offset = start_offset; offset > 0; offset /= 2) {
-      // Load reduction values, no synchronization needed.
       Array<PrimExpr> a, b;
-      for (int i = 0; i < n_buffers; ++i) {
-        const Buffer &shared_buf = shared_bufs[i];
-        BufferLoad val(shared_buf, zero_indices);
-        ICHECK_EQ(val->dtype, dtypes[i]);
+      a.reserve(n_tensors);
+      b.reserve(n_tensors);
+      for (size_t i = 0; i < n_tensors; ++i) {
+        const TensorVar &shared_buf = shared_bufs[i];
+        TensorLoad val(shared_buf, zero_indices);
+        ICHECK_EQ(val.ty(), dtypes[i]);
         a.push_back(val);
 
-        // __shfl_*sync calls shall not appear in if_then_else expressions
-        // as this is causing extra divergency. E.g.
-        //
-        // v1 = (v2 < v3) ? v3 : __shfl_sync(mask, v1, 0);
-        //
-        // behaves differently from
-        //
-        // int t = __shfl_sync(mask, v1, 0);
-        // v1 = (v2 < v3) ? v3 : t;
-        //
-        // The former may cause dead lock as there is a divergent
-        // branch with a warp sync call inside.
-        PrimExpr other = WarpShuffle(builtin::tvm_warp_shuffle_down(),
-                                     mask_buffer, val, offset);
-        const Buffer &local_buf = local_bufs[i];
-        Stmt s = BufferStore(local_buf, other, zero_indices);
-        seq->push_back(s);
+        PrimExpr other = WarpShuffle(tirx::gpu_warp_shuffle_down_op(),
+                                     mask_tensor, val, IntImm::Int32(offset));
+        const TensorVar &local_buf = local_bufs[i];
+        seq->push_back(TensorStore(local_buf, zero_indices, other));
 
-        BufferLoad load = BufferLoad(local_buf, zero_indices);
-        ICHECK_EQ(load->dtype, dtypes[i]);
+        TensorLoad load(local_buf, zero_indices);
+        ICHECK_EQ(load.ty(), dtypes[i]);
         b.push_back(load);
       }
 
-      // Do reductions.
-      Array<PrimExpr> ret = (*combiner)(a, b);
+      Array<PrimExpr> ret = ApplyCombiner(combiner, a, b);
 
-      // Store the reduction result to itself.
-      std::vector<Stmt> stores;
-      stores.reserve(n_buffers);
-      for (int i = 0; i < n_buffers; ++i) {
-        const Buffer &buf = shared_bufs[i];
-        stores.push_back(BufferStore(buf, ret[i], zero_indices));
+      Array<Stmt> stores;
+      stores.reserve(n_tensors);
+      for (size_t i = 0; i < n_tensors; ++i) {
+        stores.push_back(TensorStore(shared_bufs[i], zero_indices, ret[i]));
       }
 
-      // During the sub-warp reduction, values from inactive threads could be
-      // read, which is an undefined behavior according to the cuda document.
-      //
-      // In practice, the return value are usually 0, which does no harm to sum
-      // reduction. However, the result can be incorrect in max or prod
-      // reduction. Therefore an additional range check has to be performed to
-      // ensure the correctness.
       if (offset * 2 > reduce_extent) {
-        PrimExpr cond = reduce_index + offset < reduce_extent;
-        seq->push_back(IfThenElse(cond, SeqStmt::Flatten(stores)));
+        PrimExpr cond = reduce_index + MakeConst(reduce_index.ty(), offset) <
+                        MakeConst(reduce_index.ty(), reduce_extent);
+        seq->push_back(If(cond, SeqStmt(std::move(stores))));
       } else {
-        seq->push_back(SeqStmt::Flatten(stores));
+        seq->push_back(SeqStmt(std::move(stores)));
       }
     }
 
     std::vector<PrimExpr> reduce_results;
-    reduce_results.reserve(n_buffers);
-    for (int i = 0; i < n_buffers; ++i) {
-      reduce_results.push_back(BufferLoad(shared_bufs[i], zero_indices));
+    reduce_results.reserve(n_tensors);
+    for (size_t i = 0; i < n_tensors; ++i) {
+      reduce_results.push_back(TensorLoad(shared_bufs[i], zero_indices));
     }
 
-    std::vector<Buffer> alloc_bufs;
-    alloc_bufs.reserve(shared_bufs.size() + local_bufs.size());
-    alloc_bufs.insert(alloc_bufs.end(), shared_bufs.begin(), shared_bufs.end());
-    alloc_bufs.insert(alloc_bufs.end(), local_bufs.begin(), local_bufs.end());
-    return {reduce_results, alloc_bufs};
+    return {std::move(reduce_results), std::move(local_bufs)};
   }
 
-  // make allreduce.
-  Stmt MakeBufAllreduce(const CommReducerNode *combiner,
-                        const std::vector<DataType> &types,
-                        const Array<Buffer> &shared_bufs, PrimExpr reduce_index,
-                        PrimExpr group_index, int reduce_extent,
-                        int group_extent, int contiguous_reduce_extent) {
-    // Get next power of two
+  Stmt MakeBufAllreduce(const LambdaExpr &combiner,
+                        const std::vector<PrimType> &dtypes,
+                        const Array<TensorVar> &shared_bufs,
+                        PrimExpr reduce_index, PrimExpr group_index,
+                        int reduce_extent, int group_extent,
+                        int contiguous_reduce_extent) {
+    // Get next power of two.
     int reduce_align = 1;
     while (reduce_extent > reduce_align) {
       reduce_align = reduce_align << 1;
     }
     ICHECK_GT(reduce_align, 1);
-    std::vector<Stmt> seq;
+    Array<Stmt> seq;
 
     size_t size = shared_bufs.size();
     PrimExpr buf_index = BufIndex(reduce_index, group_index, reduce_extent);
-    // make reduction
+
     auto fload = [&](int offset) {
       Array<PrimExpr> a, b;
+      a.reserve(size);
+      b.reserve(size);
       for (size_t i = 0; i < size; ++i) {
-        BufferLoad b_load(
+        TensorLoad b_load(
             shared_bufs[i],
-            {BufIndex(reduce_index + offset, group_index, reduce_extent)});
-        ICHECK_EQ(b_load->dtype, types[i]);
+            {BufIndex(reduce_index + MakeConst(reduce_index.ty(), offset),
+                      group_index, reduce_extent)});
+        ICHECK_EQ(b_load.ty(), dtypes[i]);
         b.push_back(b_load);
 
-        BufferLoad a_load(shared_bufs[i], {buf_index});
-        ICHECK_EQ(a_load->dtype, types[i]);
+        TensorLoad a_load(shared_bufs[i], {buf_index});
+        ICHECK_EQ(a_load.ty(), dtypes[i]);
         a.push_back(a_load);
       }
-      Array<PrimExpr> ret = (*combiner)(a, b);
-      return ret;
+      return ApplyCombiner(combiner, a, b);
     };
     auto fstore = [&](const Array<PrimExpr> &ret) {
-      std::vector<Stmt> stores(size);
+      Array<Stmt> stores;
+      stores.reserve(size);
       for (size_t i = 0; i < size; ++i) {
-        stores[i] = BufferStore(shared_bufs[i], ret[i], {buf_index});
+        stores.push_back(TensorStore(shared_bufs[i], {buf_index}, ret[i]));
       }
-      return SeqStmt::Flatten(stores);
+      return SeqStmt(std::move(stores));
     };
-    auto freduce = [&](int offset) {
-      auto ret = fload(offset);
-      return fstore(ret);
-    };
-    // Step one, check for
+    auto freduce = [&](int offset) { return fstore(fload(offset)); };
+
+    // Step one: boundary condition reduction if not a power of two.
     if (reduce_align > reduce_extent) {
-      // reduction with the boundary condition
       reduce_align = reduce_align >> 1;
-      PrimExpr cond = reduce_index < (reduce_extent - reduce_align);
-      seq.emplace_back(IfThenElse(cond, freduce(reduce_align)));
-      seq.emplace_back(SyncThread(shared_scope));
+      PrimExpr cond = reduce_index < MakeConst(reduce_index.ty(),
+                                               reduce_extent - reduce_align);
+      seq.push_back(If(cond, freduce(reduce_align)));
+      seq.push_back(SyncThread(shared_scope_name_));
     }
 
-    // normal synchronization
+    // Normal cross-warp synchronization.
     bool warp_align =
         group_extent == 1 || contiguous_reduce_extent % warp_size_ == 0;
     while (reduce_align > contiguous_reduce_extent ||
@@ -726,236 +759,366 @@ private:
         break;
       }
       reduce_align = reduce_align >> 1;
-      PrimExpr cond = reduce_index < reduce_align;
-      seq.emplace_back(IfThenElse(cond, freduce(reduce_align)));
-      seq.emplace_back(SyncThread(shared_scope));
+      PrimExpr cond = reduce_index < MakeConst(reduce_index.ty(), reduce_align);
+      seq.push_back(If(cond, freduce(reduce_align)));
+      seq.push_back(SyncThread(shared_scope_name_));
     }
-    // in warp synchronization.
+
+    // In-warp synchronization using exact active participant mask.
     if (reduce_align > 1) {
-      PrimExpr in_warp_cond = reduce_index < (reduce_align >> 1);
+      PrimExpr in_warp_cond =
+          reduce_index < MakeConst(reduce_index.ty(), reduce_align >> 1);
 
-      Var active_mask("allreduce_active_mask", DataType::UInt(32));
-      Var participant_mask("allreduce_participant_mask", DataType::UInt(32));
+      PrimType buf_mask_dtype =
+          is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32);
+      PrimVar active_mask("allreduce_active_mask", buf_mask_dtype);
+      PrimVar participant_mask("allreduce_participant_mask", buf_mask_dtype);
 
-      std::vector<Stmt> in_warp_seq;
-
+      Array<Stmt> in_warp_seq;
       while (reduce_align > 1) {
         reduce_align = reduce_align >> 1;
+        Array<PrimExpr> loads = fload(reduce_align);
 
-        // freduce can read/write to the same memory location.  For
-        // example, with reduce_align of 4, threadIdx 3 reads from
-        // memory location 7 as threadIdx 7 is writing to it.
-        // Therefore, we need to separate out the load from the store
-        // with a memory barrier in-between.  This isn't necessary for
-        // the earlier normal synchronization, because those are each
-        // protected by an if-statement.  The if-statement is avoided
-        // here to reduce thread divergence.
-        auto loads = fload(reduce_align);
-
-        Array<Var> in_warp_local_vars;
-        for (auto expr : loads) {
-          Var var("w_" + std::to_string(reduce_align) + "_" +
-                      std::to_string(in_warp_local_vars.size()),
-                  expr->dtype);
+        Array<PrimExpr> in_warp_local_vars;
+        Array<Stmt> step_stmts;
+        in_warp_local_vars.reserve(size);
+        step_stmts.reserve(size + 3);
+        for (size_t i = 0; i < size; ++i) {
+          PrimVar var("w_" + std::to_string(reduce_align) + "_" +
+                          std::to_string(i),
+                      loads[i].ty());
           in_warp_local_vars.push_back(var);
+          step_stmts.push_back(Bind(var, loads[i]));
         }
-
-        std::vector<Stmt> in_let_statement;
-        in_let_statement.emplace_back(SyncWarp(participant_mask));
-        in_let_statement.emplace_back(
-            fstore({in_warp_local_vars.begin(), in_warp_local_vars.end()}));
-        in_let_statement.emplace_back(SyncWarp(participant_mask));
-
-        Stmt body = SeqStmt::Flatten(in_let_statement);
-        for (size_t i = 0; i < size; i++) {
-          body = SeqStmt({tirx::Bind(in_warp_local_vars[i], loads[i]), body});
-        }
-        in_warp_seq.push_back(body);
+        step_stmts.push_back(SyncWarp(participant_mask));
+        step_stmts.push_back(fstore(in_warp_local_vars));
+        step_stmts.push_back(SyncWarp(participant_mask));
+        in_warp_seq.push_back(SeqStmt(std::move(step_stmts)));
       }
 
-      Stmt warp_body = SeqStmt::Flatten(in_warp_seq);
+      SeqStmt warp_body(std::move(in_warp_seq));
 
       PrimExpr active_mask_value =
-          Call(DataType::UInt(64), tl::activemask(), {});
-      PrimExpr participant_mask_value = Call(
-          DataType::UInt(64), tl::ballot_sync(), {active_mask, in_warp_cond});
+          Call(PrimType::UInt(64), tl::activemask(), {})
+              .as_or_throw<PrimExpr>();
+      PrimExpr participant_mask_value =
+          Call(PrimType::UInt(64), tl::ballot_sync(),
+               {active_mask, in_warp_cond})
+              .as_or_throw<PrimExpr>();
 
-      seq.emplace_back(
-          tirx::Bind(active_mask, Cast(DataType::UInt(32), active_mask_value)));
-      seq.emplace_back(tirx::Bind(
-          participant_mask, Cast(DataType::UInt(32), participant_mask_value)));
-      seq.emplace_back(IfThenElse(in_warp_cond, warp_body));
-      seq.emplace_back(SyncThread(shared_scope));
+      seq.push_back(Bind(active_mask, is_rocm_target_
+                                          ? active_mask_value
+                                          : prim::cast(active_mask_value,
+                                                       PrimType::UInt(32))));
+      seq.push_back(Bind(participant_mask,
+                         is_rocm_target_ ? participant_mask_value
+                                         : prim::cast(participant_mask_value,
+                                                      PrimType::UInt(32))));
+      seq.push_back(If(in_warp_cond, std::move(warp_body)));
+      seq.push_back(SyncThread(shared_scope_name_));
     }
-    return SeqStmt::Flatten(seq);
+    return SeqStmt(std::move(seq));
   }
-  // Flatten the thread index.
-  // Also return a warp number,
+
   PrimExpr FlattenThread(const std::vector<ThreadEntry> &tvec,
                          int *out_total_extent) {
     int &total_extent = *out_total_extent;
     total_extent = 1;
     if (tvec.empty()) {
-      return make_zero(DataType::Int(32));
+      return IntImm::Int32(0);
     }
 
-    PrimExpr ret;
-    for (const ThreadEntry &e : tvec) {
-      if (ret.defined()) {
-        ret = ret + e.iv->var * total_extent;
-      } else {
-        ICHECK_EQ(total_extent, 1);
-        ret = e.iv->var;
-      }
+    PrimExpr ret = tvec.front().var.value();
+    total_extent = tvec.front().extent;
+    for (size_t i = 1; i < tvec.size(); ++i) {
+      const ThreadEntry &e = tvec[i];
+      ret = ret + e.var.value() * MakeConst(e.var.value().ty(), total_extent);
       total_extent *= e.extent;
     }
     return ret;
   }
-  // The local buffer index.
+
   PrimExpr BufIndex(PrimExpr reduce_index, const PrimExpr &group_index,
                     int reduce_extent) {
-    if (!is_zero(group_index)) {
-      return analyzer_.Simplify(group_index * reduce_extent + reduce_index);
-    } else {
-      return reduce_index;
+    if (!prim::IsZero(group_index)) {
+      return analyzer_->Simplify(
+          group_index * MakeConst(group_index.ty(), reduce_extent) +
+          reduce_index);
     }
+    return reduce_index;
   }
 
-  // sync thread op.
-  static Stmt SyncThread(const std::string &sync) {
-    return Evaluate(Call(DataType::Int(32), builtin::tvm_storage_sync(),
-                         {StringImm(sync)}));
+  static Stmt SyncThread(const String &sync) {
+    return Evaluate(
+        Call(PrimType::Void(), tirx::gpu_storage_sync_op(), {StringImm(sync)})
+            .as_or_throw<PrimExpr>());
   }
 
-  // sync warp op.
   static Stmt SyncWarp(PrimExpr mask) {
-    return Evaluate(Call(DataType::Void(), tl::sync_warp(), {std::move(mask)}));
+    return Evaluate(Call(PrimType::Void(), tl::sync_warp(), {std::move(mask)}));
   }
 
-  // Emit warp shuffle  calls.
-  PrimExpr WarpShuffle(const Op &op, const Optional<Buffer> &mask_buffer,
+  PrimExpr WarpShuffle(const Op &op, const Optional<TensorVar> &mask_tensor,
                        const PrimExpr &val, PrimExpr delta_or_lane) {
-    Array<PrimExpr> indices = {0};
-    PrimExpr mask;
-    if (mask_buffer.defined()) {
-      mask = BufferLoad(mask_buffer.value(), indices);
+    Array<PrimExpr> indices = {IntImm::Int32(0)};
+    PrimExpr mask{UnsafeInit{}};
+    if (need_warp_shuffle_mask_ && mask_tensor.has_value()) {
+      mask = TensorLoad(mask_tensor.value(), indices);
     } else {
-      mask = IntImm(DataType::Int(32), 0);
+      mask =
+          MakeZero(is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32));
     }
-    PrimExpr width = IntImm(DataType::Int(32), warp_size_);
-    Array<PrimExpr> args{mask, val, std::move(delta_or_lane), width, width};
-    return Call(val.dtype(), op, args);
+    PrimExpr width = IntImm::Int32(warp_size_);
+    Array<Expr> args{mask, val, std::move(delta_or_lane), width, width};
+    return Call(val.ty(), op, std::move(args)).as_or_throw<PrimExpr>();
   }
 
-  // Check if we can use warp level reduction.
-  //
-  // Note: The ROCm backend will only have warp reductions for now.
-  // Also, the warp/wavefront size differs (64 on rocm, 32 on cuda and metal).
-  bool IsWarpReduction(const std::vector<DataType> &types, int group_extent,
+  bool IsWarpReduction(const std::vector<PrimType> &dtypes, int group_extent,
                        int reduce_extent, int contiguous_reduce_extent) {
-    if ((target_->kind->name != "cuda") && (target_->kind->name != "rocm") &&
-        (target_->kind->name != "metal")) {
+    const bool is_rocm_target = target_->kind->name == "rocm";
+    if ((target_->kind->name != "cuda") && !is_rocm_target &&
+        (target_->kind->name != "metal") && (target_->kind->name != "webgpu")) {
       return false;
     }
 
-    need_warp_shuffle_mask_ = target_->kind->name != "metal";
+    need_warp_shuffle_mask_ =
+        target_->kind->name != "metal" && target_->kind->name != "webgpu";
 
-    // rocm only supports 32 bit operands for shuffling at the moment
-    if ((target_->kind->name == "rocm") &&
-        (std::any_of(types.begin(), types.end(), [](DataType ty) {
-          if (ty.is_fixed_length_vector())
-            return ty.bits() * ty.lanes() != 32;
+    // ROCm only supports 32-bit operands for shuffling at the moment.
+    if (is_rocm_target &&
+        std::any_of(dtypes.begin(), dtypes.end(), [](const PrimType &ty) {
+          int lanes = ty.lanes();
+          if (lanes > 1) {
+            return ty.bits() * lanes != 32;
+          }
           return ty.bits() != 32;
-        }))) {
-      return false;
-    }
-
-    // Supported types:
-    // {u}int, {u}long, {u}long long, float, double, half/half2
-    if (std::any_of(types.begin(), types.end(), [](DataType ty) {
-          if (ty.is_float16())
-            return ty.lanes() > 2;
-          if (ty.is_fixed_length_vector())
-            return true;
-          return ty.bytes() < 4 || ty.bytes() > 8;
         })) {
       return false;
     }
+
+    // Supported types: {u}int, {u}long, {u}long long, float, double, half/half2
+    if (std::any_of(dtypes.begin(), dtypes.end(), [](const PrimType &ty) {
+          int lanes = ty.lanes();
+          if (ty.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
+            return lanes > 2;
+          }
+          if (lanes > 1) {
+            return true;
+          }
+          size_t bytes = ty.StorageBytes();
+          return bytes < 4 || bytes > 8;
+        })) {
+      return false;
+    }
+
     if (thread_extents_.empty()) {
       return false;
     }
 
-    // reduce region must be contiguous.
+    // Reduce region must be contiguous.
     if (contiguous_reduce_extent != reduce_extent) {
       return false;
     }
 
-    // whether reduce_extent and group_extent are valid for warp reduction.
-    if (target_->kind->name == "rocm") {
+    if (is_rocm_target) {
       return reduce_extent == warp_size_;
-    } else {
-      if (reduce_extent == 1) {
-        return false; // no need to warp reduce
-      } else {
-        bool is_subwarp_reduction = warp_size_ % reduce_extent == 0;
-        bool is_multiwarp_reduction =
-            max_num_threads_ != -1 &&
-            max_num_threads_ <= warp_size_ * warp_size_ &&
-            reduce_extent % warp_size_ == 0;
-        if (is_subwarp_reduction || is_multiwarp_reduction) {
-          return true;
-        } else {
-          return group_extent == 1 && reduce_extent <= warp_size_;
-        }
-      }
+    }
+    if (reduce_extent == 1) {
+      return false;
+    }
+    bool is_subwarp_reduction = warp_size_ % reduce_extent == 0;
+    bool is_multiwarp_reduction = max_num_threads_ != -1 &&
+                                  max_num_threads_ <= warp_size_ * warp_size_ &&
+                                  reduce_extent % warp_size_ == 0;
+    if (is_subwarp_reduction || is_multiwarp_reduction) {
+      return true;
+    }
+    return group_extent == 1 && reduce_extent <= warp_size_;
+  }
+
+  void RegisterTensorAlias(TensorVar tensor, const Expr &data) {
+    Var root = tensor;
+    if (auto source = GetBufferDataVar(data);
+        source.has_value() &&
+        source.value()->ty.as<TensorTypeObj>() != nullptr) {
+      auto source_root = tensor_aliases_.Get(source.value());
+      ICHECK(source_root.has_value())
+          << "Tensor alias source " << source.value()->name
+          << " must be registered before its DeclTensor alias";
+      root = source_root.value();
+    }
+    tensor_aliases_.Set(tensor, root);
+  }
+
+  const TargetObj *target_{nullptr};
+  bool is_rocm_target_{false};
+  runtime::MemoryScope shared_scope_;
+  String shared_scope_name_;
+  int warp_size_{1};
+  int max_num_threads_{-1};
+  bool need_warp_shuffle_mask_{false};
+
+  std::vector<const RegionStmtObj *> thread_extents_;
+  std::unordered_map<const VarObj *, PrimExpr> load_remap_;
+  sym::Analyzer analyzer_;
+
+public:
+  const VarObj *GetAllocationKey(const VarObj *tensor) const {
+    if (tensor->ty.as<TensorTypeObj>() != nullptr) {
+      Var var = GetRef<Var>(tensor);
+      return tensor_aliases_.Get(var).value_or(var).get();
+    }
+    return tensor;
+  }
+
+  std::unordered_map<const VarObj *, TensorVar> alloc_remap_;
+  std::unordered_map<const VarObj *, Var> allreduce_var_remap_;
+  std::vector<const VarObj *> pending_alloc_tensors_;
+  Map<Var, Var> tensor_aliases_;
+};
+
+/*!
+ * \brief Post-processing pass to apply deferred remappings for flat IR.
+ */
+class DeferredRemapper : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  DeferredRemapper(
+      const std::unordered_map<const VarObj *, TensorVar> &alloc_remap,
+      const std::unordered_map<const VarObj *, Var> &var_remap,
+      const Map<Var, Var> &tensor_aliases,
+      const std::vector<const VarObj *> &pending)
+      : alloc_remap_(alloc_remap), allreduce_var_remap_(var_remap),
+        tensor_aliases_(tensor_aliases) {
+    for (const VarObj *ptr : pending) {
+      pending_set_.insert(ptr);
     }
   }
 
-  // The target.
-  const TargetNode *target_ = nullptr;
-  // The shared scope.
-  String shared_scope = "shared";
-  // The warp size of the device.
-  int warp_size_{1};
-  // The maximum number of threads of the device. "-1" denotes unknown.
-  int max_num_threads_{-1};
-  // A boolean indicating if the target supports warp-level masking.
-  bool need_warp_shuffle_mask_{};
+  bool HasPendingRemaps() const {
+    for (const VarObj *ptr : pending_set_) {
+      if (alloc_remap_.count(ptr)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-  // surrounding scope of thread extent.
-  std::vector<const AttrStmtNode *> thread_extents_;
-  std::vector<const CommReducerNode *> reduce_combiner_;
-  // The load remap
-  std::unordered_map<const VarNode *, PrimExpr> load_remap_;
-  // Allocate remap
-  std::unordered_map<const VarNode *, Buffer> alloc_remap_;
-  // BufferVar remap
-  std::unordered_map<const VarNode *, Var> var_remap_;
-  // Buffer remap
-  std::unordered_map<const BufferNode *, Buffer> buf_remap_;
-  // Internal analyzer
-  arith::Analyzer analyzer_;
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>(); call != nullptr) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return MutateAllocTensor(op, inplace_mode);
+      }
+      if (call->op.same_as(tirx::decl_tensor_op())) {
+        return MutateDeclTensor(op, inplace_mode);
+      }
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+private:
+  UnchangedOr<Stmt> MutateAllocTensor(const BindObj *op,
+                                      InplaceMode inplace_mode) {
+    auto node = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op))
+                    .as_or_throw<Bind>();
+    const VarObj *data_ptr = op->var.get();
+    if (pending_set_.count(data_ptr)) {
+      if (auto it = alloc_remap_.find(data_ptr); it != alloc_remap_.end()) {
+        const TensorVar &replacement = it->second;
+        const CallObj *call = node->value.as<CallObj>();
+        DictAttrs annotations =
+            call->attrs.has_value()
+                ? call->attrs.value().as_or_throw<DictAttrs>()
+                : DictAttrs();
+        if (IsSharedMemoryScope(replacement.scope())) {
+          annotations.CopyOnWrite()->dict.Set(tvm::tirx::attr::kVolatile.name,
+                                              true);
+        }
+        return Bind(replacement,
+                    Call(replacement.ty(), tirx::alloc_tensor_op(), call->args,
+                         annotations, {replacement.ty()}, call->loc),
+                    node->loc);
+      }
+    }
+    return node;
+  }
+
+  UnchangedOr<Stmt> MutateDeclTensor(const BindObj *op,
+                                     InplaceMode inplace_mode) {
+    const VarObj *root = tensor_aliases_.Get(op->var).value_or(op->var).get();
+    if (pending_set_.count(root) && alloc_remap_.count(root)) {
+      return Evaluate(0);
+    }
+    auto node = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op))
+                    .as_or_throw<Bind>();
+    if (auto new_buf = GetRemappedTensor(node->var.as_or_throw<TensorVar>())) {
+      const CallObj *call = node->value.as<CallObj>();
+      return Bind(new_buf.value(),
+                  Call(new_buf.value().ty(), tirx::decl_tensor_op(),
+                       {call->args[0]}, call->attrs, {new_buf.value().ty()},
+                       call->loc),
+                  node->loc);
+    }
+    return node;
+  }
+
+  Optional<TensorVar> GetRemappedTensor(const TensorVar &buf) {
+    Var root = tensor_aliases_.Get(buf).value_or(buf);
+    if (auto it = allreduce_var_remap_.find(root.get());
+        it != allreduce_var_remap_.end()) {
+      return it->second.as_or_throw<TensorVar>();
+    }
+    return std::nullopt;
+  }
+
+  const std::unordered_map<const VarObj *, TensorVar> &alloc_remap_;
+  const std::unordered_map<const VarObj *, Var> &allreduce_var_remap_;
+  const Map<Var, Var> &tensor_aliases_;
+  std::unordered_set<const VarObj *> pending_set_;
 };
 
+} // namespace
+
 namespace transform {
+
 using namespace tirx::transform;
 
 tvm::transform::Pass LowerThreadAllreduce() {
-  auto pass_func = [](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    AllocateCollector collector;
-    collector(f->body);
-    bool is_dynamic = collector.dyn_shmem_allocs_.size() > 1;
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    auto collector = ffi::make_object<AllocateCollector>();
+    collector->Visit(f->body);
+    bool is_dynamic = collector->dyn_shmem_allocs_.size() > 1;
+
+    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
+    ICHECK(target.has_value())
+        << "LowerThreadAllreduce: Require the target attribute";
+    const TargetObj *target_node = target.value().get();
 
     auto *n = f.CopyOnWrite();
-    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    ICHECK(target.defined())
-        << "LowerThreadAllreduce: Require the target attribute";
-    const TargetNode *target_node = target.as<TargetNode>();
-    ThreadAllreduceBuilder thread_all_reduce(target_node, is_dynamic);
-    n->body = thread_all_reduce(n->body);
+    auto thread_all_reduce = ffi::make_object<ThreadAllreduceBuilder>(
+        target_node, f->params, is_dynamic);
+    n->body = thread_all_reduce->Mutate(n->body, InplaceMode::kDisallow)
+                  .ValueOrUnchanged(n->body);
+
+    auto remapper = ffi::make_object<DeferredRemapper>(
+        thread_all_reduce->alloc_remap_,
+        thread_all_reduce->allreduce_var_remap_,
+        thread_all_reduce->tensor_aliases_,
+        thread_all_reduce->pending_alloc_tensors_);
+    if (remapper->HasPendingRemaps()) {
+      n->body = remapper->Mutate(n->body, InplaceMode::kDisallow)
+                    .ValueOrUnchanged(n->body);
+    }
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LowerThreadAllreduce", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.LowerThreadAllreduce");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

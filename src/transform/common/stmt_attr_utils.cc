@@ -1,0 +1,377 @@
+/*!
+ * \file stmt_attr_utils.cc
+ * \brief Implementation of RenewStmtDefs, MakeStmtUnique,
+ *        PropagateRenewedVarAnnotations, and SubstituteTensorRegion.
+ */
+#include "stmt_attr_utils.h"
+
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/reflection/accessor.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/tirx/layout.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
+
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "op/utils.h"
+#include "support/check.h"
+
+namespace tvm {
+namespace tl {
+
+using namespace tirx;
+using namespace ffi;
+
+namespace {
+
+/*!
+ * \brief Clone every locally-defined Var (Bind, For, RegionStmt::body_params,
+ *        RegionStmt::result_vars, prim::Let, LambdaExpr) inside a Stmt and
+ *        remap all uses inside its scope, ensuring strict SSA when subtrees
+ *        are duplicated across prologue/body/epilogue, peeled iterations,
+ *        unrolled loops, or warp-specialized branches.
+ *
+ * Free variables defined outside \p stmt are preserved untouched.
+ */
+class StmtDefRenewer : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static Stmt Renew(const Stmt &stmt,
+                    std::vector<std::pair<Var, Var>> *out_var_remaps) {
+    auto renewer = make_object<StmtDefRenewer>(out_var_remaps);
+    renewer->scope_frames_.emplace_back();
+    Stmt out =
+        renewer->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+    renewer->PopScopeFrame();
+    return out;
+  }
+
+  explicit StmtDefRenewer(std::vector<std::pair<Var, Var>> *out_var_remaps)
+      : out_var_remaps_(out_var_remaps) {}
+
+private:
+  using SavedBinding = std::pair<const VarObj *, Optional<Var>>;
+
+  void PushScopeFrame() { scope_frames_.emplace_back(); }
+
+  void PopScopeFrame() {
+    ICHECK(!scope_frames_.empty());
+    auto &frame = scope_frames_.back();
+    for (auto it = frame.rbegin(); it != frame.rend(); ++it) {
+      if (it->second.has_value()) {
+        var_remap_.insert_or_assign(it->first, it->second.value());
+      } else {
+        var_remap_.erase(it->first);
+      }
+    }
+    scope_frames_.pop_back();
+  }
+
+  void RecordBinding(const Var &old_var, const Var &new_var) {
+    ICHECK(!scope_frames_.empty());
+    Optional<Var> prev;
+    if (auto it = var_remap_.find(old_var.get()); it != var_remap_.end()) {
+      prev = it->second;
+    }
+    scope_frames_.back().emplace_back(old_var.get(), std::move(prev));
+    var_remap_.insert_or_assign(old_var.get(), new_var);
+    if (out_var_remaps_ != nullptr) {
+      out_var_remaps_->emplace_back(old_var, new_var);
+    }
+  }
+
+  Optional<Var> LookupVar(const Var &v) const {
+    if (auto it = var_remap_.find(v.get()); it != var_remap_.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+
+  Type MutateType(const Type &ty) {
+    if (ty.as<PrimTypeObj>() != nullptr) {
+      return ty;
+    }
+    auto mutated_u = Mutate(AnyView(ty), InplaceMode::kDisallow);
+    return mutated_u.IsUnchanged()
+               ? ty
+               : std::move(mutated_u).ValueUnchecked().cast<Type>();
+  }
+
+  Var CloneDefVar(const Var &old_var) {
+    Type new_ty = MutateType(old_var->ty);
+    return old_var.CopyWithType(std::move(new_ty));
+  }
+
+  Map<String, Any> MutateAnnotationsMap(const Map<String, Any> &annos,
+                                        bool *out_changed) {
+    return MutateAnnotationsMapWith(
+        annos,
+        [this](const Expr &e) {
+          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+        },
+        [this](const Var &v) { return LookupVar(v); }, out_changed);
+  }
+
+  UnchangedOr<Any> Mutate(AnyView value, InplaceMode mode) final {
+    if (const auto *lam = value.as<LambdaExprObj>()) {
+      PushScopeFrame();
+      Array<Var> new_vars;
+      new_vars.reserve(lam->vars.size());
+      for (const Var &v : lam->vars) {
+        Var nv = CloneDefVar(v);
+        RecordBinding(v, nv);
+        new_vars.push_back(std::move(nv));
+      }
+      Expr new_body =
+          Mutate(lam->body, InplaceMode::kDisallow).ValueOrUnchanged(lam->body);
+      PopScopeFrame();
+      return Expr(
+          LambdaExpr(std::move(new_vars), std::move(new_body), lam->loc));
+    }
+    if (const auto *compose = value.as<ComposeLayoutObj>()) {
+      auto tile_u =
+          Mutate(AnyView(compose->tile_layout), InplaceMode::kDisallow);
+      if (!tile_u.IsUnchanged()) {
+        TileLayout new_tile =
+            std::move(tile_u).ValueUnchecked().cast<TileLayout>();
+        if (!new_tile.same_as(compose->tile_layout)) {
+          return tirx::Layout(ComposeLayout(
+              compose->per_element, compose->swizzle_len, compose->atom_len,
+              std::move(new_tile), compose->swizzle_inner));
+        }
+      }
+      return Unchanged();
+    }
+    return StmtExprMutator::Mutate(value, mode);
+  }
+
+  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode mode) final {
+    (void)mode;
+    if (auto it = var_remap_.find(op); it != var_remap_.end()) {
+      return Expr(it->second);
+    }
+    return Unchanged();
+  }
+
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op, InplaceMode mode) final {
+    (void)mode;
+    PushScopeFrame();
+    Array<Stmt> new_seq;
+    new_seq.reserve(op->seq.size());
+    bool changed = false;
+    for (const Stmt &s : op->seq) {
+      Stmt ns = Mutate(s, InplaceMode::kDisallow).ValueOrUnchanged(s);
+      changed = changed || !ns.same_as(s);
+      new_seq.push_back(std::move(ns));
+    }
+    PopScopeFrame();
+    if (!changed) {
+      return Unchanged();
+    }
+    return SeqStmt(std::move(new_seq), op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode mode) final {
+    (void)mode;
+    Expr new_value =
+        Mutate(op->value, InplaceMode::kDisallow).ValueOrUnchanged(op->value);
+    Var new_var = op->var->ty.same_as(op->value->ty)
+                      ? op->var.CopyWithType(new_value->ty)
+                      : CloneDefVar(op->var);
+    RecordBinding(op->var, new_var);
+    return Bind(std::move(new_var), std::move(new_value), op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
+    (void)mode;
+    PrimExpr new_begin =
+        Mutate(op->begin, InplaceMode::kDisallow).ValueOrUnchanged(op->begin);
+    PrimExpr new_end =
+        Mutate(op->end, InplaceMode::kDisallow).ValueOrUnchanged(op->end);
+    PrimExpr new_step =
+        Mutate(op->step, InplaceMode::kDisallow).ValueOrUnchanged(op->step);
+    PushScopeFrame();
+    PrimVar new_var = op->var.CopyWithSuffix("");
+    RecordBinding(op->var, new_var);
+    SeqStmt new_body =
+        Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
+    PopScopeFrame();
+    return For(std::move(new_var), std::move(new_begin), std::move(new_end),
+               std::move(new_step), op->kind, std::move(new_body),
+               op->annotations, op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
+    (void)mode;
+    Array<Expr> new_args;
+    new_args.reserve(op->args.size());
+    bool args_changed = false;
+    for (const Expr &arg : op->args) {
+      Expr na = Mutate(arg, InplaceMode::kDisallow).ValueOrUnchanged(arg);
+      args_changed = args_changed || !na.same_as(arg);
+      new_args.push_back(std::move(na));
+    }
+
+    PushScopeFrame();
+    Array<Var> new_body_params;
+    new_body_params.reserve(op->body_params.size());
+    for (const Var &p : op->body_params) {
+      Var np = CloneDefVar(p);
+      RecordBinding(p, np);
+      new_body_params.push_back(std::move(np));
+    }
+    // Mutate body statements directly inside this region's scope frame so any
+    // TensorVar allocations bound at the top of op->body are visible when
+    // renewing Var-keyed region annotations (e.g. barrier_init, layout_map).
+    Array<Stmt> new_seq;
+    new_seq.reserve(op->body->seq.size());
+    bool body_changed = false;
+    for (const Stmt &s : op->body->seq) {
+      Stmt ns = Mutate(s, InplaceMode::kDisallow).ValueOrUnchanged(s);
+      body_changed = body_changed || !ns.same_as(s);
+      new_seq.push_back(std::move(ns));
+    }
+    SeqStmt new_body =
+        body_changed ? SeqStmt(std::move(new_seq), op->body->loc) : op->body;
+
+    bool attrs_changed = false;
+    Map<String, Any> new_attrs_dict =
+        MutateAnnotationsMap(op->attrs->dict, &attrs_changed);
+    PopScopeFrame();
+
+    Array<Var> new_result_vars;
+    new_result_vars.reserve(op->result_vars.size());
+    for (const Var &rv : op->result_vars) {
+      Var nrv = CloneDefVar(rv);
+      RecordBinding(rv, nrv);
+      new_result_vars.push_back(std::move(nrv));
+    }
+
+    if (!args_changed && !attrs_changed && op->body_params.empty() &&
+        op->result_vars.empty() && !body_changed) {
+      return Unchanged();
+    }
+    return RegionStmt(op->op, std::move(new_args), std::move(new_body_params),
+                      attrs_changed ? DictAttrs(std::move(new_attrs_dict))
+                                    : op->attrs,
+                      std::move(new_body), std::move(new_result_vars), op->loc);
+  }
+
+  UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *op,
+                                InplaceMode mode) final {
+    (void)mode;
+    PrimExpr new_val =
+        Mutate(op->value, InplaceMode::kDisallow).ValueOrUnchanged(op->value);
+    PushScopeFrame();
+    Var new_var = CloneDefVar(op->var);
+    RecordBinding(op->var, new_var);
+    PrimExpr new_body =
+        Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
+    PopScopeFrame();
+    return prim::Let(std::move(new_var), std::move(new_val),
+                     std::move(new_body), op->loc);
+  }
+
+  std::unordered_map<const VarObj *, Var> var_remap_;
+  std::vector<std::vector<SavedBinding>> scope_frames_;
+  std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
+};
+
+} // namespace
+
+Stmt RenewStmtDefs(const Stmt &stmt,
+                   std::vector<std::pair<Var, Var>> *out_var_remaps) {
+  return StmtDefRenewer::Renew(stmt, out_var_remaps);
+}
+
+Stmt MakeStmtUnique(Stmt stmt) {
+  std::unordered_set<const StmtObj *> seen;
+  auto visit = [&](const Stmt &node,
+                   ffi::StructuralMutatorObj *mutator) -> ffi::Any {
+    bool repeated = !seen.insert(node.get()).second;
+    auto result =
+        mutator->DefaultMutateExpected(node, InplaceMode::kDisallow).value();
+    if (!repeated || !result.UnchangedOrSameAs(node)) {
+      return result;
+    }
+    static const ffi::reflection::TypeAttrColumn shallow_copy(
+        ffi::type_attr::kShallowCopy);
+    return shallow_copy[node->type_index()].cast<ffi::Function>()(node);
+  };
+  auto keep_expr = [](const Expr &, ffi::StructuralMutatorObj *) {
+    return ffi::Unchanged();
+  };
+  return ffi::StructuralMutate(std::move(stmt), visit, keep_expr).cast<Stmt>();
+}
+
+bool PropagateRenewedVarAnnotations(
+    const std::vector<std::pair<Var, Var>> &remaps, Map<String, Any> *annos) {
+  if (remaps.empty() || annos == nullptr || annos->empty()) {
+    return false;
+  }
+  bool changed = false;
+  Array<String> keys;
+  keys.reserve(annos->size());
+  for (const auto &[k, _] : *annos) {
+    keys.push_back(k);
+  }
+  for (const String &k : keys) {
+    Any v = annos->at(k);
+    auto opt_map = v.as<Map<Any, Any>>();
+    if (!opt_map.has_value() || opt_map.value().empty()) {
+      continue;
+    }
+    if ((*opt_map.value().begin()).first.as<VarObj>() == nullptr) {
+      continue;
+    }
+    Map<Any, Any> updated = opt_map.value();
+    bool map_changed = false;
+    for (const auto &[old_var, new_var] : remaps) {
+      if (old_var.same_as(new_var)) {
+        continue;
+      }
+      if (auto val = updated.Get(Any(old_var))) {
+        updated.Set(Any(new_var), val.value());
+        map_changed = true;
+      }
+    }
+    if (map_changed) {
+      annos->Set(k, std::move(updated));
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+TensorRegion SubstituteTensorRegion(const TensorRegion &reg,
+                                    const Map<Var, PrimExpr> &vmap) {
+  if (vmap.empty()) {
+    return reg;
+  }
+  bool changed = false;
+  Array<Range> new_ranges;
+  new_ranges.reserve(reg->region.size());
+  for (const Range &r : reg->region) {
+    PrimExpr nb = SubstituteMap(r->begin, vmap);
+    PrimExpr ne = SubstituteMap(r->extent, vmap);
+    if (!nb.same_as(r->begin) || !ne.same_as(r->extent)) {
+      changed = true;
+      new_ranges.push_back(Range::FromMinExtent(nb, ne, r->loc));
+    } else {
+      new_ranges.push_back(r);
+    }
+  }
+  if (!changed) {
+    return reg;
+  }
+  return TensorRegion(reg->source, std::move(new_ranges), reg->ty, reg->loc);
+}
+
+} // namespace tl
+} // namespace tvm

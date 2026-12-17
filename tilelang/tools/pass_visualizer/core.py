@@ -1,5 +1,5 @@
 """Core helpers for the pass visualizer: load a user TileLang kernel, capture
-real compiler-pass executions, and render a PrimFunc's SBlock structure tree.
+real compiler-pass executions, and render a Function's RegionStmt structure tree.
 
 ``StructureTreePassInstrument`` observes the canonical CUDA lowering prologue
 through TVM's ``PassInstrument`` API.  The visualizer therefore follows the
@@ -19,10 +19,10 @@ import io
 import logging
 from dataclasses import dataclass
 
-from tilelang import tvm as tvm
-from tvm import tirx
-from tvm.tirx import PrimFunc, SBlock
-from tvm.target import Target
+import tvm_tirx
+from tvm_tirx import ir, tirx
+from tvm_tirx.tirx import Function
+from tvm_tirx.target import Target
 
 from tilelang.backend import create_backend_context
 from tilelang.jit import JITImpl
@@ -59,31 +59,31 @@ def discover_jit_kernels(module) -> dict[str, JITImpl]:
     return found
 
 
-def kernel_to_tir(kernel, **kwargs) -> tirx.PrimFunc:
-    """Elaborate a kernel into its un-lowered PrimFunc (TIR).
+def kernel_to_tir(kernel, **kwargs) -> Function:
+    """Elaborate a kernel into its un-lowered Function (TIR).
 
     Accepts three forms:
       * JITImpl  (@tilelang.jit)        -> .get_tir(**kwargs)
-      * a factory callable (@T.prim_func wrapper returning a PrimFunc) -> call it
-      * a PrimFunc already                -> returned as-is
+      * a factory callable (@T.prim_func wrapper returning a Function) -> call it
+      * a Function already              -> returned as-is
     """
     if isinstance(kernel, JITImpl):
         return kernel.get_tir(**kwargs)
-    if isinstance(kernel, tirx.PrimFunc):
+    if isinstance(kernel, Function):
         return kernel
     if callable(kernel):
         func = kernel(**kwargs)
-        if not isinstance(func, tirx.PrimFunc):
+        if not isinstance(func, Function):
             raise SystemExit(
-                f"Factory returned {type(func).__name__}, expected a PrimFunc. Make sure the function returns the inner @T.prim_func."
+                f"Factory returned {type(func).__name__}, expected a tirx.Function. Make sure the function returns the inner @T.prim_func."
             )
         return func
     raise SystemExit(f"Don't know how to turn {type(kernel).__name__} into TIR.")
 
 
-def build_module(func: tirx.PrimFunc, target: str | Target = "auto"):
-    """Wrap a PrimFunc into an IRModule and resolve the (target, target_host) pair."""
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+def build_module(func: Function, target: str | Target = "auto"):
+    """Wrap a Function into an IRModule and resolve the (target, target_host) pair."""
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
 
     context = create_backend_context(target)
     return mod, context.target
@@ -100,7 +100,7 @@ def _fmt_shape(shape) -> list:
 
 
 def _fmt_buffer(buf) -> str:
-    return f"Buffer({buf.name}, shape={_fmt_shape(buf.shape)}, dtype={buf.dtype}, scope={buf.scope()})"
+    return f"Tensor({buf.name}, shape={_fmt_shape(buf.shape)}, dtype={buf.dtype}, scope={buf.scope()})"
 
 
 def _layout_fields(obj) -> list[tuple[str, object]] | None:
@@ -150,37 +150,33 @@ def _print_annotation_value(val, indent: str) -> None:
     print(f"{indent}{val}")
 
 
-def _print_sblock(blk: SBlock, indent: str) -> None:
-    """Print one SBlock's stored fields, then recurse into its body."""
-    print(f"{indent}SBlock({blk.name_hint!r})")
+def _print_region(reg: ir.RegionStmt, indent: str) -> None:
+    """Print one RegionStmt's stored fields, then recurse into its body."""
+    op_name = reg.op.name if isinstance(reg.op, ir.Op) else str(reg.op)
+    print(f"{indent}RegionStmt({op_name!r})")
     inner = indent + "    "
-    print(f"{inner}├─ iter_vars    → {[iv.var.name for iv in blk.iter_vars]}")
-    print(f"{inner}├─ reads        → {[r.buffer.name for r in blk.reads]}")
-    print(f"{inner}├─ writes       → {[w.buffer.name for w in blk.writes]}")
-    if blk.alloc_buffers:
-        print(f"{inner}├─ alloc_buffers → ({len(blk.alloc_buffers)})")
-        for buf in blk.alloc_buffers:
-            print(f"{inner}│      {_fmt_buffer(buf)}")
-    else:
-        print(f"{inner}├─ alloc_buffers → []")
-    print(f"{inner}├─ match_buffers → {[m.buffer.name for m in blk.match_buffers]}")
-    print(f"{inner}├─ init?        → {blk.init is not None}")
-    if blk.annotations:
-        print(f"{inner}├─ annotations  →")
-        items = list(blk.annotations.items())
+    print(f"{inner}├─ body_params  → {[p.name for p in reg.body_params]}")
+    if reg.args:
+        print(f"{inner}├─ args         → {list(reg.args)}")
+    if reg.result_vars:
+        print(f"{inner}├─ result_vars  → {[v.name for v in reg.result_vars]}")
+    attrs = reg.attrs.dict if reg.attrs is not None else {}
+    if attrs:
+        print(f"{inner}├─ attrs        →")
+        items = list(attrs.items())
         for j, (k, v) in enumerate(items):
             last = j == len(items) - 1
             conn = "└─" if last else "├─"
             # Map / Layout / Fragment values expand; scalars stay inline.
             if (hasattr(v, "items") and not isinstance(v, str)) or _layout_fields(v):
                 print(f"{inner}│   {conn} {k} →")
-                _print_annotation_value(v, inner + ("│       " if not last else "│       "))
+                _print_annotation_value(v, inner + "│       ")
             else:
                 print(f"{inner}│   {conn} {k} = {v}")
     else:
-        print(f"{inner}├─ annotations  → {{}}")
+        print(f"{inner}├─ attrs        → {{}}")
     print(f"{inner}└─ body")
-    _walk_stmt(blk.body, inner + "       ")
+    _walk_stmt(reg.body, inner + "       ")
 
 
 # Positional-arg -> field-name schema for each tile op, taken from the C++
@@ -247,31 +243,29 @@ def _print_tileop(call, opname: str, indent: str) -> None:
 
 
 def _walk_stmt(node, indent: str) -> None:
-    """Descend the Stmt tree, printing structural nodes and recursing into SBlocks.
+    """Descend the Stmt tree, printing structural nodes and recursing into RegionStmts.
 
     Only nesting-bearing nodes are expanded; leaf statements are summarized on one
-    line so the SBlock nesting stays the visible backbone of the tree.
+    line so the RegionStmt nesting stays the visible backbone of the tree.
     """
-    from tvm import tirx
-
-    if isinstance(node, tirx.SBlockRealize):
-        _walk_stmt(node.block, indent)
-    elif isinstance(node, SBlock):
-        _print_sblock(node, indent)
-    elif isinstance(node, tirx.AttrStmt):
-        # launch_thread / sblock_attr / kWarpSpecializationScope ... — show key+value, descend.
-        if node.attr_key == "thread_extent":
-            label = f"launch_thread {node.node.var.name} (extent={node.value})"
-            print(f"{indent}AttrStmt[{label}]")
+    if isinstance(node, ir.RegionStmt):
+        if isinstance(node.op, ir.Op) and node.op.name == "tirx.launch_thread" and len(node.args) >= 2:
+            var_name = node.body_params[0].name if node.body_params else str(node.args[0])
+            label = f"launch_thread {var_name} ({node.args[0]}, extent={node.args[1]})"
+            print(f"{indent}RegionStmt[{label}]")
+            _walk_stmt(node.body, indent + "    ")
         else:
-            print(f"{indent}AttrStmt[{node.attr_key}]")
-            print(f"{indent}    └─ value = {node.value}")
-        _walk_stmt(node.body, indent + "    ")
-    elif isinstance(node, tirx.SeqStmt):
+            _print_region(node, indent)
+    elif isinstance(node, ir.Bind):
+        if tirx.is_tensor_var(node.var):
+            print(f"{indent}Bind: {_fmt_buffer(node.var)} = {node.value}")
+        else:
+            print(f"{indent}Bind: {node.var.name} = {node.value}")
+    elif isinstance(node, ir.SeqStmt):
         for s in node.seq:
             _walk_stmt(s, indent)
-    elif isinstance(node, tirx.For):
-        head = f"For({node.loop_var.name} in {node.min}..{node.min + node.extent}, kind={node.kind})"
+    elif isinstance(node, ir.For):
+        head = f"For({node.var.name} in {node.begin}..{node.end}, kind={node.kind})"
         print(f"{indent}{head}")
         if node.annotations:
             for k, v in node.annotations.items():
@@ -282,13 +276,13 @@ def _walk_stmt(node, indent: str) -> None:
                 else:
                     print(f"{indent}    @ann {k} = {v}")
         _walk_stmt(node.body, indent + "    ")
-    elif isinstance(node, tirx.IfThenElse):
-        print(f"{indent}IfThenElse({node.condition})")
+    elif isinstance(node, ir.If):
+        print(f"{indent}If({node.condition})")
         _walk_stmt(node.then_case, indent + "    ")
         if node.else_case is not None:
             print(f"{indent}else")
             _walk_stmt(node.else_case, indent + "    ")
-    elif isinstance(node, tirx.Evaluate):
+    elif isinstance(node, ir.Evaluate):
         # Tile ops (tl.tileop.*) expand by field name; other intrinsic calls expand
         # by positional arg; non-calls print inline.
         call = node.value
@@ -305,25 +299,26 @@ def _walk_stmt(node, indent: str) -> None:
                 print(f"{indent}    {'└─' if last else '├─'} arg{i} = {a}")
         else:
             print(f"{indent}Evaluate: {call}")
-    elif isinstance(node, tirx.BufferStore):
+    elif isinstance(node, ir.TensorStore):
         idx = ", ".join(str(i) for i in node.indices)
-        print(f"{indent}BufferStore: {node.buffer.name}[{idx}]")
+        print(f"{indent}TensorStore: {node.dest.name}[{idx}]")
         print(f"{indent}    └─ value = {node.value}")
     else:
         print(f"{indent}{type(node).__name__}")
 
 
-def inspect_structure(mod: tvm.IRModule) -> None:
-    """Print each PrimFunc top-down: params → buffer_map → attrs → body (SBlock tree)."""
+def inspect_structure(mod: tvm_tirx.IRModule) -> None:
+    """Print each Function top-down: params → tensors → attrs → body (RegionStmt tree)."""
     for gv, func in mod.functions.items():
-        if not isinstance(func, PrimFunc):
+        if not isinstance(func, Function):
             continue
-        print(f"PrimFunc `{gv.name_hint}`")
+        print(f"Function `{gv.name_hint}`")
         print(f"├─ params       → {[p.name for p in func.params]}")
         print(f"├─ ret_type     → {func.ret_type}")
-        print("├─ buffer_map   →")
-        for var, buf in func.buffer_map.items():
-            print(f"│      {var.name:<12} : {_fmt_buffer(buf)}")
+        print("├─ tensors      →")
+        for p in func.params:
+            if tirx.is_tensor_var(p):
+                print(f"│      {p.name:<12} : {_fmt_buffer(p)}")
         print("├─ attrs        →")
         if func.attrs:
             for k, v in func.attrs.items():
@@ -340,7 +335,7 @@ def inspect_structure(mod: tvm.IRModule) -> None:
         print()
 
 
-def capture_structure(mod: tvm.IRModule) -> list[str]:
+def capture_structure(mod: tvm_tirx.IRModule) -> list[str]:
     """Render ``inspect_structure`` into stable text lines for diffing."""
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -375,13 +370,13 @@ class _StructureTreeObserver(PassEventObserver):
         self.input_lines = None
         self.incomplete_passes.clear()
 
-    def pass_started(self, mod: tvm.IRModule, event: PassEvent) -> list[str]:
+    def pass_started(self, mod: tvm_tirx.IRModule, event: PassEvent) -> list[str]:
         before_lines = capture_structure(mod)
         if self.input_lines is None:
             self.input_lines = before_lines
         return before_lines
 
-    def pass_finished(self, mod: tvm.IRModule, event: PassEvent, before_lines: list[str]):
+    def pass_finished(self, mod: tvm_tirx.IRModule, event: PassEvent, before_lines: list[str]):
         self.records.append(
             PassStructureRecord(
                 name=event.name,

@@ -1,20 +1,20 @@
 /*!
  * \file lower_pdl.cc
- * \brief Mark Device PrimFunc with attributes if CUDA PDL functions are called
+ * \brief Mark Device Function with attributes if CUDA PDL functions are called
  */
 
-#include "backend/common/target_utils.h"
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/transform.h>
+
 #include "cuda/op/builtin.h"
 #include "support/check.h"
 #include "transform/common/attr.h"
-#include "tvm/ir/type.h"
-#include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/expr.h>
-#include <tvm/tirx/stmt.h>
-#include <tvm/tirx/stmt_functor.h>
-#include <tvm/tirx/transform.h>
 
 namespace tvm {
 namespace tl {
@@ -25,61 +25,68 @@ using namespace tirx;
 // synchronization. Suppress the annotation when kHasGridSync is set.
 class CheckLDGCalls : public StmtExprVisitor {
 public:
-  void VisitExpr_(const tirx::CallNode *op) final {
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tl::__ldg())) {
       LOG(FATAL) << "Cannot invoke __ldg function with pdl_sync";
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 };
 
-class MarkCudaSyncCalls : public StmtExprMutator {
+class MarkCudaSyncCalls : public StmtExprVisitor {
 public:
-  static PrimFunc Substitute(PrimFunc f, bool support_pdl) {
-    MarkCudaSyncCalls mutator;
-    PrimFunc new_f = f;
-    new_f.CopyOnWrite()->body = mutator.VisitStmt(f->body);
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static tirx::Function Substitute(tirx::Function f, bool support_pdl) {
+    auto visitor = ffi::make_object<MarkCudaSyncCalls>();
+    visitor->Visit(f->body);
 
     if (!support_pdl) {
-      ICHECK(!mutator.has_trigger_launch_ && !mutator.has_grid_sync_)
+      ICHECK(!visitor->has_trigger_launch_ && !visitor->has_grid_sync_)
           << "PDL is not supported";
     }
 
-    if (mutator.has_trigger_launch_) {
-      new_f = WithAttr(std::move(new_f), attr::kHasTriggerLaunch, 1);
+    tirx::Function new_f = std::move(f);
+    if (visitor->has_trigger_launch_) {
+      new_f = WithAttr(std::move(new_f), attr::kHasTriggerLaunch, true);
     }
-    if (mutator.has_grid_sync_) {
-      new_f = WithAttr(std::move(new_f), attr::kHasGridSync, 1);
-      CheckLDGCalls analyzer;
-      analyzer(f->body);
+    if (visitor->has_grid_sync_) {
+      new_f = WithAttr(std::move(new_f), attr::kHasGridSync, true);
+      auto analyzer = ffi::make_object<CheckLDGCalls>();
+      analyzer->Visit(new_f->body);
     }
     return new_f;
   }
 
-  PrimExpr VisitExpr_(const tirx::CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tl::pdl_trigger())) {
       has_trigger_launch_ = true;
     } else if (op->op.same_as(tl::pdl_sync())) {
       has_grid_sync_ = true;
     }
-    return StmtExprMutator::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
 private:
   bool has_trigger_launch_ = false;
   bool has_grid_sync_ = false;
-
-  MarkCudaSyncCalls() = default;
 };
 
 using namespace tirx::transform;
 
 tvm::transform::Pass MarkCudaSyncCallsPass(bool support_pdl) {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    return MarkCudaSyncCalls::Substitute(f, support_pdl);
+  auto pass_func = [support_pdl](tirx::Function f, IRModule m,
+                                 PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    return MarkCudaSyncCalls::Substitute(std::move(f), support_pdl);
   };
 
-  return CreatePrimFuncPass(pass_func, 0, "tl.MarkCudaSyncCalls", {});
+  return CreateFunctionPass(pass_func, 0, "tl.MarkCudaSyncCalls");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

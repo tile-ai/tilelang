@@ -1,36 +1,24 @@
-from tilelang import tvm as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+from tilelang.testing.ir import collect_calls, collect_nodes
+from tvm_tirx.script.ir_builder import tirx as T_ib
 
 
 def _collect_set_max_nreg(stmt):
-    calls = []
-
-    def _visit(node):
-        if not isinstance(node, tvm.tirx.Call):
-            return
-        op = getattr(node, "op", None)
-        if getattr(op, "name", None) != "tl.set_max_nreg":
-            return
-        calls.append(tuple(int(arg.value) for arg in node.args))
-
-    tvm.tirx.stmt_functor.post_order_visit(stmt, _visit)
-    return calls
+    return [tuple(int(arg.value) for arg in call.args) for call in collect_calls(stmt, op="tl.set_max_nreg")]
 
 
 def _find_if_with_set_max_nreg(func, then_call, else_call):
     matches = []
-
-    def _visit(node):
-        if not isinstance(node, tvm.tirx.IfThenElse) or node.else_case is None:
-            return
+    for node in collect_nodes(func.body, tvm_tirx.ir.If):
+        if node.else_case is None:
+            continue
         then_calls = _collect_set_max_nreg(node.then_case)
         else_calls = _collect_set_max_nreg(node.else_case)
         if then_call in then_calls and else_call in else_calls:
             matches.append(node)
-
-    tvm.tirx.stmt_functor.post_order_visit(func.body, _visit)
     assert matches, f"Expected branch with then {then_call} and else {else_call}"
     return matches[0]
 
@@ -41,24 +29,20 @@ def test_inject_set_max_nreg():
 
     @T.prim_func
     def before(A: T.Tensor((512, 512), T.float16), B: T.Tensor((512, 512), T.float16)):
-        bx = T.launch_thread("blockIdx.x", 8)
+        T.launch_thread("blockIdx.x", 8)
         by = T.launch_thread("blockIdx.y", 8)
         v = T.launch_thread("threadIdx.x", 128)
 
-        with T.sblock(""):
-            T.reads(A[by * 64, 0:512], B[0:512, bx * 64])
-            T.writes()
-
+        with T_ib.region("tl.warp_specialize", [], attrs={"kWarpSpecializationScope": 0}):
             # Add set_max_nreg hints
             T.annotate_producer_reg_dealloc(24)  # Producer: decrease to 24
             T.annotate_consumer_reg_alloc(240)  # Consumer: increase to 240
 
-            A_shared = T.alloc_buffer((3, 1, 8, 256), T.float16, scope="shared.dyn")
-            B_shared = T.alloc_buffer((3, 1, 4, 512), T.float16, scope="shared.dyn")
-            C_local = T.alloc_buffer((32,), scope="local")
+            A_shared = T.alloc_shared((3, 1, 8, 256), T.float16, scope="shared.dyn")
+            B_shared = T.alloc_shared((3, 1, 4, 512), T.float16, scope="shared.dyn")
+            C_local = T.alloc_local((32,), T.float32)
 
             mbars = T.alloc_barrier([128, 128, 128, 128, 128, 128])
-            T.attr([128, 128], "kWarpSpecializationScope", 0)
 
             if v >= 128:
                 # Producer branch - should have set_max_nreg(24, 0)
@@ -68,7 +52,7 @@ def test_inject_set_max_nreg():
                         T.tma_load(
                             T.create_tma_descriptor(6, 2, A.data, 512, 512, 2, 1024, 32, 64, 1, 1, 0, 2, 2, 0),
                             mbars[k % 3],
-                            T.tvm_access_ptr(T.type_annotation(T.float16), A_shared.data, k % 3 * 2048, 2048, 2),
+                            T.access_ptr(A_shared[k % 3, 0, 0, 0], "w", 2048),
                             k * 32,
                             by * 64,
                         )
@@ -78,17 +62,17 @@ def test_inject_set_max_nreg():
                 for k in range(16):
                     T.mbarrier_wait_parity(mbars[k % 3], k // 3 % 2)
                     T.call_extern(
-                        "handle",
+                        "void",
                         "tl::gemm_ss<64, 64, 32, 4, 1, 0, 0>",
-                        T.tvm_access_ptr(T.type_annotation(T.float16), A_shared.data, k % 3 * 2048, 2048, 1),
-                        T.tvm_access_ptr(T.type_annotation(T.float16), B_shared.data, k % 3 * 2048, 2048, 1),
-                        T.tvm_access_ptr(T.type_annotation(T.float32), C_local.data, 0, 32, 3),
+                        T.access_ptr(A_shared[k % 3, 0, 0, 0], "r", 2048),
+                        T.access_ptr(B_shared[k % 3, 0, 0, 0], "r", 2048),
+                        T.access_ptr(C_local[0], "rw", 32),
                     )
                     T.ptx_arrive_barrier(mbars[k % 3 + 3])
 
     # Apply the InjectSetMaxNReg pass
     func = before
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.cuda.transform.AnnotateWarpGroupRegAlloc()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
 
@@ -104,12 +88,8 @@ def test_raw_set_max_nreg_keeps_legacy_behavior_with_simt_copy():
         bx = T.launch_thread("blockIdx.x", 8)
         v = T.launch_thread("threadIdx.x", 256)
 
-        with T.sblock(""):
-            T.reads(A[bx * 64, 0:64])
-            T.writes(B[bx * 64, 0:64])
-
-            A_shared = T.alloc_buffer((128,), T.float16, scope="shared")
-            T.attr([128, 128], "kWarpSpecializationScope", 0)
+        with T_ib.region("tl.warp_specialize", [], attrs={"kWarpSpecializationScope": 0}):
+            A_shared = T.alloc_shared((128,), T.float16, scope="shared")
 
             if v >= 128:
                 T.set_max_nreg(80, 0)
@@ -118,7 +98,7 @@ def test_raw_set_max_nreg_keeps_legacy_behavior_with_simt_copy():
                 T.set_max_nreg(240, 1)
                 B[bx * 64, v] = A_shared[v]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.cuda.transform.AnnotateWarpGroupRegAlloc()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
 
@@ -134,18 +114,14 @@ def test_inject_set_max_nreg_no_set_max_nreg():
 
     @T.prim_func
     def before_no_set_max_nreg(A: T.Tensor((512, 512), T.float16)):
-        bx = T.launch_thread("blockIdx.x", 8)
+        T.launch_thread("blockIdx.x", 8)
         v = T.launch_thread("threadIdx.x", 128)
 
-        with T.sblock(""):
-            T.reads(A[bx * 64, 0:64])
-            T.writes()
-
+        with T_ib.region("tl.warp_specialize", [], attrs={"kWarpSpecializationScope": 0}):
             # Add no_set_max_nreg to disable register hinting
             T.disable_warp_group_reg_alloc()
 
             mbars = T.alloc_barrier([128, 128])  # noqa: F841
-            T.attr([128, 128], "kWarpSpecializationScope", 0)
 
             if v >= 128:
                 # Producer branch - should not have set_max_nreg calls
@@ -156,7 +132,7 @@ def test_inject_set_max_nreg_no_set_max_nreg():
 
     # Apply the InjectSetMaxNReg pass
     func = before_no_set_max_nreg
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.cuda.transform.AnnotateWarpGroupRegAlloc()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
 

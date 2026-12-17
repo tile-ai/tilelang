@@ -94,8 +94,41 @@ def run_cython_cluster_launch():
 
 
 def run_tvm_ffi_cluster_launch():
+    import re
+
     kernel = matmul(1024, 1024, 1024, 128, 128, 32)
     mod = tilelang.compile(kernel, execution_backend="tvm_ffi")
+    host_source = mod.get_host_source()
+    if host_source.lstrip().startswith("; ModuleID ="):
+        # Default tvm-tirx builds enable LLVM host codegen, which emits
+        # TVMFFIAny stack_ffi_any[3..5] = (2, 1, 1) cluster_dims as LLVM IR.
+        gep_by_offset = {}
+        for offset in (48, 56, 64, 72, 80, 88):
+            match = re.search(rf"(%\w+)\s*=\s*getelementptr\b[^,\n]*,\s*ptr %stack_ffi_any,\s*i64 {offset}\b", host_source)
+            assert match is not None, f"Missing stack_ffi_any GEP for byte offset {offset} in LLVM host IR"
+            gep_by_offset[offset] = match.group(1)
+
+        setup_match = re.search(
+            r"(?m)^[A-Za-z0-9_.]+:[^\n]*\n(?:(?!^[A-Za-z0-9_.]+:)[\s\S])*?@\.tvm_func\.gemm_kernel",
+            host_source,
+        )
+        assert setup_match is not None, "Missing @.tvm_func.gemm_kernel launch setup block in LLVM host IR"
+        launch_block = setup_match.group(0)
+        assert re.search(r"call i32 %\w+\(ptr %\w+, ptr nonnull %stack_ffi_any, i32 12,", host_source[setup_match.end() :]), (
+            "Missing 12-arg @.tvm_func.gemm_kernel launch call in LLVM host IR"
+        )
+
+        for slot_idx, (hdr_off, val_off, expected_dim) in enumerate(((48, 56, 2), (64, 72, 1), (80, 88, 1)), start=3):
+            hdr_ptr = re.escape(gep_by_offset[hdr_off])
+            val_ptr = re.escape(gep_by_offset[val_off])
+            assert re.search(rf"store (?:<2 x i32> <i32 1, i32 0>|i32 1), ptr {hdr_ptr}\b", launch_block), (
+                f"Missing TVMFFIAny[{slot_idx}] int type header store in LLVM host IR"
+            )
+            assert re.search(rf"store i64 {expected_dim}, ptr {val_ptr}\b", launch_block), (
+                f"Missing TVMFFIAny[{slot_idx}] cluster_dim={expected_dim} store in LLVM host IR"
+            )
+        return
+
     check_str = r"""
   (((TVMFFIAny*)stack_ffi_any)[3].type_index) = 1;
   (((TVMFFIAny*)stack_ffi_any)[3].zero_padding) = 0;
@@ -107,7 +140,7 @@ def run_tvm_ffi_cluster_launch():
   (((TVMFFIAny*)stack_ffi_any)[5].zero_padding) = 0;
   (((TVMFFIAny*)stack_ffi_any)[5].v_int64) = ((int64_t)1);
 """
-    assert check_str in mod.get_host_source()
+    assert check_str in host_source
 
 
 @tilelang.testing.requires_cuda

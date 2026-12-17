@@ -69,10 +69,8 @@ def test_copy_loop_layout_annotated_replicate_vec4():
     kernel = copy_with_layout_kernel.compile(M=M, N=N, loop_layout=loop_layout)
     code = kernel.get_kernel_source()
 
-    assert (
-        "*(float4*)(B + ((i * 256) + ((((int)threadIdx.x) & 63) * 4))) = *(float4*)(A + ((i * 256) + ((((int)threadIdx.x) & 63) * 4)));"
-        in code
-    )
+    assert "if ((((int)threadIdx.x) >> 6) == 0)" in code
+    assert "*(float4*)(B + ((i * 256) + (((int)threadIdx.x) * 4))) = *(float4*)(A + ((i * 256) + (((int)threadIdx.x) * 4)));" in code
 
 
 @tilelang.jit
@@ -100,10 +98,8 @@ def test_annotate_replicate_loop_layout_vec4():
     loop_layout = T.Fragment((M, N), forward_fn=loop_layout_fn, replicate=2)
     kernel = replicate_loop_layout_kernel.compile(M=M, N=N, loop_layout=loop_layout)
     code = kernel.get_kernel_source()
-    assert (
-        "*(float4*)(B + ((i * 256) + ((((int)threadIdx.x) & 63) * 4))) = *(float4*)(A + ((i * 256) + ((((int)threadIdx.x) & 63) * 4)));"
-        in code
-    )
+    assert "if ((((int)threadIdx.x) >> 6) == 0)" in code
+    assert "*(float4*)(B + ((i * 256) + (((int)threadIdx.x) * 4))) = *(float4*)(A + ((i * 256) + (((int)threadIdx.x) * 4)));" in code
 
 
 if __name__ == "__main__":

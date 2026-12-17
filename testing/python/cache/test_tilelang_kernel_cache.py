@@ -263,7 +263,7 @@ def test_tvm_ffi_export_library_after_disk_cache_hit(tmp_path, monkeypatch):
     assert cold_library.is_file()
     assert cached_kernel.artifact is None
     assert cached_library.read_bytes() == Path(cached_kernel.adapter.libpath).read_bytes()
-    assert tilelang.tvm.runtime.load_module(str(cached_library)) is not None
+    assert tvm_ffi.load_module(str(cached_library)) is not None
 
 
 @tilelang.testing.requires_cuda

@@ -10,9 +10,10 @@ import textwrap
 
 import pytest
 import tilelang
+import tilelang.testing
 from tilelang.cache.ascend_binary_cache import PTOBinaryCache
 from tilelang.env import env
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 pytestmark = pytest.mark.pto
 
@@ -94,14 +95,14 @@ def test_pto_binary_cache_hit_skips_toolchain(monkeypatch, tmp_path):
 def test_pto_binary_cache_separates_toolchain_identities(monkeypatch, tmp_path, backend, component):
     """Changing one tool invalidates both caches. Restoring it reuses the original entry."""
     from tilelang.cache import _resolve_cache_dispatch
-    from tvm import tirx
+    from tvm_tirx import ir, tirx
 
     _set_cache_dirs(monkeypatch, tmp_path)
     target = Target({"kind": "ascend"})
     source = "from ptodsl import pto\n"
 
     cache, context, _ = _resolve_cache_dispatch("pto", None, backend, False)
-    func = tirx.PrimFunc([], tirx.Evaluate(0))
+    func = tirx.Function([], ir.SeqStmt([ir.Evaluate(0)]), None, ir.DictAttrs({"global_symbol": "main"}))
 
     def full_kernel_key():
         return cache.lookup(func=func, out_idx=None, backend_context=context, pass_configs={}, compile_flags=None)[0]
@@ -159,6 +160,7 @@ def test_cann_identity_reads_ascend_home(monkeypatch, tmp_path):
     assert pto_toolchain._cann_identity() == str(cann_c.resolve())
 
 
+@tilelang.testing.requires_package("ptodsl")
 def test_ptodsl_frontend_subprocess_resolves_installed_ptodsl(tmp_path):
     """The compile subprocess must import the installed PTODSL frontend.
 

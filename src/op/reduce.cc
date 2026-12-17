@@ -4,28 +4,21 @@
  */
 
 #include "reduce.h"
-#include "support/check.h"
-#include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/ir/cast.h>
 
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
-#include <tvm/tirx/stmt_functor.h>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <tvm/ffi/extra/structural_equal.h>
 
 #include "../layout/layout.h"
 #include "../layout/utils.h"
 #include "../op/parallel.h"
-#include "../transform/loop_partition.h"
 #include "builtin.h"
-#include "tir/transforms/ir_utils.h"
-#include "tvm/ir/expr.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "support/printer_utils.h"
 #include "utils.h"
-#include <tvm/tirx/expr.h>
-#include <tvm/tirx/stmt.h>
-
-#include <sstream>
-#include <vector>
 
 namespace tvm {
 namespace tl {
@@ -68,55 +61,53 @@ void RegisterReduceImpl(ReduceImpl impl) {
   ReduceImplRegistry().push_back(impl);
 }
 
-void CheckReductionDType(DataType dtype, const char *op) {
-  CHECK(dtype.bits() >= 8 || dtype.is_bool(), ValueError)
-      << op << " does not support sub-byte accumulator dtype " << dtype
+void CheckReductionDType(PrimType dtype, const char *op) {
+  CHECK(dtype.bits() >= 8 || IsBoolType(dtype), ValueError)
+      << op << " does not support sub-byte accumulator dtype " << dtype->dtype
       << ". Use float16/float32 or an integer dtype of at least 8 bits for "
          "the output/reducer buffer.";
 }
 
-ReduceOp::ReduceOp(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+ReduceOp::ReduceOp(Array<Expr> args, OpAnnotations annotations) {
   ObjectPtr<ReduceOpNode> node = make_object<ReduceOpNode>();
   node->annotations = annotations;
-  // Accept BufferRegion/BufferLoad for src/dst
+  // Accept TensorRegion/TensorLoad/tl.region for src/dst
   auto src_access = NormalizeToAccessRegion(args[0], kAccessRead);
   auto dst_access = NormalizeToAccessRegion(args[1], kAccessReadWrite);
   node->srcRegion_ = src_access.region;
   node->dstRegion_ = dst_access.region;
   node->SetAccessRegions({src_access, dst_access});
-  node->src = node->srcRegion_->buffer;
-  node->dst = node->dstRegion_->buffer;
-  CheckReductionDType(node->dst->dtype, "reduce");
-  std::string reduce_type = args[2].as<StringImm>().value()->value;
-  node->dim = args[3].as<IntImm>().value()->value;
+  node->src = node->srcRegion_->source.as_or_throw<tirx::TensorVar>();
+  node->dst = node->dstRegion_->source.as_or_throw<tirx::TensorVar>();
+  CheckReductionDType(node->dst.dtype(), "reduce");
+  std::string reduce_type =
+      std::string(args[2].as_or_throw<StringImm>()->value);
+  node->dim = static_cast<int>(IntImmVal(args[3].as_or_throw<IntImm>()));
   node->type = ReduceType(reduce_type);
-  node->clear = args[4].as<Bool>().value();
+  node->clear = IntImmVal(args[4].as_or_throw<IntImm>()) != 0;
   // Optional "batch" annotation: number of output elements per batched
   // AllReduce call (default 1 = scalar).
-  if (auto opt = annotations.Get("batch")) {
-    if (auto i = opt.value().as<IntImm>()) {
-      node->batch = static_cast<int>(i.value()->value);
-      ICHECK_GE(node->batch, 1) << "ReduceOp: batch must be >= 1";
-    }
+  if (auto batch_opt = TryGetIntAnnotation(annotations, "batch")) {
+    node->batch = static_cast<int>(*batch_opt);
+    ICHECK_GE(node->batch, 1) << "ReduceOp: batch must be >= 1";
   }
   // Optional annotation: "nan_propagate" — for fp16/bf16 max/min/absmax,
   // when true, lower to CUDA __hmax_nan/__hmin_nan so NaNs propagate.
-  if (auto opt = annotations.Get("nan_propagate")) {
-    if (auto b = opt.value().as<Bool>()) {
-      node->nan_propagate = b.value();
-    } else if (auto i = opt.value().as<IntImm>()) {
-      node->nan_propagate = i.value()->value != 0;
-    }
+  if (auto nan_opt = TryGetBoolAnnotation(annotations, "nan_propagate")) {
+    node->nan_propagate = *nan_opt;
   }
   const bool is_minmax =
       node->type->IsMax() || node->type->IsMin() || node->type->IsAbsMax();
 
   if (node->nan_propagate && is_minmax) {
-    CHECK(node->dst->dtype.is_float16() || node->dst->dtype.is_bfloat16(),
-          ValueError)
+    PrimType dst_dt = node->dst.dtype();
+    bool is_f16_or_bf16 =
+        dst_dt.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+        dst_dt.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+    CHECK(is_f16_or_bf16, ValueError)
         << "reduce_" << reduce_type
         << " with nan_propagate=True requires float16 or bfloat16 output, got "
-        << node->dst->dtype;
+        << dst_dt;
   }
   data_ = std::move(node);
 }
@@ -136,42 +127,8 @@ TileOperator ReduceOpNode::Clone() const {
   return ReduceOp(op);
 }
 
-/**
- * @brief Lower the Reduce operator to a TIR statement.
- *
- * Lowers a ReduceOpNode operating on fragment-scoped buffers into a sequence of
- * TIR statements implementing: optional initialization, thread-local reduction
- * (unrolled inner loops), inter-thread reduction via a backend-provided
- * runtime AllReduce call, and an optional accumulation or copy back to the
- * destination buffer when a temporary clear buffer is used.
- *
- * Behavior notes:
- * - Only supports src and dst in "local.fragment" scope; otherwise it checks
- *   and aborts with "Reduce for shared memory not implemented.".
- * - Supports both 1D reductions (scalar output) and reductions along a single
- *   extra dimension; validates layout dimensionality consistency.
- * - If `clear` is set (or for sum/abssum reductions), an initial value is
- *   written to the clear buffer; for non-clearing sum/abssum a duplicate
- *   temporary buffer is allocated and accumulated back into dst after
- * reduction.
- * - Performs iterator compression for local reduction loops using `analyzer`.
- * - Detects parallel thread splitting from the normalized iterator sum and
- *   emits a call to a templated `tl::AllReduce<...>::run`
- *   via `builtin::call_extern`. For sufficiently large reducing thread counts
- *   (> 32) a workspace is allocated via T.add_workspace and passed to the
- *   AllReduce call.
- * - The final body is wrapped in parallel loops over the destination spatial
- *   dimensions and partitioned by the lowering thread variable. If a temporary
- *   clear buffer is used, it is allocated for the body.
- *
- * @param lower_args Lowering context providing buffer and layout maps, thread
- * bounds, target information, thread variable, and workspace allocation helper.
- * @param analyzer Analyzer used for iterator compression and arithmetic
- * normalization.
- * @return Stmt Lowered TIR statement implementing the reduction.
- */
 Stmt ReduceOpNode::Lower(const LowerArgs &lower_args,
-                         arith::Analyzer *analyzer) const {
+                         AnalyzerContext *analyzer) const {
   return ResolveReduceImpl(lower_args.target)
       .lower(*this, lower_args, analyzer);
 }
@@ -188,23 +145,24 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
 
     // Match the frontend's reduction shape contract before Reshape, which
     // only checks the total element count.
+    Array<PrimExpr> dst_shape = dst.shape();
     Array<PrimExpr> expected_shape = reducer_layout->InputShape();
-    if (dst->shape.size() == src_layout->InputShape().size()) {
+    if (dst_shape.size() == src_layout->InputShape().size()) {
       // Keeping the reduced axis requires its extent to be one.
       expected_shape = src_layout->InputShape();
-      expected_shape.Set(dim, make_const(expected_shape[dim].dtype(), 1));
+      expected_shape.Set(dim, MakeOne(expected_shape[dim].ty()));
     }
-    bool valid_shape = dst->shape.size() == expected_shape.size();
+    bool valid_shape = dst_shape.size() == expected_shape.size();
     for (size_t i = 0; valid_shape && i < expected_shape.size(); ++i) {
       valid_shape =
-          layout_args.analyzer->CanProveEqual(dst->shape[i], expected_shape[i]);
+          layout_args.analyzer->CanProveEqual(dst_shape[i], expected_shape[i]);
     }
-    ICHECK(valid_shape) << "ReduceOp: invalid destination shape " << dst->shape
+    ICHECK(valid_shape) << "ReduceOp: invalid destination shape " << dst_shape
                         << " for " << dst << ", expected " << expected_shape
                         << " when reducing axis " << dim << " of "
-                        << src->shape;
-    reducer_layout = Downcast<Fragment>(
-        reducer_layout->Reshape(dst->shape, layout_args.analyzer));
+                        << src.shape();
+    reducer_layout = reducer_layout->Reshape(dst_shape, layout_args.analyzer)
+                         .as_or_throw<Fragment>();
 
     if (!layout_args.layout_map.count(dst)) {
       return {{dst, reducer_layout}};
@@ -215,12 +173,14 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
     ICHECK(reducer_layout->InputDim() == orig_dst_layout->InputDim());
 
     // Keep placeholder bindings local to this containment check.
-    arith::Analyzer analyzer;
-    Array<Var> idx_vars = MakeLayoutVars(reducer_layout->InputDim());
+    AnalyzerContext analyzer;
+    Array<PrimVar> idx_vars = MakeLayoutVars(reducer_layout->InputDim());
     Array<PrimExpr> indices;
     indices.reserve(idx_vars.size());
     for (size_t i = 0; i < idx_vars.size(); i++) {
-      analyzer.Bind(idx_vars[i], Range(0, reducer_layout->InputShape()[i]));
+      analyzer.Bind(idx_vars[i],
+                    Range::FromMinExtent(MakeZero(idx_vars[i].ty()),
+                                         reducer_layout->InputShape()[i]));
       indices.push_back(idx_vars[i]);
     }
     if (!ProveFragmentContains(orig_dst_layout, reducer_layout, indices,
@@ -240,13 +200,12 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
 }
 
 TIR_REGISTER_TL_TILE_OP(ReduceOp, reduce)
-    .set_num_inputs(4)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   ReduceOpNode::RegisterReflection();
   ReduceTypeNode::RegisterReflection();
+  RegisterMetadataDocTranslate<ReduceOpNode>();
+  RegisterMetadataDocTranslate<ReduceTypeNode>();
 }
 
 } // namespace tl

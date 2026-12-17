@@ -25,7 +25,8 @@
 
 #pragma once
 
-#include <tvm/tirx/op.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ir/prim/expr.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -188,7 +189,7 @@ bool CanSeparatePeriodicLifetimes(
 struct GenerationLifetime {
   std::vector<IterationEvent> begin_sites;
   std::vector<IterationEvent> end_sites;
-  PrimExpr guard;
+  ffi::Optional<PrimExpr> guard;
   bool guard_iteration_invariant{false};
 };
 
@@ -260,8 +261,9 @@ CanAliasGenerations(const std::vector<GenerationLifetime> &lhs,
     for (const GenerationLifetime &b : rhs) {
       bool invariant =
           a.guard_iteration_invariant && b.guard_iteration_invariant;
-      if ((!periodic || invariant) && a.guard.defined() && b.guard.defined() &&
-          mutually_exclusive(a.guard, b.guard))
+      if ((!periodic || invariant) && a.guard.has_value() &&
+          b.guard.has_value() &&
+          mutually_exclusive(a.guard.value(), b.guard.value()))
         continue;
       if (periodic) {
         // A changing predicate cannot be shifted between generations without

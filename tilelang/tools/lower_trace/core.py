@@ -185,13 +185,13 @@ def _inspect_module_source(mod) -> str:
 
 def _make_patched_source_module(original_module, patched_source: str):
     """Build a real TVM ``CSourceModule`` carrying user-edited source."""
-    import tvm.runtime._ffi_api as _ffi_api
+    import tvm_ffi
 
     try:
         module_format = original_module.format
     except Exception:
         module_format = "c"
-    return _ffi_api.CSourceModuleCreate(patched_source, module_format, [], None)
+    return tvm_ffi.get_global_func("runtime.CSourceModuleCreate")(patched_source, module_format, [], None)
 
 
 def _codegen_path_lock(path: str) -> threading.Lock:
@@ -512,7 +512,7 @@ class LowerTraceSession(PassInstrumentationTool):
             backend_hint = ""
             if target_kind == "cuda":
                 backend_hint = " Use execution_backend='nvrtc' for edit-and-recompile support."
-            elif target_kind == "hip":
+            elif target_kind == "rocm":
                 backend_hint = " Use execution_backend='cython' for edit-and-recompile support."
             print(
                 f"  {_ANSI_YELLOW}[lower_trace] codegen/{index:02d}_{name}: NOTE — user edits in "

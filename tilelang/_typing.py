@@ -5,28 +5,36 @@
 
 from typing import TypeAlias
 
-from tvm import ir
-from tvm import tirx
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Expr, TensorLoad, TensorRegion, Var
+from tilelang.dtypes import TaggedDType, dtype
 
-from tvm.tirx import BufferLoad, BufferRegion
-from tilelang.dtypes import dtype
+# Compatibility alias for primitive expression annotations.
+PrimExpr: TypeAlias = Expr
 
-# Barrier can only be a Buffer, a BufferLoad
-BarrierType: TypeAlias = tirx.Buffer | BufferLoad
+# Barrier can be a TensorVar (Var with TensorType) or a TensorLoad.
+BarrierType: TypeAlias = Var | TensorLoad
 
-# BufferLikeType can be a Buffer, a BufferLoad, a BufferRegion
-BufferLikeType: TypeAlias = tirx.Buffer | BufferLoad | BufferRegion
+# BufferLikeType can be a TensorVar, a TensorLoad, or a TensorRegion.
+BufferLikeType: TypeAlias = Var | TensorLoad | TensorRegion
 
 # Runtime checks use tuple form for compatibility with isinstance().
-BufferLikeTypeTuple = (tirx.Buffer, BufferLoad, BufferRegion)
+# NOTE: Because TensorVar is a Var with TensorType, callers distinguishing
+# TensorVars from scalar PrimVars should also use `is_buffer_like(obj)` or
+# `tirx.is_tensor_var(obj)`.
+BufferLikeTypeTuple = (Var, TensorLoad, TensorRegion)
+
+
+def is_buffer_like(obj: object) -> bool:
+    """Return True if *obj* is a TensorVar, TensorLoad, or TensorRegion."""
+    return tirx.is_tensor_var(obj) or isinstance(obj, (TensorLoad, TensorRegion))
+
 
 # Difference between "AnyDType" and "DType":
 # - AnyDType is a union of all possible types that can represent a data type, including torch.dtype
-# - DType is a more specific type alias that represents a data type in the context of TileLang, and must be
-#   adapted to string.
-DType: TypeAlias = dtype | ir.Type | str | type
-ShapeType: TypeAlias = list[tirx.PrimExpr | int] | tuple[tirx.PrimExpr | int, ...]
+# - DType is a more specific type alias that represents a data type in the context of TileLang.
+DType: TypeAlias = dtype | TaggedDType | ir.Type | str | type
+ShapeType: TypeAlias = list[Expr | int] | tuple[Expr | int, ...]
 
-# PrimExpr with adaptation to Python basic data types
-# IntImm, FloatImm, Bool: IntImm, Integer: IntImm
-PyPrimExpr: TypeAlias = tirx.PrimExpr | int | float | bool
+# PrimExpr with adaptation to Python basic data types.
+PyPrimExpr: TypeAlias = Expr | int | float | bool

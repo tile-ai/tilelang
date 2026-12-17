@@ -9,43 +9,45 @@ from tilelang._typing import BufferLikeType
 from tilelang.language.copy_op import (
     copy as _common_copy,
 )
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.tir.op import call_intrin
 from tilelang.language.utils import _normalize_annotations
 from tilelang.utils.language import to_buffer_region
-from tvm import arith, tirx
+import tvm_ffi
+from tvm_tirx import ir, sym, tirx
+from tvm_tirx.ir import Call, Expr, IntImm, Stmt, StringImm, TensorLoad, TensorRegion
 
 __all__ = ["copy", "dual_copy"]
 
 
 def _get_shape(buf: BufferLikeType) -> list:
-    """Extract shape list from Buffer, BufferLoad, or BufferRegion."""
-    if isinstance(buf, tirx.Buffer):
+    """Extract shape list from TensorVar, TensorLoad, or TensorRegion."""
+    if tirx.is_tensor_var(buf):
         return list(buf.shape)
-    if isinstance(buf, tirx.BufferLoad):
-        return list(buf.buffer.shape)
-    if isinstance(buf, tirx.BufferRegion):
+    if isinstance(buf, TensorLoad):
+        return list(buf.source.shape)
+    if isinstance(buf, TensorRegion):
         return [r.extent for r in buf.region]
     raise TypeError(f"Cannot get shape from {type(buf)}")
 
 
 def _get_allocation_shape(buf: BufferLikeType) -> list:
     """Extract the underlying allocation shape rather than region extents."""
-    if isinstance(buf, tirx.Buffer):
+    if tirx.is_tensor_var(buf):
         return list(buf.shape)
-    if isinstance(buf, (tirx.BufferLoad, tirx.BufferRegion)):
-        return list(buf.buffer.shape)
+    if isinstance(buf, (TensorLoad, TensorRegion)):
+        return list(buf.source.shape)
     raise TypeError(f"Cannot get allocation shape from {type(buf)}")
 
 
 def _is_half(full_dim, half_dim) -> bool:
     """Check whether full_dim is exactly twice half_dim."""
-    if isinstance(full_dim, (int, tirx.IntImm)) and isinstance(half_dim, (int, tirx.IntImm)):
-        full_val = full_dim if isinstance(full_dim, int) else full_dim.value
-        half_val = half_dim if isinstance(half_dim, int) else half_dim.value
+    if isinstance(full_dim, (int, IntImm)) and isinstance(half_dim, (int, IntImm)):
+        full_val = full_dim if isinstance(full_dim, int) else int(full_dim.value)
+        half_val = half_dim if isinstance(half_dim, int) else int(half_dim.value)
         return half_val * 2 == full_val
     try:
-        from tvm.ir import structural_equal
-
-        return structural_equal(half_dim * 2, full_dim)
+        return tvm_ffi.structural_equal(half_dim * 2, full_dim)
     except Exception:
         return False
 
@@ -54,9 +56,9 @@ def dual_copy(
     src: BufferLikeType,
     dst: BufferLikeType,
     *,
-    unit_flag_ctrl: int | tirx.PrimExpr | None = None,
+    unit_flag_ctrl: int | Expr | None = None,
     l2_cache_ctrl: int | str = 0,
-) -> tirx.PrimExpr | tirx.Stmt:
+) -> Expr | Stmt:
     """Copy a region using an M- or N-split across the two AIVs.
 
     ``dual_copy`` is a mixed-kernel operation: the user must also provide the
@@ -141,9 +143,9 @@ def dual_copy(
     # WARNING: dav-950 does NOT support quant_pre (type conversion) with
     # fixpipe (cc->ub) dual-destination copies. If src and dst dtypes differ, the hardware may
     # silently produce incorrect results.
-    src_dtype = src_region.buffer.dtype
-    dst_dtype = dst_region.buffer.dtype
-    if src_dtype != dst_dtype and src_region.buffer.scope() == "shared.l0c":
+    src_dtype = src_region.source.dtype
+    dst_dtype = dst_region.source.dtype
+    if src_dtype != dst_dtype and str(src_region.source.scope()) == "shared.l0c":
         raise ValueError(
             f"dual_copy: src dtype ({src_dtype}) != dst dtype ({dst_dtype}). "
             "Type conversion during cc->ub dual-destination copy is NOT supported on dav-950. "
@@ -199,7 +201,7 @@ _L2_CACHE_CTRL_MAP = {
 }
 
 
-def _normalize_l2_cache_ctrl(value: int | str | tirx.IntImm | tirx.StringImm | None) -> int | None:
+def _normalize_l2_cache_ctrl(value: int | str | IntImm | StringImm | None) -> int | None:
     """Convert a string l2_cache_ctrl name to its integer value.
 
     Matching is case-insensitive and suffix-based:
@@ -208,9 +210,9 @@ def _normalize_l2_cache_ctrl(value: int | str | tirx.IntImm | tirx.StringImm | N
     """
     if value is None:
         return None
-    if isinstance(value, tirx.IntImm):
+    if isinstance(value, IntImm):
         value = int(value)
-    elif isinstance(value, tirx.StringImm):
+    elif isinstance(value, StringImm):
         value = value.value
     if isinstance(value, int):
         return value
@@ -233,15 +235,15 @@ def copy(  # noqa: A001
     *,
     coalesced_width: int | None = None,
     transpose: bool = False,
-    l0_pitch: int | tirx.PrimExpr | None = None,
+    l0_pitch: int | Expr | None = None,
     l2_cache_ctrl: int | str | None = None,
-    unit_flag_ctrl: int | tirx.PrimExpr | None = None,
-    sub_blockid: int | tirx.PrimExpr | None = None,
-    pad_value: int | float | tirx.PrimExpr | None = None,
+    unit_flag_ctrl: int | Expr | None = None,
+    sub_blockid: int | Expr | None = None,
+    pad_value: int | float | Expr | None = None,
     data_select: bool = False,
     annotations: dict | None = None,
     loop_layout: Any | None = None,
-) -> tirx.PrimExpr | tirx.Stmt:
+) -> Expr | Stmt:
     """Copy data between memory regions, with Ascend DMA lowering hints.
 
     Uses the common region handling with Ascend-specific whole-buffer checks.
@@ -309,10 +311,10 @@ def copy(  # noqa: A001
     Returns:
         tirx.PrimExpr | tirx.Stmt: A handle to the copy operation.
     """
-    if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
+    if tirx.is_tensor_var(src) and tirx.is_tensor_var(dst):
         src_elems = prod(src.shape)
         dst_elems = prod(dst.shape)
-        if not arith.Analyzer().can_prove_equal(src_elems, dst_elems):
+        if not sym.Analyzer().can_prove_equal(src_elems, dst_elems):
             raise ValueError(
                 f"Ascend T.copy src/dst element count mismatch: "
                 f"{src.name} shape={src.shape} ({src_elems}) vs {dst.name} shape={dst.shape} ({dst_elems}). "
@@ -329,25 +331,27 @@ def copy(  # noqa: A001
         ann["l0_pitch"] = l0_pitch
     if "l0_pitch" in ann:
         value = ann["l0_pitch"]
-        if isinstance(value, bool) or not isinstance(value, (int, tirx.PrimExpr)):
-            raise TypeError("Ascend T.copy l0_pitch must be an integer or integer PrimExpr")
-        if isinstance(value, tirx.PrimExpr) and not str(value.dtype).startswith(("int", "uint")):
-            raise TypeError("Ascend T.copy l0_pitch must be an integer or integer PrimExpr")
-        if isinstance(value, (int, tirx.IntImm)) and int(value) <= 0:
+        if isinstance(value, bool) or not isinstance(value, (int, Expr)):
+            raise TypeError("Ascend T.copy l0_pitch must be an integer or integer Expr")
+        if isinstance(value, Expr) and not str(expr_dtype(value)).startswith(("int", "uint")):
+            raise TypeError("Ascend T.copy l0_pitch must be an integer or integer Expr")
+        if isinstance(value, (int, IntImm)) and int(value) <= 0:
             raise ValueError("Ascend T.copy l0_pitch must be positive")
-        src_buf = src if isinstance(src, tirx.Buffer) else src.buffer
-        dst_buf = dst if isinstance(dst, tirx.Buffer) else dst.buffer
+        src_buf = src if tirx.is_tensor_var(src) else src.source
+        dst_buf = dst if tirx.is_tensor_var(dst) else dst.source
+        src_scope = str(src_buf.scope())
+        dst_scope = str(dst_buf.scope())
         if not (
-            src_buf.scope() in ("shared.l1", "shared.l1.dyn")
-            and dst_buf.scope() in ("shared.l0a", "shared.l0a.dyn", "shared.l0b", "shared.l0b.dyn")
-            or src_buf.scope() in ("shared.l0c", "shared.l0c.dyn")
-            and dst_buf.scope() in ("shared", "shared.dyn", "global")
+            src_scope in ("shared.l1", "shared.l1.dyn")
+            and dst_scope in ("shared.l0a", "shared.l0a.dyn", "shared.l0b", "shared.l0b.dyn")
+            or src_scope in ("shared.l0c", "shared.l0c.dyn")
+            and dst_scope in ("shared", "shared.dyn", "global")
         ):
             raise ValueError("Ascend T.copy l0_pitch is supported only for L1→L0A/L0B and L0C→UB/GM")
 
     # Ascend GM→L1: use dn2nz (transpose N/D mapping) instead of nd2nz
     if transpose and "transpose" not in ann:
-        ann["transpose"] = tirx.IntImm("int32", 1)
+        ann["transpose"] = IntImm("int32", 1)
 
     # Ascend DMA: L2 cache control for GM↔L1 and UB↔GM paths.
     if l2_cache_ctrl is not None and "l2_cache_ctrl" not in ann:
@@ -366,7 +370,7 @@ def copy(  # noqa: A001
             "reuse a pad value already set via T.ascend_set_copy_pad_value()."
         )
     if pad_value is not None:
-        import tvm.script.ir_builder.tir as tb_tir
+        from tvm_tirx.script.ir_builder import tirx as T_ib
         from tilelang.ascend.language.dma import ascend_set_copy_pad_value
 
         # Emit SetPadValue as a leading TIR statement (not folded into the copy
@@ -376,17 +380,17 @@ def copy(  # noqa: A001
         # (which runs after AutoSchedule) would leave the two unsynchronized and
         # the copy would read a stale pad register. The copy itself then just
         # reuses the register via data_select. dst is a
-        # Buffer/BufferRegion/BufferLoad; all but a raw Buffer expose .buffer.
-        if not isinstance(dst, (tirx.Buffer, tirx.BufferRegion, tirx.BufferLoad)):
+        # TensorVar/TensorRegion/TensorLoad; all but a raw TensorVar expose .source.
+        if not (tirx.is_tensor_var(dst) or isinstance(dst, (TensorRegion, TensorLoad))):
             raise TypeError(
-                "T.copy: pad_value requires dst to be a Buffer, BufferRegion, or "
-                f"BufferLoad so the pad fill dtype can be derived, got {type(dst)}."
+                "T.copy: pad_value requires dst to be a TensorVar, TensorRegion, or "
+                f"TensorLoad so the pad fill dtype can be derived, got {type(dst)}."
             )
-        dst_buf = dst.buffer if isinstance(dst, (tirx.BufferRegion, tirx.BufferLoad)) else dst
-        tb_tir.evaluate(ascend_set_copy_pad_value(pad_value, dtype=str(dst_buf.dtype)))
-        ann["data_select"] = tirx.IntImm("int32", 1)
+        dst_buf = dst.source if isinstance(dst, (TensorRegion, TensorLoad)) else dst
+        T_ib.evaluate(ascend_set_copy_pad_value(pad_value, dtype=str(dst_buf.dtype)))
+        ann["data_select"] = IntImm("int32", 1)
     if data_select and "data_select" not in ann:
-        ann["data_select"] = tirx.IntImm("int32", 1)
+        ann["data_select"] = IntImm("int32", 1)
 
     ret = _common_copy(
         src,
@@ -397,12 +401,32 @@ def copy(  # noqa: A001
     )
     # Respell the common tile op as the Ascend dialect op so the C++ side
     # parses it into the typed AscendCopyNode. Scalar copies come back as a
-    # plain BufferStore and stay untouched.
-    if isinstance(ret, tirx.Call) and ret.op.same_as(tirx.op.Op.get("tl.tileop.copy")):
-        return tirx.call_intrin(
-            "handle",
-            tirx.op.Op.get("tl.tileop.ascend_copy"),
-            *ret.args,
-            annotations=ret.annotations,
+    # plain TensorStore and stay untouched.
+    if isinstance(ret, Call) and isinstance(ret.op, ir.Op) and ret.op.same_as(ir.Op.get("tl.tileop.copy")):
+        call_args = list(ret.args)
+        call_ann = dict(ret.attrs) if ret.attrs else {}
+        if "sub_blockid" in call_ann:
+            sub_blockid_arg = call_ann.pop("sub_blockid")
+            call_args.append(
+                IntImm("int32", sub_blockid_arg)
+                if isinstance(sub_blockid_arg, int) and not isinstance(sub_blockid_arg, bool)
+                else sub_blockid_arg
+            )
+            call_ann["has_sub_blockid"] = IntImm("int32", 1)
+        if "l0_pitch" in call_ann:
+            l0_pitch_arg = call_ann.pop("l0_pitch")
+            call_args.append(
+                IntImm("int32", l0_pitch_arg) if isinstance(l0_pitch_arg, int) and not isinstance(l0_pitch_arg, bool) else l0_pitch_arg
+            )
+            call_ann["has_l0_pitch"] = IntImm("int32", 1)
+        if "unit_flag_ctrl" in call_ann:
+            uf_arg = call_ann.pop("unit_flag_ctrl")
+            call_args.append(IntImm("int32", uf_arg) if isinstance(uf_arg, int) and not isinstance(uf_arg, bool) else uf_arg)
+            call_ann["has_unit_flag_ctrl"] = IntImm("int32", 1)
+        return call_intrin(
+            "void",
+            ir.Op.get("tl.tileop.ascend_copy"),
+            *call_args,
+            annotations=call_ann or None,
         )
     return ret

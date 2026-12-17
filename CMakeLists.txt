@@ -11,11 +11,6 @@ set(TILELANG_PRE_PROJECT_ONLY ON)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/FindPipCUDAToolkit.cmake)
 unset(TILELANG_PRE_PROJECT_ONLY)
 
-# Capture this CMakeLists.txt's directory once so `function()` bodies below
-# can reference files shipped with the project. CMake 4.x resolves
-# CMAKE_CURRENT_LIST_DIR inside a function() to the caller's listfile, which
-# breaks resource paths when helpers are invoked from included Find modules
-# (e.g. cmake/pypi-z3/FindZ3.cmake).
 set(TILELANG_CMAKELISTS_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
 project(TILE_LANG C CXX)
@@ -24,24 +19,15 @@ project(TILE_LANG C CXX)
 # pip-installed packages (env WITH_PIP_CUDA_TOOLCHAIN or auto-detect). This has to
 # run after project() so that an enabled language is available -- FindCUDAToolkit's
 # imported-target setup calls find_package(Threads REQUIRED), which hard-errors
-# otherwise. CMAKE_CUDA_COMPILER is published as a cache entry, so subprojects
-# configured further down (add_subdirectory(${TVM_SOURCE}) below) still see it.
+# otherwise.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/FindPipCUDAToolkit.cmake)
 
 _tilelang_get_native_windows_arch(_tilelang_native_windows_arch)
 
 # MSVC-specific build configuration. Must run after project() so MSVC is
-# defined, but before add_subdirectory(${TVM_SOURCE}) below so subprojects
-# inherit these settings. CMake also sets MSVC=1 when the compiler is
-# clang-cl (it simulates MSVC), so the same block applies to both toolchains.
+# defined. CMake also sets MSVC=1 when the compiler is clang-cl (it simulates
+# MSVC), so the same block applies to both toolchains.
 if(MSVC)
-  # Force CMP0141 NEW for every subdirectory regardless of its own
-  # cmake_minimum_required. The bundled TVM declares 3.18; without this,
-  # CMake injects /Zi into the legacy CMAKE_*_FLAGS_DEBUG default there
-  # rather than via the generator expression, polluting cached flags and
-  # also overriding the Embedded format we set just below.
-  set(CMAKE_POLICY_DEFAULT_CMP0141 NEW)
-
   # Use /Z7 (Embedded) so debug info lives inside each .obj instead of a
   # side-channel vc140.pdb -- eliminates the parallel-write race (MSVC C1041)
   # and gives compiler caches a single artifact to hash. /Zi + /FS would
@@ -57,11 +43,8 @@ if(MSVC)
 
   # Exceptions: cl.exe enables C++ exceptions by default (with a C4530
   # warning), but clang-cl disables them unless /EHsc is passed explicitly.
-  # The bundled TVM adds /EHsc inside its own subdirectory, but TileLang's
-  # native targets (tilelang_objs, cuda_stub, ...) live above that scope and
-  # never inherited the flag, so clang-cl rejected `throw` in those TUs.
   # Apply /EHsc and /bigobj globally so every MSVC-compatible target picks
-  # them up regardless of subdirectory layering.
+  # them up consistently.
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
     $<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>)
@@ -73,21 +56,13 @@ if(MSVC)
       $<$<COMPILE_LANGUAGE:CXX>:/FI${TILELANG_CMAKELISTS_DIR}/cmake/windows_arm64_clang_compat.h>)
   endif()
 
-  # clang-cl-specific compatibility shims. clang-cl is invoked with
-  # MSVC-like flags but needs a couple of extra knobs to compile TVM/TileLang
-  # cleanly:
+  # clang-cl-specific compatibility shims:
   #   * -Wno-unused-command-line-argument: silence noise from MSVC-only
-  #     flags injected by CMake/TVM (e.g. /FS, /Zc:preprocessor, /MP).
-  #   * -fdelayed-template-parsing: TVM headers declare std::vector<T>
-  #     members where T is only forward-declared at that point (e.g.
-  #     std::vector<tvm::tir::Stmt> in src/transform/tvm_ffi_binder.h). cl.exe
-  #     defers template parsing by default so the late stmt.h include in
-  #     the .cc file resolves T before instantiation; modern clang parses
-  #     templates eagerly and emits "incomplete type" errors. Re-enabling
-  #     delayed parsing matches MSVC semantics without touching the headers.
-  #   * -Wno-unknown-attributes: TVM's tvm-ffi headers spam
-  #     [[msvc::forceinline]] which clang-cl recognizes only in some
-  #     contexts; the warning floods build logs without changing codegen.
+  #     flags (e.g. /FS, /Zc:preprocessor, /MP).
+  #   * -fdelayed-template-parsing: match MSVC's deferred template parsing so
+  #     forward-declared container element types compile identically to cl.exe.
+  #   * -Wno-unknown-attributes: silence [[msvc::forceinline]] warnings from
+  #     tvm-ffi headers under clang-cl.
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
     add_compile_options(
       $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-command-line-argument>
@@ -109,87 +84,10 @@ if(MSVC)
   endif()
 endif()
 
-function(tilelang_get_python_interpreter OUTPUT_VAR)
-  if(DEFINED Python_EXECUTABLE AND NOT "${Python_EXECUTABLE}" STREQUAL "" AND EXISTS "${Python_EXECUTABLE}")
-    set(${OUTPUT_VAR} "${Python_EXECUTABLE}" PARENT_SCOPE)
-    return()
-  endif()
-
-  if(DEFINED Python3_EXECUTABLE AND NOT "${Python3_EXECUTABLE}" STREQUAL "" AND EXISTS "${Python3_EXECUTABLE}")
-    set(${OUTPUT_VAR} "${Python3_EXECUTABLE}" PARENT_SCOPE)
-    return()
-  endif()
-
-  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  set(${OUTPUT_VAR} "${Python3_EXECUTABLE}" PARENT_SCOPE)
-endfunction()
-
-function(tilelang_generate_windows_import_library DLL_PATH OUTPUT_VAR STEM)
-  if(NOT WIN32)
-    set(${OUTPUT_VAR} "${DLL_PATH}" PARENT_SCOPE)
-    return()
-  endif()
-
-  if(NOT EXISTS "${DLL_PATH}")
-    message(FATAL_ERROR "Cannot generate an import library from missing DLL: ${DLL_PATH}")
-  endif()
-
-  get_filename_component(_tilelang_dll_name "${DLL_PATH}" NAME_WE)
-  set(_tilelang_import_dir "${CMAKE_BINARY_DIR}/windows-import-libs/${STEM}/${_tilelang_dll_name}")
-  file(MAKE_DIRECTORY "${_tilelang_import_dir}")
-  set(_tilelang_import_lib "${_tilelang_import_dir}/${STEM}.lib")
-  if(NOT EXISTS "${_tilelang_import_lib}")
-    tilelang_get_python_interpreter(_tilelang_python)
-    find_program(_tilelang_dumpbin NAMES dumpbin dumpbin.exe)
-    find_program(_tilelang_libexe NAMES lib lib.exe)
-    if(NOT _tilelang_python OR NOT _tilelang_dumpbin OR NOT _tilelang_libexe)
-      message(FATAL_ERROR "Could not find Python/dumpbin/lib.exe to generate an import library for ${DLL_PATH}")
-    endif()
-
-    set(_tilelang_def_file "${_tilelang_import_dir}/${STEM}.def")
-    execute_process(
-      COMMAND "${_tilelang_python}" "${TILELANG_CMAKELISTS_DIR}/cmake/generate_windows_import_lib.py"
-              --dumpbin "${_tilelang_dumpbin}"
-              --dll "${DLL_PATH}"
-              --def "${_tilelang_def_file}"
-      RESULT_VARIABLE _tilelang_def_result
-    )
-    if(NOT _tilelang_def_result EQUAL 0 OR NOT EXISTS "${_tilelang_def_file}")
-      message(FATAL_ERROR "Failed to extract exports from ${DLL_PATH}")
-    endif()
-
-    set(_tilelang_machine "X64")
-    if(CMAKE_GENERATOR_PLATFORM STREQUAL "Win32")
-      set(_tilelang_machine "X86")
-    elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64")
-      set(_tilelang_machine "ARM64")
-    elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "")
-      string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _tilelang_system_processor)
-      if(_tilelang_system_processor MATCHES "^(arm64|aarch64)$"
-          OR _tilelang_native_windows_arch STREQUAL "arm64")
-        set(_tilelang_machine "ARM64")
-      endif()
-    endif()
-    execute_process(
-      COMMAND "${_tilelang_libexe}" "/def:${_tilelang_def_file}" "/machine:${_tilelang_machine}" "/out:${_tilelang_import_lib}"
-      RESULT_VARIABLE _tilelang_lib_result
-    )
-    if(NOT _tilelang_lib_result EQUAL 0 OR NOT EXISTS "${_tilelang_import_lib}")
-      message(FATAL_ERROR "Failed to generate import library ${_tilelang_import_lib} from ${DLL_PATH}")
-    endif()
-  endif()
-
-  set(${OUTPUT_VAR} "${_tilelang_import_lib}" PARENT_SCOPE)
-endfunction()
-
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND "$ENV{CIBUILDWHEEL}")
-  # Warning came from tvm submodule
-  string(APPEND CMAKE_CXX_FLAGS " -Wno-dangling-reference")
-endif()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
@@ -303,23 +201,21 @@ endif()
 # Configs
 include(cmake/BackendOptions.cmake)
 
-set(PREBUILD_CYTHON ON)
-
-# CUDA stub libraries (cuda/cudart/nvrtc) are used to build wheels that can run
+# CUDA stub libraries (cuda/cudart) are used to build wheels that can run
 # across different CUDA Toolkit major versions and/or on CPU-only machines by
 # lazy-loading the real libraries at runtime (dlopen/dlsym on POSIX,
 # LoadLibrary/GetProcAddress on Windows).
 set(_TILELANG_USE_CUDA_STUBS_DEFAULT ON)
 option(TILELANG_USE_CUDA_STUBS
-       "Use stub libraries (cuda/cudart/nvrtc) for portable wheels"
+       "Use stub libraries (cuda/cudart) for portable wheels"
        ${_TILELANG_USE_CUDA_STUBS_DEFAULT})
 unset(_TILELANG_USE_CUDA_STUBS_DEFAULT)
 
-# HIP stub libraries (hip/hiprtc) are used to build wheels that can be imported
-# on machines without ROCm installed by avoiding hard DT_NEEDED dependencies on
-# libamdhip64.so / libhiprtc.so.
+# HIP stub library (hip) is used to build wheels that can be imported
+# on machines without ROCm installed by avoiding a hard DT_NEEDED dependency on
+# libamdhip64.so.
 #
-# These stubs are currently POSIX-only (dlopen/dlsym via <dlfcn.h>).
+# This stub is currently POSIX-only (dlopen/dlsym via <dlfcn.h>).
 if(WIN32 AND NOT CYGWIN)
   set(_TILELANG_USE_HIP_STUBS_DEFAULT OFF)
 else()
@@ -327,7 +223,7 @@ else()
   set(_TILELANG_USE_HIP_STUBS_DEFAULT ON)
 endif()
 option(TILELANG_USE_HIP_STUBS
-       "Use POSIX dlopen-based HIP stub libraries (hip/hiprtc) for portable wheels"
+       "Use POSIX dlopen-based HIP stub library for portable wheels"
        ${_TILELANG_USE_HIP_STUBS_DEFAULT})
 unset(_TILELANG_USE_HIP_STUBS_DEFAULT)
 
@@ -356,38 +252,18 @@ option(TILELANG_USE_ASCEND_STUBS
 unset(_TILELANG_USE_ASCEND_STUBS_DEFAULT)
 # Configs end
 
-include(cmake/load_tvm.cmake)
+# Locate Python first so load_tvm_tirx.cmake can query external tvm_tirx & tvm_ffi.
+find_package(Python REQUIRED COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
 
-if(EXISTS ${TVM_SOURCE}/cmake/config.cmake)
-  include(${TVM_SOURCE}/cmake/config.cmake)
-else()
-  message(FATAL_ERROR "Nor tvm provided or submodule checkout-ed.")
-endif()
-# Re-apply TileLang's preferred backend settings after TVM's config may have
-# overridden the USE_* cache entries.
-foreach(BACKEND IN LISTS TILELANG_BACKENDS)
-  set(_backend_var "USE_${BACKEND}")
-  set(_doc "${TILELANG_BACKEND_DOC_${BACKEND}}")
-  set(${_backend_var} ${TILELANG_OPTION_${_backend_var}} CACHE STRING "${_doc}" FORCE)
-  set(${_backend_var} ${TILELANG_OPTION_${_backend_var}})
-endforeach()
-# tvm tries to detect gtest by default, but may fail if its header is not installed.
-set(USE_GTEST OFF)
+include(cmake/load_tvm_tirx.cmake)
 
-# TileLang is built as a separate shared library on POSIX and subclasses / calls
-# TVM C++ internals. TVM 0.25 defaults to hiding private symbols, which makes
-# those out-of-DSO references unresolved when libtilelang.so is dlopened.
-set(HIDE_PRIVATE_SYMBOLS OFF CACHE BOOL "Compile TVM with -fvisibility=hidden." FORCE)
-
-# Include directories for TileLang
-set(TILE_LANG_INCLUDES ${TVM_INCLUDES})
-# Add TileLang's own src/ to include path so cross-directory includes
-# can use paths relative to src/ (e.g. "backend/common/target_utils.h", "op/builtin.h").
-list(INSERT TILE_LANG_INCLUDES 0 "${CMAKE_CURRENT_SOURCE_DIR}/src")
+# Include directories for TileLang (external tvm_tirx & tvm_ffi headers come from imported targets).
+set(TILE_LANG_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 # Collect source files
 file(GLOB TILE_LANG_SRCS
   src/*.cc
+  src/support/*.cc
   src/layout/*.cc
   src/transform/*.cc
   src/transform/common/*.cc
@@ -395,15 +271,14 @@ file(GLOB TILE_LANG_SRCS
   src/transform/pipeline/*.cc
   src/op/*.cc
   src/backend/common/target_utils.cc
+  src/backend/common/runtime/kernel_meta.cc
   src/backend/common/codegen/codegen_utils.cc
+  src/backend/common/codegen/codegen_source_base.cc
+  src/backend/common/codegen/codegen_c_base.cc
   src/backend/common/codegen/codegen_c_host.cc
   src/backend/common/codegen/codegen_py.cc
 )
 
-# Always include CPU-safe runtime helpers
-list(APPEND TILE_LANG_SRCS
-  src/runtime/error_helpers.cc
-)
 # Backend-local CMake files own native source lists, stubs, include paths, and
 # compile definitions. Top-level CMake only selects and delegates.
 include("${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/CMakeLists.txt")
@@ -414,80 +289,9 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/CMakeLists.txt")
 include("${CMAKE_CURRENT_SOURCE_DIR}/src/ascend/CMakeLists.txt")
 list(REMOVE_DUPLICATES TILE_LANG_SRCS)
 
-set(USE_Z3      ON CACHE STRING "Use Z3 SMT solver for TileLang optimizations")
-set(USE_PYPI_Z3 ON CACHE BOOL   "Use Z3 provided by PyPI z3-solver package")
-
-if(USE_Z3 AND USE_PYPI_Z3)
-  list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake/pypi-z3")
-  find_package(Z3 REQUIRED)
-endif()
-
-# Enable custom logging so we control the output format (e.g. strip build paths
-# from __FILE__ so wheel users don't see CI machine paths in warnings).
-set(USE_CUSTOM_LOGGING ON CACHE BOOL "Use custom logging implementation" FORCE)
-
-# Detect release (wheel) builds: in CI (cibuildwheel) or scikit-build-core wheel builds,
-# we strip source paths from LOG(WARNING) etc. for a cleaner user experience.
-# Local dev builds keep full paths for debugging.
-if(DEFINED ENV{CIBUILDWHEEL} OR "$ENV{SKBUILD_STATE}" STREQUAL "wheel")
-  set(TILELANG_RELEASE_BUILD_DEFAULT ON)
-else()
-  set(TILELANG_RELEASE_BUILD_DEFAULT OFF)
-endif()
-option(TILELANG_RELEASE_BUILD "Strip source paths from log messages (for wheel releases)" ${TILELANG_RELEASE_BUILD_DEFAULT})
-
-# Include tvm after configs have been populated
-add_subdirectory(${TVM_SOURCE} tvm EXCLUDE_FROM_ALL)
-
-# Strip the hardcoded /Zi PRIVATE option that tvm-ffi attaches in its
-# tvm_ffi_add_msvc_flags() helper. It overrides our Embedded debug info
-# format and forces a side-channel vc140.pdb that races under parallel
-# builds (C1041) and breaks compiler caches. Done via target property
-# rewrite so 3rdparty/tvm-ffi remains pristine.
-if(MSVC)
-  foreach(_tilelang_ffi_tgt IN ITEMS
-      tvm_ffi_objs tvm_ffi_shared tvm_ffi_static tvm_ffi_testing)
-    if(TARGET ${_tilelang_ffi_tgt})
-      get_target_property(_tilelang_ffi_opts ${_tilelang_ffi_tgt} COMPILE_OPTIONS)
-      if(_tilelang_ffi_opts)
-        list(REMOVE_ITEM _tilelang_ffi_opts "/Zi" "-Zi")
-        set_target_properties(${_tilelang_ffi_tgt}
-          PROPERTIES COMPILE_OPTIONS "${_tilelang_ffi_opts}")
-      endif()
-    endif()
-  endforeach()
-
-  # TVM links against tvm_ffi_shared on Windows. Do not also export tvm-ffi
-  # inline class members from TileLang-built TVM DLLs, or lld-link reports
-  # duplicate symbols for tvm::ffi types already exported by tvm_ffi.dll.
-  foreach(_tilelang_tvm_obj_tgt IN ITEMS tvm_objs tvm_runtime_objs)
-    if(TARGET ${_tilelang_tvm_obj_tgt})
-      get_target_property(_tilelang_tvm_defs ${_tilelang_tvm_obj_tgt} COMPILE_DEFINITIONS)
-      if(_tilelang_tvm_defs)
-        list(REMOVE_ITEM _tilelang_tvm_defs TVM_FFI_EXPORTS -DTVM_FFI_EXPORTS)
-        set_target_properties(${_tilelang_tvm_obj_tgt}
-          PROPERTIES COMPILE_DEFINITIONS "${_tilelang_tvm_defs}")
-      endif()
-    endif()
-  endforeach()
-endif()
-
-# Provide the custom LogMessageImpl / LogFatalImpl implementation to TVM,
-# since TVM_LOG_CUSTOMIZE=1 requires them to be supplied by the user.
-target_sources(tvm_runtime_objs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/logging.cc")
-if(TILELANG_RELEASE_BUILD)
-  target_compile_definitions(tvm_runtime_objs PRIVATE TILELANG_RELEASE_BUILD=1)
-endif()
-
-# Resolve compile warnings in tvm
-add_compile_definitions(DMLC_USE_LOGGING_LIBRARY=<tvm/runtime/logging.h>)
-
 add_library(tilelang_objs OBJECT ${TILE_LANG_SRCS})
-if(MSVC)
-  # Keep the wider project on its current baseline, but let TileLang's C++
-  # sources use C++20 so designated initializers compile under MSVC.
-  target_compile_features(tilelang_objs PRIVATE cxx_std_20)
-endif()
+target_compile_features(tilelang_objs PUBLIC cxx_std_20)
+target_link_libraries(tilelang_objs PUBLIC tvm_tirx::header tvm_ffi::header)
 
 # A direct single-config CMake build with no selected build type otherwise
 # compiles TileLang without optimization. Layout validation includes bounded
@@ -500,56 +304,27 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE STREQUAL "" AND
 endif()
 
 # Set debug mode compile definitions
-# Enable the TVM debug option, i.e., TVM_LOG_DEBUG
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
   message(STATUS "Building TileLang with DEBUG mode")
   target_compile_definitions(tilelang_objs PRIVATE "TVM_LOG_DEBUG")
 endif()
 
 target_include_directories(tilelang_objs PRIVATE ${TILE_LANG_INCLUDES})
-target_compile_definitions(tilelang_objs PRIVATE TVM_LOG_CUSTOMIZE=1)
-if(WIN32)
-  # Some TVM headers define inline/template members behind TVM_DLL. MSVC
-  # rejects those definitions when TVM_DLL expands to dllimport in TileLang's
-  # consumer translation units, so consume them as ordinary declarations here.
-  target_compile_definitions(tilelang_objs PRIVATE TVM_DLL=)
-endif()
-if(TILELANG_RELEASE_BUILD)
-  target_compile_definitions(tilelang_objs PRIVATE TILELANG_RELEASE_BUILD=1)
-endif()
+target_compile_definitions(tilelang_objs PRIVATE TILELANG_EXPORTS=1)
 
-set(TILELANG_OUTPUT_TARGETS tvm_runtime tvm_compiler)
+add_library(tilelang SHARED $<TARGET_OBJECTS:tilelang_objs>)
+target_link_libraries(tilelang PUBLIC tvm_tirx_compiler::shared tvm_runtime::shared tvm_ffi::shared)
+set_target_properties(tilelang PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
 if(WIN32)
-  # Windows ships tvm_runtime.dll and tvm_compiler.dll. The compiler DLL also
-  # carries TileLang's native registration/object code: TileLang uses TVM
-  # compiler-side C++ internals that are not consistently exported from a
-  # separate tilelang.dll, while exporting every TVM compiler object would exceed
-  # Windows' 65535-symbol DLL limit. This keeps Windows on explicit split TVM
-  # DLL names without falling back to the old unified tvm.dll.
-  target_sources(tvm_compiler PRIVATE $<TARGET_OBJECTS:tilelang_objs>)
-else()
-  add_library(tilelang SHARED $<TARGET_OBJECTS:tilelang_objs>)
-  target_link_libraries(tilelang PUBLIC tvm_compiler)
-
-  # Place dev build outputs under build/lib for consistency
-  set_target_properties(tilelang PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-  )
-  list(PREPEND TILELANG_OUTPUT_TARGETS tilelang)
+  set_target_properties(tilelang PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
+set(TILELANG_OUTPUT_TARGETS tilelang)
 
-if(WIN32)
-  # TVM is added with EXCLUDE_FROM_ALL above. The split Windows build ships the
-  # same native target set as POSIX, so make sure default builds materialize all
-  # DLLs needed by Python import and wheel installation.
-  foreach(_tilelang_win_target IN LISTS TILELANG_OUTPUT_TARGETS)
-    set_property(TARGET ${_tilelang_win_target} PROPERTY EXCLUDE_FROM_ALL FALSE)
-  endforeach()
-endif()
 # Build cython extension
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
 
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/tilelang_cython_wrapper.cpp"
@@ -691,21 +466,6 @@ install(TARGETS tilelang_ascend_npu_exchange
         RUNTIME DESTINATION tilelang/lib
         ARCHIVE DESTINATION tilelang/lib)
 
-# Copy libz3 into the build-tree library folder on platforms where the
-# PyPI Z3 finder does not already normalize a build-tree runtime copy.
-if(USE_Z3 AND USE_PYPI_Z3 AND NOT APPLE)
-  get_target_property(Z3_LIBRARY_PATH z3::libz3 IMPORTED_LOCATION)
-  get_filename_component(Z3_LIBRARY_DIR "${Z3_LIBRARY_PATH}" DIRECTORY)
-  file(GLOB Z3_RUNTIME_LIBS
-    "${Z3_LIBRARY_DIR}/libz3${CMAKE_SHARED_LIBRARY_SUFFIX}*"
-    "${Z3_LIBRARY_DIR}/z3${CMAKE_SHARED_LIBRARY_SUFFIX}*"
-  )
-  if(NOT Z3_RUNTIME_LIBS)
-    set(Z3_RUNTIME_LIBS "${Z3_LIBRARY_PATH}")
-  endif()
-  file(COPY ${Z3_RUNTIME_LIBS} DESTINATION "${CMAKE_BINARY_DIR}/lib")
-endif()
-
 if(DEFINED TILELANG_ACTIVE_BACKEND_STUB_LINK)
   foreach(target IN LISTS TILELANG_OUTPUT_TARGETS)
     target_link_libraries(${target} PUBLIC ${TILELANG_ACTIVE_BACKEND_STUB_LINK})
@@ -717,32 +477,22 @@ if(DEFINED TILELANG_ACTIVE_BACKEND_STUB_TARGETS)
   list(APPEND TILELANG_OUTPUT_TARGETS ${TILELANG_ACTIVE_BACKEND_STUB_TARGETS})
 endif()
 
-unset(PATCHELF_EXECUTABLE CACHE)
-
 set(TILELANG_BUILD_RPATH "")
 if(APPLE)
-  set(TILELANG_BUILD_RPATH "@loader_path")
-  set(TILELANG_INSTALL_RPATH "@loader_path;@loader_path/../../tvm_ffi/lib")
-  if(USE_Z3 AND USE_PYPI_Z3)
-    # Some z3 is placed in lib/ and some in bin/, we add both in rpath
-    string(APPEND TILELANG_INSTALL_RPATH ";@loader_path/../../z3/lib;@loader_path/../../z3/bin")
-  endif()
+  set(TILELANG_BUILD_RPATH "@loader_path;${TVM_TIRX_LIB_DIR};${TVM_FFI_LIB_DIR}")
+  set(TILELANG_INSTALL_RPATH "@loader_path;@loader_path/../../tvm_tirx/lib;@loader_path/../../tvm_ffi/lib")
 elseif(UNIX)
-  set(TILELANG_BUILD_RPATH "\$ORIGIN")
-  set(TILELANG_INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../../tvm_ffi/lib")
-  if(USE_Z3 AND USE_PYPI_Z3)
-    string(APPEND TILELANG_INSTALL_RPATH ":\$ORIGIN/../../z3/lib")
+  set(TILELANG_BUILD_RPATH "\$ORIGIN:${TVM_TIRX_LIB_DIR}")
+  if(TVM_FFI_LIB_DIR)
+    string(APPEND TILELANG_BUILD_RPATH ":${TVM_FFI_LIB_DIR}")
   endif()
+  set(TILELANG_INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../../tvm_tirx/lib:\$ORIGIN/../../tvm_ffi/lib")
   if(DEFINED TILELANG_ACTIVE_BACKEND_RPATH_EXTRA)
     string(APPEND TILELANG_INSTALL_RPATH "${TILELANG_ACTIVE_BACKEND_RPATH_EXTRA}")
   endif()
-  find_program(PATCHELF_EXECUTABLE patchelf)
-  if (NOT PATCHELF_EXECUTABLE)
-    message(STATUS "`patchelf` not found.")
-  endif()
 endif()
 
-# Let TileLang and TVM split libraries find each other in the same directory
+# Let TileLang and external tvm_tirx/tvm_ffi libraries find each other.
 foreach(target IN LISTS TILELANG_OUTPUT_TARGETS)
   set_target_properties(${target} PROPERTIES BUILD_RPATH "${TILELANG_BUILD_RPATH}")
   set_target_properties(${target} PROPERTIES INSTALL_RPATH "${TILELANG_INSTALL_RPATH}")
@@ -752,28 +502,6 @@ foreach(target IN LISTS TILELANG_OUTPUT_TARGETS)
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
   )
 endforeach()
-
-# Strip backend runtime dependencies for portable wheels
-if(DEFINED TILELANG_ACTIVE_BACKEND_PATCHELF_REMOVE AND PATCHELF_EXECUTABLE)
-  foreach(_needed IN LISTS TILELANG_ACTIVE_BACKEND_PATCHELF_REMOVE)
-    set(_patchelf_remove_args "${_patchelf_remove_args} --remove-needed ${_needed}")
-  endforeach()
-  foreach(target IN LISTS TILELANG_OUTPUT_TARGETS)
-    install(CODE "
-      execute_process(
-        COMMAND ${PATCHELF_EXECUTABLE}${_patchelf_remove_args}
-          \"$<TARGET_FILE:${target}>\"
-        WORKING_DIRECTORY \"${CMAKE_INSTALL_PREFIX}\"
-        RESULT_VARIABLE patchelf_result
-      )
-      if(patchelf_result EQUAL 0)
-        message(STATUS \"patchelf: removed dependencies from $<TARGET_FILE:${target}>\")
-      else()
-        message(WARNING \"patchelf failed for $<TARGET_FILE:${target}>\")
-      endif()
-    ")
-  endforeach()
-endif()
 
 install(
   TARGETS ${TILELANG_OUTPUT_TARGETS}

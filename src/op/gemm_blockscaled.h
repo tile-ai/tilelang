@@ -20,8 +20,8 @@ namespace tl {
  */
 class GemmBlockScaledNode : public GemmNode {
 public:
-  tirx::BufferRegion sfaRegion_, sfbRegion_;
-  PrimExpr sfKStart_;
+  TensorRegion sfaRegion_{ffi::UnsafeInit{}}, sfbRegion_{ffi::UnsafeInit{}};
+  PrimExpr sfKStart_{ffi::UnsafeInit{}};
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.GemmBlockScaled", GemmBlockScaledNode,
                                     GemmNode);
@@ -34,7 +34,7 @@ public:
   }
 
   AccessRegions GetAccessRegions() const override;
-  ffi::Array<tirx::BufferRegion> GetReadBeforeWriteRegions() const override;
+  ffi::Array<TensorRegion> GetReadBeforeWriteRegions() const override;
   TileOperator Clone() const override;
 
   // Calls the backend's dedicated block-scaled instruction selector, or
@@ -48,9 +48,8 @@ class GemmBlockScaled : public Gemm {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(GemmBlockScaled, Gemm,
                                              GemmBlockScaledNode);
-  TVM_DLL
-  GemmBlockScaled(ffi::Array<PrimExpr> args,
-                  ffi::Map<ffi::String, ffi::ObjectRef> annotations = {});
+  TL_DLL
+  GemmBlockScaled(ffi::Array<Expr> args, OpAnnotations annotations = {});
   static const Op &Get();
 };
 
@@ -69,10 +68,11 @@ struct GemmBlockScaledImpl {
                              const Target &target);
 };
 
-void RegisterGemmBlockScaledImpl(GemmBlockScaledImpl impl);
+TL_DLL void RegisterGemmBlockScaledImpl(GemmBlockScaledImpl impl);
 
 /*! \brief The registered implementation for `target`, or nullptr. */
-const GemmBlockScaledImpl *ResolveGemmBlockScaledImpl(const Target &target);
+TL_DLL const GemmBlockScaledImpl *
+ResolveGemmBlockScaledImpl(const Target &target);
 
 /*! \brief Inspect scale operands when handling a generic GEMM node. */
 inline const GemmBlockScaledNode *AsGemmBlockScaled(const GemmNode &op) {

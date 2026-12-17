@@ -1,5 +1,5 @@
 import pytest
-from tilelang import tvm as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
@@ -8,18 +8,17 @@ import tilelang.testing
 @pytest.fixture(
     params=[
         pytest.param({"kind": "cuda", "arch": "sm_80"}, marks=tilelang.testing.requires_cuda.marks(), id="cuda"),
-        pytest.param({"kind": "hip", "mcpu": "gfx942"}, marks=tilelang.testing.requires_rocm.marks(), id="rocm"),
+        pytest.param({"kind": "rocm", "mcpu": "gfx942"}, marks=tilelang.testing.requires_rocm.marks(), id="rocm"),
     ]
 )
 def copy_target(request):
     # These diagnostics come from SIMT copy vectorization. Ascend DMA copies
     # do not use the coalesced-width planner.
-    return tvm.target.Target(request.param)
+    return tvm_tirx.target.Target(request.param)
 
 
 def _lower_without_device_compile(func, target):
-    with target:
-        return tl.lower(func, target=target, enable_device_compile=False)
+    return tl.lower(func, target=target, enable_device_compile=False)
 
 
 def test_ragged_copy_coalesced_width_clamps_with_warning(capfd, copy_target):

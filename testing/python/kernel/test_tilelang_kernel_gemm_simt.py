@@ -1,8 +1,6 @@
 import torch
 import torch.backends
 import tilelang.testing
-from tilelang import tvm as tvm
-from tvm import DataType
 import tilelang.language as T
 from tilelang.cuda.intrinsics import get_swizzle_layout
 from tilelang.transform import simplify_prim_func
@@ -14,7 +12,7 @@ def make_swizzle_layout(shared_buf):
     dtype = shared_buf.dtype
     shape = shared_buf.shape
 
-    can_swizzle = shape[-1] * DataType(dtype).bits == 512
+    can_swizzle = shape[-1] * T.dtype(dtype).bits == 512
     if not can_swizzle:
         return T.Layout(shape, lambda *args: args)
 
@@ -69,7 +67,7 @@ def tl_matmul_simt(
     local_size_b = block_N // thread_col_tiles
     local_size_c = (block_M // thread_row_tiles) * (block_N // thread_col_tiles)
 
-    micro_size_k = 128 // DataType(in_dtype).bits
+    micro_size_k = 128 // T.dtype(in_dtype).bits
     dp4a_size = 4
     use_dp4a = in_dtype == T.int8 and accum_dtype == T.int32
 

@@ -7,9 +7,7 @@ import sys
 import tempfile
 from typing import Any
 
-from tvm.target import Target
-
-from tilelang import tvm as tvm
+from tvm_tirx.target import Target
 from tilelang.transform import PassConfigKey
 from tilelang.contrib.nvcc import (
     format_target_code_for_gencode,

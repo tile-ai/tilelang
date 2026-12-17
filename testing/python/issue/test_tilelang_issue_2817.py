@@ -7,23 +7,24 @@ import json
 from pathlib import Path
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam, dump_kernel_params, load_kernel_params
 from tilelang.env import env
-from tvm import tirx
+from tvm_tirx import tirx
 
 
 def _params():
     n = tirx.Var("n", "int32")
     return [
-        KernelParam(tvm.DataType("float16"), [n, 64]),
-        KernelParam(tvm.DataType("int8"), [n * 2, 8]),
-        KernelParam(tvm.DataType("float8_e4m3"), [4, 4]),
-        KernelParam(tvm.DataType("int32"), []),
+        KernelParam(tvm_ffi.dtype("float16"), [n, 64]),
+        KernelParam(tvm_ffi.dtype("int8"), [n * 2, 8]),
+        KernelParam(tvm_ffi.dtype("float8_e4m3"), [4, 4]),
+        KernelParam(tvm_ffi.dtype("int32"), []),
     ]
 
 
@@ -34,7 +35,7 @@ def _check_round_trip(params, loaded):
     assert isinstance(loaded[0].shape[0], tirx.Var) and loaded[0].shape[0].name == "n"
     # A symbolic dim shared by two params is the same Var after loading.
     assert loaded[1].shape[0].a.same_as(loaded[0].shape[0])
-    tvm.ir.assert_structural_equal(loaded[1].shape[0], loaded[0].shape[0] * 2)
+    tvm_tirx.ir.assert_structural_equal(loaded[1].shape[0], loaded[0].shape[0] * 2)
     assert loaded[2].is_float8()
     assert loaded[3].is_scalar()
 

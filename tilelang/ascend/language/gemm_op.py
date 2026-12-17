@@ -5,23 +5,26 @@ from __future__ import annotations
 import tilelang.language as T
 from tilelang._typing import BufferLikeType
 from tilelang.language.gemm_op import _gemm_impl
+from tilelang.language.tir.op import call_intrin
 from tilelang.language.utils import _normalize_annotations, buffer_region_to_tile_region
 from tilelang.tileop.base import GemmWarpPolicy
 from tilelang.utils.language import prim_expr_equal, retrieve_shape, to_buffer_region
-from tvm import arith, tirx
+from tvm_tirx import ir, sym, tirx
+from tvm_tirx.ir import Call, Expr, IntImm, Var
 
 __all__ = ["gemm", "gemm_blockscaled"]
 
 
 def _legalize_argument(arg):
-    """Convert a let-bound variable to its corresponding buffer."""
-    if isinstance(arg, tirx.Var) and T.has_let_value(arg):
-        return T.get_let_value(arg).buffer
+    """Convert a let-bound variable to its corresponding tensor."""
+    if isinstance(arg, Var) and not tirx.is_tensor_var(arg) and T.has_let_value(arg):
+        val = T.get_let_value(arg)
+        return getattr(val, "source", val)
     return arg
 
 
 def _prove_equal(expr1, expr2) -> bool:
-    return prim_expr_equal(expr1, expr2) or arith.Analyzer().can_prove_equal(expr1, expr2)
+    return prim_expr_equal(expr1, expr2) or sym.Analyzer().can_prove_equal(expr1, expr2)
 
 
 def _l0_gemm_call(A_region, B_region, C_region, transpose_A, transpose_B, policy, clear_accum, annotations):
@@ -55,20 +58,20 @@ def _l0_gemm_call(A_region, B_region, C_region, transpose_A, transpose_B, policy
     assert _prove_equal(K, K_B), f"T.gemm K shape check failed: K_A = {K}, K_B = {K_B}"
     assert _prove_equal(N_B, N), f"T.gemm N shape check failed: N_B = {N_B}, N_C = {N}"
 
-    node_M, node_N = C_region.buffer.shape[-2:]
-    node_K = A_region.buffer.shape[-2] if transpose_A else A_region.buffer.shape[-1]
+    node_M, node_N = C_region.source.shape[-2:]
+    node_K = A_region.source.shape[-2] if transpose_A else A_region.source.shape[-1]
     for name, dim in (("M", node_M), ("N", node_N), ("K", node_K)):
-        if not isinstance(dim, tirx.IntImm):
+        if not isinstance(dim, IntImm):
             raise ValueError(f"T.gemm requires static tile dimensions, but {name} is symbolic: {dim}")
 
-    C_coords = [r.min for r in C_region.region[-2:]]
+    C_coords = [r.begin for r in C_region.region[-2:]]
     A_arg = buffer_region_to_tile_region(A_region, "r", list(A_shape))
     B_arg = buffer_region_to_tile_region(B_region, "r", list(B_shape))
     C_arg = buffer_region_to_tile_region(C_region, "w" if isinstance(clear_accum, bool) and clear_accum else "rw", list(C_shape))
 
-    return tirx.call_intrin(
-        "handle",
-        tirx.op.Op.get("tl.tileop.gemm"),
+    return call_intrin(
+        "void",
+        ir.Op.get("tl.tileop.gemm"),
         A_arg,
         B_arg,
         C_arg,
@@ -79,7 +82,7 @@ def _l0_gemm_call(A_region, B_region, C_region, transpose_A, transpose_B, policy
         node_K,
         policy,
         clear_accum,
-        tirx.const(0, dtype="int32"),  # mbar placeholder, ignored unless BufferLoad
+        ir.const(0, "int32"),  # mbar placeholder, ignored unless TensorLoad
         C_coords[-2],
         C_coords[-1],
         annotations=annotations,
@@ -91,7 +94,11 @@ def _dialect_gemm_call(A, B, C, transpose_A, transpose_B, policy, clear_accum, a
     A_region = to_buffer_region(_legalize_argument(A))
     B_region = to_buffer_region(_legalize_argument(B))
     C_region = to_buffer_region(_legalize_argument(C))
-    if A_region.buffer.scope() == "shared.l0a" and B_region.buffer.scope() == "shared.l0b" and C_region.buffer.scope() == "shared.l0c":
+    if (
+        str(A_region.source.scope()) == "shared.l0a"
+        and str(B_region.source.scope()) == "shared.l0b"
+        and str(C_region.source.scope()) == "shared.l0c"
+    ):
         return _l0_gemm_call(A_region, B_region, C_region, transpose_A, transpose_B, policy, clear_accum, annotations)
     return _gemm_impl(
         "tl.tileop.gemm",
@@ -116,8 +123,8 @@ def gemm_blockscaled(
     transpose_A: bool = False,
     transpose_B: bool = False,
     clear_accum: bool = False,
-    unit_flag_ctrl: int | tirx.PrimExpr | None = None,
-) -> tirx.PrimExpr:
+    unit_flag_ctrl: int | Expr | None = None,
+) -> Expr:
     """Ascend block-scaled MXFP8 GEMM, shadowing the common ``T.gemm_blockscaled``.
 
     ``SFA``/``SFB`` are required. For L1 A/B inputs they are the L1
@@ -137,11 +144,8 @@ def gemm_blockscaled(
     the SFA region slice, and MX scales cover 32 K elements per factor.
     """
 
-    ann: dict = {}
-    if unit_flag_ctrl is not None:
-        ann["unit_flag_ctrl"] = unit_flag_ctrl
     assert SFA is not None and SFB is not None, "block-scaled GEMM requires both SFA and SFB"
-    call = _dialect_gemm_call(A, B, C, transpose_A, transpose_B, GemmWarpPolicy.Square, clear_accum, ann or None)
+    call = _dialect_gemm_call(A, B, C, transpose_A, transpose_B, GemmWarpPolicy.Square, clear_accum, None)
     # Re-emit the dense slots under the dedicated tl.tileop.gemm_blockscaled
     # op with the SFA/SFB regions and k_start appended (the 16-slot protocol
     # parsed by GemmBlockScaled). k_start stays 0: the Ascend lowering derives
@@ -151,16 +155,19 @@ def gemm_blockscaled(
     sfb_region = to_buffer_region(SFB, access_type="r")
     sfa_arg = buffer_region_to_tile_region(sfa_region, "r", list(retrieve_shape(sfa_region)))
     sfb_arg = buffer_region_to_tile_region(sfb_region, "r", list(retrieve_shape(sfb_region)))
-    annotations = dict(call.annotations)
+    annotations = dict(call.attrs) if call.attrs else {}
     annotations["sf_a_granularity_k"] = 32
     annotations["sf_b_granularity_k"] = 32
-    return tirx.call_intrin(
-        "handle",
-        tirx.op.Op.get("tl.tileop.gemm_blockscaled"),
-        *call.args,
-        sfa_arg,
-        sfb_arg,
-        tirx.const(0, dtype="int32"),
+    call_args = [*call.args, sfa_arg, sfb_arg, ir.const(0, "int32")]
+    if unit_flag_ctrl is not None:
+        call_args.append(
+            IntImm("int32", unit_flag_ctrl) if isinstance(unit_flag_ctrl, int) and not isinstance(unit_flag_ctrl, bool) else unit_flag_ctrl
+        )
+        annotations["has_unit_flag_ctrl"] = IntImm("int32", 1)
+    return call_intrin(
+        "void",
+        ir.Op.get("tl.tileop.gemm_blockscaled"),
+        *call_args,
         annotations=annotations,
     )
 
@@ -173,9 +180,9 @@ def gemm(
     transpose_B: bool = False,
     policy: GemmWarpPolicy = GemmWarpPolicy.Square,
     clear_accum: bool = False,
-    unit_flag_ctrl: int | tirx.PrimExpr | None = None,
+    unit_flag_ctrl: int | Expr | None = None,
     annotations: dict | None = None,
-) -> tirx.PrimExpr:
+) -> Expr:
     """TileLang GEMM operator, with the Ascend unit-flag hint.
 
     Same semantics as the common :func:`tilelang.language.gemm_op.gemm`.
@@ -205,6 +212,19 @@ def gemm(
         tirx.PrimExpr: A handle to the GEMM operation.
     """
     ann: dict = dict(annotations) if annotations else {}
-    if unit_flag_ctrl is not None:
-        ann.setdefault("unit_flag_ctrl", unit_flag_ctrl)
-    return _dialect_gemm_call(A, B, C, transpose_A, transpose_B, policy, clear_accum, ann or None)
+    uf = ann.pop("unit_flag_ctrl", None)
+    if uf is None:
+        uf = unit_flag_ctrl
+    call = _dialect_gemm_call(A, B, C, transpose_A, transpose_B, policy, clear_accum, ann or None)
+    if uf is not None and isinstance(call, Call):
+        call_ann = dict(call.attrs) if call.attrs else {}
+        call_ann["has_unit_flag_ctrl"] = IntImm("int32", 1)
+        uf_arg = IntImm("int32", uf) if isinstance(uf, int) and not isinstance(uf, bool) else uf
+        return call_intrin(
+            "void",
+            call.op,
+            *call.args,
+            uf_arg,
+            annotations=call_ann,
+        )
+    return call

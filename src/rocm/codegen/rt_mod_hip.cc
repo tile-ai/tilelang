@@ -1,138 +1,157 @@
-#if defined(__linux__)
-#include "support/check.h"
-#include <sys/stat.h>
-#include <tvm/ir/cast.h>
-#endif
-
-#include <hip/hip_runtime.h>
-
+/*!
+ * \file rocm/codegen/rt_mod_hip.cc
+ * \brief HIP/ROCm runtime module builder for TileLang on external
+ * apache/tvm-tirx.
+ */
 #include "codegen_hip.h"
+
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/module.h>
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/module.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
+
+#include <cstdint>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "backend/common/codegen/codegen_utils.h"
 #include "config.h"
-#include "runtime/pack_args.h"
-#include "target/rocm/rocm_fallback_module.h"
+#include "rocm/runtime_module.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace codegen {
 
 using namespace ffi;
 
-static Map<String, runtime::FunctionInfo> ExtractFuncInfo(const IRModule &mod) {
-  Map<String, runtime::FunctionInfo> fmap;
+namespace {
 
-  for (auto kv : mod->functions) {
-    ICHECK(kv.second->IsInstance<tirx::PrimFuncNode>())
-        << "Can only lower IR Module with PrimFuncs";
-    auto f = Downcast<tirx::PrimFunc>(kv.second);
+constexpr const char *kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
+constexpr const char *kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
 
-    Array<DLDataType> arg_types;
-    Array<String> launch_param_tags;
-    for (size_t i = 0; i < f->params.size(); ++i) {
-      if (f->params[i]->dtype.is_handle()) {
-        auto ptr = f->params[i]->type_annotation.as<PointerTypeNode>();
-        if (ptr && ptr->storage_scope == "grid_constant") {
-          arg_types.push_back(DataType(runtime::kDLGridConstant, 64, 1));
-          continue;
-        }
-      }
-      DataType dtype = f->params[i].dtype();
-      // Device runtime cannot directly take bool arguments, map to int32.
-      if (dtype.is_bool())
-        dtype = DataType::Int(32);
-      arg_types.push_back(dtype);
-    }
-    if (f->HasNonzeroAttr("use_cooperative_groups")) {
-      launch_param_tags.push_back(runtime::launch_param::kUseCooperativeLaunch);
-    }
-    if (auto opt = f->GetAttr<Array<String>>(tirx::attr::kKernelLaunchParams)) {
-      for (const auto &tag : opt.value()) {
-        launch_param_tags.push_back(tag);
-      }
-    }
-    auto global_symbol = f->GetAttr<String>(tvm::attr::kGlobalSymbol);
-    std::string name = static_cast<std::string>(global_symbol.value());
-    fmap.Set(String(name), runtime::FunctionInfo(String(name), arg_types,
-                                                 launch_param_tags, {}));
-  }
-  return fmap;
+bool IsCooperativeTag(const ffi::String &tag) {
+  return tag == kUseCooperativeLaunchTag;
 }
 
-Module BuildTileLangHIP(IRModule mod, Target target) {
+std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
+  std::vector<tl::TLKernelMeta> kernels;
+
+  for (auto [gvar, base_func] : mod->functions) {
+    ICHECK(base_func->IsInstance<tirx::FunctionObj>())
+        << "Can only lower IR Module with tirx::Functions";
+    auto f = base_func.as_or_throw<tirx::Function>();
+
+    tl::TLKernelMeta meta;
+    meta.name = ffi::String(GetDeviceGlobalSymbol(gvar, f));
+
+    for (const Var &param : f->params) {
+      Type pty = param->ty;
+      if (const auto *tensor_ty = pty.as<tirx::TensorTypeObj>()) {
+        pty = tensor_ty->DataPtrType();
+      }
+      if (const auto *prim = pty.as<PrimTypeObj>()) {
+        meta.arg_types.push_back(prim->dtype);
+      } else {
+        meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
+      }
+      meta.arg_extra_tags.push_back(ffi::String(""));
+    }
+
+    bool has_coop = f->HasNonzeroAttr("use_cooperative_groups");
+    if (has_coop) {
+      meta.launch_param_tags.push_back(ffi::String(kUseCooperativeLaunchTag));
+    }
+    if (auto opt = f->GetAttr(tirx::attr::kKernelLaunchParams)) {
+      for (const ffi::String &tag : opt.value()) {
+        if (IsCooperativeTag(tag)) {
+          if (!has_coop) {
+            meta.launch_param_tags.push_back(
+                ffi::String(kUseCooperativeLaunchTag));
+            has_coop = true;
+          }
+          continue;
+        }
+        meta.launch_param_tags.push_back(tag);
+      }
+    } else {
+      CollectFallbackLaunchTags(f->body, &meta.launch_param_tags,
+                                kUseDynamicSharedMemoryTag);
+    }
+
+    kernels.push_back(std::move(meta));
+  }
+  return kernels;
+}
+
+std::string GenerateHIPSource(const IRModule &mod, const Target &target) {
   bool output_ssa = false;
   CodeGenTileLangHIP cg;
   cg.Init(output_ssa);
   cg.SetTarget(target);
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
-  for (auto kv : mod->functions) {
-    ICHECK(kv.second->IsInstance<PrimFuncNode>())
-        << "CodeGenTileLangHIP: Can only take PrimFunc";
-    auto f = Downcast<PrimFunc>(kv.second);
-    auto calling_conv = f->GetAttr<Integer>(tvm::attr::kCallingConv);
-    ICHECK(calling_conv == CallingConv::kDeviceKernelLaunch);
-    cg.AddFunction(f);
+  for (auto [gvar, base_func] : mod->functions) {
+    ICHECK(base_func->IsInstance<tirx::FunctionObj>())
+        << "CodeGenTileLangHIP: Can only take tirx::Function";
+    auto f = base_func.as_or_throw<tirx::Function>();
+    auto calling_conv = f->GetAttr(tvm::attr::kCallingConv);
+    ICHECK(calling_conv.has_value() &&
+           calling_conv.value() == CallingConv::kDeviceKernelLaunch)
+        << "CodeGenTileLangHIP: Expect CallingConv::kDeviceKernelLaunch on "
+        << gvar->name_hint;
+    cg.AddFunction(gvar, f);
   }
 
   std::string code = cg.Finish();
-
-  // Use the new FFI API to get registered functions
-  if (auto f = Function::GetGlobal("tilelang_callback_hip_postproc")) {
+  if (const auto f =
+          ffi::Function::GetGlobal("tilelang_callback_hip_postproc")) {
     code = (*f)(code, target).cast<std::string>();
   }
+  return code;
+}
 
-  std::string fmt = "ptx";
-  std::string ptx;
+} // namespace
 
-  if (auto f = Function::GetGlobal("tilelang_callback_hip_compile")) {
-    // Fetch current pass context config and pass into the compile callback
+ffi::Module BuildTileLangHIP(IRModule mod, Target target) {
+  std::string code = GenerateHIPSource(mod, target);
+  std::string hsaco;
+
+  if (const auto f =
+          ffi::Function::GetGlobal("tilelang_callback_hip_compile")) {
     tvm::transform::PassContext pass_ctx =
         tvm::transform::PassContext::Current();
-    ptx = (*f)(code, target, pass_ctx->config).cast<std::string>();
-    if (ptx[0] != '/')
-      fmt = "hsaco";
+    hsaco = (*f)(code, target, pass_ctx->config).cast<std::string>();
   } else {
     ICHECK(false) << "tilelang_callback_hip_compile is not set";
   }
 
-  Map<String, String> source_map;
-  source_map.Set("hip", code);
-  return target::ROCmModuleCreateWithFallback(Bytes(ptx.data(), ptx.size()),
-                                              String(fmt), ExtractFuncInfo(mod),
-                                              source_map);
+  ffi::Map<ffi::String, ffi::String> source_map;
+  source_map.Set(ffi::String("hip"), ffi::String(code));
+  return tl::CreateTLROCmModule(ffi::Bytes(hsaco.data(), hsaco.size()),
+                                ffi::String("hsaco"), ExtractFuncInfo(mod),
+                                std::move(source_map));
 }
 
-Module BuildTileLangHIPWithoutCompile(IRModule mod, Target target) {
-  bool output_ssa = false;
-  CodeGenTileLangHIP cg;
-  cg.Init(output_ssa);
-  cg.SetTarget(target);
-  cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
-
-  for (auto kv : mod->functions) {
-    ICHECK(kv.second->IsInstance<PrimFuncNode>())
-        << "CodeGenTileLangHIP: Can only take PrimFunc";
-    auto f = Downcast<PrimFunc>(kv.second);
-    auto calling_conv = f->GetAttr<Integer>(tvm::attr::kCallingConv);
-    ICHECK(calling_conv == CallingConv::kDeviceKernelLaunch);
-    cg.AddFunction(f);
-  }
-
-  std::string code = cg.Finish();
-
-  // Use the new FFI API to get registered functions
-  if (auto f = Function::GetGlobal("tilelang_callback_hip_postproc")) {
-    code = (*f)(code, target).cast<std::string>();
-  }
-
-  Map<String, String> source_map;
-  source_map.Set("hip", code);
-  static constexpr const char kDummyPtx[] = "ptx";
-  return target::ROCmModuleCreateWithFallback(
-      Bytes(kDummyPtx, sizeof(kDummyPtx) - 1), String("ptx"),
-      ExtractFuncInfo(mod), source_map);
+ffi::Module BuildTileLangHIPWithoutCompile(IRModule mod, Target target) {
+  std::string code = GenerateHIPSource(mod, target);
+  return tl::codegen::SourceModuleCreate(std::move(code), "hip");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  namespace refl = reflection;
+  namespace refl = ffi::reflection;
   refl::GlobalDef()
       .def("target.build.tilelang_hip", BuildTileLangHIP)
       .def("target.build.tilelang_hip_without_compile",

@@ -3,29 +3,29 @@
 # pylint: disable=invalid-name, unsupported-binary-operation
 from __future__ import annotations
 
-import tvm
-from tvm import tirx
+import tvm_ffi
+from tvm_tirx import ir, tirx
 from tilelang import _ffi_api
-from tilelang._typing import BufferLikeType, BufferLikeTypeTuple
+from tilelang._typing import BufferLikeType
 
 
-def _get_buffer_info(buffer_or_load_or_region: BufferLikeType) -> tuple[tirx.Buffer, list[int], str]:
+def _get_buffer_info(buffer_or_load_or_region: BufferLikeType) -> tuple[ir.Var, list[int], tvm_ffi.dtype]:
     """
-    Extract buffer, shape, and dtype from BufferLikeType.
+    Extract tensor var, shape, and dtype from BufferLikeType (TensorVar, TensorLoad, or TensorRegion).
 
     Args:
         buffer_or_load_or_region: BufferLikeType
 
     Returns:
-        tuple: (buffer, shape, dtype)
+        tuple: (tensor_var, shape, dtype)
     """
-    if isinstance(buffer_or_load_or_region, tirx.Buffer):
+    if isinstance(buffer_or_load_or_region, ir.Var) and tirx.is_tensor_var(buffer_or_load_or_region):
         return buffer_or_load_or_region, buffer_or_load_or_region.shape, buffer_or_load_or_region.dtype
-    elif isinstance(buffer_or_load_or_region, BufferLikeTypeTuple):
-        buf = buffer_or_load_or_region.buffer
-        return buf, buf.shape, buf.dtype
+    elif isinstance(buffer_or_load_or_region, (ir.TensorLoad, ir.TensorRegion)):
+        tensor = buffer_or_load_or_region.source
+        return tensor, tensor.shape, tensor.dtype
     else:
-        raise TypeError(f"Expected BufferLikeType, got {type(buffer_or_load_or_region)}")
+        raise TypeError(f"Expected BufferLikeType (TensorVar, TensorLoad, or TensorRegion), got {type(buffer_or_load_or_region)}")
 
 
 def _get_stride_continuous(buffer_or_load_or_region: BufferLikeType) -> tuple[int, int]:
@@ -57,8 +57,10 @@ def _get_element_size(buffer_or_load_or_region: BufferLikeType) -> int:
     Returns:
         int: Element size in bits
     """
+    from tilelang.language.dtypes import get_storage_dtype
+
     _, _, dtype = _get_buffer_info(buffer_or_load_or_region)
-    return int(tvm.DataType(dtype).bits)
+    return int(get_storage_dtype(dtype).bits)
 
 
 # Use a stable swizzled layout to ensure consistent memory access patterns.

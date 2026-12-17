@@ -6,6 +6,7 @@ Mirrors the generic kernel-cache coverage in testing/python/cache/ for
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import tvm_tirx
 
 import tilelang
 import tilelang.testing
@@ -83,6 +85,11 @@ def _deterministic_inputs(n):
     return a, b
 
 
+@tilelang.testing.requires_package("ptodsl")
+@pytest.mark.skipif(
+    shutil.which("ptoas") is None or shutil.which("bisheng") is None,
+    reason="Requires PTO toolchain (ptoas and bisheng)",
+)
 def test_pto_kernel_cache_layout(monkeypatch, tmp_path):
     """A cold compile stores exactly the PTOTVMFFIKernelCache artifacts."""
     cache_dir = _set_cache_dirs(monkeypatch, tmp_path)
@@ -97,7 +104,10 @@ def test_pto_kernel_cache_layout(monkeypatch, tmp_path):
     assert "@pto.jit" in device_source
 
     host_source = (entry / "host_kernel.c").read_text()
-    assert host_source.startswith("// tilelang target:")
+    if tvm_tirx.runtime.enabled("llvm"):
+        assert "; ModuleID =" in host_source
+    else:
+        assert host_source.startswith("// tilelang target:")
 
     manifest = json.loads((entry / "manifest.json").read_text())
     assert set(manifest["files"]) == set(EXPECTED_FILES) - {"manifest.json"}

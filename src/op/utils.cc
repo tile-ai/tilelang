@@ -6,14 +6,14 @@
 #include "utils.h"
 
 #include <cmath>
+#include <vector>
 
-#include "builtin.h"
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+#include <tvm/ir/prim/vector_expr.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/expr.h>
 
-#include <tvm/tirx/builtin.h>
+#include "builtin.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -24,35 +24,37 @@ namespace {
 
 // Decoded form of a tl.region(...) bridge call.
 struct DecodedRegionCall {
-  Buffer buffer;
+  TensorVar buffer{ffi::UnsafeInit{}};
   ffi::Array<Range> ranges;
   int access_mask;
 };
 
 // Decode a tl.region call's args:
-//   args[0]: BufferLoad whose indices are per-axis minima.
+//   args[0]: TensorLoad whose indices are per-axis minima.
 //   args[1]: constant int access mask (1=read, 2=write, 3=read-write).
 //   args[2 + i]: extent of axis i (supports dynamic PrimExpr).
 // A min encoded as a stride-1 Ramp carries its extent in the Ramp lanes; the
 // lanes must agree with the provided extent when both are constant.
-DecodedRegionCall DecodeRegionCall(const ffi::Array<PrimExpr> &args) {
+DecodedRegionCall DecodeRegionCall(const ffi::Array<Expr> &args) {
   size_t n = args.size();
+  ICHECK_GE(n, 2U);
   size_t ndim = n - 2;
-  const auto *load = args[0].as<BufferLoadNode>();
-  ICHECK(load);
+  const auto *load = args[0].as<TensorLoadObj>();
+  ICHECK(load != nullptr);
   ICHECK(load->indices.size() == ndim)
       << "load->indices.size() = " << load->indices << " ndim = " << ndim;
+  TensorVar buf = load->source.as_or_throw<TensorVar>();
   ffi::Array<Range> ranges;
   for (size_t i = 0; i < ndim; i++) {
     PrimExpr index = load->indices[i];
-    PrimExpr extent = args[2 + i];
-    if (const auto *ramp = index.as<RampNode>()) {
-      const auto *stride_imm = ramp->stride.as<IntImmNode>();
-      ICHECK(stride_imm && stride_imm->value == 1)
+    PrimExpr extent = args[2 + i].as_or_throw<PrimExpr>();
+    if (const auto *ramp = index.as<prim::RampObj>()) {
+      auto stride_val = AsConstInt(ramp->stride);
+      ICHECK(stride_val.has_value() && *stride_val == 1)
           << "tl.region expects stride-1 Ramp for index";
-      if (const auto *lanes_imm = ramp->lanes.as<IntImmNode>()) {
-        if (const auto *ext_imm = extent.as<IntImmNode>()) {
-          ICHECK_EQ(lanes_imm->value, ext_imm->value)
+      if (auto lanes_val = AsConstInt(ramp->lanes)) {
+        if (auto ext_val = AsConstInt(extent)) {
+          ICHECK_EQ(*lanes_val, *ext_val)
               << "Ramp lanes and provided extent must match";
         }
       }
@@ -61,179 +63,159 @@ DecodedRegionCall DecodeRegionCall(const ffi::Array<PrimExpr> &args) {
       ranges.push_back(Range::FromMinExtent(index, extent));
     }
   }
-  const int64_t *mask = as_const_int(args[1]);
-  ICHECK(mask) << "tl.region access mask must be a constant int, but got "
-               << args[1];
-  return {load->buffer, std::move(ranges), static_cast<int>(*mask)};
+  auto mask = AsConstInt(args[1].as_or_throw<PrimExpr>());
+  ICHECK(mask.has_value())
+      << "tl.region access mask must be a constant int, but got " << args[1];
+  return {std::move(buf), std::move(ranges), static_cast<int>(*mask)};
 }
 
 } // namespace
 
 bool IsZeroBitPattern(const PrimExpr &expr) {
-  if (const auto *broadcast = expr.as<BroadcastNode>()) {
+  if (const auto *broadcast = expr.as<prim::BroadcastObj>()) {
     return IsZeroBitPattern(broadcast->value);
   }
-  if (const auto *imm = expr.as<IntImmNode>()) {
+  if (const auto *imm = expr.as<IntImmObj>()) {
     return imm->value == 0;
   }
-  if (const auto *imm = expr.as<FloatImmNode>()) {
+  if (const auto *imm = expr.as<FloatImmObj>()) {
     return imm->value == 0.0 && !std::signbit(imm->value);
   }
   return false;
 }
 
-bool IsBufferLikeExpr(const PrimExpr &expr) {
-  if (expr.as<BufferLoadNode>() || expr.as<BufferRegionNode>()) {
+bool IsBufferLikeExpr(const Expr &expr) {
+  if (expr.as<TensorLoadObj>() || expr.as<TensorRegionObj>()) {
     return true;
   }
-  if (const auto *call = expr.as<CallNode>()) {
-    return (call->op.same_as(region()));
+  if (const auto *call = expr.as<CallObj>()) {
+    return call->op.same_as(region());
   }
   return false;
 }
 
-BufferRegion NormalizeToBufferRegion(const PrimExpr &arg) {
-  // Case 1: Already a BufferRegion
-  if (arg->IsInstance<BufferRegionNode>()) {
-    return Downcast<BufferRegion>(arg);
+TensorRegion NormalizeToBufferRegion(const Expr &arg) {
+  // Case 1: Already a TensorRegion
+  if (auto reg = arg.as<TensorRegion>()) {
+    return reg.value();
   }
 
-  // Case 2: BufferLoad — convert indices to ranges (Ramp -> lanes, else
+  // Case 2: TensorLoad — convert indices to ranges (Ramp -> lanes, else
   // extent=1)
-  if (const auto *load = arg.as<BufferLoadNode>()) {
+  if (const auto *load = arg.as<TensorLoadObj>()) {
+    TensorVar buf = load->source.as_or_throw<TensorVar>();
     ffi::Array<Range> ranges;
     for (const PrimExpr &index : load->indices) {
-      if (const auto *ramp = index.as<RampNode>()) {
-        ICHECK(ramp->stride.as<IntImmNode>()) << "Ramp stride must be IntImm";
-        ICHECK_EQ(ramp->stride.as<IntImmNode>()->value, 1)
+      if (const auto *ramp = index.as<prim::RampObj>()) {
+        auto stride_val = AsConstInt(ramp->stride);
+        ICHECK(stride_val.has_value()) << "Ramp stride must be IntImm";
+        ICHECK_EQ(*stride_val, 1)
             << "Only stride-1 Ramp is supported in region conversion";
-        ICHECK(ramp->lanes.as<IntImmNode>())
+        ICHECK(AsConstInt(ramp->lanes).has_value())
             << "Scalable vector lanes not supported in region conversion";
         ranges.push_back(Range::FromMinExtent(ramp->base, ramp->lanes));
       } else {
-        ranges.push_back(Range::FromMinExtent(index, 1));
+        ranges.push_back(Range::FromMinExtent(index, MakeOne(index.ty())));
       }
     }
-    return BufferRegion(load->buffer, ranges);
+    return TensorRegion(buf, std::move(ranges), TensorRegionType(), load->loc);
   }
 
   // Case 3: tl.region(...) — decode the transport bridge
-  if (const auto *call = arg.as<CallNode>()) {
+  if (const auto *call = arg.as<CallObj>()) {
     if (call->op.same_as(region())) {
       DecodedRegionCall decoded = DecodeRegionCall(call->args);
-      return BufferRegion(decoded.buffer, decoded.ranges);
+      return TensorRegion(decoded.buffer, std::move(decoded.ranges),
+                          TensorRegionType(), call->loc);
     }
-    LOG(FATAL) << "Unsupported argument for BufferRegion (expect "
-                  "BufferLoad/BufferRegion/tl.region): "
+    LOG(FATAL) << "Unsupported argument for TensorRegion (expect "
+                  "TensorLoad/TensorRegion/tl.region): "
                << arg;
   }
 
-  LOG(FATAL) << "Unsupported argument for BufferRegion: " << arg;
+  LOG(FATAL) << "Unsupported argument for TensorRegion: " << arg;
   throw; // Unreachable
 }
 
-AccessRegion NormalizeToAccessRegion(const PrimExpr &arg,
-                                     int default_access_mask) {
-  if (const auto *call = arg.as<CallNode>()) {
+AccessRegion NormalizeToAccessRegion(const Expr &arg, int default_access_mask) {
+  if (const auto *call = arg.as<CallObj>()) {
     if (call->op.same_as(region())) {
       DecodedRegionCall decoded = DecodeRegionCall(call->args);
-      return {BufferRegion(decoded.buffer, decoded.ranges),
-              decoded.access_mask};
+      return AccessRegion(TensorRegion(decoded.buffer,
+                                       std::move(decoded.ranges),
+                                       TensorRegionType(), call->loc),
+                          decoded.access_mask);
     }
   }
-  return {NormalizeToBufferRegion(arg), default_access_mask};
+  return AccessRegion(NormalizeToBufferRegion(arg), default_access_mask);
 }
 
-PrimExpr MakeAccessPtrFromRegion(const BufferRegion &region, int rw_mask,
-                                 bool require_2d) {
-  Buffer buf = region->buffer;
-  int ndim = static_cast<int>(buf->shape.size());
+Expr MakeAccessPtrFromRegion(const TensorRegion &region, int rw_mask,
+                             bool require_2d) {
+  TensorVar buf = region->source.as_or_throw<TensorVar>();
+  int ndim = static_cast<int>(buf.shape().size());
   if (require_2d) {
     ICHECK(ndim >= 2) << "Expect buffers with at least 2 dims";
   }
 
-  PrimExpr offset, extent;
-  if (ndim == 1) {
-    // 1D: straightforward
-    auto axis = region->region[0];
-    offset = axis->min;
-    extent = axis->extent;
-  } else {
-    // Compute row-major strides
-    std::vector<PrimExpr> strides(ndim);
-    PrimExpr one = make_const(buf->shape[0].dtype(), 1);
-    PrimExpr cur = one;
-    for (int i = ndim - 1; i >= 0; --i) {
-      strides[i] = cur;
-      cur = cur * buf->shape[i];
-    }
-    // Offset: sum_{i in [0..ndim-1]} min_i * stride_i
-    offset = make_const(buf->shape[0].dtype(), 0);
-    for (int i = 0; i < ndim; ++i) {
-      offset = offset + region->region[i]->min * strides[i];
-    }
-    // Extent: last two extents product (elements)
-    extent =
-        region->region[ndim - 2]->extent * region->region[ndim - 1]->extent;
+  ffi::Array<PrimExpr> begins;
+  begins.reserve(ndim);
+  for (int i = 0; i < ndim; ++i) {
+    begins.push_back(region->region[i]->begin);
   }
+  PrimExpr extent = ndim == 1 ? region->region[0]->extent
+                              : region->region[ndim - 2]->extent *
+                                    region->region[ndim - 1]->extent;
 
-  // ptype and return handle
-  PrimExpr ptype = tirx::TypeAnnotation(buf->dtype);
-  ffi::Array<PrimExpr> acc_args{ptype, buf->data, offset, extent,
-                                IntImm(DataType::Int(32), rw_mask)};
-  return Call(DataType::Handle(), builtin::tvm_access_ptr(), acc_args);
+  TensorLoad base_load(buf, std::move(begins), region->loc);
+  return Call(buf.ty()->DataPtrType(), tl::access_ptr(),
+              {std::move(base_load), std::move(extent), IntImm::Int32(rw_mask)},
+              std::nullopt, {}, region->loc);
 }
 
-PrimExpr MakeAccessPtrFromBufferLoad(const BufferLoad &load, int rw_mask) {
-  Buffer buf = load->buffer;
-  int ndim = static_cast<int>(buf->shape.size());
-
-  // Compute offset using row-major layout (iterate in reverse)
-  PrimExpr offset = 0;
-  PrimExpr stride = 1;
-
-  for (int i = ndim - 1; i >= 0; --i) {
-    const PrimExpr &index = load->indices[i];
-    if (const auto *ramp = index.as<RampNode>()) {
-      // For Ramp, use the base
-      offset = offset + ramp->base * stride;
+Expr MakeAccessPtrFromBufferLoad(const TensorLoad &load, int rw_mask) {
+  TensorVar buf = load->source.as_or_throw<TensorVar>();
+  ffi::Array<PrimExpr> scalar_indices;
+  scalar_indices.reserve(load->indices.size());
+  for (const PrimExpr &index : load->indices) {
+    if (const auto *ramp = index.as<prim::RampObj>()) {
+      scalar_indices.push_back(ramp->base);
+    } else if (const auto *broadcast = index.as<prim::BroadcastObj>()) {
+      scalar_indices.push_back(broadcast->value);
     } else {
-      // For scalar index (IntImm or other PrimExpr)
-      offset = offset + index * stride;
+      scalar_indices.push_back(index);
     }
-    stride = stride * buf->shape[i];
   }
-
-  // Extent is 1 element for a single BufferLoad access
-  PrimExpr extent = make_const(DataType::Int(32), 1);
-
-  // Build access_ptr
-  PrimExpr ptype = tirx::TypeAnnotation(buf->dtype);
-  ffi::Array<PrimExpr> acc_args{ptype, buf->data, offset, extent,
-                                IntImm(DataType::Int(32), rw_mask)};
-  return Call(DataType::Handle(), builtin::tvm_access_ptr(), acc_args);
+  TensorLoad base_load(buf, std::move(scalar_indices), load->loc);
+  return Call(buf.ty()->DataPtrType(), tl::access_ptr(),
+              {std::move(base_load), IntImm::Int32(1), IntImm::Int32(rw_mask)},
+              std::nullopt, {}, load->loc);
 }
 
-// Maps TVM DataType to CUDA's CUtensorMapDataType enum value.
-int to_CUtensorMapDataType(DataType dtype) {
+// Maps TVM PrimType (plus optional logical dtype tag) to CUDA's
+// CUtensorMapDataType enum value.
+int to_CUtensorMapDataType(PrimType dtype,
+                           const ffi::Optional<ffi::String> &dtype_tag) {
   // CUDA 13 adds packed U4 TensorMap formats. The vendored CUDA stub may lag
   // the installed toolkit, so keep the enum value by CUDA's documented order.
   constexpr int kTensorMapDataType16U4Align8B = 13;
   constexpr int kTensorMapDataType16U4Align16B = 14;
-  if (dtype.is_float4_e2m1_unpacked()) {
+  if (IsFloat4E2M1UnpackedTag(dtype_tag)) {
     return kTensorMapDataType16U4Align16B;
   }
-  if (dtype.is_float4_e2m1fn()) {
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn)) {
     return kTensorMapDataType16U4Align8B;
   }
 
   CUtensorMapDataType tp;
-  if (dtype.is_float()) {
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
     switch (dtype.bits()) {
     case 64:
       tp = CU_TENSOR_MAP_DATA_TYPE_FLOAT64;
       break;
     case 32:
+      // Includes tfloat32 (logical dtype tag on float32), which shares float32
+      // memory layout.
       tp = CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
       break;
     case 16:
@@ -245,14 +227,11 @@ int to_CUtensorMapDataType(DataType dtype) {
     default:
       ICHECK(0) << dtype;
     }
-  } else if (dtype.is_bfloat16()) {
+  } else if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     tp = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
-  } else if (dtype.is_tfloat32()) {
-    // tfloat32 uses same memory layout as float32
-    tp = CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
-  } else if (dtype.is_float8()) {
+  } else if (IsFloat8Type(dtype)) {
     tp = CU_TENSOR_MAP_DATA_TYPE_UINT8;
-  } else if (dtype.is_int()) {
+  } else if (dtype.MatchesCode(DLDataTypeCode::kDLInt)) {
     switch (dtype.bits()) {
     case 64:
       tp = CU_TENSOR_MAP_DATA_TYPE_INT64;
@@ -269,7 +248,7 @@ int to_CUtensorMapDataType(DataType dtype) {
     default:
       ICHECK(0) << dtype;
     }
-  } else if (dtype.is_uint()) {
+  } else if (dtype.MatchesCode(DLDataTypeCode::kDLUInt)) {
     switch (dtype.bits()) {
     case 64:
       tp = CU_TENSOR_MAP_DATA_TYPE_UINT64;

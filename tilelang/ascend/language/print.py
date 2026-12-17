@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 # The @macro helpers are target-neutral mechanism: they only emit the
 # debug_print_* externs that every backend's codegen implements.
@@ -29,15 +29,15 @@ __all__ = ["print"]
 
 
 def print(obj: Any = None, msg: str = "") -> None:  # noqa: A001
-    """Print a buffer, a primitive expression, or a plain message.
+    """Print a tensor buffer, a primitive expression, or a plain message.
 
     Args:
-        obj: A ``tirx.Buffer`` (``local``, ``shared``, ``shared.dyn`` or
-            ``global`` scope), a ``tirx.PrimExpr``, or ``None`` for a
+        obj: A TIRx TensorVar (``local``, ``shared``, ``shared.dyn`` or
+            ``global`` scope), an ``ir.Expr``, or ``None`` for a
             message-only print.
         msg: Optional message prefix.
     """
-    if isinstance(obj, tirx.Buffer):
+    if tirx.is_tensor_var(obj):
         buffer = obj
 
         elems = 1
@@ -47,18 +47,17 @@ def print(obj: Any = None, msg: str = "") -> None:  # noqa: A001
         if not msg:
             msg = f"buffer<{buffer.name}, {buffer.dtype}>"
 
-        if buffer.scope() == "local":
+        scope = str(buffer.scope())
+        if scope == "local":
             print_local_buffer_with_condition(True, buffer, elems, msg)
-        elif buffer.scope() in {"shared", "shared.dyn"}:
+        elif scope in {"shared", "shared.dyn"}:
             print_shared_buffer_with_condition(True, buffer, elems, msg)
-        elif buffer.scope() == "global":
+        elif scope == "global":
             print_global_buffer_with_condition(True, buffer, elems, msg)
         else:
-            raise ValueError(
-                f"T.print: unsupported buffer scope on Ascend: {buffer.scope()}. Copy the buffer to UB (shared) or GM (global) first."
-            )
+            raise ValueError(f"T.print: unsupported buffer scope on Ascend: {scope}. Copy the buffer to UB (shared) or GM (global) first.")
 
-    elif isinstance(obj, tirx.PrimExpr):
+    elif isinstance(obj, ir.Expr):
         if not msg:
             msg = f"expr<{obj}>"
         print_var(obj, msg)
@@ -67,4 +66,4 @@ def print(obj: Any = None, msg: str = "") -> None:  # noqa: A001
         print_msg(msg)
 
     else:
-        raise ValueError(f"Unexpected type: {type(obj)}. Supported types are tirx.Buffer, tirx.PrimExpr, and None.")
+        raise ValueError(f"Unexpected type: {type(obj)}. Supported types are TensorVar, ir.Expr, and None.")

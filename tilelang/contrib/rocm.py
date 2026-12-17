@@ -25,11 +25,10 @@ import os
 from os.path import join, exists
 
 import tvm_ffi
-from tvm.base import py_str
-import tvm.runtime
-import tvm.target
+import tvm_tirx
+from tvm_tirx.support import utils
 
-from tvm.contrib import utils
+from .cc import _py_str
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +53,7 @@ def find_lld(required=True):
     matches the major llvm version that built with tvm
     """
     lld_list = []
-    major = tvm.target.codegen.llvm_version_major(allow_none=True)
+    major = tvm_tirx.codegen.llvm.version_major(allow_none=True)
     if major is not None:
         lld_list += [f"ld.lld-{major}.0"]
         lld_list += [f"ld.lld-{major}"]
@@ -101,11 +100,10 @@ def rocm_link(in_file, out_file, lld=None):
 
     if proc.returncode != 0:
         msg = "Linking error using ld.lld:\n"
-        msg += py_str(out)
+        msg += _py_str(out)
         raise RuntimeError(msg)
 
 
-@tvm_ffi.register_global_func("tvm_callback_rocm_link", override=True)
 def callback_rocm_link(obj_bin):
     """Links object file generated from LLVM to HSA Code Object
 
@@ -129,7 +127,6 @@ def callback_rocm_link(obj_bin):
     return cobj_bin
 
 
-@tvm_ffi.register_global_func("tvm_callback_rocm_bitcode_path", override=True)
 def callback_rocm_bitcode_path(rocdl_dir=None):
     """Utility function to find ROCm device library bitcodes
 
@@ -177,7 +174,7 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
         elif "isa_version" not in n and n not in {"irif"}:
             raise RuntimeError("could not find bitcode " + n)
 
-    return tvm.runtime.convert(bitcode_files)
+    return tvm_ffi.convert(bitcode_files)
 
 
 def parse_compute_version(compute_version):
@@ -205,33 +202,41 @@ def parse_compute_version(compute_version):
         raise RuntimeError("Compute version parsing error: " + str(err))
 
 
+MFMA_ARCHS = ("gfx908", "gfx90a", "gfx940", "gfx941", "gfx942", "gfx950")
+
+
 def have_matrixcore(compute_version=None):
-    """Either MatrixCore support is provided in the compute capability or not
+    """Whether the GPU has MFMA matrix cores (CDNA: gfx908, gfx90a, gfx94x, gfx950).
+
+    RDNA GPUs (compute version 10.x-12.x) have WMMA instead of MFMA, and MFMA
+    code must not be run on them.
 
     Parameters
     ----------
     compute_version : str, optional
-        compute capability of a GPU (e.g. "7.0").
+        compute capability of a GPU (e.g. "9.4").
 
     Returns
     -------
     have_matrixcore : bool
-        True if MatrixCore support is provided, False otherwise
+        True if MFMA matrix cores are available, False otherwise
     """
     if compute_version is None:
-        if tvm.rocm(0).exist:
-            compute_version = tvm.rocm(0).compute_version
+        if tvm_tirx.rocm(0).exist:
+            compute_version = tvm_tirx.rocm(0).compute_version
         else:
             raise RuntimeError("No ROCm runtime found")
     major, _ = parse_compute_version(compute_version)
-    # matrix core first introduced in 8.0
-    if major >= 8:
+    if major != 9:
+        return False  # GCN <= 8.x: no matrix cores; RDNA 10.x-12.x: WMMA, not MFMA
+    try:
+        arch = get_rocm_arch()
+    except Exception:  # pylint: disable=broad-except
         return True
+    return arch in MFMA_ARCHS
 
-    return False
 
-
-@tvm_ffi.register_global_func("tvm_callback_rocm_get_arch", override=True)
+@tvm_ffi.register_global_func("tl.rocm_get_arch")
 def get_rocm_arch(rocm_path="/opt/rocm"):
     """Utility function to get the AMD GPU architecture
 

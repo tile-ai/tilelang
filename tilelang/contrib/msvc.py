@@ -10,9 +10,8 @@ import shutil
 import subprocess
 import tempfile
 
-from tvm.base import py_str
+from .cc import _py_str
 
-from tilelang.env import TL_LIBS
 
 _MSVC_ENV_ERROR: str | None = None
 
@@ -336,18 +335,16 @@ def _find_import_libs() -> tuple[list[str], list[str]]:
         if lib_path not in libs:
             libs.append(lib_path)
 
-    for lib_dir in TL_LIBS:
-        if not os.path.isdir(lib_dir):
-            continue
-        # JIT-generated host libraries call TVM runtime C API symbols such as
-        # TVMBackendGetFuncFromEnv. Split Windows builds export those from
-        # tvm_runtime.dll, while older unified builds exported them from tvm.dll.
-        runtime_lib = os.path.join(lib_dir, "tvm_runtime.lib")
-        if os.path.exists(runtime_lib):
-            add_import_lib(runtime_lib)
-        else:
-            add_import_lib(os.path.join(lib_dir, "tvm.lib"))
-        add_import_lib(os.path.join(lib_dir, "tvm_ffi.lib"))
+    try:
+        from tvm_tirx import libinfo as tvm_tirx_libinfo
+
+        cfg = tvm_tirx_libinfo.configuration()
+        runtime_info = cfg.get("libraries", {}).get("tvm_runtime", {})
+        add_import_lib(runtime_info.get("implib"))
+    except Exception as e:
+        import logging
+
+        logging.getLogger(__name__).warning("Could not locate tvm_runtime import lib: %s", e)
 
     try:
         from tvm_ffi import libinfo as tvm_ffi_libinfo
@@ -436,7 +433,7 @@ def create_shared(output: str, objects, options=None, cc=None, cwd=None, ccache_
         out, _ = proc.communicate()
         if proc.returncode != 0:
             msg = "Compilation error:\n"
-            msg += py_str(out)
+            msg += _py_str(out)
             msg += "\nCommand line: " + " ".join(cmd)
             raise RuntimeError(msg)
 

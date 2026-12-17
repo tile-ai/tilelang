@@ -54,17 +54,25 @@ from __future__ import annotations
 
 import itertools
 import os
+import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
 
 import pytest
 import torch  # noqa: F401  (torch/torch_npu must import before tilelang/ptodsl)
-import torch_npu  # noqa: F401
+
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    torch_npu = None
+
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, prim, sym, tirx
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_ascend_target, normalize_pto_target
 from tilelang.engine.lower import lower as _lower
@@ -75,6 +83,7 @@ from tilelang.instrumentation import (
     compile_pass_instrumentation,
     create_pass_instruments,
 )
+from tilelang.language.eager.utils import construct_strides
 
 FP4 = "float4_e2m1fn"
 F16 = "float16"
@@ -86,14 +95,16 @@ F8_E4M3 = "float8_e4m3fn"
 # Pipeline/diagnostic helpers
 # ---------------------------------------------------------------------------
 def _lower_pto(func):
-    """Lower *func* for the PTO target and return the compiled artifact."""
-    target = normalize_pto_target("pto")
-    with target:
-        return _lower(func, target=target)
+    """Lower *func* for the PTO target and capture the pre-LowerAccessPtr module."""
+    artifact, observer = _lower_pto_traced(func, capture_start="tl.LowerAccessPtr")
+    artifact._pre_lower_access_ptr_mod = observer.started_module
+    return artifact
 
 
 def _compile_pto(func, *, pass_configs=None):
     """Compile through the PTODSL -> PTOAS (VPTO) -> Bisheng pipeline."""
+    if shutil.which("ptoas") is None or shutil.which("bisheng") is None:
+        pytest.skip("ptoas/bisheng toolchain is unavailable in the current environment")
     return tilelang.compile(func, target="pto", out_idx=-1, pass_configs=pass_configs)
 
 
@@ -151,11 +162,10 @@ def _lower_pto_traced(
     target = normalize_pto_target("pto") if target_name == "pto" else normalize_ascend_target("ascend")
     with (
         compile_pass_instrumentation(name=name, tools=[_TraceTool(observer)]),
-        tvm.transform.PassContext(
+        tvm_tirx.transform.PassContext(
             config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: auto_schedule},
             instruments=create_pass_instruments(context=name),
         ),
-        target,
     ):
         artifact = _lower(func, target=target)
     return artifact, observer
@@ -164,9 +174,9 @@ def _lower_pto_traced(
 def _pto_source(func):
     """Generate PTODSL for *func* without compiling, through the real backend."""
     target = normalize_pto_target("pto")
-    build = tvm.ffi.get_global_func("target.build.tilelang_pto_without_compile")
-    with target:
-        return build(tvm.IRModule({"main": func}), target).inspect_source()
+    build = tvm_ffi.get_global_func("target.build.tilelang_pto_without_compile")
+    mod = tirx.transform.BindTarget(target)(tvm_tirx.IRModule({"main": func}))
+    return build(mod, target).inspect_source()
 
 
 def _iter_calls(artifact, op_name):
@@ -174,33 +184,31 @@ def _iter_calls(artifact, op_name):
         found = []
 
         def visit(node, found=found):
-            if isinstance(node, tvm.tirx.Call) and getattr(node.op, "name", "") == op_name:
+            if isinstance(node, ir.Call) and getattr(node.op, "name", "") == op_name:
                 found.append(node)
 
-        tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
+        tvm_ffi.structural_walk(func.body, visit, order="post")
         for node in found:
             yield func, node
 
 
 def _resolve_binding(expr, func):
     """Resolve a local handle binding (``p = access_ptr(...)``) to its value."""
-    if not isinstance(expr, tvm.tirx.Var):
+    if not isinstance(expr, ir.Var):
         return expr
     found = {}
 
     def visit(node):
-        if isinstance(node, (tvm.tirx.Let, tvm.tirx.Bind)) and node.var is not None and node.var.same_as(expr):
+        if isinstance(node, (tirx.Let, ir.Bind)) and node.var is not None and node.var.same_as(expr):
             found["value"] = node.value
 
-    tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
+    tvm_ffi.structural_walk(func.body, visit, order="post")
     return found.get("value", expr)
 
 
 def _const(expr):
-    from tvm import arith
-
-    simplified = arith.Analyzer().simplify(expr)
-    assert isinstance(simplified, tvm.tirx.IntImm), f"expected a constant, got {simplified!r}"
+    simplified = sym.Analyzer().simplify(expr)
+    assert isinstance(simplified, ir.IntImm), f"expected a constant, got {simplified!r}"
     return int(simplified.value)
 
 
@@ -217,7 +225,7 @@ def _assert_descriptor_error(build, op, reason, *, explicit=False, descriptor=Tr
     it selects a plan (dynamic/negative group and block strides); those do not
     carry the descriptor-context sentence or the buffer context.
     """
-    with pytest.raises(tvm.error.TVMError) as excinfo:
+    with pytest.raises(RuntimeError) as excinfo:
         _lower_pto(build())
     message = str(excinfo.value)
     assert "LegalizePTOVMIMemoryAccess" in message, message
@@ -235,23 +243,124 @@ def _assert_descriptor_error(build, op, reason, *, explicit=False, descriptor=Tr
 
 
 def _ptr_position(op_name):
-    return 1 if op_name == "tl.vmi.vstore" else 0
+    return 1 if op_name in ("tl.vmi.vstore", "tl.vmi.vscatter") else 0
+
+
+def _decl_tensor_byte_offset(var, func):
+    """Accumulate enclosing decl_tensor(ptr_byte_offset(...)) base byte offsets for *var*."""
+    decls = {}
+
+    def visit(node):
+        if (
+            isinstance(node, ir.Bind)
+            and isinstance(node.value, ir.Call)
+            and isinstance(node.value.op, ir.Op)
+            and node.value.op.name == "tirx.decl_tensor"
+        ):
+            decls[node.var] = node.value.args[0]
+
+    tvm_ffi.structural_walk(func.body, visit, order="post")
+    total = ir.IntImm("int64", 0)
+    cur = var
+    visited = set()
+    while isinstance(cur, ir.Var) and cur in decls and cur not in visited:
+        visited.add(cur)
+        ptr = decls[cur]
+        while isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+            if ptr.op.name == "tirx.ptr_byte_offset":
+                total = total + prim.Cast("int64", ptr.args[1])
+                ptr = ptr.args[0]
+            elif ptr.op.name == "tirx.tensor_data_ptr":
+                ptr = ptr.args[0]
+                break
+            else:
+                break
+        cur = ptr
+    return total
+
+
+def _ptr_base_var(ptr):
+    if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+        if ptr.op.name == "tirx.address_of":
+            return ptr.args[0].source
+        if ptr.op.name == "tirx.ptr_byte_offset":
+            return _ptr_base_var(ptr.args[0])
+        if ptr.op.name == "tirx.tensor_data_ptr":
+            return ptr.args[0]
+    return ptr if isinstance(ptr, ir.Var) else None
+
+
+def _bytes_to_elems(byte_off, dt):
+    bits = dt.bits * dt.lanes
+    if bits % 8 == 0:
+        return prim.floordiv(byte_off, ir.IntImm(byte_off.ty.dtype, bits // 8))
+    return byte_off * ir.IntImm(byte_off.ty.dtype, 8 // bits)
+
+
+def _lowered_ptr_offset(ptr, func=None):
+    """Extract the element offset from a lowered native pointer op."""
+    assert isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op), f"expected native pointer op, got {ptr!r}"
+    dt = None
+    if ptr.op.name == "tirx.address_of":
+        base = ptr.args[0]
+        assert isinstance(base, ir.TensorLoad) and len(base.indices) == 1, ptr
+        elem_off = base.indices[0]
+        dt = ir.PrimType(base.source.dtype).dtype
+    elif ptr.op.name == "tirx.ptr_byte_offset":
+        dt = ptr.ty.element_type.dtype
+        elem_off = _bytes_to_elems(ptr.args[1], dt)
+    elif ptr.op.name == "tirx.tensor_data_ptr":
+        elem_off = ir.IntImm("int32", 0)
+        dt = ir.PrimType(ptr.args[0].dtype).dtype
+    else:
+        raise AssertionError(f"expected tirx.address_of / tirx.ptr_byte_offset / tirx.tensor_data_ptr, got {ptr!r}")
+    if func is not None and dt is not None:
+        base_var = _ptr_base_var(ptr)
+        if base_var is not None:
+            base_bytes = _decl_tensor_byte_offset(base_var, func)
+            elem_off = prim.Cast("int64", elem_off) + _bytes_to_elems(base_bytes, dt)
+    return elem_off
+
+
+def _pre_lower_ptr(artifact, op_name):
+    """Return pre-LowerAccessPtr (tl.access_ptr, vmi_call) and verify final native lowering."""
+    final_func, final_call = _single(artifact, op_name)
+    ptr_pos = _ptr_position(op_name)
+    final_ptr = _resolve_binding(final_call.args[ptr_pos], final_func)
+    assert (
+        isinstance(final_ptr, ir.Call)
+        and isinstance(final_ptr.op, ir.Op)
+        and final_ptr.op.name in ("tirx.address_of", "tirx.ptr_byte_offset", "tirx.tensor_data_ptr")
+    ), f"{op_name} final address is not a native pointer op: {final_ptr!r}"
+
+    pre_mod = getattr(artifact, "_pre_lower_access_ptr_mod", None)
+    assert pre_mod is not None, "expected pre-LowerAccessPtr snapshot on artifact"
+
+    class _PreArtifact:
+        device_mod = pre_mod
+
+    pre_func, pre_call = _single(_PreArtifact(), op_name)
+    pre_ptr = _resolve_binding(pre_call.args[ptr_pos], pre_func)
+    assert isinstance(pre_ptr, ir.Call) and isinstance(pre_ptr.op, ir.Op) and pre_ptr.op.name == "tl.access_ptr", (
+        f"{op_name} pre-LowerAccessPtr address is not tl.access_ptr: {pre_ptr!r}"
+    )
+    return pre_ptr, pre_call
 
 
 def _descriptor(artifact, op_name):
-    """Return (descriptor_offset, extent, rw_mask, instruction_offset)."""
+    """Return (descriptor_offset, extent, rw_mask, instruction_offset) and verify final lowering."""
+    pre_mod = getattr(artifact, "_pre_lower_access_ptr_mod", None)
+    assert pre_mod is not None, "expected pre-LowerAccessPtr snapshot on artifact"
+    desc = _raw_descriptor_in_module(pre_mod, op_name)
+
     func, call = _single(artifact, op_name)
     ptr_pos = _ptr_position(op_name)
     ptr = _resolve_binding(call.args[ptr_pos], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name.endswith("tvm_access_ptr"), (
-        f"{op_name} address is not an access descriptor: {ptr!r}"
-    )
-    return (
-        _const(ptr.args[2]),
-        _const(ptr.args[3]),
-        _const(ptr.args[4]),
-        _const(call.args[ptr_pos + 1]),
-    )
+    final_offset = _const(_lowered_ptr_offset(ptr, func))
+    final_inst_offset = _const(call.args[ptr_pos + 1])
+    assert final_offset == desc[0], (final_offset, desc)
+    assert final_inst_offset == desc[3], (final_inst_offset, desc)
+    return desc
 
 
 def _vload_descriptor(func):
@@ -285,14 +394,13 @@ def _capture_rewrite_input():
 
 
 def _descriptor_in_module(mod, op_name):
-    class _Artifact:
-        device_mod = mod
-
-    return _descriptor(_Artifact(), op_name)
+    return _raw_descriptor_in_module(mod, op_name)
 
 
 def _ptoas_vpto(pto_text: str) -> str:
     """Compile direct PTO IR through PTOAS and return the VPTO text."""
+    if shutil.which("ptoas") is None:
+        pytest.skip("ptoas is unavailable in the current environment")
     work = tempfile.mkdtemp(prefix="vmi-vpto-", dir=os.environ.get("TMPDIR") or None)
     pto_path = os.path.join(work, "case.pto")
     vpto_path = os.path.join(work, "case.vpto.mlir")
@@ -332,10 +440,10 @@ def _func_calls(func, op_name):
     found = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Call) and getattr(node.op, "name", "") == op_name:
+        if isinstance(node, ir.Call) and getattr(node.op, "name", "") == op_name:
             found.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
+    tvm_ffi.structural_walk(func.body, visit, order="post")
     return found
 
 
@@ -349,20 +457,20 @@ def test_frontend_keeps_ordinary_raw_address():
     """
     ordinary = _load_store_kernel()
     (load,) = _func_calls(ordinary, "tl.vmi.vload")
-    assert isinstance(load.args[0], tvm.tirx.BufferLoad), load.args[0]
+    assert isinstance(load.args[0], ir.TensorLoad), load.args[0]
     assert int(load.args[0].indices[0]) == 64
     assert _const(load.args[1]) == 0
     (store,) = _func_calls(ordinary, "tl.vmi.vstore")
-    assert isinstance(store.args[1], tvm.tirx.BufferLoad), store.args[1]
+    assert isinstance(store.args[1], ir.TensorLoad), store.args[1]
     assert int(store.args[1].indices[0]) == 192
     assert not _func_calls(ordinary, "tl.access_ptr")
 
     explicit = _explicit_pointer_kernel()
     (bound_load,) = _func_calls(explicit, "tl.vmi.vload")
-    assert isinstance(bound_load.args[0], tvm.tirx.Var), bound_load.args[0]
+    assert isinstance(bound_load.args[0], ir.Var), bound_load.args[0]
     assert _const(bound_load.args[1]) == 16
     (pointer,) = _func_calls(explicit, "tl.access_ptr")
-    assert isinstance(pointer.args[0], tvm.tirx.BufferLoad)
+    assert isinstance(pointer.args[0], ir.TensorLoad)
     assert _const(pointer.args[1]) == 128
     assert _const(pointer.args[2]) == 1
 
@@ -374,7 +482,7 @@ def _runtime_branch_kernel():
     def main(A: T.Tensor((256,), F32), k: T.int32, C: T.Tensor((256,), F32)):
         with T.Kernel(1):
             work = T.alloc_shared((256,), F32)
-            view = tvm.tirx.decl_buffer((2, 128), F32, data=work.data, scope="shared.dyn")
+            view = T.match_buffer(work.data, (2, 128), F32, scope="shared.dyn")
             T.copy(A, work)
             with T.SimdVF():
                 mask = T.vmi.create_mask(64, size=64)
@@ -390,11 +498,9 @@ def _runtime_branch_kernel():
 def test_runtime_branch_compiles_through_pipeline():
     """A runtime branch preserves the dynamic descriptor through the pipeline."""
     artifact = _lower_pto(_runtime_branch_kernel())
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name.endswith("tvm_access_ptr"), ptr
-    assert _const(ptr.args[3]) == 64
-    assert _const(ptr.args[4]) == 1
+    ptr, call = _pre_lower_ptr(artifact, "tl.vmi.vload")
+    assert _const(ptr.args[1]) == 64
+    assert _const(ptr.args[2]) == 1
     assert _const(call.args[1]) == 0
 
 
@@ -447,7 +553,7 @@ def _elem_offset_kernel():
             work = T.alloc_shared((256,), F32)
             T.copy(A, work)
             with T.SimdVF():
-                view = tvm.tirx.decl_buffer((128,), F32, data=work.data, elem_offset=16, scope="shared.dyn")
+                view = T.match_buffer(work.data, (128,), F32, elem_offset=16, scope="shared.dyn")
                 mask = T.vmi.create_mask(64, size=64)
                 v = T.vmi.vload(view[32], size=64)
                 T.vmi.vstore(v, view[32], mask)
@@ -476,7 +582,7 @@ def test_ramp_source_uses_the_public_buffer_region_base():
             work = T.alloc_shared((256,), F32)
             T.copy(A, work)
             with T.SimdVF():
-                v = T.vmi.vload(work[tvm.tirx.Ramp(32, 1, 64)], size=64)
+                v = T.vmi.vload(work[prim.Ramp(32, 1, 64)], size=64)
                 T.vmi.vstore(v, work[128])
             T.copy(work, C)
 
@@ -547,7 +653,7 @@ def _versioned_cross_slot_kernel():
 
 @pytest.mark.pto
 def test_versioned_explicit_cross_slot_descriptor_is_still_rejected():
-    with pytest.raises(tvm.error.TVMError, match="crosses a 32-byte-aligned version slot"):
+    with pytest.raises(RuntimeError, match="crosses a 32-byte-aligned version slot"):
         _lower_pto(_versioned_cross_slot_kernel())
 
 
@@ -724,7 +830,7 @@ def test_group_negative_stride_below_view_origin_is_rejected():
                 work = T.alloc_shared((512,), F32)
                 T.copy(A, work)
                 with T.SimdVF():
-                    view = tvm.tirx.decl_buffer((2, 64), F32, data=work.data, strides=(128, 1), elem_offset=128, scope="shared.dyn")
+                    view = T.match_buffer(work.data, (2, 64), F32, strides=(128, 1), elem_offset=128, scope="shared.dyn")
                     v = T.vmi.vload(view[0, 0], size=128, group=2, stride=-128)
                     T.vmi.vstore(v, work[0])
                 T.copy(work, C)
@@ -834,19 +940,59 @@ def _padded_view_kernel(row=1, col=0):
             work = T.alloc_shared((512,), F32)
             T.copy(A, work)
             view = T.StridedTensor((2, 128), (256, 1), F32, data=work.data, scope="shared.dyn")
-            view_data["var"] = view.data
+            view_data["work"] = work
+            view_data["view"] = view
             with T.SimdVF():
                 v = T.vmi.vload(view[row, col], size=128, group=2, stride=-256)
                 T.vmi.vstore(v, view[row, col], group=2, stride=-256)
             T.copy(work, C)
 
-    return main, view_data["var"]
+    return main, view_data["work"]
+
+
+def _ptr_tensor_var(ptr):
+    """Extract the immediate TensorVar from a lowered native pointer."""
+    assert isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op), ptr
+    if ptr.op.name == "tirx.address_of":
+        assert isinstance(ptr.args[0], ir.TensorLoad), ptr
+        return ptr.args[0].source
+    if ptr.op.name == "tirx.tensor_data_ptr":
+        return ptr.args[0]
+    if ptr.op.name in ("tirx.ptr_byte_offset", "tirx.handle_add_byte_offset", "tirx.reinterpret"):
+        return _ptr_tensor_var(ptr.args[0])
+    raise AssertionError(f"expected native pointer op, got {ptr!r}")
+
+
+def _ptr_storage_root(ptr, func):
+    """Resolve a lowered native pointer back to its root TensorVar."""
+    tv = _ptr_tensor_var(ptr)
+    binds = []
+
+    def visit(node):
+        if isinstance(node, ir.Bind):
+            binds.append((node.var, node.value))
+
+    tvm_ffi.structural_walk(func.body, visit, order="post")
+    cur = tv
+    for _ in range(len(binds) + 1):
+        match = next((val for var, val in binds if var.same_as(cur)), None)
+        if (
+            isinstance(match, ir.Call)
+            and getattr(match.op, "name", "") == "tirx.decl_tensor"
+            and match.args
+            and isinstance(match.args[0], ir.Call)
+            and match.args[0].op.name == "tirx.tensor_data_ptr"
+        ):
+            cur = match.args[0].args[0]
+        else:
+            break
+    return cur
 
 
 @pytest.mark.pto
 def test_padded_group_negative_stride_uses_buffer_origin():
     """view[1,0] with group stride -256 reads [0,320): the buffer origin covers it."""
-    main, view_data = _padded_view_kernel(1, 0)
+    main, work = _padded_view_kernel(1, 0)
     artifact = _lower_pto(main)
     load_func, load_call = _single(artifact, "tl.vmi.vload")
     store_func, store_call = _single(artifact, "tl.vmi.vstore")
@@ -857,10 +1003,13 @@ def test_padded_group_negative_stride_uses_buffer_origin():
     assert _descriptor(artifact, "tl.vmi.vstore") == (0, 320, 2, 256)
     # The descriptor keeps the original view storage and instruction offsets
     # carry the source offset once: the first accessed element stays at 256.
-    assert load_ptr.args[1].same_as(view_data)
-    assert store_ptr.args[1].same_as(view_data)
-    assert _const(load_ptr.args[2]) + _const(load_call.args[1]) == 256
-    assert _const(store_ptr.args[2]) + _const(store_call.args[2]) == 256
+    assert _ptr_storage_root(load_ptr, load_func).same_as(work)
+    assert _ptr_storage_root(store_ptr, store_func).same_as(work)
+    load_tv = _ptr_tensor_var(load_ptr)
+    store_tv = _ptr_tensor_var(store_ptr)
+    assert load_tv.same_as(store_tv) and load_tv.name == "view"
+    assert _const(_lowered_ptr_offset(load_ptr)) + _const(load_call.args[1]) == 256
+    assert _const(_lowered_ptr_offset(store_ptr)) + _const(store_call.args[2]) == 256
 
 
 @pytest.mark.pto
@@ -873,8 +1022,8 @@ def test_padded_group_negative_stride_counts_elem_offset_once():
         with T.Kernel(1):
             work = T.alloc_shared((512,), F32)
             T.copy(A, work)
-            view = tvm.tirx.decl_buffer((2, 128), F32, data=work.data, strides=(256, 1), elem_offset=16, scope="shared.dyn")
-            view_data["var"] = view.data
+            view = T.match_buffer(work.data, (2, 128), F32, strides=(256, 1), elem_offset=16, scope="shared.dyn")
+            view_data["work"] = work
             with T.SimdVF():
                 v = T.vmi.vload(view[1, 0], size=128, group=2, stride=-256)
                 T.vmi.vstore(v, view[1, 0], group=2, stride=-256)
@@ -885,19 +1034,20 @@ def test_padded_group_negative_stride_counts_elem_offset_once():
     ptr = _resolve_binding(call.args[0], func)
     assert _descriptor(artifact, "tl.vmi.vload") == (16, 320, 1, 256)
     assert _descriptor(artifact, "tl.vmi.vstore") == (16, 320, 2, 256)
-    assert ptr.args[1].same_as(view_data["var"])
+    assert _ptr_storage_root(ptr, func).same_as(view_data["work"])
+    assert _ptr_tensor_var(ptr).name == "view"
     # elem_offset (16) + relative (256) still starts at element 272.
-    assert _const(ptr.args[2]) + _const(call.args[1]) == 272
+    assert _const(_lowered_ptr_offset(ptr)) + _const(call.args[1]) == 272
 
 
-def _sync_events(ir):
+def _sync_events(ir_mod):
     """Ordered copy/sync/load events in evaluation order (one IR pass)."""
     from testing.ascend._ir import calls as ir_calls
     from testing.ascend._ir import statements as ir_statements
 
     events = []
-    for stmt, _ in ir_statements(ir):
-        if not isinstance(stmt, (tvm.tirx.Evaluate, tvm.tirx.Bind)):
+    for stmt, _ in ir_statements(ir_mod):
+        if not isinstance(stmt, (ir.Evaluate, ir.Bind)):
             continue
         for call in ir_calls(stmt, "tl.tileop.ascend_copy"):
             destination = call.args[1].args[0]
@@ -951,24 +1101,37 @@ def _raw_descriptor_in_module(mod, op_name):
     func, call = _single(_Artifact(), op_name)
     ptr_pos = _ptr_position(op_name)
     ptr = _resolve_binding(call.args[ptr_pos], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name == "tl.access_ptr"
+    assert isinstance(ptr, ir.Call) and ptr.op.name == "tl.access_ptr"
     base = ptr.args[0]
-    offsets = list(base.buffer.offset_of(list(base.indices)))
-    assert len(offsets) == 1
+    if isinstance(base, ir.TensorLoad):
+        buf = base.source
+        if buf.ty.layout is not None:
+            offsets = [buf.ty.layout.apply(*list(base.indices)).get("m", ir.IntImm("int32", 0))]
+        else:
+            strides = construct_strides(list(buf.shape))
+            offset = ir.IntImm("int32", 0)
+            for idx, stride in zip(base.indices, strides):
+                offset = offset + idx * stride
+            offsets = [offset]
+        assert len(offsets) == 1
+        base_bytes = _decl_tensor_byte_offset(buf, func)
+        desc_offset = _const(prim.Cast("int64", offsets[0]) + _bytes_to_elems(base_bytes, ir.PrimType(buf.dtype).dtype))
+    else:
+        desc_offset = _const(_lowered_ptr_offset(base, func))
     return (
-        _const(offsets[0]),
+        desc_offset,
         _const(ptr.args[1]),
         _const(ptr.args[2]),
         _const(call.args[ptr_pos + 1]),
     )
 
 
-def _vmi_sync_trace(ir, pipe):
+def _vmi_sync_trace(ir_mod, pipe):
     from testing.ascend._ir import nodes
 
     trace = []
     events = []
-    for call in nodes(ir, tvm.tirx.Call):
+    for call in nodes(ir_mod, ir.Call):
         if call.op.name == "tl.tileop.ascend_copy":
             trace.append("copy")
         elif call.op.name == "tl.vmi.vload":
@@ -1060,7 +1223,7 @@ def test_vmi_pointer_region_real_pto_pipeline(layout, is_load, auto_schedule):
     expected = ["copy", "set", "wait", "vload", "vstore", "copy"] if is_load else ["copy", "vload", "vstore", "set", "wait", "copy"]
     assert trace == expected, trace
     assert len(events) == 2
-    tvm.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
+    ir.assert_structural_equal(events[0].args[1], events[1].args[1])
 
 
 # ---------------------------------------------------------------------------
@@ -1104,16 +1267,17 @@ def test_descriptor_pipeline_order():
             loads = []
 
             def collect_vload(node, loads=loads):
-                if isinstance(node, tvm.tirx.Call) and getattr(node.op, "name", "") == "tl.vmi.vload":
+                if isinstance(node, ir.Call) and getattr(node.op, "name", "") == "tl.vmi.vload":
                     loads.append(node)
 
-            tvm.tirx.stmt_functor.post_order_visit(
+            tvm_ffi.structural_walk(
                 func.body,
                 collect_vload,
+                order="post",
             )
             assert len(loads) == 1, loads
             address = loads[0].args[0]
-            assert isinstance(address, tvm.tirx.Call) and address.op.name == "tl.access_ptr", address
+            assert isinstance(address, ir.Call) and address.op.name == "tl.access_ptr", address
             assert _const(address.args[1]) == 64
             assert _const(address.args[2]) == 1
 
@@ -1160,7 +1324,7 @@ def test_one_lane_vmi_value_remains_vmi_data():
     assert store[1:] == (1, 2, 0), store
     func, call = _single(artifact, "tl.vmi.vstore")
     value = _resolve_binding(call.args[0], func)
-    assert isinstance(value, tvm.tirx.Call) and value.op.name == "tl.vmi.vload", value
+    assert isinstance(value, ir.Call) and value.op.name == "tl.vmi.vload", value
 
 
 @pytest.mark.pto
@@ -1231,84 +1395,82 @@ _CODEGEN_SOURCE = "vmi_unlowered_address_case.py"
 
 
 def _raw_vload_address_func():
-    work = tvm.tirx.decl_buffer((256,), F32, name="work", scope="shared.dyn")
-    raw = tvm.tirx.BufferLoad(work, [tvm.tirx.IntImm("int32", 64)])
-    span = tvm.ir.Span(tvm.ir.SourceName(_CODEGEN_SOURCE), 12, 12, 7, 24)
-    call = tvm.tirx.call_intrin(
-        "float32x64",
-        tvm.ir.Op.get("tl.vmi.vload"),
-        raw,
-        tvm.tirx.IntImm("int32", 0),
-        annotations={"size": 64},
-        span=span,
+    work = tirx.Var("work", tirx.TensorType((256,), F32, scope="shared.dyn"))
+    raw = ir.TensorLoad(work, [ir.IntImm("int32", 64)])
+    loc = ir.SourceLoc(ir.SourceName(_CODEGEN_SOURCE), 12, 7, 12, 24)
+    call = ir.Call(
+        ir.Op.get("tl.vmi.vload"),
+        [raw, ir.IntImm("int32", 0)],
+        attrs={"size": 64},
+        loc=loc,
+        ty="float32x64",
     )
-    return tvm.tirx.PrimFunc([], tvm.tirx.Evaluate(call)).with_attr("global_symbol", "main")
+    return tirx.Function([], ir.Evaluate(call), None, ir.DictAttrs({"global_symbol": "main"}))
 
 
 def _raw_vstore_address_func():
-    work = tvm.tirx.decl_buffer((256,), F32, name="work", scope="shared.dyn")
-    out = tvm.tirx.decl_buffer((256,), F32, name="out", scope="shared.dyn")
-    value = tvm.tirx.call_intrin(
-        "float32x64",
-        tvm.ir.Op.get("tl.vmi.vload"),
-        tvm.tirx.tvm_access_ptr(
-            tvm.tirx.type_annotation(F32),
-            work.data,
-            tvm.tirx.IntImm("int32", 0),
-            tvm.tirx.IntImm("int32", 64),
-            tvm.tirx.IntImm("int32", 1),
-        ),
-        tvm.tirx.IntImm("int32", 0),
-        annotations={"size": 64},
+    work = tirx.Var("work", tirx.TensorType((256,), F32, scope="shared.dyn"))
+    out = tirx.Var("out", tirx.TensorType((256,), F32, scope="shared.dyn"))
+    value = ir.Call(
+        ir.Op.get("tl.vmi.vload"),
+        [
+            tirx.address_of(ir.TensorLoad(work, [ir.IntImm("int32", 0)])),
+            ir.IntImm("int32", 0),
+        ],
+        attrs={"size": 64},
+        ty="float32x64",
     )
-    raw = tvm.tirx.BufferLoad(out, [tvm.tirx.IntImm("int32", 128)])
-    span = tvm.ir.Span(tvm.ir.SourceName(_CODEGEN_SOURCE), 20, 20, 9, 30)
-    store = tvm.tirx.call_intrin(
-        "void",
-        tvm.ir.Op.get("tl.vmi.vstore"),
-        value,
-        raw,
-        tvm.tirx.IntImm("int32", 0),
-        annotations={"size": 64},
-        span=span,
+    raw = ir.TensorLoad(out, [ir.IntImm("int32", 128)])
+    loc = ir.SourceLoc(ir.SourceName(_CODEGEN_SOURCE), 20, 9, 20, 30)
+    store = ir.Call(
+        ir.Op.get("tl.vmi.vstore"),
+        [value, raw, ir.IntImm("int32", 0)],
+        attrs={"size": 64},
+        loc=loc,
+        ty="void",
     )
-    body = tvm.tirx.SeqStmt([tvm.tirx.AllocBuffer(work), tvm.tirx.AllocBuffer(out), tvm.tirx.Evaluate(store)])
-    return tvm.tirx.PrimFunc([], body).with_attr("global_symbol", "main")
+    body = ir.SeqStmt(
+        [
+            ir.Bind(work, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[work.ty], ty=work.ty)),
+            ir.Bind(out, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[out.ty], ty=out.ty)),
+            ir.Evaluate(store),
+        ]
+    )
+    return tirx.Function([], body, None, ir.DictAttrs({"global_symbol": "main"}))
 
 
 def _inner_index_address_func():
-    data = tvm.tirx.decl_buffer((256,), F32, name="data", scope="shared.dyn")
-    index = tvm.tirx.decl_buffer((2,), "int32", name="index", scope="shared.dyn")
-    offset = tvm.tirx.BufferLoad(index, [tvm.tirx.IntImm("int32", 0)])
-    pointer = tvm.tirx.tvm_access_ptr(
-        tvm.tirx.type_annotation(F32),
-        data.data,
-        offset,
-        tvm.tirx.IntImm("int32", 64),
-        tvm.tirx.IntImm("int32", 1),
+    data = tirx.Var("data", tirx.TensorType((256,), F32, scope="shared.dyn"))
+    index = tirx.Var("index", tirx.TensorType((2,), "int32", scope="shared.dyn"))
+    offset = ir.TensorLoad(index, [ir.IntImm("int32", 0)])
+    pointer = tirx.address_of(ir.TensorLoad(data, [offset]))
+    value = ir.Call(
+        ir.Op.get("tl.vmi.vload"),
+        [pointer, ir.IntImm("int32", 0)],
+        attrs={"size": 64},
+        ty="float32x64",
     )
-    value = tvm.tirx.call_intrin(
-        "float32x64",
-        tvm.ir.Op.get("tl.vmi.vload"),
-        pointer,
-        tvm.tirx.IntImm("int32", 0),
-        annotations={"size": 64},
+    body = ir.SeqStmt(
+        [
+            ir.Bind(data, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[data.ty], ty=data.ty)),
+            ir.Bind(index, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[index.ty], ty=index.ty)),
+            ir.Evaluate(value),
+        ]
     )
-    body = tvm.tirx.SeqStmt([tvm.tirx.AllocBuffer(data), tvm.tirx.AllocBuffer(index), tvm.tirx.Evaluate(value)])
-    return tvm.tirx.PrimFunc([], body).with_attr("global_symbol", "main")
+    return tirx.Function([], body, None, ir.DictAttrs({"global_symbol": "main"}))
 
 
 @pytest.mark.pto
 def test_codegen_rejects_unlowered_outermost_vmi_address():
     """Only the actual address operand is diagnosed, with op, pass and span."""
-    with pytest.raises(tvm.error.TVMError) as excinfo:
+    with pytest.raises(RuntimeError) as excinfo:
         _pto_source(_raw_vload_address_func())
     message = str(excinfo.value)
     assert "LegalizePTOVMIMemoryAccess" in message, message
     assert "tl.vmi.vload address operand 0" in message, message
     assert f"{_CODEGEN_SOURCE}:12:7" in message, message
 
-    with pytest.raises(tvm.error.TVMError) as excinfo:
+    with pytest.raises(RuntimeError) as excinfo:
         _pto_source(_raw_vstore_address_func())
     message = str(excinfo.value)
     assert "LegalizePTOVMIMemoryAccess" in message, message
@@ -1428,20 +1590,20 @@ def test_fp4_descriptor_stays_logical_then_packed_once(index, size):
 
     source = artifact.kernel_source
     load_line = next(ln.strip() for ln in source.splitlines() if "vmi.vload" in ln)
-    assert "addptr" in load_line and f"), {index // 2})" in load_line, load_line
+    assert "addptr" in load_line and f", {index // 2})" in load_line, load_line
     assert load_line.rstrip().endswith(f"size=({size} // 2))"), load_line
 
 
 @pytest.mark.pto
 def test_fp4_odd_start_is_still_rejected():
     """The logical descriptor keeps the odd start; the later FP4 pack rejects it."""
-    with pytest.raises(tvm.error.TVMError, match="fp4 access_ptr offset must be even"):
+    with pytest.raises(RuntimeError, match="fp4 (index|access_ptr offset) must be even"):
         _lower_pto(_fp4_kernel(index=65))
 
 
 @pytest.mark.pto
 def test_fp4_single_logical_element_is_still_rejected():
-    with pytest.raises((TypeError, ValueError, tvm.error.TVMError), match="even FP4"):
+    with pytest.raises((TypeError, ValueError, RuntimeError), match="even FP4"):
         _lower_pto(_fp4_kernel(index=0, size=1))
 
 
@@ -1449,7 +1611,7 @@ def test_fp4_single_logical_element_is_still_rejected():
 # Packed (PK) stores keep logical target-element extents
 # ---------------------------------------------------------------------------
 def _bits(dtype) -> int:
-    return int(tvm.DataType(dtype).bits)
+    return int(tvm_ffi.dtype(dtype).bits)
 
 
 def _merged_target_offset(src, dst, count=512) -> int:
@@ -1524,13 +1686,9 @@ def _explicit_pointer_kernel():
 @pytest.mark.pto
 def test_explicit_pointer_keeps_declaration_and_extra_offset():
     artifact = _lower_pto(_explicit_pointer_kernel())
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    # The caller-declared descriptor is not overwritten (offset 32, extent 128).
-    assert _const(ptr.args[2]) == 32
-    assert _const(ptr.args[3]) == 128
-    # The extra offset is preserved, not zeroed or folded twice.
-    assert _const(call.args[1]) == 16
+    # The caller-declared descriptor is not overwritten (offset 32, extent 128),
+    # and the extra offset is preserved (16), not zeroed or folded twice.
+    assert _descriptor(artifact, "tl.vmi.vload") == (32, 128, 1, 16)
 
     source = artifact.kernel_source
     lines = [ln.strip() for ln in source.splitlines()]
@@ -1613,7 +1771,7 @@ def _ordinary_access_kernel(shape, starts, size, *, is_load, strides=None, expli
             work = T.alloc_shared((1024,), F32)
             T.copy(A, work)
             if strides is None:
-                view = tvm.tirx.decl_buffer(shape, F32, data=work.data, scope="shared.dyn")
+                view = T.match_buffer(work.data, shape, F32, scope="shared.dyn")
             else:
                 view = T.StridedTensor(shape, strides, F32, data=work.data, scope="shared.dyn")
             with T.SimdVF():
@@ -1810,7 +1968,7 @@ def test_ordinary_address_rejects_unrecoverable_handles():
 
         return main
 
-    with pytest.raises(TypeError, match="no recoverable definition"):
+    with pytest.raises(TypeError, match="requires a Tensor address or an explicit tl.access_ptr"):
         raw_data()
 
     def scalar_handle(k):
@@ -1829,14 +1987,17 @@ def test_ordinary_address_rejects_unrecoverable_handles():
     # A numeric handle is never followed to its definition and treated as a
     # pointer.
     with pytest.raises(TypeError, match="got a scalar int32 variable"):
-        scalar_handle(tvm.tirx.Var("unused", "int32"))()
+        scalar_handle(ir.Var("unused", "int32"))()
+
+    with pytest.raises(TypeError, match="no recoverable definition"):
+        scalar_handle(ir.Var("raw_handle", "handle"))()
 
     def multi_level():
         from tilelang.ascend.language import vmi as vmi_language
         from tilelang.language.frame import clear_let_values, register_let_value
 
-        first = tvm.tirx.Var("probe_first", "handle")
-        second = tvm.tirx.Var("probe_second", "handle")
+        first = ir.Var("probe_first", "handle")
+        second = ir.Var("probe_second", "handle")
         register_let_value(first, second)
         try:
             vmi_language._parse_vmi_address(first, is_load=True, context="T.vmi.vload(...)")
@@ -1883,18 +2044,16 @@ def test_ordinary_dynamic_outer_row_is_accepted():
         with T.Kernel(1):
             work = T.alloc_shared((1024,), F32)
             T.copy(A, work)
-            view = tvm.tirx.decl_buffer((4, 128), F32, data=work.data, scope="shared.dyn")
+            view = T.match_buffer(work.data, (4, 128), F32, scope="shared.dyn")
             with T.SimdVF():
                 v = T.vmi.vload(view[k, 0], size=256)
                 T.vmi.vstore(v, work[512])
             T.copy(work, C)
 
     artifact = _lower_pto(main)
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name.endswith("tvm_access_ptr")
-    assert _const(ptr.args[3]) == 256
-    assert _const(ptr.args[4]) == 1
+    ptr, call = _pre_lower_ptr(artifact, "tl.vmi.vload")
+    assert _const(ptr.args[1]) == 256
+    assert _const(ptr.args[2]) == 1
     assert _const(call.args[1]) == 0
 
 
@@ -1983,11 +2142,9 @@ def test_ordinary_dynamic_in_row_indices_are_accepted(factory):
     instruction offset are asserted structurally.
     """
     artifact = _lower_pto(factory())
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name.endswith("tvm_access_ptr")
-    assert _const(ptr.args[3]) == 64
-    assert _const(ptr.args[4]) == 1
+    ptr, call = _pre_lower_ptr(artifact, "tl.vmi.vload")
+    assert _const(ptr.args[1]) == 64
+    assert _const(ptr.args[2]) == 1
     assert _const(call.args[1]) == 0
 
 
@@ -2044,10 +2201,8 @@ def _unknown_inner_start():
 def test_ordinary_dynamic_row_crossing_is_accepted(factory):
     """Dynamic starts retain their descriptors without a frontend region proof."""
     artifact = _lower_pto(factory())
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name.endswith("tvm_access_ptr")
-    assert _const(ptr.args[3]) == 64
+    ptr, call = _pre_lower_ptr(artifact, "tl.vmi.vload")
+    assert _const(ptr.args[1]) == 64
     assert _const(call.args[1]) == 0
 
 
@@ -2063,15 +2218,14 @@ def test_ordinary_dynamic_shape_wrap_is_accepted():
             with T.SimdVF():
                 for i in T.serial(2):
                     n = 64 * (i + 1)
-                    view = tvm.tirx.decl_buffer((2, n), F32, data=work.data, scope="shared.dyn")
+                    view = T.match_buffer(work.data, (2, n), F32, scope="shared.dyn")
                     v = T.vmi.vload(view[0, 16], size=64)
                     T.vmi.vstore(v, work[2 * n])
             T.copy(work, C)
 
     artifact = _lower_pto(main)
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    assert _const(ptr.args[3]) == 64
+    ptr, call = _pre_lower_ptr(artifact, "tl.vmi.vload")
+    assert _const(ptr.args[1]) == 64
     assert _const(call.args[1]) == 0
 
 
@@ -2081,7 +2235,7 @@ def _symbolic_extent_kernel(col):
         with T.Kernel(1):
             work = T.alloc_shared((512,), F32)
             T.copy(A, work)
-            view = tvm.tirx.decl_buffer((4, 128), F32, data=work.data, scope="shared.dyn")
+            view = T.match_buffer(work.data, (4, 128), F32, scope="shared.dyn")
             with T.SimdVF():
                 for i in T.serial(2):
                     count = 64 * (i + 1)
@@ -2099,20 +2253,22 @@ def test_explicit_symbolic_extent_allows_cross_row_start(col):
     """A symbolic explicit extent requires positivity and envelope containment,
     not an innermost-row proof."""
     artifact = _lower_pto(_symbolic_extent_kernel(col))
-    func, call = _single(artifact, "tl.vmi.vload")
-    ptr = _resolve_binding(call.args[0], func)
-    assert isinstance(ptr, tvm.tirx.Call) and ptr.op.name.endswith("tvm_access_ptr")
+    ptr, call = _pre_lower_ptr(artifact, "tl.vmi.vload")
     assert _const(call.args[1]) == 0
+    extent_expr = ptr.args[1]
     extent_vars = []
 
     def collect_var(node):
-        if isinstance(node, tvm.tirx.Var):
+        if isinstance(node, ir.Var):
             extent_vars.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(ptr.args[3], collect_var)
+    tvm_ffi.structural_walk(extent_expr, collect_var, order="post")
     (loop_var,) = extent_vars
     for iteration, expected in enumerate((64, 128)):
-        extent = tvm.tirx.stmt_functor.substitute(ptr.args[3], {loop_var: tvm.tirx.IntImm(str(loop_var.dtype), iteration)})
+        extent = tvm_ffi.structural_map(
+            extent_expr,
+            (ir.Var, lambda node, iteration=iteration: ir.IntImm(str(loop_var.ty.dtype), iteration) if node.same_as(loop_var) else node),
+        )
         assert _const(extent) == expected
     if col == 64:
         kernel = _compile_pto(_symbolic_extent_kernel(col))
@@ -2185,35 +2341,25 @@ def test_indexed_frontend_keeps_raw_address():
         found = []
 
         def visit(node, found=found, op_name=op_name):
-            if isinstance(node, tvm.tirx.Call) and getattr(node.op, "name", "") == op_name:
+            if isinstance(node, ir.Call) and getattr(node.op, "name", "") == op_name:
                 found.append(node)
 
-        tvm.tirx.stmt_functor.post_order_visit(kernel().body, visit)
+        tvm_ffi.structural_walk(kernel().body, visit, order="post")
         assert len(found) == 1, (op_name, found)
         address = found[0].args[address_index]
-        assert isinstance(address, tvm.tirx.BufferLoad), (op_name, address)
-        assert address.buffer.scope() in ("shared", "shared.dyn")
+        assert isinstance(address, ir.TensorLoad), (op_name, address)
+        assert str(address.source.scope()) in ("shared", "shared.dyn")
 
 
 @pytest.mark.pto
 def test_gather_descriptor_uses_owner_base():
     artifact = _lower_pto(_gather_kernel())
-    _, call = _single(artifact, "tl.vmi.vgather")
-    ptr = call.args[0]
-    assert _const(ptr.args[2]) == 0, "the descriptor origin is the real owner origin"
-    assert _const(ptr.args[3]) == 256, "the descriptor covers the whole owner"
-    assert _const(ptr.args[4]) == 1
-    assert _const(call.args[1]) == 64
+    assert _descriptor(artifact, "tl.vmi.vgather") == (0, 256, 1, 64)
     line = next(ln.strip() for ln in artifact.kernel_source.splitlines() if "vmi.vgather" in ln)
     assert "addptr" in line and ", 64)" in line, line
 
     negative_artifact = _lower_pto(_negative_view_kernel())
-    _, negative_call = _single(negative_artifact, "tl.vmi.vgather")
-    negative_ptr = negative_call.args[0]
-    assert _const(negative_ptr.args[2]) == 0
-    assert _const(negative_ptr.args[3]) == 256
-    assert _const(negative_ptr.args[4]) == 1
-    assert _const(negative_call.args[1]) == 160
+    assert _descriptor(negative_artifact, "tl.vmi.vgather") == (0, 256, 1, 160)
     negative_line = next(ln.strip() for ln in negative_artifact.kernel_source.splitlines() if "vmi.vgather" in ln)
     assert "addptr" in negative_line and ", 160)" in negative_line, negative_line
 
@@ -2221,12 +2367,7 @@ def test_gather_descriptor_uses_owner_base():
 @pytest.mark.pto
 def test_scatter_descriptor_uses_owner_base():
     artifact = _lower_pto(_scatter_kernel())
-    _, call = _single(artifact, "tl.vmi.vscatter")
-    ptr = call.args[1]
-    assert _const(ptr.args[2]) == 0
-    assert _const(ptr.args[3]) == 256
-    assert _const(ptr.args[4]) == 2
-    assert _const(call.args[2]) == 64
+    assert _descriptor(artifact, "tl.vmi.vscatter") == (0, 256, 2, 64)
     line = next(ln.strip() for ln in artifact.kernel_source.splitlines() if "vmi.vscatter" in ln)
     assert "addptr" in line and ", 64)" in line, line
 

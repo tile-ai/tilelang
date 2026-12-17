@@ -1,75 +1,56 @@
 /*!
  * \file intrin_rule_hip.cc
- * \brief HIP intrinsic rules.
+ * \brief TileLang HIP intrinsic lowering rules on external apache/tvm-tirx.
  */
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op_attr_types.h>
+#include <tvm/codegen/intrin_rule.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/module.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/transform.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/transform.h>
 
-#include "target/intrin_rule.h"
+#include <string>
+
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace codegen {
 namespace intrin {
-// Add float suffix to the intrinsics, HIP fast math.
+
 using tirx::FLowerIntrinsic;
+using namespace ffi;
 
-// HIP has no vectorized fp32 math builtins: exp2f etc. are scalar
-// (float exp2f(float)), with no exp2(float4)/float2 overload (only half2 has
-// packed intrinsics like h2exp2). So HIPMath/FloatSuffix return no name for a
-// vector dtype and DispatchPureExtern leaves the op unlowered, which the HIP
-// source codegen then can't print. Resolve the extern name from the *element*
-// type instead and emit a vector call_pure_extern; CodeGenTileLangHIP::
-// PrintCallExtern lowers it to one scalar call per lane and stores via
-// PrintVecElemStore, which is correct for HIP's packed carrier types
-// (float32x8 -> ulonglong4, float16x4 -> uint2, etc.). Scalars are unchanged.
-template <typename T, bool dtype_from_arg = false>
-inline PrimExpr DispatchPureExternScalarized(const PrimExpr &e) {
-  const CallNode *call = e.as<CallNode>();
+template <typename T>
+inline PrimExpr DispatchFastMath(const PrimExpr &e, const Target &target) {
+  (void)target;
+  const CallObj *call = e.as<CallObj>();
   ICHECK(call != nullptr);
-  DataType dtype = dtype_from_arg ? call->args[0].dtype() : call->dtype;
-  if (!dtype.is_vector()) {
-    return DispatchPureExtern<T, dtype_from_arg>(e);
-  }
-  const OpNode *op = call->op.as<OpNode>();
+  const OpObj *op = call->op.as<OpObj>();
   ICHECK(op != nullptr);
-  std::string name = T()(dtype.element_of(), op->name.substr(5));
+  std::string op_name = op->name;
+  ICHECK_EQ(op_name.substr(0, 5), "tl.__");
+  std::string name = T()(tl::ElementOf(e.ty()), op_name.substr(5));
   if (name.empty()) {
     return e;
   }
-  ffi::Array<PrimExpr> new_args = {StringImm(name)};
+  Array<Expr> new_args = {StringImm(name)};
   for (const auto &arg : call->args) {
     new_args.push_back(arg);
   }
-  return Call(call->dtype, builtin::call_pure_extern(), new_args,
-              call->annotations);
-}
-
-// Lowers the explicit fast-math ops (T.__exp, etc.) to HIP's fast
-// intrinsics. Their names have the form tl.__<name>, and the extern name comes
-// from the element type, as in DispatchPureExternScalarized.
-template <typename T> inline PrimExpr DispatchFastMath(const PrimExpr &e) {
-  const CallNode *call = e.as<CallNode>();
-  ICHECK(call != nullptr);
-  const OpNode *op = call->op.as<OpNode>();
-  ICHECK(op != nullptr);
-  ICHECK_EQ(op->name.substr(0, 5), "tl.__");
-  std::string name = T()(call->dtype.element_of(), op->name.substr(5));
-  if (name.empty()) {
-    return e;
-  }
-  ffi::Array<PrimExpr> new_args = {StringImm(name)};
-  for (const auto &arg : call->args) {
-    new_args.push_back(arg);
-  }
-  return Call(call->dtype, builtin::call_pure_extern(), new_args,
-              call->annotations);
+  return Call(e.ty(), tirx::call_pure_extern_op(), new_args, call->attrs)
+      .as_or_throw<PrimExpr>();
 }
 
 struct HIPMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float()) {
+  std::string operator()(const PrimType &t, std::string name) const {
+    if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
       // Match TIR's ties-to-even constant folding, not C99 round's ties-away.
       if (name == "round" && (t.bits() == 32 || t.bits() == 64)) {
         name = "nearbyint";
@@ -91,7 +72,7 @@ struct HIPMath {
       default:
         return "";
       }
-    } else if (t.is_bfloat16()) {
+    } else if (t.MatchesCode(DLDataTypeCode::kDLBfloat) && t.bits() == 16) {
       if (name == "fabs") {
         return "__habs";
       } else if (name == "round") {
@@ -99,7 +80,8 @@ struct HIPMath {
       } else {
         return "h" + name;
       }
-    } else if (t.is_int() || t.is_uint()) {
+    } else if (t.MatchesCode(DLDataTypeCode::kDLInt) ||
+               t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       switch (t.bits()) {
       case 32:
         return "__" + name;
@@ -114,19 +96,17 @@ struct HIPMath {
 };
 
 struct HIPFastMath : public HIPMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float() && t.bits() == 32) {
+  std::string operator()(const PrimType &t, std::string name) const {
+    if (t.MatchesCode(DLDataTypeCode::kDLFloat) && t.bits() == 32) {
       return "__" + name + 'f';
-    } else {
-      return HIPMath::operator()(t, name);
     }
-    return "";
+    return HIPMath::operator()(t, name);
   }
 };
 
 struct HIPFastMathTan : public HIPMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float()) {
+  std::string operator()(const PrimType &t, std::string name) const {
+    if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
       switch (t.bits()) {
       case 64:
         return name;
@@ -143,8 +123,9 @@ struct HIPFastMathTan : public HIPMath {
 };
 
 struct HIPPopcount {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_uint()) {
+  std::string operator()(const PrimType &t, std::string name) const {
+    (void)name;
+    if (t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       switch (t.bits()) {
       case 32:
         return "__popc";
@@ -158,229 +139,128 @@ struct HIPPopcount {
   }
 };
 
-struct HIPWarpIntrinsic {
-  const Op operator()(DataType t, const Op &orig_op) const {
-    if (orig_op.same_as(builtin::tvm_warp_shuffle())) {
-      return Op::Get("tirx.hip.__shfl_sync");
-    } else if (orig_op.same_as(builtin::tvm_warp_shuffle_up())) {
-      return Op::Get("tirx.hip.__shfl_up_sync");
-    } else {
-      ICHECK(orig_op.same_as(builtin::tvm_warp_shuffle_down()));
-      return Op::Get("tirx.hip.__shfl_down_sync");
+// Register TileLang HIP C++ intrinsic rules under "tl.hip.FLowerIntrinsic"
+// rather than "rocm.FLowerIntrinsic" so they never collide with upstream
+// tvm-tirx's LLVM AMDGPU rules (which lower prim.fma / gpu_warp_shuffle* to
+// LLVM intrinsics that CodeGenTileLangHIP cannot emit).
+constexpr const char *kHIPIntrinAttr = "tl.hip.FLowerIntrinsic";
+
+class HIPIntrinRewriter : public tirx::StmtExprMutator {
+public:
+  using tirx::StmtExprMutator::Mutate;
+  using tirx::StmtExprMutator::Mutate_;
+
+  explicit HIPIntrinRewriter(Target target) : target_(std::move(target)) {
+    if (Op::HasAttrMap(kHIPIntrinAttr)) {
+      attr_maps_.push_back(Op::GetAttrMap<FLowerIntrinsic>(kHIPIntrinAttr));
     }
   }
+
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
+    if (!attr_maps_.empty()) {
+      if (const auto *ptr_op = op->op.as<OpObj>()) {
+        Op op_ref = GetRef<Op>(ptr_op);
+        Expr e = GetRef<Call>(op);
+        if (auto prim_e = e.as<PrimExpr>()) {
+          for (const auto &attr_map : attr_maps_) {
+            FLowerIntrinsic f = attr_map.get(op_ref, nullptr);
+            if (f != nullptr) {
+              PrimExpr r = f(prim_e.value(), target_);
+              ICHECK(r.defined())
+                  << "HIP intrinsic rule must always return a valid Expr";
+              if (!r.same_as(prim_e.value())) {
+                return this->Mutate(r, inplace_mode).ValueOrUnchanged(r);
+              }
+            }
+          }
+        }
+      }
+    }
+    return tirx::StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+private:
+  Target target_;
+  std::vector<OpAttrMap<FLowerIntrinsic>> attr_maps_;
 };
 
-static PrimExpr DispatchHIPWarpActiveMask(const PrimExpr &e) {
-  const CallNode *call = e.as<CallNode>();
-  ICHECK(call != nullptr);
-  return Call(call->dtype, Op::Get("tirx.hip.__activemask"), {});
+static tirx::Function ApplyHIPIntrinRules(tirx::Function f,
+                                          const Target &target) {
+  auto *n = f.CopyOnWrite();
+  n->body = ffi::make_object<HIPIntrinRewriter>(target)
+                ->Mutate(n->body, InplaceMode::kAllow)
+                .as_or_throw<UnchangedOr<SeqStmt>>()
+                .ValueOrUnchanged(n->body);
+  return f;
 }
 
-template <typename T> static PrimExpr DispatchHIPShuffle(const PrimExpr &e) {
-  // NOLINTBEGIN(clang-analyzer-cplusplus.InnerPointer)
-  const CallNode *call = e.as<CallNode>();
-  ICHECK(call != nullptr);
-  ICHECK_EQ(call->args.size(), 5); // mask, value, warp_id, width, warp_size
-  ffi::Array<PrimExpr> hip_args{
-      {call->args[0], call->args[1], call->args[2], call->args[3]}};
-  return Call(call->dtype, T()(call->dtype, Downcast<Op>(call->op)), hip_args);
-  // NOLINTEND(clang-analyzer-cplusplus.InnerPointer)
+tvm::transform::Pass LowerHIPIntrin() {
+  auto pass_func = [](tirx::Function f, const IRModule &m,
+                      const tvm::transform::PassContext &ctx) {
+    (void)m;
+    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
+    ICHECK(target.has_value())
+        << "LowerHIPIntrin: Require the target attribute";
+    // Apply TileLang HIP rules first so they take precedence over
+    // default.FLowerIntrinsic, then run upstream tirx::transform::LowerIntrin
+    // with Target("c") (which has no target-specific FLowerIntrinsic rules) to
+    // lower FloorDiv/FloorMod and default.FLowerIntrinsic/default.FLegalize
+    // without invoking upstream's LLVM AMDGPU "rocm.FLowerIntrinsic" rules,
+    // and re-apply TileLang HIP rules for any math ops emitted by default
+    // rules (e.g., prim.sigmoid -> prim.exp).
+    f = ApplyHIPIntrinRules(std::move(f), target.value());
+    static const Target kNeutralTarget("c");
+    tirx::Function tmp_f = WithAttr(f, tvm::attr::kTarget, kNeutralTarget);
+    GlobalVar gv("main");
+    IRModule tmp_mod({{gv, tmp_f}});
+    tmp_mod = tirx::transform::LowerIntrin()(std::move(tmp_mod), ctx);
+    tirx::Function lowered = tmp_mod->Lookup(gv).as_or_throw<tirx::Function>();
+    lowered = ApplyHIPIntrinRules(std::move(lowered), target.value());
+    return WithAttr(std::move(lowered), tvm::attr::kTarget, target.value());
+  };
+  return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.LowerHIPIntrin");
 }
 
-TVM_REGISTER_OP("tirx.clz")
-    .set_attr<FLowerIntrinsic>(
-        "hip.FLowerIntrinsic",
-        DispatchPureExtern<HIPMath, /*dtype_from_arg=*/true>);
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = ffi::reflection;
+  refl::GlobalDef().def("tl.transform.LowerHIPIntrin", LowerHIPIntrin);
 
-TVM_REGISTER_OP("tirx.floor")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
+  OpDef("prim.clz")
+      .set_attr<FLowerIntrinsic>(
+          kHIPIntrinAttr, DispatchPureExtern<HIPMath, /*dtype_from_arg=*/true>,
+          /*override=*/true);
 
-TVM_REGISTER_OP("tirx.ceil")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
+  const char *kScalarizedMathOps[] = {
+      "prim.floor",     "prim.ceil", "prim.trunc", "prim.fabs",  "prim.round",
+      "prim.nearbyint", "prim.exp",  "prim.exp2",  "prim.exp10", "prim.erf",
+      "prim.log",       "prim.log2", "prim.log10", "prim.cos",   "prim.cosh",
+      "prim.sin",       "prim.sinh", "prim.atan",  "prim.tanh",  "prim.sqrt",
+      "prim.pow",       "prim.fmod",
+  };
+  for (const char *op_name : kScalarizedMathOps) {
+    OpDef(op_name).set_attr<FLowerIntrinsic>(
+        kHIPIntrinAttr, DispatchPureExtern<HIPMath>, /*override=*/true);
+  }
 
-TVM_REGISTER_OP("tirx.trunc")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
+  OpDef("prim.tan")
+      .set_attr<FLowerIntrinsic>(kHIPIntrinAttr,
+                                 DispatchPureExtern<HIPFastMathTan>,
+                                 /*override=*/true);
 
-TVM_REGISTER_OP("tirx.fabs")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
+  const char *kFastMathOps[] = {
+      "tl.__exp",   "tl.__exp10", "tl.__log", "tl.__log2",
+      "tl.__log10", "tl.__tan",   "tl.__cos", "tl.__sin",
+  };
+  for (const char *op_name : kFastMathOps) {
+    OpDef(op_name).set_attr<FLowerIntrinsic>(
+        kHIPIntrinAttr, DispatchFastMath<HIPFastMath>, /*override=*/true);
+  }
 
-TVM_REGISTER_OP("tirx.round")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.nearbyint")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.exp")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.exp2")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.exp10")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.erf")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.log")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.log2")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.log10")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.tan")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPFastMathTan>);
-
-TVM_REGISTER_OP("tirx.cos")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.cosh")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.sin")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.sinh")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tl.__exp")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__exp10")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__log")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__log2")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__log10")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__tan")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__cos")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tl.__sin")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchFastMath<HIPFastMath>);
-
-TVM_REGISTER_OP("tirx.atan")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.tanh")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.sqrt")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.pow")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-TVM_REGISTER_OP("tirx.popcount")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExtern<HIPPopcount>);
-
-TVM_REGISTER_OP("tirx.tvm_warp_shuffle")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchHIPShuffle<HIPWarpIntrinsic>);
-
-TVM_REGISTER_OP("tirx.tvm_warp_shuffle_up")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchHIPShuffle<HIPWarpIntrinsic>);
-
-TVM_REGISTER_OP("tirx.tvm_warp_shuffle_down")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchHIPShuffle<HIPWarpIntrinsic>);
-
-TVM_REGISTER_OP("tirx.tvm_warp_activemask")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchHIPWarpActiveMask);
-
-TVM_REGISTER_OP("tirx.fmod")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               DispatchPureExternScalarized<HIPMath>);
-
-// Register low-level builtin ops.
-TVM_REGISTER_OP("tirx.hip.__shfl_sync")
-    .set_num_inputs(4)
-    .add_argument("mask", "Expr", "The thread mask.")
-    .add_argument("var", "Expr", "The variable to sync.")
-    .add_argument("lane", "Expr", "The source thread id.")
-    .add_argument("width", "Expr",
-                  "The warp thread width, must be a power of 2.")
-    .set_attr<TGlobalSymbol>("TGlobalSymbol", "__shfl_sync")
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque))
-    .set_attr<bool>("hip.need_warp_shuffle", true);
-
-TVM_REGISTER_OP("tirx.hip.__shfl_up_sync")
-    .set_num_inputs(4)
-    .add_argument("mask", "Expr", "The thread mask.")
-    .add_argument("var", "Expr", "The variable to sync.")
-    .add_argument("delta", "Expr", "The source lane id offset to be added.")
-    .add_argument("width", "Expr",
-                  "The warp thread width, must be a power of 2.")
-    .set_attr<TGlobalSymbol>("TGlobalSymbol", "__shfl_up_sync")
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque))
-    .set_attr<bool>("hip.need_warp_shuffle", true);
-
-TVM_REGISTER_OP("tirx.hip.__shfl_down_sync")
-    .set_num_inputs(4)
-    .add_argument("mask", "Expr", "The thread mask.")
-    .add_argument("var", "Expr", "The variable to sync.")
-    .add_argument("delta", "Expr",
-                  "The source lane id offset to be subtracted.")
-    .add_argument("width", "Expr",
-                  "The warp thread width, must be a power of 2.")
-    .set_attr<TGlobalSymbol>("TGlobalSymbol", "__shfl_down_sync")
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque))
-    .set_attr<bool>("hip.need_warp_shuffle", true);
-
-TVM_REGISTER_OP("tirx.hip.__activemask")
-    .set_num_inputs(0)
-    .set_attr<TGlobalSymbol>("TGlobalSymbol", "__activemask")
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kPure))
-    .set_attr<bool>("hip.need_warp_shuffle", true);
+  OpDef("prim.popcount")
+      .set_attr<FLowerIntrinsic>(kHIPIntrinAttr,
+                                 DispatchPureExtern<HIPPopcount>,
+                                 /*override=*/true);
+}
 
 } // namespace intrin
 } // namespace codegen

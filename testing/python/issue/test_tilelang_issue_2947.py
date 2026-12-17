@@ -5,7 +5,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from examples.dequantize_gemm.quantize.quantization import _tir_packed_to_unsigned_convert_with_zeros
-from tvm import tirx
+from tvm_tirx import ir
 
 
 @tilelang.testing.requires_cuda
@@ -23,8 +23,8 @@ def test_packed_unsigned_convert_with_zeros_uses_signed_output_domain():
             decoded[thread_id] = convert(
                 4,
                 packed[thread_id],
-                tirx.const(0, "int32"),
-                tirx.const(zero, "uint32"),
+                ir.const(0, "int32"),
+                ir.const(zero, "uint32"),
                 "float16",
             )
 

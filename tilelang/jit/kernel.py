@@ -2,13 +2,14 @@ from __future__ import annotations
 from typing import Any, Generic, Literal, ParamSpec, TypeVar
 from collections.abc import Callable
 
+import tvm_ffi
+import tvm_tirx
 from tilelang.jit.adapter.utils import is_cutedsl_target, is_metal_target, is_cuda_target, is_hip_target
-from tvm.tirx import PrimFunc
+from tvm_tirx.tirx import Function
 
-from tilelang import tvm
 from tilelang import env
 from tilelang.backend.module import BackendContext, create_backend_context
-from tvm.target import Target
+from tvm_tirx.target import Target
 from tilelang.engine.param import CompiledArtifact, KernelParam
 from tilelang.jit.adapter import (
     BaseKernelAdapter,
@@ -52,7 +53,7 @@ class JITKernel(Generic[_P, _T]):
         The compiled function that can be invoked as a PyTorch-compatible function.
     """
 
-    prim_func: PrimFunc = None
+    prim_func: Function = None
     artifact: CompiledArtifact = None
     adapter: BaseKernelAdapter = None
     execution_backend_spec = None
@@ -65,7 +66,7 @@ class JITKernel(Generic[_P, _T]):
 
     def __init__(
         self,
-        func: PrimFunc = None,
+        func: Function = None,
         out_idx: list[int] | int = None,
         execution_backend: Literal["tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] = "tvm_ffi",
         target: TargetLike = "auto",
@@ -154,7 +155,7 @@ class JITKernel(Generic[_P, _T]):
     @classmethod
     def from_database(
         cls,
-        func: PrimFunc,
+        func: Function,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -182,7 +183,7 @@ class JITKernel(Generic[_P, _T]):
             backend_context=backend_context,
         )
 
-        if instance.execution_backend == "tvm_ffi" and isinstance(func, PrimFunc):
+        if instance.execution_backend == "tvm_ffi" and isinstance(func, Function):
             # The cached artifact was compiled with the ABI decision derived
             # from the same capability flag; re-stamp the loaded PrimFunc so
             # the adapter reads the identical decision.
@@ -234,7 +235,7 @@ class JITKernel(Generic[_P, _T]):
 
     def _compile_and_create_adapter(
         self,
-        tilelang_func: PrimFunc,
+        tilelang_func: Function,
         out_idx: list[int] | int | None,
     ) -> BaseKernelAdapter:
         """Compile one kernel and construct its adapter in one tool session."""
@@ -298,7 +299,7 @@ class JITKernel(Generic[_P, _T]):
 
     def _compile_artifact(
         self,
-        tilelang_func: PrimFunc,
+        tilelang_func: Function,
         pass_configs: dict[str, Any],
         compile_metadata: dict[str, Any],
     ) -> CompiledArtifact:
@@ -309,7 +310,7 @@ class JITKernel(Generic[_P, _T]):
         base_pass_instruments = []
         if pass_configs.get(PassConfigKey.TL_ENABLE_DUMP_IR):
             dump_ir_path = pass_configs.get(PassConfigKey.TL_DUMP_IR_DIR, "./dump_ir")
-            base_pass_instruments.append(tvm.ir.instrument.DumpIR(dump_dir=dump_ir_path))
+            base_pass_instruments.append(tvm_tirx.ir.transform.instrument.DumpIR(dump_dir=dump_ir_path))
 
         pass_instrument_context = f"stage=jit-lower, kernel={compile_metadata['kernel']}, backend={compile_metadata['backend']}"
         pass_instruments = [
@@ -318,8 +319,7 @@ class JITKernel(Generic[_P, _T]):
         ]
         with (
             jit_phase("lower", verbose=self.verbose, **compile_metadata),
-            tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=pass_instruments),
-            self.target,
+            tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=pass_instruments),
         ):
             from tilelang.engine.lower import lower_with_context
 
@@ -334,7 +334,7 @@ class JITKernel(Generic[_P, _T]):
 
     def _create_adapter_from_artifact(
         self,
-        tilelang_func: PrimFunc,
+        tilelang_func: Function,
         out_idx: list[int] | int | None,
         artifact: CompiledArtifact,
         pass_configs: dict[str, Any],
@@ -455,7 +455,7 @@ class JITKernel(Generic[_P, _T]):
         params: list[KernelParam],
         result_idx: list[int] | int,
         target: TargetLike,
-        func_or_mod: PrimFunc | tvm.runtime.Module,
+        func_or_mod: Function | tvm_ffi.Module,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -536,7 +536,7 @@ class JITKernel(Generic[_P, _T]):
         return adapter
 
     @classmethod
-    def from_tilelang_function(cls, tilelang_func: PrimFunc, **kwargs):
+    def from_tilelang_function(cls, tilelang_func: Function, **kwargs):
         """
         Alternative constructor to create a TorchFunction directly from a TileLang PrimFunc.
 
@@ -825,7 +825,11 @@ class JITKernel(Generic[_P, _T]):
             os.makedirs(dir_path, exist_ok=True)
 
         if runtime_module is not None:
-            runtime_module.export_library(kernel_file)
+            get_exec = getattr(self.adapter, "get_exportable_executable", None)
+            executable = get_exec() if get_exec is not None else None
+            if executable is None or not hasattr(executable, "export_library"):
+                executable = tvm_tirx.codegen.Executable(runtime_module)
+            executable.export_library(kernel_file)
         elif not (os.path.exists(kernel_file) and os.path.samefile(cached_library, kernel_file)):
             shutil.copyfile(cached_library, kernel_file)
         logger.info(f"Kernel library exported to {os.path.abspath(kernel_file)}")
@@ -850,9 +854,7 @@ class JITKernel(Generic[_P, _T]):
         code = self.get_kernel_source()
         if verbose is None:
             verbose = self.verbose
-        # Ensure target is set so nvcc picks correct arch via Target.current()
-        with self.target:
-            return tl_nvcc.get_ptx_from_source(code, compile_flags=self.compile_flags, verbose=verbose)
+        return tl_nvcc.get_ptx_from_source(code, target=self.target, compile_flags=self.compile_flags, verbose=verbose)
 
     def show_ptx(self) -> None:
         """
@@ -913,8 +915,7 @@ class JITKernel(Generic[_P, _T]):
         code = self.get_kernel_source()
         if verbose is None:
             verbose = self.verbose
-        with self.target:
-            return tl_nvcc.get_sass_from_source(code, compile_flags=self.compile_flags, verbose=verbose)
+        return tl_nvcc.get_sass_from_source(code, target=self.target, compile_flags=self.compile_flags, verbose=verbose)
 
     def show_sass(self) -> None:
         """

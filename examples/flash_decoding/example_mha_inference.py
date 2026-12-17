@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+import tvm_tirx
 import tilelang
 from tilelang.autotuner import *
 import tilelang.language as T
@@ -165,7 +166,7 @@ def _max_dynamic_shared_memory(kernel):
 
 def _hip_device_limits(target):
     """Return (smem_cap, reg_cap) in bytes/VGPRs for HIP device 0."""
-    device = tilelang.tvm.runtime.rocm(0)
+    device = tvm_tirx.runtime.rocm(0)
     if not device.exist:
         raise RuntimeError("Cannot find HIP device 0.")
     mcpu = str(target.attrs.get("mcpu", ""))
@@ -203,7 +204,7 @@ def compile_flashattn_for_current_device(batch, heads, seqlen_q, seqlen_kv, dim,
     for block_M, block_N in _TILE_CANDIDATES:
         kernel = flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_N)
         config = {"block_M": block_M, "block_N": block_N}
-        if kernel.target.kind.name != "hip":
+        if kernel.target.kind.name != "rocm":
             return kernel, config
 
         fits, reason = _fits_current_hip_device(kernel)

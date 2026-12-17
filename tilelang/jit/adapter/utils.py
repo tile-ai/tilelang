@@ -2,30 +2,170 @@ from __future__ import annotations
 
 import re
 from typing import Any, Literal
-from collections.abc import Callable
-from tilelang import tvm as tvm
-from tvm.target import Target
+from collections.abc import Callable, Iterable
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, tirx
+from tvm_tirx.target import Target
+
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.utils import get_tensor_strides
+
+# Field indices from tvm::tirx::TVMStructFieldKind (tvm/tirx/op/abi.h).
+_DLTENSOR_DATA = 1
+_DLTENSOR_SHAPE = 2
+_DLTENSOR_STRIDES = 3
+_TVM_FFI_ANY_UNION_VALUE = 15
+_INT64_ARRAY_ELEM = 17
 
 
-def get_output_scalar_dim_map(func: tvm.tirx.PrimFunc, result_idx: list[int]) -> dict[tuple[int, int], int]:
+def unwrap_tensor_var(expr: Any) -> Any:
+    """Unwrap a ``tirx.tensor_data_ptr(t)`` call back to its underlying TensorVar ``t``."""
+    if isinstance(expr, ir.Call) and expr.op == ir.Op.get("tirx.tensor_data_ptr") and len(expr.args) == 1:
+        return expr.args[0]
+    return expr
+
+
+def collect_host_var_aliases(
+    host_func: tirx.Function | None,
+    prim_func: tirx.Function,
+    extra_canon_vars: Iterable[ir.Var] = (),
+) -> dict[ir.Var, ir.Var]:
+    """Map host-lowered Bind alias Vars back to canonical ``prim_func`` Vars."""
+    if host_func is None:
+        return {}
+
+    args_var = host_func.params[1] if len(host_func.params) >= 2 else None
+    callee_out_indices: set[int] = set()
+    if prim_func.attrs:
+        callee_attr = prim_func.attrs.get("tilelang_callee_allocated_outputs")
+        if callee_attr:
+            raw_out = prim_func.attrs.get("tilelang_out_idx", []) if isinstance(callee_attr, (bool, int)) else callee_attr
+            n_params = len(prim_func.params)
+            for x in raw_out:
+                idx = int(x)
+                callee_out_indices.add(idx + n_params if idx < 0 else idx)
+
+    packed_idx_to_param: dict[int, ir.Var] = {}
+    packed_idx = 0
+    canon_set: set[ir.Var] = set(prim_func.params)
+    canon_set.update(extra_canon_vars)
+    for i, param in enumerate(prim_func.params):
+        if i not in callee_out_indices:
+            packed_idx_to_param[packed_idx] = param
+            packed_idx += 1
+        if tirx.is_tensor_var(param):
+            for dim in param.shape:
+                if isinstance(dim, ir.Var):
+                    canon_set.add(dim)
+            for stride in get_tensor_strides(param):
+                if isinstance(stride, ir.Var):
+                    canon_set.add(stride)
+
+    abi_field_get_op = ir.Op.get("tirx.abi_field_get")
+    decl_tensor_op = ir.Op.get("tirx.decl_tensor")
+    reinterpret_op = ir.Op.get("tirx.reinterpret")
+    tensor_data_ptr_op = ir.Op.get("tirx.tensor_data_ptr")
+    call_packed_op = ir.Op.get("tirx.call_packed")
+
+    def _unwrap_alias_source(expr: ir.Expr) -> ir.Var | None:
+        while isinstance(expr, ir.Call):
+            if expr.op in (tensor_data_ptr_op, decl_tensor_op, reinterpret_op) and expr.args:
+                expr = expr.args[0]
+            elif (
+                expr.op == call_packed_op
+                and len(expr.args) >= 2
+                and isinstance(expr.args[0], ir.StringImm)
+                and expr.args[0].value in ("tl.cuda.get_host_mapped_pointer", "tl.ascend.get_host_mapped_pointer")
+            ):
+                expr = expr.args[1]
+            else:
+                return None
+        return expr if isinstance(expr, ir.Var) else None
+
+    var_to_canon: dict[ir.Var, ir.Var] = {}
+    shape_ptr_to_tensor: dict[ir.Var, ir.Var] = {}
+    strides_ptr_to_tensor: dict[ir.Var, ir.Var] = {}
+
+    def _on_bind(node: Any) -> None:
+        if not isinstance(node, ir.Bind):
+            return
+        var = node.var
+        val = node.value
+
+        src = _unwrap_alias_source(val)
+        if src is not None:
+            canon = var_to_canon.get(src, src)
+            if canon in canon_set:
+                var_to_canon[var] = canon
+                return
+
+        if args_var is None:
+            return
+
+        abi_calls: list[tuple[ir.Var, int, int]] = []
+
+        def _find_abi(sub: Any) -> None:
+            if isinstance(sub, ir.Call) and sub.op == abi_field_get_op and len(sub.args) == 3:
+                base, idx, field = sub.args
+                if isinstance(base, ir.Var) and isinstance(idx, ir.IntImm) and isinstance(field, ir.IntImm):
+                    abi_calls.append((base, int(idx.value), int(field.value)))
+
+        tvm_ffi.structural_walk(val, _find_abi)
+
+        for base, idx, field in abi_calls:
+            if base == args_var and field == _TVM_FFI_ANY_UNION_VALUE and idx in packed_idx_to_param:
+                var_to_canon[var] = packed_idx_to_param[idx]
+                return
+            if base in var_to_canon and tirx.is_tensor_var(var_to_canon[base]):
+                tensor_param = var_to_canon[base]
+                if field == _DLTENSOR_SHAPE:
+                    shape_ptr_to_tensor[var] = tensor_param
+                    return
+                if field == _DLTENSOR_STRIDES:
+                    strides_ptr_to_tensor[var] = tensor_param
+                    return
+                if field == _DLTENSOR_DATA:
+                    var_to_canon[var] = tensor_param
+                    return
+            if field == _INT64_ARRAY_ELEM:
+                if base in shape_ptr_to_tensor:
+                    tensor_param = shape_ptr_to_tensor[base]
+                    if 0 <= idx < len(tensor_param.shape) and isinstance(tensor_param.shape[idx], ir.Var):
+                        var_to_canon[var] = tensor_param.shape[idx]
+                        return
+                if base in strides_ptr_to_tensor:
+                    tensor_param = strides_ptr_to_tensor[base]
+                    strides = get_tensor_strides(tensor_param)
+                    if 0 <= idx < len(strides) and isinstance(strides[idx], ir.Var):
+                        var_to_canon[var] = strides[idx]
+                        return
+
+    tvm_ffi.structural_walk(host_func.body, _on_bind)
+    return var_to_canon
+
+
+def get_output_scalar_dim_map(func: tirx.Function, result_idx: list[int]) -> dict[tuple[int, int], int]:
     """Resolve output dimensions to authored scalar argument positions.
 
-    Match Vars only within the PrimFunc: cached KernelParam shapes are loaded
+    Match Vars only within the Function: cached KernelParam shapes are loaded
     separately and do not share Var identities with it. Positional metadata
     also distinguishes different scalar parameters with the same name.
     """
-    scalar_indices = {param: i for i, param in enumerate(func.params) if param not in func.buffer_map and param.dtype != "handle"}
+    scalar_indices = {
+        param: i for i, param in enumerate(func.params) if not tirx.is_tensor_var(param) and isinstance(param.ty, ir.PrimType)
+    }
     result = {}
     for output_index in result_idx:
-        buffer = func.buffer_map[func.params[output_index]]
-        for dim_index, dim in enumerate(buffer.shape):
-            if isinstance(dim, tvm.tirx.Var) and dim in scalar_indices:
+        tensor_var = func.params[output_index]
+        for dim_index, dim in enumerate(tensor_var.shape):
+            if isinstance(dim, ir.Var) and dim in scalar_indices:
                 result[output_index, dim_index] = scalar_indices[dim]
     return result
 
 
 def match_global_kernel(source: str, annotation: str = "__global__") -> int:
-    pattern = r"__global__\s+void\s+[__launch_bounds__\(\d+\)\s+]\w+"
+    pattern = r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?\w+"
     for line in source.split("\n"):
         if annotation in line:
             matched = re.findall(pattern, line)
@@ -35,7 +175,7 @@ def match_global_kernel(source: str, annotation: str = "__global__") -> int:
 
 
 def match_declare_kernel(source: str, annotation: str = "__global__") -> int:
-    pattern = r"__global__\s+void\s+(?:__launch_bounds__\(\d+\)\s+)?\w+"
+    pattern = r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?\w+"
     for line in source.split("\n"):
         if annotation in line:
             matched = re.findall(pattern, line)
@@ -106,7 +246,7 @@ def is_cuda_target(target: Target) -> bool:
 
 
 def is_hip_target(target: Target) -> bool:
-    return target.kind.name == "hip"
+    return target.kind.name == "rocm"
 
 
 def is_cpu_target(target: Target) -> bool:
@@ -126,22 +266,22 @@ def is_cutedsl_target(target: Target) -> bool:
 
 
 def pythonic_expr(
-    expr: tvm.tirx.PrimExpr,
+    expr: ir.Expr,
     dtype_map: dict[str, str] | None = None,
     ignore_cast: bool = False,
     floor_div_op: str = "/",
     func_name_map: dict[str, str] | None = None,
     expression_style: Literal["legacy", "python", "cxx"] = "legacy",
-    var_name_map: dict[tvm.tirx.Var, str] | None = None,
+    var_name_map: dict[ir.Var, str] | None = None,
 ) -> str:
     """
-    Converts a TVM PrimExpr into a Python-style string, correctly handling operator precedence.
+    Converts a TIRx Expr into a Python-style string, correctly handling operator precedence.
 
     Args:
-        expr: The TVM PrimExpr to convert.
+        expr: The TIRx Expr to convert.
         dtype_map: A dictionary mapping data types to their string representations.
         ignore_cast: Whether to ignore the cast operator and return the string representation of the value without the cast.
-        floor_div_op: Operator to use for tvm.tirx.FloorDiv. Default '/' preserves prior
+        floor_div_op: Operator to use for tirx.FloorDiv. Default '/' preserves prior
                       behavior (suitable for generating C/C++ expressions). For generating
                       Python code where integer division is required (e.g. grid/block),
                       pass '//' explicitly.
@@ -153,7 +293,7 @@ def pythonic_expr(
     Returns:
         A string representation of the expression.
     """
-    if not isinstance(expr, tvm.tirx.PrimExpr):
+    if not isinstance(expr, ir.Expr):
         return str(expr)
 
     default_cxx_type_map = {
@@ -170,7 +310,7 @@ def pythonic_expr(
         "float64": "double",
     }
 
-    def _target_type(dtype: tvm.DataType) -> str:
+    def _target_type(dtype: tvm_ffi.dtype) -> str:
         dtype_name = str(dtype)
         if dtype_map is not None:
             mapped = dtype_map.get(dtype_name)
@@ -185,22 +325,22 @@ def pythonic_expr(
     # 1. Define operator precedence (higher value means higher precedence)
     # Based on Python's operator precedence
     PRECEDENCE = {
-        tvm.tirx.Call: 20,  # Includes min, max
-        tvm.tirx.Cast: 20,  # Treated like a function call
-        tvm.tirx.Mul: 13,
-        tvm.tirx.FloorDiv: 13,
-        tvm.tirx.Div: 13,  # For tvm.tirx.Div if it appears
-        tvm.tirx.FloorMod: 13,
-        tvm.tirx.Add: 12,
-        tvm.tirx.Sub: 12,
-        tvm.tirx.LT: 10,
-        tvm.tirx.LE: 10,
-        tvm.tirx.GT: 10,
-        tvm.tirx.GE: 10,
-        tvm.tirx.EQ: 10,
-        tvm.tirx.NE: 10,
-        tvm.tirx.And: 5,
-        tvm.tirx.Or: 4,
+        ir.Call: 20,  # Includes min, max
+        tirx.Cast: 20,  # Treated like a function call
+        tirx.Mul: 13,
+        tirx.FloorDiv: 13,
+        tirx.Div: 13,  # For tirx.Div if it appears
+        tirx.FloorMod: 13,
+        tirx.Add: 12,
+        tirx.Sub: 12,
+        tirx.LT: 10,
+        tirx.LE: 10,
+        tirx.GT: 10,
+        tirx.GE: 10,
+        tirx.EQ: 10,
+        tirx.NE: 10,
+        tirx.And: 5,
+        tirx.Or: 4,
         # Atoms (Var, IntImm) have the highest precedence implicitly
     }
     # By default, atomic expressions (variables, constants) have the highest precedence
@@ -210,57 +350,58 @@ def pythonic_expr(
 
     def _visitor(node):
         # 2. Visitor returns (str, precedence) tuple
-        if node in node_to_result_map:
+        if not isinstance(node, ir.Expr) or node in node_to_result_map:
             return
 
-        if isinstance(node, tvm.tirx.Var):
+        if isinstance(node, ir.Var):
             s, p = (
                 (var_name_map.get(node, node.name) if var_name_map is not None else node.name),
                 ATOMIC_PRECEDENCE,
             )
-        elif isinstance(node, (tvm.tirx.IntImm, tvm.tirx.FloatImm)):
+        elif isinstance(node, (ir.IntImm, ir.FloatImm)):
             s, p = str(node.value), ATOMIC_PRECEDENCE
-        elif isinstance(node, tvm.tirx.Cast):
+        elif isinstance(node, tirx.Cast):
             # C-style cast has high precedence
             value_str, _ = node_to_result_map[node.value]
             if ignore_cast:
                 s = value_str
             else:
-                type_str = _target_type(node.dtype) if dtype_map is not None or expression_style == "cxx" else node.dtype
+                node_dtype = expr_dtype(node)
+                type_str = _target_type(node_dtype) if dtype_map is not None or expression_style == "cxx" else node_dtype
                 s = f"({type_str}){value_str}"
             p = PRECEDENCE.get(type(node), ATOMIC_PRECEDENCE)
         elif isinstance(
             node,
             (
-                tvm.tirx.Mul,
-                tvm.tirx.FloorDiv,
-                tvm.tirx.Add,
-                tvm.tirx.Sub,
-                tvm.tirx.FloorMod,
-                tvm.tirx.LT,
-                tvm.tirx.LE,
-                tvm.tirx.GT,
-                tvm.tirx.GE,
-                tvm.tirx.EQ,
-                tvm.tirx.NE,
-                tvm.tirx.And,
-                tvm.tirx.Or,
+                tirx.Mul,
+                tirx.FloorDiv,
+                tirx.Add,
+                tirx.Sub,
+                tirx.FloorMod,
+                tirx.LT,
+                tirx.LE,
+                tirx.GT,
+                tirx.GE,
+                tirx.EQ,
+                tirx.NE,
+                tirx.And,
+                tirx.Or,
             ),
         ):
             op_map = {
-                tvm.tirx.Mul: "*",
-                tvm.tirx.FloorDiv: floor_div_op,
-                tvm.tirx.Add: "+",
-                tvm.tirx.Sub: "-",
-                tvm.tirx.FloorMod: "%",
-                tvm.tirx.LT: "<",
-                tvm.tirx.LE: "<=",
-                tvm.tirx.GT: ">",
-                tvm.tirx.GE: ">=",
-                tvm.tirx.EQ: "==",
-                tvm.tirx.NE: "!=",
-                tvm.tirx.And: "&&" if expression_style == "cxx" else "and",
-                tvm.tirx.Or: "||" if expression_style == "cxx" else "or",
+                tirx.Mul: "*",
+                tirx.FloorDiv: floor_div_op,
+                tirx.Add: "+",
+                tirx.Sub: "-",
+                tirx.FloorMod: "%",
+                tirx.LT: "<",
+                tirx.LE: "<=",
+                tirx.GT: ">",
+                tirx.GE: ">=",
+                tirx.EQ: "==",
+                tirx.NE: "!=",
+                tirx.And: "&&" if expression_style == "cxx" else "and",
+                tirx.Or: "||" if expression_style == "cxx" else "or",
             }
             op_str = f" {op_map[type(node)]} "
             my_precedence = PRECEDENCE[type(node)]
@@ -279,7 +420,7 @@ def pythonic_expr(
 
             s = f"{a_str}{op_str}{b_str}"
             p = my_precedence
-        elif isinstance(node, tvm.tirx.Select):
+        elif isinstance(node, tirx.Select):
             condition_str, _ = node_to_result_map[node.condition]
             true_str, _ = node_to_result_map[node.true_value]
             false_str, _ = node_to_result_map[node.false_value]
@@ -290,8 +431,8 @@ def pythonic_expr(
             else:
                 s = str(node)
             p = ATOMIC_PRECEDENCE
-        elif isinstance(node, (tvm.tirx.Min, tvm.tirx.Max)):
-            op_name = "min" if isinstance(node, tvm.tirx.Min) else "max"
+        elif isinstance(node, (tirx.Min, tirx.Max)):
+            op_name = "min" if isinstance(node, tirx.Min) else "max"
             if func_name_map is not None:
                 op_name = func_name_map.get(op_name, op_name)
             elif expression_style == "cxx":
@@ -302,10 +443,12 @@ def pythonic_expr(
                 # std::min/max require both arguments to deduce the same T.
                 # IntImm/FloatImm rendering intentionally omits authored
                 # dtype, so specify the TIR result dtype explicitly.
-                op_name = f"{op_name}<{_target_type(node.dtype)}>"
+                op_name = f"{op_name}<{_target_type(expr_dtype(node))}>"
             s = f"{op_name}({a_str}, {b_str})"
             # Function calls have high precedence
-            p = PRECEDENCE.get(tvm.tirx.Call, ATOMIC_PRECEDENCE)
+            p = PRECEDENCE.get(ir.Call, ATOMIC_PRECEDENCE)
+        elif isinstance(node, ir.Call) and node.op == ir.Op.get("tirx.tensor_data_ptr") and len(node.args) == 1:
+            s, p = node_to_result_map[node.args[0]]
         else:
             # Fallback for unhandled expression types
             s, p = str(node), 0
@@ -313,7 +456,7 @@ def pythonic_expr(
         node_to_result_map[node] = (s, p)
 
     # Perform post-order traversal
-    tvm.tirx.stmt_functor.post_order_visit(expr, _visitor)
+    tvm_ffi.structural_walk(expr, _visitor, order="post")
 
     return next(iter(node_to_result_map[expr]), "")
 
@@ -350,7 +493,7 @@ def parse_function_call_args(
     function_args: list[dict[str, str]],
     function_params: list[Any],
     desc_name_map: dict[str, str] | None = None,
-    desc_name_var_map: dict[str, tvm.tirx.Var] | None = None,
+    desc_name_var_map: dict[str, tvm_tirx.tirx.Var] | None = None,
     transform_arg: Callable[[str, str], Any] | None = None,
 ) -> list[Any]:
     """
@@ -420,9 +563,9 @@ class TMADescriptorParams:
 
 
 def parse_tma_descriptor_args(
-    tma_descriptor_args: dict[tvm.tirx.Var, list[Any]],
+    tma_descriptor_args: dict[tvm_tirx.tirx.Var, list[Any]],
     desc_name_map: dict[str, str],
-    desc_name_var_map: dict[str, tvm.tirx.Var],
+    desc_name_var_map: dict[str, tvm_tirx.tirx.Var],
     pythonic_expr_func: Callable[[Any], str],
 ) -> list[TMADescriptorParams]:
     """

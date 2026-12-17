@@ -10,18 +10,23 @@ numerical tests in test_schedule_integration.py.
 from collections import defaultdict
 
 import pytest
-from tilelang import tvm
+import tvm_ffi
+import tvm_tirx
 from tilelang.ascend import transform
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 from testing.ascend._ir import calls, copy, kernel, nodes, seq, statements
 from testing.ascend.auto_schedule._scheduled_ir import unit
 
 
+def _tensor(shape, dtype, name, scope="global"):
+    return tirx.Var(name, tirx.TensorType(shape, dtype, scope=scope))
+
+
 def _program(*, versions=2, period=3, trips=7, reads=True, second_write=False, mixed=None, nested=False):
-    a = tirx.decl_buffer((2 * max(trips, 1), 64), "float32", name="A")
-    c = tirx.decl_buffer((2 * max(trips, 1), 64), "float32", name="C")
-    cached = tirx.decl_buffer((64,), "float32", name="cached", scope="shared.dyn")
+    a = _tensor((2 * max(trips, 1), 64), "float32", "A")
+    c = _tensor((2 * max(trips, 1), 64), "float32", "C")
+    cached = _tensor((64,), "float32", "cached", scope="shared.dyn")
     i, j = tirx.Var("i", "int32"), tirx.Var("j", "int32")
     tasks = [unit(copy(a, cached, src_indices=[i, 0], src_shape=[1, 64]), guard=i % period == 0)]
     if second_write:
@@ -30,19 +35,19 @@ def _program(*, versions=2, period=3, trips=7, reads=True, second_write=False, m
     read = unit(copy(cached, c, dst_indices=[i, 0], dst_shape=[1, 64]), guard=read_guard)
     if nested:
         # Includes empty consumer loops, without suppressing the generation.
-        read = unit(tirx.For(j, 0, i % 3, tirx.ForKind.SERIAL, read), core=None)
+        read = unit(ir.For(j, 0, i % 3, 1, ir.ForKind.DEFAULT, ir.SeqStmt([read])), core=None)
     tasks.append(read)
     buffers = [cached]
-    counts = {cached.data: versions}
-    modes = {cached.data: "write_counter"}
+    counts = {cached: versions}
+    modes = {cached: "write_counter"}
     if mixed:
-        ordinary = tirx.decl_buffer((64,), "float32", name="ordinary", scope="shared.dyn")
+        ordinary = _tensor((64,), "float32", "ordinary", scope="shared.dyn")
         buffers.append(ordinary)
-        counts[ordinary.data] = 2
-        modes[ordinary.data] = mixed
+        counts[ordinary] = 2
+        modes[ordinary] = mixed
         tasks.insert(0, unit(copy(a, ordinary, src_indices=[i, 0], src_shape=[1, 64])))
         tasks.append(unit(copy(ordinary, c, dst_indices=[trips + i, 0], dst_shape=[1, 64])))
-    owner = tirx.For(i, 0, trips, tirx.ForKind.SERIAL, seq(*tasks), annotations={"multi_buffer_eligible": list(counts)})
+    owner = ir.For(i, 0, trips, 1, ir.ForKind.DEFAULT, seq(*tasks), annotations={"multi_buffer_eligible": list(counts)})
     return kernel(
         unit(owner, core=None),
         buffers=buffers,
@@ -55,8 +60,8 @@ def _physical(before):
     """Return physical IR and write-clock storage identities for the model."""
     mod = transform.PrepareMultiBuffer()(before)
     counters = {
-        loop.annotations["tl.multi_buffer_counter_map"][storage].data
-        for loop in nodes(mod, tirx.For)
+        loop.annotations["tl.multi_buffer_counter_map"][storage]
+        for loop in nodes(mod, ir.For)
         for storage in loop.annotations.get("tl.write_counter_update_guard_map", {})
     }
     mod = transform.ResolveCore()(mod)
@@ -69,10 +74,13 @@ def _streams(mod, counters=(), *, coalesce_allocations=False, counter_updates=No
     streams = defaultdict(list)
     fence = 0
     versioned = {
-        buffer.name
-        for block in nodes(mod, tirx.SBlock)
-        for buffer in block.alloc_buffers
-        if buffer.scope() == "shared.dyn" and len(buffer.shape) == 2
+        b.var.name
+        for b in nodes(mod, ir.Bind)
+        if isinstance(b.value, ir.Call)
+        and isinstance(b.value.op, ir.Op)
+        and b.value.op.name == "tirx.alloc_tensor"
+        and b.var.ty.scope.name == "shared.dyn"
+        and len(b.var.shape) == 2
     }
 
     def emit(pipe, command):
@@ -84,12 +92,12 @@ def _streams(mod, counters=(), *, coalesce_allocations=False, counter_updates=No
             fence = len(streams[pipe])
 
     def value(expr):
-        if isinstance(expr, tirx.IntImm):
+        if isinstance(expr, ir.IntImm):
             return int(expr)
-        if isinstance(expr, tirx.Var):
+        if isinstance(expr, ir.Var):
             return variables[expr]
-        if isinstance(expr, tirx.BufferLoad):
-            return scalar[expr.buffer.data]
+        if isinstance(expr, ir.TensorLoad):
+            return scalar[expr.source]
         if isinstance(expr, tirx.Cast):
             return value(expr.value)
         if isinstance(expr, tirx.Not):
@@ -117,32 +125,36 @@ def _streams(mod, counters=(), *, coalesce_allocations=False, counter_updates=No
 
     def address(region):
         load = region.args[0]
-        return (load.buffer.name, tuple(value(index) for index in load.indices))
+        return (load.source.name, tuple(value(index) for index in load.indices))
 
     def visit(stmt):
-        if isinstance(stmt, tirx.SeqStmt):
+        if isinstance(stmt, ir.SeqStmt):
             for child in stmt.seq:
                 visit(child)
-        elif isinstance(stmt, tirx.SBlockRealize):
-            visit(stmt.block)
-        elif isinstance(stmt, (tirx.AttrStmt, tirx.SBlock)):
+        elif isinstance(stmt, ir.RegionStmt):
             visit(stmt.body)
-        elif isinstance(stmt, tirx.For):
-            start, extent = value(stmt.min), value(stmt.extent)
-            for index in range(start, start + extent, 1 if stmt.step is None else value(stmt.step)):
-                variables[stmt.loop_var] = index
+        elif isinstance(stmt, ir.For):
+            start, end = value(stmt.begin), value(stmt.end)
+            for index in range(start, end, 1 if stmt.step is None else value(stmt.step)):
+                variables[stmt.var] = index
                 visit(stmt.body)
-        elif isinstance(stmt, tirx.IfThenElse):
+        elif isinstance(stmt, ir.If):
             branch = stmt.then_case if value(stmt.condition) else stmt.else_case
             if branch is not None:
                 visit(branch)
-        elif isinstance(stmt, tirx.BufferStore):
-            scalar[stmt.buffer.data] = value(stmt.value)
-            if counter_updates is not None and stmt.buffer.data in counters and scalar[stmt.buffer.data] >= 0:
-                counter_updates.append((stmt.buffer.name, scalar[stmt.buffer.data]))
-        elif isinstance(stmt, tirx.Bind):
+        elif isinstance(stmt, ir.TensorStore):
+            scalar[stmt.dest] = value(stmt.value)
+            if counter_updates is not None and stmt.dest in counters and scalar[stmt.dest] >= 0:
+                counter_updates.append((stmt.dest.name, scalar[stmt.dest]))
+        elif isinstance(stmt, ir.Bind):
+            if (
+                isinstance(stmt.value, ir.Call)
+                and isinstance(stmt.value.op, ir.Op)
+                and stmt.value.op.name in ("tirx.alloc_tensor", "tirx.decl_tensor")
+            ):
+                return
             variables[stmt.var] = value(stmt.value)
-        elif isinstance(stmt, tirx.Evaluate) and isinstance(stmt.value, tirx.Call):
+        elif isinstance(stmt, ir.Evaluate) and isinstance(stmt.value, ir.Call):
             call = stmt.value
             name = call.op.name
             if name in ("tl.ascend_set_flag", "tl.ascend_wait_flag"):
@@ -168,13 +180,20 @@ def _streams(mod, counters=(), *, coalesce_allocations=False, counter_updates=No
 
     visit(mod["main"].body)
     if coalesce_allocations:
-        root = next(block for block in nodes(mod, tirx.SBlock) if block.name_hint == "tilelang_root")
-        aliases = root.annotations["tl.buffer_alias_map"]
-        buffers = {buf.name: buf for buf in root.alloc_buffers if buf.scope() == "shared.dyn"}
+        root = next(r for r in nodes(mod, ir.RegionStmt) if r.op.name == "tl.kernel_root")
+        aliases = root.attrs["tl.buffer_alias_map"]
+        buffers = {
+            b.var.name: b.var
+            for b in nodes(root, ir.Bind)
+            if isinstance(b.value, ir.Call)
+            and isinstance(b.value.op, ir.Op)
+            and b.value.op.name == "tirx.alloc_tensor"
+            and b.var.ty.scope.name == "shared.dyn"
+        }
         groups = []
         for buffer in buffers.values():
             for group in groups:
-                if all(any(var.same_as(other.data) for var in aliases[buffer.data]) for other in group):
+                if all(any(var.same_as(other) for var in aliases[buffer]) for other in group):
                     group.append(buffer)
                     break
             else:
@@ -286,13 +305,13 @@ def test_retained_reads_do_not_repeat_handshakes():
 )
 def test_guarded_read_history_and_sync_placement(case, bind_guards):
     trips = 8
-    a, c = [tirx.decl_buffer((2 * trips, 64), "float32", name=name) for name in ("A", "C")]
-    x = tirx.decl_buffer((64,), "float32", name="x", scope="shared.dyn")
+    a, c = [_tensor((2 * trips, 64), "float32", name) for name in ("A", "C")]
+    x = _tensor((64,), "float32", "x", scope="shared.dyn")
     i, start = tirx.Var("i", "int32"), tirx.Var("start", "int32")
     parameters, prelude = [a, c, start], []
     if case == "invariant-snapshot":
-        predicate = tirx.decl_buffer((1,), "int32", name="predicate")
-        parameters, prelude = [a, c, predicate], [unit(tirx.Bind(start, predicate[0]))]
+        predicate = _tensor((1,), "int32", "predicate")
+        parameters, prelude = [a, c, predicate], [unit(ir.Bind(start, predicate[0]))]
     common, refresh = i >= start, (i - start) % 2 == 0
     if case in ("invariant", "invariant-snapshot"):
         common, refresh = start > 0, i % 2 == 0
@@ -309,7 +328,7 @@ def test_guarded_read_history_and_sync_placement(case, bind_guards):
     bindings = []
     if bind_guards:
         enabled, renew = tirx.Var("enabled", "bool"), tirx.Var("renew", "bool")
-        bindings = [unit(tirx.Bind(enabled, common)), unit(tirx.Bind(renew, refresh), guard=enabled)]
+        bindings = [unit(ir.Bind(enabled, common)), unit(ir.Bind(renew, refresh), guard=enabled)]
         common, refresh = enabled, renew
     tasks = [
         unit(copy(a, x, src_indices=[i, 0], src_shape=[1, 64]), guard=tirx.And(common, refresh)),
@@ -320,38 +339,40 @@ def test_guarded_read_history_and_sync_placement(case, bind_guards):
             unit(copy(a, x, src_indices=[trips + i, 0], src_shape=[1, 64]), guard=tirx.And(common, i % 3 == 0)),
             unit(copy(x, c, dst_indices=[trips + i, 0], dst_shape=[1, 64]), guard=common),
         ]
-    owner = tirx.For(
+    owner = ir.For(
         i,
         0,
         trips,
-        tirx.ForKind.SERIAL,
+        2 if case == "step" else 1,
+        ir.ForKind.DEFAULT,
         seq(*bindings, *tasks),
-        annotations={"multi_buffer_eligible": [x.data]},
-        step=2 if case == "step" else None,
+        annotations={"multi_buffer_eligible": [x]},
     )
     before = kernel(
         seq(*prelude, unit(owner, core=None, guard=start >= 0)),
         buffers=[x],
         params=parameters,
-        annotations={"tl.buffer_versions_map": {x.data: 2}, "tl.buffer_version_mode": {x.data: "write_counter"}},
+        annotations={"tl.buffer_versions_map": {x: 2}, "tl.buffer_version_mode": {x: "write_counter"}},
     )
     after, counters = _physical(before)
-    in_loop = [(stmt, parents) for stmt, parents in statements(after) if any(isinstance(p, tirx.For) for p in parents)]
+    in_loop = [(stmt, parents) for stmt, parents in statements(after) if any(isinstance(p, ir.For) for p in parents)]
     reader_guards = [
-        next(p.condition for p in reversed(parents) if isinstance(p, tirx.IfThenElse))
+        next(p.condition for p in reversed(parents) if isinstance(p, ir.If))
         for stmt, parents in in_loop
-        if isinstance(stmt, tirx.Evaluate)
-        and isinstance(stmt.value, tirx.Call)
+        if isinstance(stmt, ir.Evaluate)
+        and isinstance(stmt.value, ir.Call)
+        and isinstance(stmt.value.op, ir.Op)
         and stmt.value.op.name == "tl.tileop.ascend_copy"
-        and stmt.value.args[1].args[0].buffer.name == "C"
+        and stmt.value.args[1].args[0].source.name == "C"
     ]
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     assert reader_guards
     guarded_syncs = 0
     for stmt, parents in in_loop:
         if (
-            isinstance(stmt, tirx.Evaluate)
-            and isinstance(stmt.value, tirx.Call)
+            isinstance(stmt, ir.Evaluate)
+            and isinstance(stmt.value, ir.Call)
+            and isinstance(stmt.value.op, ir.Op)
             and stmt.value.op.name
             in (
                 "tl.ascend_set_flag",
@@ -360,21 +381,26 @@ def test_guarded_read_history_and_sync_placement(case, bind_guards):
             )
         ):
             guarded_syncs += 1
-            active = tirx.all(*(p.condition for p in parents if isinstance(p, tirx.IfThenElse)))
+            active = tirx.all(*(p.condition for p in parents if isinstance(p, ir.If)))
             assert analyzer.can_prove(tirx.Or(tirx.Not(active), reader_guards[0])), "sync escaped the common guard"
     assert guarded_syncs
     for first in (0, 1, 3, trips):
         func = after["main"]
-        value = tirx.const(first, "int32")
+        value = ir.const(first, "int32")
         if case == "invariant-snapshot":
-            body = tirx.stmt_functor.ir_transform(
+            body = tvm_ffi.structural_map(
                 func.body,
-                None,
-                lambda node, value=value: value if isinstance(node, tirx.BufferLoad) and node.buffer.name == "predicate" else None,
+                (ir.TensorLoad, lambda node, value=value: value if node.source.name == "predicate" else node),
             )
         else:
-            body = tirx.stmt_functor.substitute(func.body, {func.params[-1]: value})
-        streams = _streams(tvm.IRModule({"main": func.with_body(body)}), counters)
+            body = tvm_ffi.structural_map(
+                func.body,
+                with_def_region_kind=(
+                    ir.Var,
+                    lambda v, k, target=func.params[-1], value=value: value if k == tvm_ffi.DefRegionKind.NONE and v.same_as(target) else v,
+                ),
+            )
+        streams = _streams(tvm_tirx.IRModule({"main": func.with_body(body)}), counters)
         _check_all_interleavings(streams)
         commands = [command for stream in streams.values() for command in stream]
         writes = sum(command[0] == "copy" and command[1][0] == "A" for command in commands)
@@ -386,17 +412,17 @@ def test_write_only_dma_ring_fences_slot_reuse_and_completion():
     before = _program()
 
     def remove_reader(node):
-        if isinstance(node, tirx.For):
-            return tirx.For(
-                node.loop_var,
-                node.min,
-                node.extent,
-                node.kind,
-                node.body.seq[0],
-                annotations=node.annotations,
-            )
+        return ir.For(
+            node.var,
+            node.begin,
+            node.end,
+            node.step,
+            node.kind,
+            ir.SeqStmt([node.body.seq[0]]),
+            annotations=node.annotations,
+        )
 
-    before = tvm.IRModule({"main": before["main"].with_body(tirx.stmt_functor.ir_transform(before["main"].body, None, remove_reader))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, remove_reader)))})
     after, counters = _physical(before)
     assert not calls(after, "tl.ascend_set_flag")
     # One guarded barrier before ring wrap, plus a final completion barrier.
@@ -406,20 +432,19 @@ def test_write_only_dma_ring_fences_slot_reuse_and_completion():
 
 def test_irregular_refresh_is_not_interpreted_as_an_iteration_distance():
     before = _program()
-    i = nodes(before, tirx.For)[0].loop_var
+    i = nodes(before, ir.For)[0].var
 
     def mutate(node):
-        if isinstance(node, tirx.IfThenElse):
-            return tirx.IfThenElse(tirx.any(i == 0, i == 1, i == 5), node.then_case, None)
+        return ir.If(tirx.any(i == 0, i == 1, i == 5), node.then_case, None)
 
-    before = tvm.IRModule({"main": before["main"].with_body(tirx.stmt_functor.ir_transform(before["main"].body, None, mutate))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.If, mutate)))})
     _check_all_interleavings(_streams(*_physical(before)))
 
 
 def test_independent_write_clocks_in_the_same_owner():
-    a = tirx.decl_buffer((8, 64), "float32", name="A")
-    c = tirx.decl_buffer((8, 64), "float32", name="C")
-    x, y = [tirx.decl_buffer((64,), "float32", name=name, scope="shared.dyn") for name in ("x", "y")]
+    a = _tensor((8, 64), "float32", "A")
+    c = _tensor((8, 64), "float32", "C")
+    x, y = [_tensor((64,), "float32", name, scope="shared.dyn") for name in ("x", "y")]
     i = tirx.Var("i", "int32")
     body = seq(
         unit(copy(a, x, src_indices=[i, 0], src_shape=[1, 64]), guard=i % 2 == 0),
@@ -428,16 +453,16 @@ def test_independent_write_clocks_in_the_same_owner():
         unit(copy(y, c, dst_indices=[4 + i, 0], dst_shape=[1, 64])),
     )
     before = kernel(
-        unit(tirx.For(i, 0, 4, tirx.ForKind.SERIAL, body, annotations={"multi_buffer_eligible": [x.data, y.data]}), core=None),
+        unit(ir.For(i, 0, 4, 1, ir.ForKind.DEFAULT, body, annotations={"multi_buffer_eligible": [x, y]}), core=None),
         buffers=[x, y],
         params=[a, c],
         annotations={
-            "tl.buffer_versions_map": {x.data: 2, y.data: 2},
-            "tl.buffer_version_mode": {x.data: "write_counter", y.data: "write_counter"},
+            "tl.buffer_versions_map": {x: 2, y: 2},
+            "tl.buffer_version_mode": {x: "write_counter", y: "write_counter"},
         },
     )
-    counters = nodes(transform.PrepareMultiBuffer()(before), tirx.For)[0].annotations["tl.multi_buffer_counter_map"]
-    assert not counters[x.data].same_as(counters[y.data])
+    counters = nodes(transform.PrepareMultiBuffer()(before), ir.For)[0].annotations["tl.multi_buffer_counter_map"]
+    assert not counters[x].same_as(counters[y])
     _check_all_interleavings(_streams(*_physical(before)))
 
 
@@ -445,28 +470,38 @@ def test_independent_write_clocks_in_the_same_owner():
 def test_disjoint_owners_share_the_last_written_generation(second_writes):
     before = _program(trips=3, period=2)
     func = before["main"]
-    root = func.body.block
-    cached = root.alloc_buffers[0]
-    out = next(buffer for buffer in func.buffer_map.values() if buffer.name == "C")
-    source = next(buffer for buffer in func.buffer_map.values() if buffer.name == "A")
+    root = next(r for r in nodes(func, ir.RegionStmt) if r.op.name == "tl.kernel_root")
+    allocs = [
+        b.var
+        for b in root.body.seq
+        if isinstance(b, ir.Bind)
+        and isinstance(b.value, ir.Call)
+        and isinstance(b.value.op, ir.Op)
+        and b.value.op.name == "tirx.alloc_tensor"
+    ]
+    stmts = [s for s in root.body.seq if not (isinstance(s, ir.Bind) and s.var in allocs)]
+    cached = allocs[0]
+    out = next(p for p in func.params if p.name == "C")
+    source = next(p for p in func.params if p.name == "A")
     j = tirx.Var("reader_owner", "int32")
     read = unit(copy(cached, out, dst_indices=[3 + j, 0], dst_shape=[1, 64]))
     body = read
     if second_writes:
         body = seq(read, unit(copy(source, cached, src_indices=[3 + j, 0], src_shape=[1, 64]), guard=j == 1), read)
     reader = unit(
-        tirx.For(
+        ir.For(
             j,
             0,
             2,
-            tirx.ForKind.SERIAL,
-            body,
-            annotations={"multi_buffer_eligible": [cached.data]},
+            1,
+            ir.ForKind.DEFAULT,
+            body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body]),
+            annotations={"multi_buffer_eligible": [cached]},
         ),
         core=None,
     )
-    before = kernel(seq(root.body, reader), buffers=root.alloc_buffers, params=list(func.buffer_map.values()), annotations=root.annotations)
-    owners = [loop for loop in nodes(before, tirx.For) if cached.data in loop.annotations.get("multi_buffer_eligible", [])]
+    before = kernel(seq(*stmts, reader), buffers=allocs, params=list(func.params), annotations=dict(root.attrs))
+    owners = [loop for loop in nodes(before, ir.For) if any(v.same_as(cached) for v in loop.annotations.get("multi_buffer_eligible", []))]
     assert len(owners) == 2
     updates = []
     streams = _streams(*_physical(before), counter_updates=updates)
@@ -477,23 +512,23 @@ def test_disjoint_owners_share_the_last_written_generation(second_writes):
 
 @pytest.mark.parametrize("y_versions", [2, 3])
 def test_same_write_event_shares_clock_and_compatible_consumer_channel(y_versions):
-    a, c = tirx.decl_buffer((64,), "float32", name="A"), tirx.decl_buffer((64,), "float32", name="C")
-    x, y = [tirx.decl_buffer((64,), "float32", name=name, scope="shared.dyn") for name in ("x", "y")]
+    a, c = _tensor((64,), "float32", "A"), _tensor((64,), "float32", "C")
+    x, y = [_tensor((64,), "float32", name, scope="shared.dyn") for name in ("x", "y")]
     i = tirx.Var("i", "int32")
     tasks = seq(unit(seq(copy(a, x), copy(a, y)), guard=i % 3 == 0), unit(copy(x, c)), unit(copy(y, c)))
-    owner = tirx.For(i, 0, 7, tirx.ForKind.SERIAL, tasks, annotations={"multi_buffer_eligible": [x.data, y.data]})
+    owner = ir.For(i, 0, 7, 1, ir.ForKind.DEFAULT, tasks, annotations={"multi_buffer_eligible": [x, y]})
     before = kernel(
         unit(owner, core=None),
         buffers=[x, y],
         params=[a, c],
         annotations={
-            "tl.buffer_versions_map": {x.data: 2, y.data: y_versions},
-            "tl.buffer_version_mode": {x.data: "write_counter", y.data: "write_counter"},
+            "tl.buffer_versions_map": {x: 2, y: y_versions},
+            "tl.buffer_version_mode": {x: "write_counter", y: "write_counter"},
         },
     )
     prepared = transform.PrepareMultiBuffer()(before)
-    counters = nodes(prepared, tirx.For)[0].annotations["tl.multi_buffer_counter_map"]
-    assert counters[x.data].same_as(counters[y.data])
+    counters = nodes(prepared, ir.For)[0].annotations["tl.multi_buffer_counter_map"]
+    assert counters[x].same_as(counters[y])
     after, clocks = _physical(before)
     # Different ring sizes share a clock but need separate READY channels.
     ready = [call for call in calls(after, "tl.ascend_set_flag") if call.args[0].value == "MTE2_MTE3"]
@@ -507,8 +542,8 @@ def test_same_write_event_shares_clock_and_compatible_consumer_channel(y_version
     ids=["representative", "other-member", "sibling-owners", "unequal-rings"],
 )
 def test_shared_write_clock_preserves_every_members_intermediate_reads(middle_reads, y_versions):
-    a, c = [tirx.decl_buffer((24, 64), "float32", name=name) for name in ("A", "C")]
-    x, y = [tirx.decl_buffer((64,), "float32", name=name, scope="shared.dyn") for name in ("x", "y")]
+    a, c = [_tensor((24, 64), "float32", name) for name in ("A", "C")]
+    x, y = [_tensor((64,), "float32", name, scope="shared.dyn") for name in ("x", "y")]
     loops = []
     for index, name in enumerate(middle_reads):
         i = tirx.Var(f"i{index}", "int32")
@@ -523,19 +558,19 @@ def test_shared_write_clock_preserves_every_members_intermediate_reads(middle_re
             unit(copy(x, c, dst_indices=[12 * index + 8 + i, 0], dst_shape=[1, 64])),
             unit(copy(y, c, dst_indices=[12 * index + 8 + i, 0], dst_shape=[1, 64])),
         )
-        loops.append(unit(tirx.For(i, 0, 3, tirx.ForKind.SERIAL, body, annotations={"multi_buffer_eligible": [x.data, y.data]}), core=None))
+        loops.append(unit(ir.For(i, 0, 3, 1, ir.ForKind.DEFAULT, body, annotations={"multi_buffer_eligible": [x, y]}), core=None))
     before = kernel(
         seq(*loops),
         buffers=[x, y],
         params=[a, c],
         annotations={
-            "tl.buffer_versions_map": {x.data: 2, y.data: y_versions},
-            "tl.buffer_version_mode": {x.data: "write_counter", y.data: "write_counter"},
+            "tl.buffer_versions_map": {x: 2, y: y_versions},
+            "tl.buffer_version_mode": {x: "write_counter", y: "write_counter"},
         },
     )
     prepared = transform.PrepareMultiBuffer()(before)
-    counters = [loop.annotations["tl.multi_buffer_counter_map"] for loop in nodes(prepared, tirx.For)]
-    assert all(mapping[x.data].same_as(counters[0][x.data]) and mapping[x.data].same_as(mapping[y.data]) for mapping in counters)
+    counters = [loop.annotations["tl.multi_buffer_counter_map"] for loop in nodes(prepared, ir.For)]
+    assert all(mapping[x].same_as(counters[0][x]) and mapping[x].same_as(mapping[y]) for mapping in counters)
     updates = []
     streams = _streams(*_physical(before), counter_updates=updates)
     assert [generation for _, generation in updates] == list(range(3 * len(middle_reads)))
@@ -545,20 +580,20 @@ def test_shared_write_clock_preserves_every_members_intermediate_reads(middle_re
 @pytest.mark.parametrize("ordinary_mode", ["iteration", "counter", "auto"])
 def test_write_completion_eliminates_mixed_mode_raw(ordinary_mode):
     """One real acquire discharges both operands of the same producer Task."""
-    a, c = [tirx.decl_buffer((8, 64), "float32", name=name) for name in ("A", "C")]
-    x, y = [tirx.decl_buffer((64,), "float32", name=name, scope="shared.dyn") for name in ("x", "y")]
+    a, c = [_tensor((8, 64), "float32", name) for name in ("A", "C")]
+    x, y = [_tensor((64,), "float32", name, scope="shared.dyn") for name in ("x", "y")]
     i = tirx.Var("i", "int32")
     body = seq(
         unit(seq(copy(a, x, src_indices=[i, 0], src_shape=[1, 64]), copy(a, y, src_indices=[4 + i, 0], src_shape=[1, 64]))),
         unit(seq(copy(x, c, dst_indices=[i, 0], dst_shape=[1, 64]), copy(y, c, dst_indices=[4 + i, 0], dst_shape=[1, 64]))),
     )
     before = kernel(
-        unit(tirx.For(i, 0, 4, tirx.ForKind.SERIAL, body, annotations={"multi_buffer_eligible": [x.data, y.data]}), core=None),
+        unit(ir.For(i, 0, 4, 1, ir.ForKind.DEFAULT, body, annotations={"multi_buffer_eligible": [x, y]}), core=None),
         buffers=[x, y],
         params=[a, c],
         annotations={
-            "tl.buffer_versions_map": {x.data: 2, y.data: 2},
-            "tl.buffer_version_mode": {x.data: "write_counter", y.data: ordinary_mode},
+            "tl.buffer_versions_map": {x: 2, y: 2},
+            "tl.buffer_version_mode": {x: "write_counter", y: ordinary_mode},
         },
     )
     after, counters = _physical(before)
@@ -569,8 +604,8 @@ def test_write_completion_eliminates_mixed_mode_raw(ordinary_mode):
 
 @pytest.mark.parametrize("conditional, versions", [(False, 1), (False, 2), (True, 3)])
 def test_two_consumer_pipes_with_mixed_mode(conditional, versions):
-    a, c = [tirx.decl_buffer((8, 64), "float32", name=name) for name in ("A", "C")]
-    x, y = [tirx.decl_buffer((64,), "float32", name=name, scope="shared.dyn") for name in ("x", "y")]
+    a, c = [_tensor((8, 64), "float32", name) for name in ("A", "C")]
+    x, y = [_tensor((64,), "float32", name, scope="shared.dyn") for name in ("x", "y")]
     i = tirx.Var("i", "int32")
     guard = i % 2 == 0 if conditional else None
     body = seq(
@@ -580,22 +615,22 @@ def test_two_consumer_pipes_with_mixed_mode(conditional, versions):
         unit(copy(y, c, dst_indices=[4 + i, 0], dst_shape=[1, 64]), guard=guard),
     )
     before = kernel(
-        unit(tirx.For(i, 0, 3, tirx.ForKind.SERIAL, body, annotations={"multi_buffer_eligible": [x.data, y.data]}), core=None),
+        unit(ir.For(i, 0, 3, 1, ir.ForKind.DEFAULT, body, annotations={"multi_buffer_eligible": [x, y]}), core=None),
         buffers=[x, y],
         params=[a, c],
         annotations={
-            "tl.buffer_versions_map": {x.data: versions, y.data: 2},
-            "tl.buffer_version_mode": {x.data: "write_counter", y.data: "counter" if conditional else "iteration"},
+            "tl.buffer_versions_map": {x: versions, y: 2},
+            "tl.buffer_version_mode": {x: "write_counter", y: "counter" if conditional else "iteration"},
         },
     )
     _check_all_interleavings(_streams(*_physical(before)))
 
 
 def _disjoint_protocols(modes, versions, *, guarded=False):
-    a, c = [tirx.decl_buffer((16, 64), "float32", name=name) for name in ("A", "C")]
+    a, c = [_tensor((16, 64), "float32", name) for name in ("A", "C")]
     buffers, loops = [], []
     for index, mode in enumerate(modes):
-        buffer = tirx.decl_buffer((64,), "float32", name=f"buffer{index}", scope="shared.dyn")
+        buffer = _tensor((64,), "float32", f"buffer{index}", scope="shared.dyn")
         buffers.append(buffer)
         i = tirx.Var(f"i{index}", "int32")
         body = seq(
@@ -605,14 +640,14 @@ def _disjoint_protocols(modes, versions, *, guarded=False):
             ),
             unit(copy(buffer, c, dst_indices=[index * 4 + i, 0], dst_shape=[1, 64])),
         )
-        loops.append(unit(tirx.For(i, 0, 4, tirx.ForKind.SERIAL, body, annotations={"multi_buffer_eligible": [buffer.data]}), core=None))
+        loops.append(unit(ir.For(i, 0, 4, 1, ir.ForKind.DEFAULT, body, annotations={"multi_buffer_eligible": [buffer]}), core=None))
     before = kernel(
         seq(*loops),
         buffers=buffers,
         params=[a, c],
         annotations={
-            "tl.buffer_versions_map": {buf.data: versions for buf in buffers},
-            "tl.buffer_version_mode": {buf.data: mode for buf, mode in zip(buffers, modes)},
+            "tl.buffer_versions_map": {buf: versions for buf in buffers},
+            "tl.buffer_version_mode": {buf: mode for buf, mode in zip(buffers, modes)},
         },
     )
     return before, buffers
@@ -639,10 +674,22 @@ def test_disjoint_protocols_reuse_flags_and_allocations(modes, versions):
         if command[0] == "set" and command[1][:2] == ("MTE2", "MTE3")
     }
     assert len(ready) == versions
-    root = after["main"].body.block
-    aliases = root.annotations["tl.buffer_alias_map"]
-    stored = {buffer.name: buffer.data for buffer in root.alloc_buffers}
-    assert all(stored[other.name] in aliases[stored[buffer.name]] for buffer in buffers for other in buffers if not buffer.same_as(other))
+    root = next(r for r in nodes(after, ir.RegionStmt) if r.op.name == "tl.kernel_root")
+    aliases = root.attrs["tl.buffer_alias_map"]
+    stored = {
+        b.var.name: b.var
+        for b in root.body.seq
+        if isinstance(b, ir.Bind)
+        and isinstance(b.value, ir.Call)
+        and isinstance(b.value.op, ir.Op)
+        and b.value.op.name == "tirx.alloc_tensor"
+    }
+    assert all(
+        any(var.same_as(stored[other.name]) for var in aliases[stored[buffer.name]])
+        for buffer in buffers
+        for other in buffers
+        if not buffer.same_as(other)
+    )
 
 
 @pytest.mark.parametrize(
@@ -651,8 +698,8 @@ def test_disjoint_protocols_reuse_flags_and_allocations(modes, versions):
 )
 def test_one_update_per_owner_iteration(versions, case):
     trips = 4
-    a, c = [tirx.decl_buffer((3 * trips, 64), "float32", name=name) for name in ("A", "C")]
-    x, y = [tirx.decl_buffer((64,), "float32", name=name, scope="shared.dyn") for name in ("x", "y")]
+    a, c = [_tensor((3 * trips, 64), "float32", name) for name in ("A", "C")]
+    x, y = [_tensor((64,), "float32", name, scope="shared.dyn") for name in ("x", "y")]
     i, j, late = tirx.Var("i", "int32"), tirx.Var("j", "int32"), tirx.Var("late", "bool")
     first = unit(copy(a, x, src_indices=[i, 0], src_shape=[1, 64]), guard=i % 2 == 0)
     second_guard = i % 3 == 0
@@ -660,14 +707,14 @@ def test_one_update_per_owner_iteration(versions, case):
     if case in ("interleaved", "late-guard"):
         tasks += [unit(copy(x, c, dst_indices=[i, 0], dst_shape=[1, 64]))]
     if case == "late-guard":
-        tasks += [unit(tirx.Bind(late, second_guard))]
+        tasks += [unit(ir.Bind(late, second_guard))]
         second_guard = late
     second = unit(copy(a, x, src_indices=[trips + i, 0], src_shape=[1, 64]), guard=second_guard)
     if case == "nested":
         # Zero-trip, skipped and repeated inner writes still form one update.
         nested_write = unit(copy(a, x, src_indices=[trips + i, 0], src_shape=[1, 64]), guard=j % 2 == 0)
         nested_read = unit(copy(x, c, dst_indices=[i, 0], dst_shape=[1, 64]))
-        second = unit(tirx.For(j, 0, i % 3, tirx.ForKind.SERIAL, seq(nested_write, nested_read)), core=None)
+        second = unit(ir.For(j, 0, i % 3, 1, ir.ForKind.DEFAULT, seq(nested_write, nested_read)), core=None)
     elif case == "two-pipes":
         second = unit(copy(y, x), guard=second_guard)
     elif case == "read-modify-write":
@@ -676,11 +723,11 @@ def test_one_update_per_owner_iteration(versions, case):
     before = kernel(
         seq(
             unit(copy(a, y, src_indices=[2 * trips, 0], src_shape=[1, 64])),
-            unit(tirx.For(i, 0, trips, tirx.ForKind.SERIAL, seq(*tasks), annotations={"multi_buffer_eligible": [x.data]}), core=None),
+            unit(ir.For(i, 0, trips, 1, ir.ForKind.DEFAULT, seq(*tasks), annotations={"multi_buffer_eligible": [x]}), core=None),
         ),
         buffers=[x, y],
         params=[a, c],
-        annotations={"tl.buffer_versions_map": {x.data: versions}, "tl.buffer_version_mode": {x.data: "write_counter"}},
+        annotations={"tl.buffer_versions_map": {x: versions}, "tl.buffer_version_mode": {x: "write_counter"}},
     )
     updates = []
     streams = _streams(*_physical(before), counter_updates=updates)
@@ -694,14 +741,16 @@ def test_interleaved_update_with_an_ordinary_ring(ordinary_mode, versions):
     before = _program(versions=versions, trips=4, second_write=True, mixed=ordinary_mode)
 
     def interleave(node):
-        if not isinstance(node, tirx.For) or "multi_buffer_eligible" not in node.annotations:
-            return None
+        if "multi_buffer_eligible" not in node.annotations:
+            return node
         body = list(node.body.seq)
         # Original order: old W, new W1, new W2, new R, old R. Read both
         # storages between the two writes, as well as after publication.
-        return tirx.For(node.loop_var, node.min, node.extent, node.kind, seq(*body[:2], *body[3:], *body[2:]), annotations=node.annotations)
+        return ir.For(
+            node.var, node.begin, node.end, node.step, node.kind, seq(*body[:2], *body[3:], *body[2:]), annotations=node.annotations
+        )
 
-    before = tvm.IRModule({"main": before["main"].with_body(tirx.stmt_functor.ir_transform(before["main"].body, None, interleave))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, interleave)))})
     _check_all_interleavings(_streams(*_physical(before), coalesce_allocations=True))
 
 

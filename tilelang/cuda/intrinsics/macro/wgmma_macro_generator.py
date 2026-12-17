@@ -3,17 +3,19 @@ import tilelang.cuda.language as T
 from dataclasses import dataclass
 from collections.abc import Callable
 from .mma_macro_generator import TensorCoreIntrinEmitter as MMAIntrinEmitter
-from tvm import DataType
-from tvm.tirx import PrimExpr, Buffer, Var, IndexMap, BufferRegion, handle_add_byte_offset
-from tilelang import tvm as tvm
+from tvm_ffi import convert
+from tvm_tirx import sym
+from tvm_tirx.ir import Expr as PrimExpr, TensorRegion, Var
+from tvm_tirx.tirx import IndexMap, handle_add_byte_offset
+from tilelang.language.dtypes import get_tvm_dtype
 from tilelang.utils import is_fragment, is_full_region
+from tilelang.utils.language import tensor_access_ptr
 from math import gcd
 from tilelang.layout import (
     Layout,
     SwizzleMode,
     cute,
 )
-from tvm.runtime import convert
 from tilelang.cuda.intrinsics.layout.mma_layout import (
     shared_16x8_to_mma_32x4_layout_sr_a,
     shared_16x16_to_mma_32x8_layout_sr_a,
@@ -163,8 +165,8 @@ def compute_gmma_descriptor(tl_layout, buffer, transposed: bool, micro_size_k: i
     operand (e.g. ``B[:, j*64:...]``). It may be ``None`` for a full-buffer
     operand or the atom-level API.
     """
-    elems_in_bytes = int(DataType(buffer.dtype).bits) // 8
-    bits = int(DataType(buffer.dtype).bits)
+    elems_in_bytes = int(get_tvm_dtype(buffer.dtype).bits) // 8
+    bits = int(get_tvm_dtype(buffer.dtype).bits)
     # One decode in element space; the byte- and u128-address variants are pure
     # recasts of it (no second from_tilelang).
     composed_elem = cute.ComposedLayout.from_tilelang(tl_layout)
@@ -190,7 +192,7 @@ def compute_gmma_descriptor(tl_layout, buffer, transposed: bool, micro_size_k: i
         # A statically-zero origin is a plain int 0; a runtime origin is a PrimExpr.
         slice_byte_offset = slice_off_elems * bits // 8
         if not isinstance(slice_byte_offset, int):
-            slice_byte_offset = tvm.arith.Analyzer().simplify(slice_byte_offset)
+            slice_byte_offset = sym.Analyzer().simplify(slice_byte_offset)
     assert cute.rank(tile) == 2, f"WGMMA operand tile must be rank-2 (MN, K), got rank {cute.rank(tile)}"
 
     # Present in GMMA (MN, K) order, then recast the swizzled element layout to
@@ -342,7 +344,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             f"inst_n must be within [8, 256], got {inst_n} (block_col_warps={self.block_col_warps}, warp_col_tiles={self.warp_col_tiles})"
         )
         # 256 bits per instruction
-        inst_k = 256 // DataType(self.a_dtype).bits
+        inst_k = 256 // get_tvm_dtype(self.a_dtype).bits
         self.wgmma_inst_m = inst_m
         self.wgmma_inst_n = inst_n
         self.wgmma_prefix = f"m{inst_m}n{inst_n}k{inst_k}"
@@ -371,7 +373,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         self.micro_size_k = k_dim
 
     def wgmma(
-        self, A_region: BufferRegion, B_region: BufferRegion, C_region: BufferRegion, clear_accum: PrimExpr = False, wg_wait: int = 0
+        self, A_region: TensorRegion, B_region: TensorRegion, C_region: TensorRegion, clear_accum: PrimExpr = False, wg_wait: int = 0
     ):
         if is_fragment(A_region):
             return self.wgmma_rs(A_region, B_region, C_region, clear_accum, wg_wait)
@@ -381,7 +383,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         assert k_dim >= micro_size_k, f"k_dim must be greater than or equal to {micro_size_k}, got k_dim: {k_dim}"
 
         assert is_full_region(C_region), "Fragment output C must be a full region"
-        C_buf = C_region.buffer
+        C_buf = C_region.source
 
         num_inst_m = self.wgmma_num_inst_m
         num_inst_n = self.wgmma_num_inst_n
@@ -411,7 +413,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         return _warp_mma(C_buf)
 
     def wgmma_rs(
-        self, A_region: BufferRegion, B_region: BufferRegion, C_region: BufferRegion, clear_accum: PrimExpr = False, wg_wait: int = 0
+        self, A_region: TensorRegion, B_region: TensorRegion, C_region: TensorRegion, clear_accum: PrimExpr = False, wg_wait: int = 0
     ):
         k_dim = self.chunk
         micro_size_k = self.micro_size_k
@@ -419,8 +421,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         assert is_full_region(A_region), "Fragment input A must be a full region"
         assert is_full_region(C_region), "Fragment output C must be a full region"
-        A_buf = A_region.buffer
-        C_buf = C_region.buffer
+        A_buf = A_region.source
+        C_buf = C_region.source
 
         num_inst_m = self.wgmma_num_inst_m
         num_inst_n = self.wgmma_num_inst_n
@@ -468,7 +470,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
     @property
     def wgmma_a_regs(self) -> int:
         """Number of 32-bit registers occupied by the A fragment (RS variant)."""
-        a_bits = DataType(self.a_dtype).bits
+        a_bits = get_tvm_dtype(self.a_dtype).bits
         k_dim = self.chunk
         micro_size_k = self.micro_size_k
         return ((self.warp_rows * self.local_size_a * (k_dim // micro_size_k)) * a_bits + 31) // 32
@@ -477,62 +479,44 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
     def wgmma_accum_regs(self) -> int:
         """Number of 32-bit registers occupied by the accumulator fragment."""
         m_dim = self.block_row_warps * self.warp_row_tiles
-        accum_bits = DataType(self.accum_dtype).bits
+        accum_bits = get_tvm_dtype(self.accum_dtype).bits
         return ((m_dim // 64) * self.warp_cols * self.local_size_out * accum_bits + 31) // 32
 
     # -- Descriptor parameter computation (pure Python, no TIR) --
 
-    def compute_wgmma_b_desc_params(self, B_region: BufferRegion) -> WGMMADescriptorParams:
-        """Compute B descriptor parameters from the B shared buffer region.
-
-        Pure-Python helper (no TIR emitted); the returned ``WGMMADescriptorParams``
-        is consumed by ``init_wgmma_b_desc()`` and ``wgmma_*_atom()``.
-        """
+    def compute_wgmma_b_desc_params(self, B_region: TensorRegion) -> WGMMADescriptorParams:
+        """Compute B descriptor parameters from the B shared buffer region."""
         assert self.b_shared_layout is not None, "WGMMA B operand has no shared layout to decode"
         return compute_gmma_descriptor(
             self.b_shared_layout,
-            B_region.buffer if isinstance(B_region, BufferRegion) else B_region,
+            B_region.source if isinstance(B_region, TensorRegion) else B_region,
             transposed=not self.b_transposed,
             micro_size_k=self.micro_size_k,
-            region=list(B_region.region) if isinstance(B_region, BufferRegion) else None,
+            region=list(B_region.region) if isinstance(B_region, TensorRegion) else None,
         )
 
-    def compute_wgmma_a_desc_params(self, A_region: BufferRegion) -> WGMMADescriptorParams:
-        """Compute A descriptor parameters from the A shared buffer region (SS variant).
-
-        Pure-Python helper (no TIR emitted); the returned ``WGMMADescriptorParams``
-        is consumed by ``init_wgmma_a_desc()`` and ``wgmma_ss_atom()``.
-        """
+    def compute_wgmma_a_desc_params(self, A_region: TensorRegion) -> WGMMADescriptorParams:
+        """Compute A descriptor parameters from the A shared buffer region (SS variant)."""
         assert self.a_shared_layout is not None, "WGMMA A operand has no shared layout to decode"
         return compute_gmma_descriptor(
             self.a_shared_layout,
-            A_region.buffer if isinstance(A_region, BufferRegion) else A_region,
+            A_region.source if isinstance(A_region, TensorRegion) else A_region,
             transposed=self.a_transposed,
             micro_size_k=self.micro_size_k,
-            region=list(A_region.region) if isinstance(A_region, BufferRegion) else None,
+            region=list(A_region.region) if isinstance(A_region, TensorRegion) else None,
         )
 
     # -- Descriptor initialization (emit TIR) --
 
     def init_wgmma_b_desc(
         self,
-        desc_b: Buffer,
-        B_region: BufferRegion,
+        desc_b: Var,
+        B_region: TensorRegion,
         b_params: WGMMADescriptorParams,
     ):
-        """Emit TIR to initialize a pre-allocated WGMMA B descriptor.
-
-        Parameters
-        ----------
-        desc_b : Buffer
-            A descriptor buffer allocated via ``T.alloc_wgmma_desc()``.
-        B_region : BufferRegion
-            The B operand shared memory region.
-        b_params : WGMMADescriptorParams
-            Pre-computed parameters from ``compute_wgmma_b_desc_params()``.
-        """
-        B_buf = B_region.buffer if isinstance(B_region, BufferRegion) else B_region
-        B_base_ptr = B_buf.access_ptr("r")
+        """Emit TIR to initialize a pre-allocated WGMMA B descriptor."""
+        B_buf = B_region.source if isinstance(B_region, TensorRegion) else B_region
+        B_base_ptr = tensor_access_ptr(B_buf, "r")
         slice_byte_offset = b_params.slice_byte_offset
         if not isinstance(slice_byte_offset, int):
             # A dynamic slice. Use `increase_descriptor_offset` to represent the dynamic offset, to share a common base pointer.
@@ -550,10 +534,6 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         @T.macro
         def _init_b_desc(desc_b, B_base_ptr):
-            # Build from the buffer base (loop-invariant => uniform cvta), then
-            # advance start_address_ to the slice origin via the descriptor's
-            # in-place add. Keeps the descriptor warp-uniform (no per-thread cvta
-            # of a slice pointer carrying an induction variable).
             T.initialize_wgmma_descriptor(desc_b, B_base_ptr, swizzle_mode, lbo, sbo)
             if is_sliced:
                 T.increase_descriptor_offset(desc_b, slice_byte_offset)
@@ -562,23 +542,13 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     def init_wgmma_a_desc(
         self,
-        desc_a: Buffer,
-        A_region: BufferRegion,
+        desc_a: Var,
+        A_region: TensorRegion,
         a_params: WGMMADescriptorParams,
     ):
-        """Emit TIR to initialize a pre-allocated WGMMA A descriptor (SS variant).
-
-        Parameters
-        ----------
-        desc_a : Buffer
-            A descriptor buffer allocated via ``T.alloc_wgmma_desc()``.
-        A_region : BufferRegion
-            The A operand shared memory region.
-        a_params : WGMMADescriptorParams
-            Pre-computed parameters from ``compute_wgmma_a_desc_params()``.
-        """
-        A_buf = A_region.buffer if isinstance(A_region, BufferRegion) else A_region
-        A_base_ptr = A_buf.access_ptr("r")
+        """Emit TIR to initialize a pre-allocated WGMMA A descriptor (SS variant)."""
+        A_buf = A_region.source if isinstance(A_region, TensorRegion) else A_region
+        A_base_ptr = tensor_access_ptr(A_buf, "r")
         slice_byte_offset = a_params.slice_byte_offset
         if not isinstance(slice_byte_offset, int):
             is_sliced = True
@@ -603,7 +573,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     # -- Fence / Arrive / Commit / Wait primitives --
 
-    def wgmma_fence_a(self, A_buf: Buffer):
+    def wgmma_fence_a(self, A_buf: Var):
         """Emit ``warpgroup_fence_operand`` for the A fragment buffer."""
         a_regs = self.wgmma_a_regs
 
@@ -613,7 +583,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         return _fence_a(A_buf)
 
-    def wgmma_fence_c(self, C_buf: Buffer):
+    def wgmma_fence_c(self, C_buf: Var):
         """Emit ``warpgroup_fence_operand`` for the accumulator buffer."""
         accum_regs = self.wgmma_accum_regs
 
@@ -654,9 +624,9 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     def wgmma_rs_atom(
         self,
-        A_buf: Buffer,
-        desc_b: Buffer,
-        C_buf: Buffer,
+        A_buf: Var,
+        desc_b: Var,
+        C_buf: Var,
         inst_m_idx: int,
         inst_n_idx: int,
         ki: int,
@@ -752,9 +722,9 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     def wgmma_ss_atom(
         self,
-        desc_a: Buffer,
-        desc_b: Buffer,
-        C_buf: Buffer,
+        desc_a: Var,
+        desc_b: Var,
+        C_buf: Var,
         inst_m_idx: int,
         inst_n_idx: int,
         ki: int,
@@ -857,33 +827,15 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         return _ss_atom(desc_a, desc_b, C_buf)
 
-    def make_mma_load_layout(self, local_buf: Buffer, matrix: str = "A") -> T.Fragment:
+    def make_mma_load_layout(self, local_buf: Var, matrix: str = "A") -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
-        This layout is used in conjunction with `inverse_mma_store_layout` to
-        map fragment indices to threads and local indices.
-
-        Parameters
-        ----------
-        local_buf : tir.Buffer
-            The local buffer representing a fragment of a matrix.
-
-        Returns
-        -------
-        T.Fragment
-            A fragment object that describes how threads and indices
-            in `local_buf` are laid out.
-
-        Raises
-        ------
-        AssertionError
-            If `local_buf` is not detected to be a fragment buffer.
         """
         from tilelang.utils import is_fragment
 
         assert matrix in ["A"], "matrix should be A for WGMMA"
         dtype = self.a_dtype
-        dtype_bits = DataType(dtype).bits
+        dtype_bits = get_tvm_dtype(dtype).bits
         transposed = self.a_transposed
 
         # s represents spatial axis
@@ -960,7 +912,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         return block_fragment
 
-    def make_mma_store_layout(self, local_buf: Buffer) -> T.Fragment:
+    def make_mma_store_layout(self, local_buf: Var) -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
         This layout is used in conjunction with `inverse_mma_store_layout` to

@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import threading
 
-from tvm import tirx
-from tvm.tirx import Var
+from tvm_tirx.ir import Expr, Var
 
 from tilelang import _ffi_api
 from tilelang.jit.exceptions import JITNoBuilderError
@@ -137,7 +136,7 @@ def get_thread_extents() -> list[int]:
 
 @kernel_launch_factory
 def Kernel(
-    *blocks: int | tirx.PrimExpr,
+    *blocks: int | Expr,
     prelude: str | None = None,
 ) -> KernelLaunchFrame:
     """Construct a kernel launch frame for Ascend: a 1-D grid of AI cores.
@@ -174,7 +173,7 @@ def Kernel(
 
 @kernel_launch_factory
 def MixedKernel(
-    *blocks: int | tirx.PrimExpr,
+    *blocks: int | Expr,
     sids: int = 2,
     prelude: str | None = None,
 ):

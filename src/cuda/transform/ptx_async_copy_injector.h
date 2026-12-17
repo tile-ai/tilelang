@@ -2,11 +2,13 @@
 
 #include <tvm/tirx/stmt.h>
 
+#include "support/tl_export.h"
+
 namespace tvm {
 namespace tl {
 
 struct PTXAsyncCopyInjectResult {
-  tvm::tirx::Stmt stmt;
+  tvm::Stmt stmt;
   bool injected_ptx_async_copy{false};
 };
 
@@ -14,12 +16,11 @@ struct PTXAsyncCopyInjectResult {
  *
  * This is the statement-level entrypoint used by other transforms to apply the
  * same rewrite as CUDA PTX async-copy passes, but scoped to a region (e.g.,
- * a lowered parallel loop) rather than the whole PrimFunc. Callers decide
+ * a lowered parallel loop) rather than the whole Function. Callers decide
  * whether a region should use async-copy lowering before invoking this helper.
  */
-PTXAsyncCopyInjectResult
-InjectPTXAsyncCopy(const tvm::tirx::Stmt &body,
-                   bool async_without_async_commit_wait = false);
+TL_DLL PTXAsyncCopyInjectResult InjectPTXAsyncCopy(
+    const tvm::Stmt &body, bool async_without_async_commit_wait = false);
 
 } // namespace tl
 } // namespace tvm

@@ -1,39 +1,30 @@
 /*!
  * \file preprocess_ir.cc
  * \brief Give every schedulable statement a stable "tl.ws_op_id" marker.
- *
- * The markers use the same surface forms a hand-written schedule uses:
- * call annotations on tile ops, loop annotations on For loops (sequential
- * kinds — serial, unrolled — are scopes; parallel and vectorized loops are
- * single opaque ops), and a `T.ws_op` AttrStmt wrapper on everything else
- * (Binds, stores, nested blocks, while-loop scopes).
- * Generated ids carry a name hint — the callee's op name, the bound var,
- * the stored buffer — so schedules and diagnostics stay readable.
- * Existing ids are reused, so normalization is idempotent.
- *
- * Normalization also checks the schedulability contract, declining the
- * kernel (warning + nullopt): no loop exits (loop_break, continue_loop,
- * break_loop), no atomics, no hand-written synchronization, and no
- * asynchronous tile op nested inside an opaque op.
  */
 
 #include "./preprocess_ir.h"
 
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ir/attrs.h>
 #include <tvm/ir/op.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <algorithm>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 
+#include "cuda/op/builtin.h"
 #include "cuda/transform/ws_analysis.h"
 #include "op/builtin.h"
 #include "op/copy.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
+#include "transform/common/pipeline_utils.h"
 #include "transform/common/warp_specialize.h"
 
 namespace tvm {
@@ -45,211 +36,264 @@ using namespace ffi;
 
 namespace {
 
-// The callee's op name with "." replaced by "_".
-std::string CallKind(const CallNode *call) {
-  if (const auto *op = call->op.as<OpNode>()) {
-    std::string name = op->name;
+std::string CallKind(const CallObj *call) {
+  if (const auto *op = call->op.as<OpObj>()) {
+    std::string name(op->name);
     std::replace(name.begin(), name.end(), '.', '_');
     return name;
   }
   return "op";
 }
 
-// Constructs the materializer cannot schedule at all; warns and returns
-// false on the first violation.
 bool CheckCalls(const Stmt &body) {
   bool ok = true;
-  PostOrderVisit(body, [&ok](const ObjectRef &node) {
-    const auto *call = node.as<CallNode>();
-    if (call == nullptr || !ok)
-      return;
-    if (call->op.same_as(tl::loop_break()) ||
-        call->op.same_as(builtin::continue_loop()) ||
-        call->op.same_as(builtin::break_loop())) {
-      LOG(WARNING)
-          << "AutoWarpSpecialization skipped: cannot schedule loop exit '"
-          << Downcast<Op>(call->op)->name << "'";
-      ok = false;
-      return;
-    }
-    if (IsBarrierOrTmaControlCall(call)) {
-      LOG(WARNING)
-          << "AutoWarpSpecialization skipped: cannot schedule hand-written "
-             "synchronization or TMA control ('"
-          << call->op << "'): block-wide syncs cannot be duplicated "
-          << "into roles, and hand-managed barrier protocols are "
-          << "invisible to the schedule";
-      ok = false;
-      return;
-    }
-    if (const auto *op = call->op.as<OpNode>()) {
-      if (std::string(op->name).find("atomic") != std::string::npos) {
-        LOG(WARNING)
-            << "AutoWarpSpecialization skipped: cannot schedule atomic op '"
-            << op->name << "'";
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      body,
+      [&](const BreakObj *) -> ffi::Expected<ffi::WalkResult> {
+        LOG(WARNING) << "AutoWarpSpecialization skipped: cannot schedule "
+                        "loop exit 'break'";
         ok = false;
-      }
-    }
-  });
+        return ffi::WalkResult::Interrupt();
+      },
+      [&](const ContinueObj *) -> ffi::Expected<ffi::WalkResult> {
+        LOG(WARNING) << "AutoWarpSpecialization skipped: cannot schedule "
+                        "loop exit 'continue'";
+        ok = false;
+        return ffi::WalkResult::Interrupt();
+      },
+      [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (IsBarrierOrTmaControlCall(call)) {
+          LOG(WARNING)
+              << "AutoWarpSpecialization skipped: cannot schedule hand-written "
+                 "synchronization or TMA control ('"
+              << call->op << "'): block-wide syncs cannot be duplicated "
+              << "into roles, and hand-managed barrier protocols are "
+              << "invisible to the schedule";
+          ok = false;
+          return ffi::WalkResult::Interrupt();
+        }
+        if (const auto *op = call->op.as<OpObj>()) {
+          if (std::string(op->name).find("atomic") != std::string::npos) {
+            LOG(WARNING)
+                << "AutoWarpSpecialization skipped: cannot schedule atomic op '"
+                << op->name << "'";
+            ok = false;
+            return ffi::WalkResult::Interrupt();
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
   return ok;
 }
 
-// A tile op whose completion the schedule must track (g2s async
-// producer, tmem or wg_wait gemm) cannot nest inside an opaque op. TMA
-// stores are fine: they complete through the copy lowering's own
-// commit-group machinery.
 bool CheckHostsNoAsync(const Stmt &stmt, const Target &target) {
   bool ok = true;
-  PostOrderVisit(stmt, [&](const ObjectRef &node) {
-    const auto *call = node.as<CallNode>();
-    if (call == nullptr || !ok)
-      return;
-    TileOperator tile_op = ParseOperator(GetRef<Call>(call));
-    if (!tile_op.defined())
-      return;
-    if (const auto *copy = tile_op.as<CopyNode>()) {
-      if (ClassifyCopy(copy, target) == TileStmtKind::kTmaProducer) {
-        LOG(WARNING) << "AutoWarpSpecialization skipped: an asynchronous "
-                        "global->shared copy is nested inside a compound "
-                        "statement; write it as its own statement so its "
-                        "completion barrier can be wired";
-        ok = false;
-      }
-      return;
-    }
-    if (auto gemm = GetGemmInfo(tile_op)) {
-      if (IsTmemBuffer(gemm->accumulator) || gemm->wg_wait != 0) {
-        LOG(WARNING)
-            << "AutoWarpSpecialization skipped: an asynchronous gemm is "
-               "nested inside a compound statement; write it as "
-               "its own statement";
-        ok = false;
-      }
-    }
-  });
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (!ok) {
+          return ffi::WalkResult::Interrupt();
+        }
+        TileOperator tile_op = ParseOperator(GetRef<Call>(call));
+        if (!tile_op.defined()) {
+          return ffi::WalkResult::Advance();
+        }
+        if (const auto *copy = tile_op.as<CopyNode>()) {
+          if (ClassifyCopy(copy, target) == TileStmtKind::kTmaProducer) {
+            LOG(WARNING) << "AutoWarpSpecialization skipped: an asynchronous "
+                            "global->shared copy is nested inside a compound "
+                            "statement; write it as its own statement so its "
+                            "completion barrier can be wired";
+            ok = false;
+            return ffi::WalkResult::Interrupt();
+          }
+          return ffi::WalkResult::Advance();
+        }
+        if (auto gemm = GetGemmInfo(tile_op)) {
+          if (IsTmemBuffer(gemm->accumulator) || gemm->wg_wait != 0) {
+            LOG(WARNING)
+                << "AutoWarpSpecialization skipped: an asynchronous gemm is "
+                   "nested inside a compound statement; write it as "
+                   "its own statement";
+            ok = false;
+            return ffi::WalkResult::Interrupt();
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
   return ok;
 }
 
-class OpIdNormalizer : public StmtMutator {
+class OpIdNormalizer : public StmtExprMutator {
 public:
-  static Optional<Stmt> Rewrite(Stmt body, const Target &target) {
-    OpIdNormalizer normalizer(target);
-    normalizer.CollectIds(body);
-    Stmt result = normalizer(std::move(body));
-    if (!normalizer.ok_)
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit OpIdNormalizer(Target target) : target_(std::move(target)) {}
+
+  static Optional<SeqStmt> Rewrite(SeqStmt body, const Target &target) {
+    auto normalizer = ffi::make_object<OpIdNormalizer>(target);
+    normalizer->CollectIds(body);
+    SeqStmt result =
+        normalizer->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+    if (!normalizer->ok_) {
       return std::nullopt;
+    }
     return result;
   }
 
 private:
-  explicit OpIdNormalizer(Target target) : target_(std::move(target)) {}
-
-  // The scheduler and the materializer treat only a bare Evaluate as a
-  // directly scheduled call, so a wrapped asynchronous op must decline.
   void CheckOpaqueOp(const Stmt &stmt) {
     ok_ = ok_ && CheckHostsNoAsync(stmt, target_);
   }
 
   void CollectIds(const Stmt &stmt) {
-    PostOrderVisit(stmt, [&](const ObjectRef &node) {
-      if (const auto *attr = node.as<AttrStmtNode>()) {
-        if (attr->attr_key == kWSOpIdKey)
-          used_ids_.insert(ExtractOpId(Any(attr->value)));
-      } else if (const auto *loop = node.as<ForNode>()) {
-        if (auto value = loop->annotations.Get(kWSOpIdKey))
-          used_ids_.insert(ExtractOpId(value.value()));
-      } else if (const auto *call = node.as<CallNode>()) {
-        if (auto value = call->annotations.Get(kWSOpIdKey))
-          used_ids_.insert(ExtractOpId(Any(value.value())));
-      }
-    });
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        stmt, [&](const StmtObj *node) -> ffi::Expected<ffi::WalkResult> {
+          Stmt s = GetRef<Stmt>(node);
+          if (const auto *region = s.as<RegionStmtObj>()) {
+            if (IsWSOpRegion(region)) {
+              used_ids_.insert(GetWSOpId(region));
+            }
+          } else if (const auto *loop = s.as<ForObj>()) {
+            if (auto value = loop->annotations.Get(kWSOpIdKey)) {
+              used_ids_.insert(ExtractOpId(value.value()));
+            }
+          }
+          return ffi::WalkResult::Advance();
+        });
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        stmt, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          auto annos = GetCallAnnotations(call);
+          if (auto value = annos.Get(kWSOpIdKey)) {
+            used_ids_.insert(ExtractOpId(value.value()));
+          }
+          return ffi::WalkResult::Advance();
+        });
   }
 
   String FreshId(const std::string &kind) {
     while (true) {
       String id(kind + "_" + std::to_string(next_id_[kind]++));
-      if (used_ids_.insert(id).second)
+      if (used_ids_.insert(id).second) {
         return id;
+      }
     }
   }
 
   Stmt WrapWithId(const Stmt &stmt, const std::string &kind) {
-    return AttrStmt(Integer(0), kWSOpIdKey, StringImm(FreshId(kind)), stmt,
-                    stmt->span);
+    return RegionStmt(region_op::warp_specialize(), {}, {},
+                      DictAttrs({{kWSOpIdKey, FreshId(kind)}}), SeqStmt(stmt),
+                      {}, stmt->loc);
   }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    // Other wrappers (assumptions, kernel metadata,
-    // T.annotate_ws_pipeline_depth) are transparent.
-    if (op->attr_key != kWSOpIdKey)
-      return StmtMutator::VisitStmt_(op);
-    // A while loop under an existing wrapper is a scope: keep the wrapper,
-    // keep the loop, and normalize only the loop body (re-dispatching the
-    // while would wrap it a second time and turn the scope into an op).
-    // Anything else is one indivisible op.
-    if (const auto *wl = op->body.as<WhileNode>()) {
-      While loop = GetRef<While>(wl);
-      loop.CopyOnWrite()->body = VisitStmt(wl->body);
-      return AttrStmt(op->node, op->attr_key, op->value, std::move(loop),
-                      op->span);
+  static bool IsTransparentRegion(const RegionStmtObj *op) {
+    if (op->op.same_as(region_op::pipeline_exec_scope())) {
+      return true;
     }
-    Stmt stmt = GetRef<Stmt>(op);
-    CheckOpaqueOp(stmt);
-    return stmt;
+    if (op->attrs.defined() && (op->attrs->dict.count(kWSPipelineDepthKey) ||
+                                op->attrs->dict.count(attr::kMinBlocksPerSM))) {
+      return true;
+    }
+    return false;
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    const auto *call = op->value.as<CallNode>();
-    if (call == nullptr)
-      return WrapWithId(GetRef<Stmt>(op), "op");
-    if (call->annotations.count(kWSOpIdKey))
-      return GetRef<Stmt>(op);
-    auto annotations = call->annotations;
-    annotations.Set(kWSOpIdKey, StringImm(FreshId(CallKind(call))));
-    return Evaluate(Call(call->dtype, call->op, call->args,
-                         std::move(annotations), call->span));
-  }
-
-  Stmt VisitStmt_(const WhileNode *op) final {
-    While loop = GetRef<While>(op);
-    loop.CopyOnWrite()->body = VisitStmt(op->body);
-    return WrapWithId(loop, "while");
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    return WrapWithId(GetRef<Stmt>(op), std::string(op->buffer->name));
-  }
-
-  Stmt VisitStmt_(const BindNode *op) final {
-    return WrapWithId(GetRef<Stmt>(op), std::string(op->var->name_hint));
-  }
-
-  Stmt VisitStmt_(const SBlockNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (IsWSOpRegion(op)) {
+      if (auto wl_opt = MatchSingleWhile(op->body)) {
+        While wl = wl_opt.value();
+        SeqStmt new_body =
+            this->Mutate(wl->body, inplace_mode).ValueOrUnchanged(wl->body);
+        if (new_body.same_as(wl->body)) {
+          return ffi::Unchanged();
+        }
+        While new_wl(wl->condition, std::move(new_body), wl->loc);
+        return RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                          SeqStmt(std::move(new_wl)), op->result_vars, op->loc);
+      }
+      Stmt stmt = GetRef<Stmt>(op);
+      CheckOpaqueOp(stmt);
+      return ffi::Unchanged();
+    }
+    if (IsTransparentRegion(op)) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
     Stmt stmt = GetRef<Stmt>(op);
     CheckOpaqueOp(stmt);
     return WrapWithId(stmt, "block");
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
-    // Sequential loops (serial, unrolled) are scopes; parallel and
-    // vectorized loops are single opaque ops. Both carry the id in the
-    // loop annotations, so recurse only into scope bodies.
-    if (op->kind != ForKind::kSerial && op->kind != ForKind::kUnrolled) {
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    const auto *call = op->value.as<CallObj>();
+    if (call == nullptr) {
+      return WrapWithId(GetRef<Stmt>(op), "op");
+    }
+    Map<String, Any> annotations = GetCallAnnotations(call);
+    if (annotations.count(kWSOpIdKey)) {
+      return ffi::Unchanged();
+    }
+    annotations.Set(kWSOpIdKey, StringImm(FreshId(CallKind(call))));
+    return Evaluate(Call(call->ty, call->op, call->args,
+                         MakeCallAttrs(annotations), call->ty_args, call->loc),
+                    op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                            InplaceMode inplace_mode) final {
+    SeqStmt new_body =
+        this->Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    While loop(op->condition, std::move(new_body), op->loc);
+    return WrapWithId(loop, "while");
+  }
+
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                            InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    std::string kind = "store";
+    if (auto tv = op->dest.as<TensorVar>()) {
+      kind = std::string(tv.value()->name);
+    }
+    return WrapWithId(GetRef<Stmt>(op), kind);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    Stmt stmt = GetRef<Stmt>(op);
+    // Flat TIRx tensor allocation declarations stay unwrapped at scope level.
+    if (IsPipelineDeclarationStmt(stmt)) {
+      return ffi::Unchanged();
+    }
+    return WrapWithId(stmt, std::string(op->var->name));
+  }
+
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
+    // Sequential loops (kDefault, kUnrolled) are scopes; parallel and
+    // vectorized loops are single opaque ops.
+    if (op->kind != ForKind::kDefault && op->kind != ForKind::kUnrolled) {
       CheckOpaqueOp(GetRef<For>(op));
-      if (op->annotations.count(kWSOpIdKey))
-        return GetRef<For>(op);
+      if (op->annotations.count(kWSOpIdKey)) {
+        return ffi::Unchanged();
+      }
       const char *kind = op->kind == ForKind::kParallel     ? "parallel"
                          : op->kind == ForKind::kVectorized ? "vectorize"
                                                             : "loop";
-      For loop = GetRef<For>(op);
-      loop.CopyOnWrite()->annotations.Set(kWSOpIdKey, FreshId(kind));
-      return loop;
+      Map<String, Any> ann = op->annotations;
+      ann.Set(kWSOpIdKey, FreshId(kind));
+      return For(op->var, op->begin, op->end, op->step, op->kind, op->body,
+                 std::move(ann), op->loc);
     }
-    For loop = Downcast<For>(StmtMutator::VisitStmt_(op));
-    if (!loop->annotations.count(kWSOpIdKey))
-      loop.CopyOnWrite()->annotations.Set(
-          kWSOpIdKey,
-          FreshId(op->kind == ForKind::kUnrolled ? "unroll" : "loop"));
+    Stmt mutated = StmtExprMutator::Mutate_(op, inplace_mode)
+                       .ValueOrUnchanged(GetRef<Stmt>(op));
+    For loop = mutated.as_or_throw<For>();
+    if (!loop->annotations.count(kWSOpIdKey)) {
+      Map<String, Any> ann = loop->annotations;
+      ann.Set(kWSOpIdKey,
+              FreshId(op->kind == ForKind::kUnrolled ? "unroll" : "loop"));
+      return For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
+                 loop->body, std::move(ann), loop->loc);
+    }
     return loop;
   }
 
@@ -261,9 +305,10 @@ private:
 
 } // namespace
 
-ffi::Optional<Stmt> PreprocessIR(Stmt body, const Target &target) {
-  if (!CheckCalls(body))
+ffi::Optional<SeqStmt> PreprocessIR(SeqStmt body, const Target &target) {
+  if (!CheckCalls(body)) {
     return std::nullopt;
+  }
   return OpIdNormalizer::Rewrite(std::move(body), target);
 }
 

@@ -13,14 +13,15 @@ import sys
 import threading
 
 import torch
+import tvm_ffi
 from tvm_ffi import use_raw_stream, use_torch_stream
-from tilelang import tvm
-from tvm import runtime, tirx
-from tvm.target import Target
-from tvm.relax import TensorType
+import tvm_tirx
+from tvm_tirx import codegen, ir, tirx
+from tvm_tirx.target import Target
 from tilelang.backend.target import determine_target
 from tilelang.jit.abi import CALLEE_ALLOCATED_OUTPUTS_ATTR
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
+from tilelang.language.utils import get_tensor_strides
 from tilelang.utils.language import retrieve_func_from_module
 from tilelang.engine.param import KernelParam
 from tilelang.engine.host_mapped import get_host_mapped_params
@@ -29,11 +30,7 @@ from tilelang.language.dtypes import dtype
 
 COMPILE_ARGS = {}
 
-if sys.platform == "darwin":
-    from torch.utils import cpp_extension
-
-    COMPILE_ARGS["options"] = ["-x", "objective-c++", "-g", "-std=gnu++17"] + ["-I" + i for i in cpp_extension.include_paths()]
-elif sys.platform == "win32":
+if sys.platform == "win32":
     from tilelang.contrib.msvc import create_shared as _msvc_create_shared
 
     COMPILE_ARGS["fcompile"] = _msvc_create_shared
@@ -58,22 +55,22 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
 
     # Class attributes to store compiled kernel information
     target: str | Target = "cuda"
-    ir_module: tvm.IRModule | None = None
+    ir_module: tvm_tirx.IRModule | None = None
     # The global source code of the kernel -> global means the source code of the kernel
     # that is not wrapped by the wrapper code
     host_kernel_source: str | None = None
     device_kernel_source: str | None = None
-    executable: tvm.runtime.Executable | tvm.runtime.Module | None = None
+    executable: codegen.Executable | tvm_ffi.Module | None = None
     # Pass configs for the compiler
     pass_configs: dict[str, Any] | None = None
     # host_mod
-    host_mod: tvm.IRModule | None = None
+    host_mod: tvm_tirx.IRModule | None = None
     # device_mod
-    device_mod: tvm.IRModule | None = None
+    device_mod: tvm_tirx.IRModule | None = None
     # rt_mod
-    rt_mod: tvm.runtime.Module | None = None
+    rt_mod: tvm_ffi.Module | None = None
     # Maps symbolic variables to their corresponding buffer and shape indices
-    dynamic_symbolic_map: dict[tirx.Var, tuple[int, int, int, int]] | None = None
+    dynamic_symbolic_map: dict[ir.Var, tuple[int, int, int, int]] | None = None
 
     _torch_npu_stream_exchange_installed: bool = False
 
@@ -94,6 +91,16 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         if device is not None and device.type == "cuda" and device.index != torch.cuda.current_device():
             with torch.cuda.device(device):
                 return executable(*args)
+        if device is not None and device.type == "mps":
+            # PyTorch MPS and tvm-tirx's MetalWorkspace use separate command queues,
+            # and tvm-tirx batches compute dispatches until stream sync. Sync MPS
+            # before launch so prior PyTorch writes are visible, then flush and wait
+            # on TVM's Metal stream before returning to PyTorch.
+            torch.mps.synchronize()
+            try:
+                return executable(*args)
+            finally:
+                tvm_tirx.metal(device.index or 0).sync()
         return executable(*args)
 
     # Stream/device functors are inherited from BaseKernelAdapter
@@ -102,10 +109,10 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
-        host_mod: tvm.IRModule | None = None,
-        device_mod: tvm.IRModule | None = None,
-        rt_mod: tvm.runtime.Module | None = None,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
+        host_mod: tvm_tirx.IRModule | None = None,
+        device_mod: tvm_tirx.IRModule | None = None,
+        rt_mod: tvm_ffi.Module | None = None,
         host_kernel_source: str | None = None,
         device_kernel_source: str | None = None,
         verbose: bool = False,
@@ -126,8 +133,8 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         self.host_kernel_source = host_kernel_source
         self.device_kernel_source = device_kernel_source
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
-            self.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
+        if isinstance(func_or_mod, tirx.Function):
+            self.ir_module = tvm_tirx.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             self.ir_module = func_or_mod
 
@@ -147,10 +154,10 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
 
         self._post_init()
 
-    def _make_executable(self) -> tvm.runtime.Executable:
+    def _make_executable(self) -> codegen.Executable:
         if self.rt_mod is None:
             raise RuntimeError("Cannot create TVM FFI executable without a runtime module.")
-        executable = runtime.Executable(self.rt_mod)
+        executable = codegen.Executable(self.rt_mod)
         compile_args = dict(COMPILE_ARGS)
         from tilelang.cpu.toolchain import get_compile_flags
 
@@ -164,7 +171,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             executable.jit(**compile_args)
         return executable
 
-    def _get_executable(self) -> tvm.runtime.Executable | tvm.runtime.Module:
+    def _get_executable(self) -> codegen.Executable | tvm_ffi.Module:
         executable = self.executable
         if executable is not None:
             return executable
@@ -176,7 +183,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 self.executable = executable
             return executable
 
-    def get_exportable_executable(self) -> tvm.runtime.Executable | tvm.runtime.Module:
+    def get_exportable_executable(self) -> codegen.Executable | tvm_ffi.Module:
         """Return the lazy executable, or the runnable module loaded from disk cache."""
         return self._get_executable()
 
@@ -194,7 +201,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             return False
         return int(attrs[CALLEE_ALLOCATED_OUTPUTS_ATTR]) != 0
 
-    def _process_dynamic_symbolic(self) -> dict[tirx.Var, tuple[int, int, int, int]]:
+    def _process_dynamic_symbolic(self) -> dict[ir.Var, tuple[int, int, int, int]]:
         """Extract information about dynamic shapes from the TIR function.
 
         Maps symbolic variables to their corresponding (id, buffer_index, dimension, stride_scale)
@@ -205,10 +212,9 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         dynamic_symbolic_map = {}
         for i, param in enumerate(params):
-            if isinstance(param, tirx.Var) and (param not in dynamic_symbolic_map):
+            if isinstance(param, ir.Var) and not tirx.is_tensor_var(param) and (param not in dynamic_symbolic_map):
                 dynamic_symbolic_map[param] = (2, i, -1, 1)
         # Inputs are visited first. An output's shape is resolved from these entries
         # while that output is being allocated, so a dimension mentioned by both an
@@ -218,19 +224,17 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         ordered += [i for i in range(len(params)) if i in self.result_idx]
         for i in ordered:
             param = params[i]
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                for j, shape in enumerate(buffer.shape):
-                    if isinstance(shape, tirx.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
+            if tirx.is_tensor_var(param):
+                for j, shape in enumerate(param.shape):
+                    if isinstance(shape, ir.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
                         dynamic_symbolic_map[shape] = (0, i, j, 1)
         for i in ordered:
             param = params[i]
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                element_bits = buffer.dtype.bits * buffer.dtype.lanes
+            if tirx.is_tensor_var(param):
+                element_bits = param.dtype.bits * param.dtype.lanes
                 stride_scale = 8 // element_bits if element_bits < 8 else 1
-                for j, stride in enumerate(buffer.strides):
-                    if isinstance(stride, tirx.Var) and (stride not in dynamic_symbolic_map) and (stride not in params):
+                for j, stride in enumerate(get_tensor_strides(param)):
+                    if isinstance(stride, ir.Var) and (stride not in dynamic_symbolic_map) and (stride not in params):
                         dynamic_symbolic_map[stride] = (1, i, j, stride_scale)
         return dynamic_symbolic_map
 
@@ -242,7 +246,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         has_host_mapped_params = bool(get_host_mapped_params(self.prim_func))
 
         # Convert TVM types to native Python types during initialization
-        # Convert tvm.DataType to torch.dtype for tensor creation
+        # Convert tvm_ffi.dtype to torch.dtype for tensor creation
         param_dtypes = [param.torch_dtype() for param in self.params]
         # Convert TVM shape arrays to native Python lists
         param_shapes = []
@@ -250,10 +254,10 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         for param in self.params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    native_shape.append(dim)  # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    native_shape.append(dim)  # Keep ir.Var for dynamic dimensions
                 else:
                     native_shape.append(dim)
             tl_dtype = param.dtype
@@ -267,15 +271,14 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
 
         # Prepare helpers for friendly dtype error messages
         prim_func = self.prim_func
-        buffer_map = prim_func.buffer_map
         params = prim_func.params
-        # Expected dtype string per parameter index (for buffers only)
+        # Expected dtype string per parameter index (for tensors only)
         expected_dtype_strs: list[str | None] = []
-        # Track whether each param is a buffer (has dtype) vs scalar
+        # Track whether each param is a tensor (has dtype) vs scalar
         is_buffer_param: list[bool] = []
         for p in params:
-            if p in buffer_map:
-                expected_dtype_strs.append(str(buffer_map[p].dtype))
+            if tirx.is_tensor_var(p):
+                expected_dtype_strs.append(str(p.dtype))
                 is_buffer_param.append(True)
             else:
                 expected_dtype_strs.append(None)
@@ -375,7 +378,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                     device = current_device_functor()
                     self._prepare_torch_device(device)
                     stream = self.get_current_stream_functor(device)()
-                    stream_context = use_raw_stream(runtime.device(self.target.get_target_device_type(), device.index), stream)
+                    stream_context = use_raw_stream(tvm_ffi.device(self.target.get_target_device_type(), device.index), stream)
                 elif self.target.kind.name == "cuda":
                     stream_context = use_torch_stream()
                 else:
@@ -441,10 +444,10 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
     @classmethod
     def from_database(
         cls,
-        params: list[TensorType],
+        params: list[KernelParam],
         result_idx: list[int],
         target: str,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -464,19 +467,18 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         )
         adapter.pass_configs = pass_configs
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
-            adapter.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
+        if isinstance(func_or_mod, tirx.Function):
+            adapter.ir_module = tvm_tirx.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             adapter.ir_module = func_or_mod
 
-        target = determine_target(target, return_object=True)
-        adapter.target = Target(determine_target(target))
+        adapter.target = determine_target(target, return_object=True)
 
         adapter.verbose = verbose
         adapter.libpath = kernel_lib_path
         adapter.kernel_global_source = device_kernel_source.text
         adapter.rt_mod = None
-        adapter.executable = runtime.load_module(kernel_lib_path)
+        adapter.executable = tvm_ffi.load_module(kernel_lib_path)
         adapter._ffi_callee_allocated_output_abi = adapter._uses_ffi_callee_allocated_output_abi()
         adapter.dynamic_symbolic_map = None if adapter._ffi_callee_allocated_output_abi else adapter._process_dynamic_symbolic()
         adapter._executable_lock = threading.Lock()
@@ -516,6 +518,6 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         return device_source or host_source
 
     @property
-    def prim_func(self) -> tirx.PrimFunc:
+    def prim_func(self) -> tirx.Function:
         """Returns the primary TIR function from the IR module."""
         return retrieve_func_from_module(self.ir_module)

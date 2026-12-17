@@ -3,7 +3,6 @@
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-import pytest
 import torch
 
 M, N, K_ALLOC = 16, 16, 32
@@ -33,9 +32,8 @@ def _transposed_b_kernel():
     return main
 
 
+@tilelang.testing.requires_ascend
 def test_effective_k_with_transposed_b_ignores_nonzero_padding():
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU unavailable")
     kernel = tilelang.compile(_transposed_b_kernel(), out_idx=-1, target="ascend")
     generator = torch.Generator().manual_seed(42)
     a = torch.randint(-4, 5, (M, K_ALLOC), generator=generator).float() / 8

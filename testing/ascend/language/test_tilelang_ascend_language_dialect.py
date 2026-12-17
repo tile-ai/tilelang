@@ -3,7 +3,7 @@
 import pytest
 import tilelang.language.common as common_language
 from tilelang.ascend import language as T
-from tvm import tirx
+from tvm_tirx import ir
 from testing.ascend._ir import allocated_buffer, nodes
 
 ASCEND_ONLY_NAMES = {
@@ -67,5 +67,5 @@ def test_allocation_records_binding_without_a_consumer(leading):
 
     a, sf = allocated_buffer(main, "a"), allocated_buffer(main, "_sf")
     assert tuple(int(x) for x in sf.shape) == (*leading, 32, 2)
-    bindings = [block.annotations["tl.l0_sf_bindings"] for block in nodes(main, tirx.SBlock) if "tl.l0_sf_bindings" in block.annotations]
-    assert len(bindings) == 1 and bindings[0][sf.data].same_as(a.data)
+    bindings = [block.attrs["tl.l0_sf_bindings"] for block in nodes(main, ir.RegionStmt) if "tl.l0_sf_bindings" in block.attrs]
+    assert len(bindings) == 1 and bindings[0][sf].same_as(a)

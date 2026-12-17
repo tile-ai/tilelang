@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tvm.tirx import Buffer, PrimExpr
+from tvm_tirx.ir import Expr as PrimExpr, Var as Buffer
 
 from tilelang.language.atomic import atomic_add as _common_atomic_add
 

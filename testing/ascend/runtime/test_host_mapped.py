@@ -199,7 +199,7 @@ def test_host_mapping_checks_execution_device(backend, mapped_storage):
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_host_mapped_disk_cache(backend, mapped_storage, tmp_path, monkeypatch):
-    from tilelang import tvm
+    import tvm_tirx
     from tilelang.backend import create_backend_context
     from tilelang.cache import _dispatch_map
     from tilelang.env import env
@@ -218,7 +218,7 @@ def test_host_mapped_disk_cache(backend, mapped_storage, tmp_path, monkeypatch):
         out_idx=[],
         pass_configs=None,
         compile_flags=None,
-        func=tvm.ir.load_json(tvm.ir.save_json(func)),
+        func=tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(func)),
     )
     assert restored is not None
     src = torch.arange(n, dtype=torch.float32).npu()
@@ -237,8 +237,8 @@ def test_host_mapped_output_must_be_explicit(backend):
 
 
 def test_host_mapped_pto_launcher_is_rejected():
-    from tilelang import tvm
+    import tvm_tirx
     from tilelang.engine.host_mapped import validate_host_mapped_params
 
     with pytest.raises(ValueError, match="currently require"):
-        validate_host_mapped_params(_affine(33), tvm.target.Target("ascend"), "pto")
+        validate_host_mapped_params(_affine(33), tvm_tirx.target.Target("ascend"), "pto")

@@ -25,6 +25,9 @@ env:
   CLICOLOR_FORCE: "1"
   UV_INDEX_STRATEGY: "unsafe-best-match"
   UV_HTTP_TIMEOUT: "600"
+  # TODO(upstream-tirx): remove once apache-tvm-tirx>=0.1.1 is published on PyPI.
+  PIP_FIND_LINKS: "https://github.com/LeiWang1999/tvm-tirx/releases/expanded_assets/v0.1.1.dev2"
+  UV_FIND_LINKS: "https://github.com/LeiWang1999/tvm-tirx/releases/expanded_assets/v0.1.1.dev2"
   XDG_CACHE_HOME: "${{ github.workspace }}/.cache" # to be updated
   PIP_CACHE_DIR: "${{ github.workspace }}/.cache/pip" # to be updated
   UV_CACHE_DIR: "${{ github.workspace }}/.cache/uv" # to be updated

@@ -226,7 +226,7 @@ def test_host_mapped_disk_cache(backend, tmp_path, monkeypatch):
     from tilelang.backend import create_backend_context
     from tilelang.cache import _dispatch_map
     from tilelang.env import env
-    from tilelang import tvm
+    import tvm_tirx
     from tilelang.jit.kernel import JITKernel
 
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
@@ -235,7 +235,7 @@ def test_host_mapped_disk_cache(backend, tmp_path, monkeypatch):
     cache = _dispatch_map[backend]
     key = "host-mapped-round-trip"
     cache._save_kernel_to_disk(key, kernel)
-    restored_func = tvm.ir.load_json(tvm.ir.save_json(func))
+    restored_func = tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(func))
     restored = cache._load_kernel_from_disk(
         key,
         backend_context=create_backend_context("cuda", execution_backend=backend),

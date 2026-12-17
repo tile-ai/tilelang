@@ -13,14 +13,13 @@ from functools import cache
 from tilelang.env import CUDA_HOME, CUTLASS_INCLUDE_DIR, TILELANG_TEMPLATE_PATH, env
 import shutil
 import tempfile
-import tvm_ffi
-from tilelang import tvm as tvm
-from tvm.target import Target
+import tvm_tirx
+from tvm_tirx.ir.transform import PassContext
+from tvm_tirx.support import utils
+from tvm_tirx.target import Target
 
-from tvm.base import py_str
-from tvm.contrib import utils
 from tilelang import logger
-from .cc import get_cplus_compiler
+from .cc import _py_str, get_cplus_compiler
 
 
 def get_nvcc_subprocess_env() -> dict[str, str] | None:
@@ -55,7 +54,6 @@ def _resolve_artifact_paths(temp, file_name, target_format, kernels_output_dir=N
 
 def get_target_arch_and_code(target: Target | None = None) -> tuple[str, list[str] | None]:
     """Return the CUDA target arch suffix and optional NVCC code targets."""
-    target = target or Target.current(allow_none=True)
     target_code = get_target_code_list(target.attrs["code"]) if target is not None and "code" in target.attrs else None
 
     if target is not None and "arch" in target.attrs:
@@ -93,35 +91,19 @@ def format_target_code_for_gencode(target_code: object | None) -> str | None:
     return code_list[0] if len(code_list) == 1 else f"[{','.join(code_list)}]"
 
 
-def compile_cuda(code, target_format="ptx", arch=None, options=None, path_target=None, verbose=False):
-    """Compile cuda code with NVCC from env.
-
-    Parameters
-    ----------
-    code : str
-        The cuda code.
-
-    target_format : str
-        The target format of nvcc compiler.
-
-    arch : str
-        The cuda architecture.
-
-    options : str or list of str
-        The additional options.
-
-    path_target : str, optional
-        Output file.
-
-    Return
-    ------
-    data : bytearray
-        The compiled output bytes.
-    """
+def compile_cuda(
+    code,
+    target_format="ptx",
+    arch=None,
+    options=None,
+    path_target=None,
+    verbose=False,
+    target: Target | None = None,
+):
+    """Compile cuda code with NVCC from env."""
     target_code = None
     if arch is None:
-        # If None, then it will use `tvm.target.Target.current().arch`.
-        target_arch, target_code = get_target_arch_and_code(Target.current(allow_none=True))
+        target_arch, target_code = get_target_arch_and_code(target)
         gencode_code = format_target_code_for_gencode(target_code)
         if gencode_code is None:
             arch = [f"-arch=sm_{target_arch}"]
@@ -140,7 +122,7 @@ def compile_cuda(code, target_format="ptx", arch=None, options=None, path_target
     if target_format not in ["cubin", "ptx", "fatbin"]:
         raise ValueError("target_format must be in cubin, ptx, fatbin")
 
-    pass_context = tvm.get_global_func("transform.GetCurrentPassContext")()
+    pass_context = PassContext.current()
     kernels_output_dir = pass_context.config.get("cuda.kernels_output_dir", None)
     temp_code, temp_target = _resolve_artifact_paths(temp, file_name, target_format, kernels_output_dir=kernels_output_dir)
 
@@ -204,7 +186,7 @@ def compile_cuda(code, target_format="ptx", arch=None, options=None, path_target
             out, _ = proc.communicate()
         except Exception:
             out = exc.output or b""
-        captured = py_str(out or b"")
+        captured = _py_str(out or b"")
         msg = f"NVCC compilation timed out after {timeout} seconds.\nCommand: {' '.join(cmd)}\nSource: {temp_code}\nTarget: {file_target}\n"
         if captured:
             msg += f"Output:\n{captured}\n"
@@ -212,10 +194,10 @@ def compile_cuda(code, target_format="ptx", arch=None, options=None, path_target
 
     if verbose:
         logger.info("NVCC compilation command: %s", " ".join(cmd))
-        logger.info("PTXAS verbose output:\n%s", py_str(out))
+        logger.info("PTXAS verbose output:\n%s", _py_str(out))
 
     if proc.returncode != 0:
-        msg = f"{code}\nCompilation error:\n{py_str(out)}\nCommand: {' '.join(cmd)}\n"
+        msg = f"{code}\nCompilation error:\n{_py_str(out)}\nCommand: {' '.join(cmd)}\n"
         if os.name == "nt":
             from tilelang.contrib.msvc import get_msvc_environment_error
 
@@ -271,26 +253,15 @@ def default_compile_options(compile_flags: list[str] | str | None = None) -> lis
     return options
 
 
-def get_ptx_from_source(code: str, compile_flags: list[str] | None = None, verbose: bool = False) -> str:
-    """
-    Compile CUDA C++ source to PTX using NVCC and return as text.
-
-    Parameters
-    ----------
-    code : str
-        CUDA C++ kernel source code.
-    compile_flags : Optional[List[str]]
-        Additional flags merged with defaults.
-    verbose : bool
-        Print NVCC output when True.
-
-    Returns
-    -------
-    str
-        PTX text.
-    """
+def get_ptx_from_source(
+    code: str,
+    compile_flags: list[str] | None = None,
+    verbose: bool = False,
+    target: Target | None = None,
+) -> str:
+    """Compile CUDA C++ source to PTX using NVCC and return as text."""
     opts = default_compile_options(compile_flags)
-    ptx_bytes = compile_cuda(code, target_format="ptx", options=opts, verbose=verbose)
+    ptx_bytes = compile_cuda(code, target_format="ptx", options=opts, verbose=verbose, target=target)
     try:
         return ptx_bytes.decode("utf-8")
     except Exception:
@@ -309,28 +280,15 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
-def get_sass_from_source(code: str, compile_flags: list[str] | None = None, verbose: bool = False) -> str:
-    """
-    Compile CUDA C++ source to CUBIN and disassemble to SASS.
-
-    Uses nvdisasm if available; otherwise falls back to cuobjdump.
-
-    Parameters
-    ----------
-    code : str
-        CUDA C++ kernel source code.
-    compile_flags : Optional[List[str]]
-        Additional flags merged with defaults.
-    verbose : bool
-        Print tool outputs when True.
-
-    Returns
-    -------
-    str
-        SASS text.
-    """
+def get_sass_from_source(
+    code: str,
+    compile_flags: list[str] | None = None,
+    verbose: bool = False,
+    target: Target | None = None,
+) -> str:
+    """Compile CUDA C++ source to CUBIN and disassemble to SASS."""
     opts = default_compile_options(compile_flags)
-    cubin_bytes = compile_cuda(code, target_format="cubin", options=opts, verbose=verbose)
+    cubin_bytes = compile_cuda(code, target_format="cubin", options=opts, verbose=verbose, target=target)
 
     # Write to a temp .cubin file
     with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tmp:
@@ -354,7 +312,7 @@ def get_sass_from_source(code: str, compile_flags: list[str] | None = None, verb
         for tool_name, cmd in tools_to_try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             out, _ = proc.communicate()
-            text = py_str(out)
+            text = _py_str(out)
             if verbose:
                 print(f"[{tool_name}] output:\n{text}")
             if proc.returncode == 0 and text.strip():
@@ -447,7 +405,7 @@ def get_cuda_version(cuda_path=None):
     cmd = [os.path.join(cuda_path, "bin", "nvcc"), "--version"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (out, _) = proc.communicate()
-    out = py_str(out)
+    out = _py_str(out)
     if proc.returncode == 0:
         release_line = [l for l in out.split("\n") if "release" in l][0]
         release_fields = [s.strip() for s in release_line.split(",")]
@@ -456,27 +414,14 @@ def get_cuda_version(cuda_path=None):
     raise RuntimeError("Cannot read cuda version file")
 
 
-@tvm_ffi.register_global_func("tvm.contrib.nvcc.get_compute_version", override=True)
 def get_target_compute_version(target=None):
     """Utility function to get compute capability of compilation target.
 
-    Looks for the target arch in three different places, first in the target input, then the
-    Target.current() scope, and finally the GPU device (if it exists).
-
-    Parameters
-    ----------
-    target : tvm.target.Target, optional
-        The compilation target
-
-    Returns
-    -------
-    compute_version : str
-        compute capability of a GPU (e.g. "8.6" or "9.0")
+    Looks for the target arch in the explicit target input, and falls back to
+    the GPU device (if it exists).
     """
-    # 1. input target object
-    # 2. Target.current()
-    target = target or Target.current()
-    if target and "arch" in target.attrs:
+    # 1. Explicit target object
+    if target is not None and "arch" in target.attrs:
         arch = str(target.attrs["arch"]).split("_")[1].rstrip("af")
         if len(arch) == 2:
             major, minor = arch
@@ -489,9 +434,9 @@ def get_target_compute_version(target=None):
         else:
             raise ValueError(f"Unsupported arch: {arch}")
 
-    # 3. GPU compute version
-    if tvm.cuda(0).exist:
-        return tvm.cuda(0).compute_version
+    # 2. GPU compute version
+    if tvm_tirx.cuda(0).exist:
+        return tvm_tirx.cuda(0).compute_version
 
     raise ValueError(
         "No CUDA architecture was specified or GPU detected. Specify it with a target config such as {'kind': 'cuda', 'arch': 'sm_90'}."
@@ -576,8 +521,8 @@ def have_tensorcore(compute_version=None, target=None):
         isn't specified.
     """
     if compute_version is None:
-        if tvm.cuda(0).exist:
-            compute_version = tvm.cuda(0).compute_version
+        if tvm_tirx.cuda(0).exist:
+            compute_version = tvm_tirx.cuda(0).compute_version
         else:
             if target is None or "arch" not in target.attrs:
                 warnings.warn(
@@ -586,10 +531,7 @@ def have_tensorcore(compute_version=None, target=None):
                     stacklevel=2,
                 )
                 return False
-            compute_version = target.attrs["arch"]
-            # Compute version will be in the form "sm_{major}{minor}"
-            major, minor = compute_version.split("_")[1]
-            compute_version = major + "." + minor
+            compute_version = get_target_compute_version(target)
     major, _ = parse_compute_version(compute_version)
     return major >= 7
 
@@ -603,7 +545,6 @@ def have_cudagraph():
         return False
 
 
-@tvm_ffi.register_global_func("tvm.contrib.nvcc.supports_bf16", override=True)
 def have_bf16(compute_version):
     """Either bf16 support is provided in the compute capability or not
 
@@ -616,7 +557,6 @@ def have_bf16(compute_version):
     return major >= 8
 
 
-@tvm_ffi.register_global_func("tvm.contrib.nvcc.supports_fp8", override=True)
 def have_fp8(compute_version):
     """Whether fp8 support is provided in the specified compute capability or not
 
@@ -633,7 +573,6 @@ def have_fp8(compute_version):
     return any(conditions)
 
 
-@tvm_ffi.register_global_func("tvm.contrib.nvcc.supports_tma", override=True)
 def have_tma(target):
     """Whether TMA support is provided in the specified compute capability or not
 

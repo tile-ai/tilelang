@@ -27,7 +27,7 @@ Two idiomatic TileLang patterns trigger this:
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm as tvm
+import tvm_tirx
 from tilelang.backend.target import determine_target
 
 
@@ -47,9 +47,9 @@ def persistent_matmul_primitive(
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(sm_num, threads=threads) as (block_id,):
             A_shared = T.alloc_shared((block_M, block_K), dtype)
@@ -89,9 +89,9 @@ def persistent_matmul_serial(
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(1, threads=threads) as _:
             A_shared = T.alloc_shared((block_M, block_K), dtype)
@@ -132,9 +132,9 @@ def persistent_matmul_serial_dynamic_bound(
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(1, threads=threads) as _:
             A_shared = T.alloc_shared((block_M, block_K), dtype)
@@ -177,9 +177,9 @@ def persistent_matmul_misaligned_k(
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(sm_num, threads=threads) as (block_id,):
             A_shared = T.alloc_shared((block_M, block_K), dtype)
@@ -227,9 +227,9 @@ def persistent_matmul_guarded_body(
 
     @T.prim_func
     def main(
-        A: T.Buffer((num_tiles, M, K), dtype),
-        B: T.Buffer((num_tiles, K, N), dtype),
-        C: T.Buffer((num_tiles, M, N), dtype),
+        A: T.Tensor((num_tiles, M, K), dtype),
+        B: T.Tensor((num_tiles, K, N), dtype),
+        C: T.Tensor((num_tiles, M, N), dtype),
     ):
         with T.Kernel(1, threads=threads) as (block_id,):
             A_shared = T.alloc_shared((M, block_K), dtype)
@@ -269,9 +269,9 @@ def shifted_mod_guard_matmul(
 
     @T.prim_func
     def main(
-        A: T.Buffer((num_tiles, M, K), dtype),
-        B: T.Buffer((num_tiles, K, N), dtype),
-        C: T.Buffer((num_tiles, M, N), dtype),
+        A: T.Tensor((num_tiles, M, K), dtype),
+        B: T.Tensor((num_tiles, K, N), dtype),
+        C: T.Tensor((num_tiles, M, N), dtype),
     ):
         with T.Kernel(1, threads=threads) as (block_id,):
             A_shared = T.alloc_shared((M, block_K), dtype)
@@ -323,9 +323,9 @@ def persistent_matmul_variable_stages(
 
     @T.prim_func
     def main(
-        A: T.Buffer((M, K), dtype),
-        B: T.Buffer((K, N), dtype),
-        C: T.Buffer((M, N), dtype),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
         with T.Kernel(sm_num, threads=threads) as (block_id,):
             A_shared = T.alloc_shared((block_M, block_K), dtype)
@@ -368,9 +368,9 @@ def persistent_matmul_guarded_deep_pipeline(
 
     @T.prim_func
     def main(
-        A: T.Buffer((num_tiles, M, K), dtype),
-        B: T.Buffer((num_tiles, K, N), dtype),
-        C: T.Buffer((num_tiles, M, N), dtype),
+        A: T.Tensor((num_tiles, M, K), dtype),
+        B: T.Tensor((num_tiles, K, N), dtype),
+        C: T.Tensor((num_tiles, M, N), dtype),
     ):
         with T.Kernel(1, threads=threads) as (block_id,):
             A_shared = T.alloc_shared((M, block_K), dtype)
@@ -391,9 +391,9 @@ def persistent_matmul_guarded_deep_pipeline(
 
 def _apply_ws_pass(func):
     func = func.with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     return tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
 
@@ -905,7 +905,7 @@ def producer_prelude_bind_before_outer_serial():
             C_l = T.alloc_fragment((64, 64), T.float32)
             k_off = T.alloc_local((1,), T.int32)
             k_off[0] = 1
-            shift = T.bind(k_off[0])
+            shift = k_off[0]
             for p in T.serial(2):
                 T.clear(C_l)
                 for k in T.Pipelined(4, num_stages=2):
@@ -951,7 +951,7 @@ def test_ws_shared_prelude_bind_keeps_the_original_local():
     """The bind stays in the shared prelude, so its local must not be cloned."""
     script = _apply_ws_pass(producer_prelude_bind_before_outer_serial())["main"].script()
     assert "tl_tiled_ws_applied" in script
-    assert "shift: T.int32 = k_off[0]" in script
+    assert "shift: T.let[T.int32] = k_off[0]" in script
     assert "k_off_producer_ws" not in script, "producer clone would never be initialized"
 
 
@@ -973,7 +973,7 @@ def test_ws_shared_prelude_bind_runs():
 def test_ws_pass_keeps_prelude_outside_outer_loop():
     script = _apply_ws_pass(prelude_before_outer_serial())["main"].script()
     assert "tl_tiled_ws_applied" in script
-    fill = script.index("T.fill(T.region(C_l[0, 0], 2, 64, 64), 7)")
+    fill = script.index("tl.tileop.fill(tl.region(C_l[0, 0], 2, 64, 64, ty=T.Ptr(T.void)), 7, ty=T.void)")
     assert fill < script.index("for p in range(2)")
 
 

@@ -5,10 +5,12 @@ from pathlib import Path
 
 import pytest
 import torch
+import tvm_ffi
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
+from tvm_tirx import ir
 
 
 def make_reducer(**kwargs):
@@ -20,22 +22,21 @@ def make_reducer(**kwargs):
 
 
 def infer_reducer(model="register-count", factory=make_reducer, **kwargs):
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
-    with target:
-        mod = tvm.IRModule({"main": factory(**kwargs)})
-        mod = tvm.tirx.transform.BindTarget(target)(mod)
-        mod = tl.transform.MaterializeKernelLaunch()(mod)
-        configs = {} if model is None else {"tl.layout_cost_model": model}
-        with tl.transform.PassContext(config=configs):
-            mod = tl.transform.LayoutInference()(mod)
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
+    mod = tvm_tirx.IRModule({"main": factory(**kwargs)})
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
+    mod = tl.transform.MaterializeKernelLaunch()(mod)
+    configs = {} if model is None else {"tl.layout_cost_model": model}
+    with tl.transform.PassContext(config=configs):
+        mod = tl.transform.LayoutInference()(mod)
     layouts = {}
 
     def visit(node):
-        if isinstance(node, tvm.tirx.SBlock):
-            for buffer, layout in node.annotations.get("layout_map", {}).items():
+        if isinstance(node, ir.RegionStmt) and node.op.name == "tl.kernel_root" and node.attrs is not None:
+            for buffer, layout in node.attrs.get("layout_map", {}).items():
                 layouts[buffer.name] = layout
 
-    tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, visit)
+    tvm_ffi.structural_walk(mod["main"].body, visit)
     return layouts
 
 

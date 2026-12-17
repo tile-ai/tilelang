@@ -8,10 +8,12 @@
 
 #include <tvm/target/target.h>
 
+#include "support/tl_export.h"
+
 namespace tvm {
 namespace tl {
 
-bool TargetIsCPU(Target target);
+TL_DLL bool TargetIsCPU(Target target);
 
 } // namespace tl
 } // namespace tvm

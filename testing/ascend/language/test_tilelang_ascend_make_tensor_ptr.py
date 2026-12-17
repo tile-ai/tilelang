@@ -3,6 +3,7 @@
 import pytest
 import torch
 import tilelang
+import tilelang.testing
 from tilelang.ascend import language as T
 
 
@@ -26,6 +27,7 @@ def _copy_from_pointer_table(output_table, guarded):
     return copy
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("output_table,guarded", [(False, False), (True, False), (False, True)], ids=["source", "both", "guarded-source"])
 def test_dma_from_pointer_tables(output_table, guarded):
     kernel = tilelang.compile(_copy_from_pointer_table(output_table, guarded), target="ascend")

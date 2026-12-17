@@ -7,7 +7,9 @@ import tilelang
 import tilelang.testing
 import tilelang.ascend.language as T
 from tilelang.ascend.language import simd as S
-from tilelang import tvm
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, tirx
 
 pytestmark = pytest.mark.pto
 
@@ -43,8 +45,8 @@ def test_explicit_simd_layout_preserves_loop_kind(with_lanes, automatic, serial_
     from tilelang.ascend import transform as ascend
     from tilelang.ascend.target import normalize_pto_target
 
-    mod = tvm.IRModule({"main": _kernel(mixed=True, automatic=automatic)})
-    mod = tvm.tirx.transform.BindTarget(normalize_pto_target("pto"))(mod)
+    mod = tvm_tirx.IRModule({"main": _kernel(mixed=True, automatic=automatic)})
+    mod = tirx.transform.BindTarget(normalize_pto_target("pto"))(mod)
     lowered = tilelang.transform.MaterializeKernelLaunch(
         lower_grid_binding=True,
         lower_thread_binding=False,
@@ -56,31 +58,32 @@ def test_explicit_simd_layout_preserves_loop_kind(with_lanes, automatic, serial_
     if not with_lanes or serial_wrapper:
 
         def prepare_vf(node):
-            if isinstance(node, tvm.tirx.SBlock) and node.name_hint == "SIMD_VF":
+            if node.attrs.get("tl.block_name") == "SIMD_VF":
                 body = node.body
                 if serial_wrapper:
-                    body = tvm.tirx.For(tvm.tirx.Var("repeat", "int32"), 0, 2, tvm.tirx.ForKind.SERIAL, body)
-                return tvm.tirx.SBlock(
-                    node.iter_vars,
-                    node.reads,
-                    node.writes,
-                    node.name_hint,
+                    body = ir.SeqStmt([ir.For(ir.Var("repeat", "int32"), 0, 2, 1, ir.ForKind.DEFAULT, body)])
+                new_attrs = {key: value for key, value in node.attrs.items() if with_lanes or key != "tl.simdvf_lanes"}
+                return ir.RegionStmt(
+                    node.op,
+                    node.args,
+                    node.body_params,
+                    ir.DictAttrs(new_attrs),
                     body,
-                    init=node.init,
-                    alloc_buffers=node.alloc_buffers,
-                    match_buffers=node.match_buffers,
-                    annotations={key: value for key, value in node.annotations.items() if with_lanes or key != "tl.simdvf_lanes"},
+                    node.result_vars,
+                    loc=node.loc,
                 )
+            return node
 
-        lowered = tvm.IRModule(
-            {"main": lowered["main"].with_body(tvm.tirx.stmt_functor.ir_transform(lowered["main"].body, None, prepare_vf, ["tirx.SBlock"]))}
+        lowered = tvm_tirx.IRModule(
+            {"main": lowered["main"].with_body(tvm_ffi.structural_map(lowered["main"].body, (ir.RegionStmt, prepare_vf)))}
         )
-    with normalize_pto_target("pto"):
-        result = ascend.AscendLayoutInference()(lowered)
-        ascend.VerifyParallelToPTO()(result)
+    result = ascend.AscendLayoutInference()(lowered)
+    ascend.VerifyParallelToPTO()(result)
     loops = []
-    tvm.tirx.stmt_functor.post_order_visit(
-        result["main"].body, lambda n: loops.append(n) if isinstance(n, tvm.tirx.For) and n.kind == tvm.tirx.ForKind.PARALLEL else None
+    tvm_ffi.structural_walk(
+        result["main"].body,
+        lambda n: loops.append(n) if isinstance(n, ir.For) and n.kind == ir.ForKind.PARALLEL else None,
+        order="post",
     )
     assert len(loops) == (3 if automatic else 2)
     for loop in loops:
@@ -106,12 +109,10 @@ def test_automatic_parallel_inside_explicit_simd_parallel_rejected(automatic_sib
                 for k in T.Parallel(128):
                     temp[k] = T.float32(3.0)
 
-    with normalize_pto_target("pto") as target:
-        mod = tvm.tirx.transform.BindTarget(target)(tvm.IRModule({"main": kernel}))
-        with pytest.raises(
-            tvm.error.InternalError, match="automatic T.Parallel nested inside an explicit SIMD T.Parallel.*not yet supported"
-        ):
-            ascend.VerifyParallelToPTO()(mod)
+    target = normalize_pto_target("pto")
+    mod = tirx.transform.BindTarget(target)(tvm_tirx.IRModule({"main": kernel}))
+    with pytest.raises(RuntimeError, match="automatic T.Parallel nested inside an explicit SIMD T.Parallel.*not yet supported"):
+        ascend.VerifyParallelToPTO()(mod)
 
 
 @tilelang.testing.requires_ascend
@@ -132,8 +133,8 @@ def test_fp32_explicit_and_automatic_units_keep_both_codegen_paths():
     from tilelang.ascend.target import normalize_pto_target
     from tilelang.engine.lower import lower
 
-    with normalize_pto_target("pto") as target:
-        source = lower(_kernel(automatic=True), target=target).kernel_source
+    target = normalize_pto_target("pto")
+    source = lower(_kernel(automatic=True), target=target).kernel_source
     assert "pto.vmi." in source
     assert "pto.vlds" in source
     assert "pto.vsts" in source

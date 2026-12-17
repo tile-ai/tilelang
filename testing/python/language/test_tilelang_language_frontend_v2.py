@@ -2,12 +2,13 @@ import tilelang
 import tilelang.language as T
 import torch
 import tilelang.testing
-import tvm
+import tvm_ffi
 import pytest
-from tvm.script.ir_builder.base import IRBuilderFrame
-from tvm.tirx.expr import IntImm, Var, Not, Or
-from tvm import tirx
-from tilelang.language.dtypes import _all_dtypes
+from tvm_tirx.script.ir_builder.base import IRBuilderFrame
+from tvm_tirx.ir import IntImm, Var
+from tvm_tirx.ir.prim import Not, Or
+from tvm_tirx import tirx
+from tilelang.language.dtypes import TaggedDType, _all_dtypes
 
 ALL_DTYPE_NAMES = tuple(_all_dtypes)
 
@@ -46,7 +47,7 @@ def test_argument():
 @pytest.mark.parametrize("name", ALL_DTYPE_NAMES, ids=ALL_DTYPE_NAMES)
 def test_expr(name):
     dtype = getattr(T, name)
-    assert isinstance(dtype, tvm.DataType), f"{dtype} is not tvm.DataType"
+    assert isinstance(dtype, (tvm_ffi.dtype, TaggedDType)), f"{dtype} is not tvm_ffi.dtype or TaggedDType"
     try:
         dtype(1.0)
         dtype()
@@ -117,30 +118,30 @@ def test_expr(name):
 def test_dtype_str_repr():
     @T.prim_func
     def test_str_repr():
-        buf_1 = T.alloc_buffer((1,), dtype=T.bool, scope="shared")  # noqa F841
-        buf_2 = T.alloc_buffer((1,), dtype=T.short, scope="shared")  # noqa F841
-        buf_3 = T.alloc_buffer((1,), dtype=T.int, scope="shared")  # noqa F841
-        buf_4 = T.alloc_buffer((1,), dtype=T.long, scope="shared")  # noqa F841
-        buf_5 = T.alloc_buffer((1,), dtype=T.half, scope="shared")  # noqa F841
-        buf_6 = T.alloc_buffer((1,), dtype=T.float, scope="shared")  # noqa F841
-        buf_7 = T.alloc_buffer((1,), dtype=T.long, scope="shared")  # noqa F841
-        buf_8 = T.alloc_buffer((1,), dtype=T.int8, scope="shared")  # noqa F841
-        buf_9 = T.alloc_buffer((1,), dtype=T.int16, scope="shared")  # noqa F841
-        buf_10 = T.alloc_buffer((1,), dtype=T.int32, scope="shared")  # noqa F841
-        buf_11 = T.alloc_buffer((1,), dtype=T.int64, scope="shared")  # noqa F841
-        buf_12 = T.alloc_buffer((1,), dtype=T.uint8, scope="shared")  # noqa F841
-        buf_13 = T.alloc_buffer((1,), dtype=T.uint16, scope="shared")  # noqa F841
-        buf_14 = T.alloc_buffer((1,), dtype=T.uint32, scope="shared")  # noqa F841
-        buf_15 = T.alloc_buffer((1,), dtype=T.uint64, scope="shared")  # noqa F841
-        buf_16 = T.alloc_buffer((1,), dtype=T.float8_e4m3fn, scope="shared")  # noqa F841
-        buf_17 = T.alloc_buffer((1,), dtype=T.float8_e4m3fnuz, scope="shared")  # noqa F841
-        buf_18 = T.alloc_buffer((1,), dtype=T.float8_e5m2, scope="shared")  # noqa F841
-        buf_19 = T.alloc_buffer((1,), dtype=T.float8_e5m2fnuz, scope="shared")  # noqa F841
-        buf_20 = T.alloc_buffer((1,), dtype=T.float8_e8m0fnu, scope="shared")  # noqa F841
-        buf_21 = T.alloc_buffer((1,), dtype=T.float16, scope="shared")  # noqa F841
-        buf_22 = T.alloc_buffer((1,), dtype=T.bfloat16, scope="shared")  # noqa F841
-        buf_23 = T.alloc_buffer((1,), dtype=T.float32, scope="shared")  # noqa F841
-        buf_24 = T.alloc_buffer((1,), dtype=T.float64, scope="shared")  # noqa F841
+        buf_1 = T.allocate((1,), dtype=T.bool, scope="shared")  # noqa F841
+        buf_2 = T.allocate((1,), dtype=T.short, scope="shared")  # noqa F841
+        buf_3 = T.allocate((1,), dtype=T.int, scope="shared")  # noqa F841
+        buf_4 = T.allocate((1,), dtype=T.long, scope="shared")  # noqa F841
+        buf_5 = T.allocate((1,), dtype=T.half, scope="shared")  # noqa F841
+        buf_6 = T.allocate((1,), dtype=T.float, scope="shared")  # noqa F841
+        buf_7 = T.allocate((1,), dtype=T.long, scope="shared")  # noqa F841
+        buf_8 = T.allocate((1,), dtype=T.int8, scope="shared")  # noqa F841
+        buf_9 = T.allocate((1,), dtype=T.int16, scope="shared")  # noqa F841
+        buf_10 = T.allocate((1,), dtype=T.int32, scope="shared")  # noqa F841
+        buf_11 = T.allocate((1,), dtype=T.int64, scope="shared")  # noqa F841
+        buf_12 = T.allocate((1,), dtype=T.uint8, scope="shared")  # noqa F841
+        buf_13 = T.allocate((1,), dtype=T.uint16, scope="shared")  # noqa F841
+        buf_14 = T.allocate((1,), dtype=T.uint32, scope="shared")  # noqa F841
+        buf_15 = T.allocate((1,), dtype=T.uint64, scope="shared")  # noqa F841
+        buf_16 = T.allocate((1,), dtype=T.float8_e4m3fn, scope="shared")  # noqa F841
+        buf_17 = T.allocate((1,), dtype=T.float8_e4m3fnuz, scope="shared")  # noqa F841
+        buf_18 = T.allocate((1,), dtype=T.float8_e5m2, scope="shared")  # noqa F841
+        buf_19 = T.allocate((1,), dtype=T.float8_e5m2fnuz, scope="shared")  # noqa F841
+        buf_20 = T.allocate((1,), dtype=T.float8_e8m0fnu, scope="shared")  # noqa F841
+        buf_21 = T.allocate((1,), dtype=T.float16, scope="shared")  # noqa F841
+        buf_22 = T.allocate((1,), dtype=T.bfloat16, scope="shared")  # noqa F841
+        buf_23 = T.allocate((1,), dtype=T.float32, scope="shared")  # noqa F841
+        buf_24 = T.allocate((1,), dtype=T.float64, scope="shared")  # noqa F841
 
 
 # not supported now
@@ -429,12 +430,12 @@ def test_buffer_slice_step():
     try:
 
         @T.prim_func
-        def prim_buffer_slice_step(A: T.Buffer((10,), T.int32), B: T.Buffer((5,), T.int32)):
+        def prim_buffer_slice_step(A: T.Tensor((10,), T.int32), B: T.Tensor((5,), T.int32)):
             with T.Kernel(1):
                 B[0:5:2] = A[0:10:2]
 
         raise AssertionError("Expect to report an error, buffer slice with step is not supported")
-    except RuntimeError:
+    except (RuntimeError, ValueError):
         pass
 
 

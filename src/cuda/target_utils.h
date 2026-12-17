@@ -6,34 +6,36 @@
 #ifndef TVM_TL_CUDA_TARGET_UTILS_H_
 #define TVM_TL_CUDA_TARGET_UTILS_H_
 
-#include <tvm/runtime/data_type.h>
+#include <tvm/ir/type.h>
 #include <tvm/target/target.h>
+
+#include "support/tl_export.h"
 
 namespace tvm {
 namespace tl {
 
-bool TargetIsCuda(Target target);
-bool TargetIsCuTeDSL(Target target);
+TL_DLL bool TargetIsCuda(Target target);
+TL_DLL bool TargetIsCuTeDSL(Target target);
 
-bool TargetIsVolta(Target target);
-bool TargetIsTuring(Target target);
-bool TargetIsAmpere(Target target);
-bool TargetIsHopper(Target target);
-bool TargetIsSm100(Target target);
-bool TargetIsSM120(Target target);
+TL_DLL bool TargetIsVolta(Target target);
+TL_DLL bool TargetIsTuring(Target target);
+TL_DLL bool TargetIsAmpere(Target target);
+TL_DLL bool TargetIsHopper(Target target);
+TL_DLL bool TargetIsSm100(Target target);
+TL_DLL bool TargetIsSM120(Target target);
 
-bool TargetCudaHasAsyncCopy(Target target);
-int TargetCudaGetWarpSize(Target target);
-bool TargetHasLdmatrix(Target target);
-bool TargetHasStmatrix(Target target, bool is_m16n8 = false);
-bool TargetHasTmem(Target target);
-bool TargetHasBulkCopy(Target target);
-bool TargetSupportsNamedBarrier(Target target);
-bool TargetSupportVectorize256(Target target);
-bool TargetHasSMVersionGE(Target target, int version);
+TL_DLL bool TargetCudaHasAsyncCopy(Target target);
+TL_DLL int TargetCudaGetWarpSize(Target target);
+TL_DLL bool TargetHasLdmatrix(Target target);
+TL_DLL bool TargetHasStmatrix(Target target, bool is_m16n8 = false);
+TL_DLL bool TargetHasTmem(Target target);
+TL_DLL bool TargetHasBulkCopy(Target target);
+TL_DLL bool TargetSupportsNamedBarrier(Target target);
+TL_DLL bool TargetSupportVectorize256(Target target);
+TL_DLL bool TargetHasSMVersionGE(Target target, int version);
 
-bool IsCudaVectorizableFP8(DataType dtype);
-bool IsCudaVectorizableCast(DataType from_ty, DataType target_ty);
+TL_DLL bool IsCudaVectorizableFP8(PrimType dtype);
+TL_DLL bool IsCudaVectorizableCast(PrimType from_ty, PrimType target_ty);
 
 } // namespace tl
 } // namespace tvm

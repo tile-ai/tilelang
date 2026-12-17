@@ -8,9 +8,10 @@ UB uses the dav-3510 default 248 KiB budget, plus reserves released by
 """
 
 import pytest
-from tilelang import tvm
+import tvm_tirx
+from tvm_tirx import ir, tirx
+
 from tilelang.ascend import transform
-from tvm import tirx
 
 UB_CAPACITY = 248 * 1024
 SIMT_VF_UB_CAPACITY = UB_CAPACITY - 32 * 1024
@@ -32,24 +33,21 @@ def module(buffers, body=None, contract=None, target="ascend", wrap=None, aiv=No
     for a target-less module, ``contract`` to attach ``tl.buffer_alias_map``, and
     ``aiv`` to attach ``tl.aiv_storage_map``.
     """
-    decls = [tirx.decl_buffer(shape, dtype, name=name, scope=scope) for name, shape, dtype, scope in buffers]
-    body = (
-        body
-        if body is not None
-        else tirx.SeqStmt([*[tirx.AllocBuffer(buffer) for buffer in decls], *[tirx.BufferStore(buffer, 0, [0]) for buffer in decls]])
-    )
+    decls = [tirx.Var(name, tirx.TensorType(shape, dtype, scope)) for name, shape, dtype, scope in buffers]
+    allocs = [ir.Bind(buf, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[buf.ty], ty=buf.ty)) for buf in decls]
+    body = body if body is not None else ir.SeqStmt([*allocs, *[ir.TensorStore(buf, [0], ir.const(0, buf.dtype)) for buf in decls]])
     if wrap is not None:
         body = wrap(body)
-    by_name = {buffer.name: buffer for buffer in decls}
+    by_name = {buf.name: buf for buf in decls}
+    attrs = {"global_symbol": "main"}
     if contract is not None:
-        table = {by_name[src].data: [by_name[dst].data for dst in dsts] for src, dsts in contract.items()}
-        body = tirx.AttrStmt(table, "tl.buffer_alias_map", 1, body)
+        attrs["tl.buffer_alias_map"] = {by_name[src]: [by_name[dst] for dst in dsts] for src, dsts in contract.items()}
     if aiv is not None:
-        body = tirx.AttrStmt({by_name[name].data: sid for name, sid in aiv.items()}, "tl.aiv_storage_map", 1, body)
-    func = tirx.PrimFunc([], body)
+        attrs["tl.aiv_storage_map"] = {by_name[name]: sid for name, sid in aiv.items()}
     if target is not None:
-        func = func.with_attr("target", tvm.target.Target(target))
-    return tvm.IRModule({"main": func})
+        attrs["target"] = tvm_tirx.target.Target(target)
+    func = tirx.Function([], body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body]), None, ir.DictAttrs(attrs))
+    return tvm_tirx.IRModule({"main": func})
 
 
 def run(mod, **kwargs):
@@ -57,7 +55,7 @@ def run(mod, **kwargs):
 
 
 def assert_overflow(mod, name, required, capacity, **kwargs):
-    with pytest.raises(tvm.error.InternalError) as error:
+    with pytest.raises(RuntimeError) as error:
         run(mod, **kwargs)
     message = str(error.value)
     assert f"{name} memory overflow" in message
@@ -88,7 +86,15 @@ def test_reuse_decides_the_verdict():
 def test_simt_vf_reserves_ub():
     """SIMT_VF parks its 32 KB thread context in the UB, lowering the limit."""
     buffers = [("ub0", (61440,), "int32", "shared.dyn")]  # 240 KB
-    assert_overflow(module(buffers, wrap=lambda body: tirx.SBlock([], [], [], "SIMT_VF", body)), "UB", 240 * 1024, SIMT_VF_UB_CAPACITY)
+    wrap_simt = lambda body: ir.RegionStmt(  # noqa: E731
+        ir.Op.get("tl.code_block"),
+        [],
+        [],
+        ir.DictAttrs({"tl.block_name": "SIMT_VF"}),
+        body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body]),
+        [],
+    )
+    assert_overflow(module(buffers, wrap=wrap_simt), "UB", 240 * 1024, SIMT_VF_UB_CAPACITY)
 
 
 def test_constant_floor_of_a_mixed_scope_is_fatal():
@@ -145,7 +151,7 @@ def _two_ub_copy_kernel(tile_elements, unlimit):
 
 def test_lowering_rejects_ub_overflow():
     """2 x 128 KB of UB: rejected by the planner instead of silently overflowing."""
-    with pytest.raises(tvm.error.InternalError, match="UB memory overflow"):
+    with pytest.raises(RuntimeError, match="UB memory overflow"):
         _two_ub_copy_kernel(32768, unlimit=False)
 
 
@@ -155,7 +161,7 @@ def test_lowering_fits_when_ub_is_small_enough():
 
 def test_unlimit_does_not_waive_the_physical_capacity():
     """unlimit only lifts the scheduling budget; the physical check still applies."""
-    with pytest.raises(tvm.error.InternalError, match="UB memory overflow"):
+    with pytest.raises(RuntimeError, match="UB memory overflow"):
         _two_ub_copy_kernel(32768, unlimit=True)
 
 
@@ -181,7 +187,7 @@ def _gm_ub_gm_copy(compile_flags=None):
 
 def test_vf_stack_reservation_changes_the_lowering_budget():
     """250 KiB exceeds 248 KiB and fits once the 6 KiB VF-stack reserve is released."""
-    with pytest.raises(tvm.error.InternalError) as error:
+    with pytest.raises(RuntimeError) as error:
         _gm_ub_gm_copy()
     message = str(error.value)
     assert "UB memory overflow" in message
@@ -197,7 +203,7 @@ def test_asc_reserved_ub_flag_releases_two_kib():
     buffers = [("ub0", (63744,), "int32", "shared.dyn")]  # 249 KiB
     mod = module(buffers)
     assert_overflow(mod, "UB", 249 * 1024, UB_CAPACITY)
-    with tvm.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-asc-reserved-ubuf"]}):
+    with tvm_tirx.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-asc-reserved-ubuf"]}):
         run(mod)
 
 
@@ -221,7 +227,7 @@ def test_pto_target_ignores_bisheng_ub_reserve_flags():
 
     buffers = [("ub0", (64000,), "int32", "shared.dyn")]  # 250 KiB
     pto_mod = module(buffers, target={"kind": "ascend", "keys": ["pto", "ascend"]})
-    with tvm.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-vf-stack-reserved-ubuf"]}):
+    with tvm_tirx.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-vf-stack-reserved-ubuf"]}):
         assert_overflow(pto_mod, "UB", 250 * 1024, UB_CAPACITY)
 
 
@@ -236,25 +242,32 @@ def test_autoschedule_handles_missing_and_non_ascend_targets():
     from testing.ascend._ir import copy, seq
     from testing.ascend.auto_schedule._scheduled_ir import unit
 
-    a = tirx.decl_buffer((4, 64), "float32", name="A")
-    c = tirx.decl_buffer((4, 64), "float32", name="C")
-    ub = tirx.decl_buffer((64,), "float32", name="ub", scope="shared.dyn")
+    a = tirx.Var("A", tirx.TensorType((4, 64), "float32", scope="global"))
+    c = tirx.Var("C", tirx.TensorType((4, 64), "float32", scope="global"))
+    ub = tirx.Var("ub", tirx.TensorType((64,), "float32", scope="shared.dyn"))
     i = tirx.Var("i", "int32")
-    loop = tirx.For(
+    loop = ir.For(
         i,
         0,
         4,
-        tirx.ForKind.SERIAL,
+        1,
+        ir.ForKind.DEFAULT,
         seq(
             unit(copy(a, ub, src_indices=[i, 0], src_shape=[1, 64]), core=0, cost=(1, 1)),
             unit(copy(ub, c, dst_indices=[i, 0], dst_shape=[1, 64]), core=0, cost=(1, 1)),
         ),
-        annotations={"num_stages": 2, "multi_buffer_eligible": [ub.data]},
+        annotations={"num_stages": 2, "multi_buffer_eligible": [ub]},
     )
-    root = tirx.SBlock([], [], [], "tilelang_root", unit(loop, core=None), alloc_buffers=[ub])
-    func = tirx.PrimFunc([a.data, c.data], tirx.SBlockRealize([], True, root), buffer_map={a.data: a, c.data: c}).with_attr(
-        "global_symbol", "main"
+    alloc_ub = ir.Bind(ub, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[ub.ty], ty=ub.ty))
+    root = ir.RegionStmt(
+        ir.Op.get("tl.kernel_root"),
+        [],
+        [],
+        ir.DictAttrs({"tl.block_name": "tilelang_root"}),
+        ir.SeqStmt([alloc_ub, unit(loop, core=None)]),
+        [],
     )
-    transform.AutoSchedule()(tvm.IRModule({"main": func}))
-    with pytest.raises(tvm.error.InternalError, match="requires an Ascend target"):
-        transform.AutoSchedule()(tvm.IRModule({"main": func.with_attr("target", tvm.target.Target("llvm"))}))
+    func = tirx.Function([a, c], ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))
+    transform.AutoSchedule()(tvm_tirx.IRModule({"main": func}))
+    with pytest.raises(RuntimeError, match="requires an Ascend target"):
+        transform.AutoSchedule()(tvm_tirx.IRModule({"main": func.with_attr("target", tvm_tirx.target.Target("llvm"))}))

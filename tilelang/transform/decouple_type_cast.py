@@ -2,102 +2,74 @@
 Decouple type cast vectorization constraints.
 
 When a vectorized loop has mixed-precision operations between local and memory
-buffers, the vectorization length would be constrained by the GCD of all
+tensors, the vectorization length would be constrained by the GCD of all
 involved dtypes.
 
-This pass decouples the constraints by inserting a local buffer as an
+This pass decouples the constraints by inserting a local tensor as an
 intermediate stage, allowing optimal vectorization for both computation and
 memory access.
 
-Mixed-precision is detected by the presence of Cast nodes in the loop body.
+Mixed-precision is detected by the presence of Cast nodes (or ``tl.cast`` calls)
+in the loop body.
 
-Two cases are handled:
-
-Case 1: local → memory (store to memory with mixed types)
----------------------------------------------------------
-Before:
-    for vec in T.vectorized(16):
-        b[vec] = T.cast(a_frag[vec], "float4_e2m1fn")
-
-After:
-    for vec in T.vectorized(16):
-        cast_buf[vec] = T.cast(a_frag[vec], "float4_e2m1fn")  # compute
-    for vec_copy in T.vectorized(16):
-        b[vec_copy] = cast_buf[vec_copy]                      # copy to memory
-
-Case 2: memory → local (load from memory with different dtype)
---------------------------------------------------------------
-Before:
-    for vec in T.vectorized(16):
-        a_frag[vec] = T.cast(b[vec], "float32")
-
-After:
-    for vec_copy in T.vectorized(16):
-        cast_buf[vec_copy] = b[vec_copy]                      # copy from memory
-    for vec in T.vectorized(16):
-        a_frag[vec] = T.cast(cast_buf[vec], "float32")        # compute
-
-The staging cast buffers together with the transformed loops are wrapped in
-an opaque block annotated with `lexical_alloc_scope`, so their allocations
-stay lexically scoped to the use site (see LowerOpaqueBlock / StorageRewrite)
-instead of being hoisted to the kernel entry.
+The staging cast tensors together with the transformed loops are wrapped in a
+``tl.lexical_alloc_scope`` region so their allocations stay lexically scoped to
+the use site (see StorageRewrite) instead of being hoisted to the kernel entry.
 """
 
 from __future__ import annotations
 
-from tvm import ir as tvm_ir
-from tvm import tirx
-from tvm.ir import Op
-from tvm.tirx import (
-    AllocBuffer,
-    Buffer,
-    BufferLoad,
-    BufferStore,
+import tvm_ffi
+from tvm_tirx import ir, sym, tirx
+from tvm_tirx.ir import (
+    Bind,
     Call,
-    Cast,
+    CallEffectKind,
+    Evaluate,
+    Expr,
     For,
     ForKind,
-    IfThenElse,
+    If,
     IntImm,
-    Bind,
-    Evaluate,
-    PrimFunc,
-    PyStmtExprVisitor,
-    SBlock,
-    SBlockRealize,
-    Select,
+    Op,
+    RegionStmt,
     SeqStmt,
     Stmt,
+    TensorLoad,
+    TensorStore,
     Var,
 )
-from tvm.tirx.stmt_functor import post_order_visit, substitute
-from tvm.tirx.transform import prim_func_pass
+from tvm_tirx.tirx import Cast, Function, Select, TensorType
+from tvm_tirx.tirx.transform import function_pass
 
-# Cache the Op for if_then_else to avoid repeated lookups
-_IF_THEN_ELSE_OP = Op.get("tirx.if_then_else")
-
-from tilelang.ir import get_stmt_span, stamp_stmt_spans
 from tilelang.utils.language import (
     is_fragment,
     is_global,
     is_local,
     is_local_var,
     is_shared,
+    substitute_vars as _substitute_vars,
+    unwrap_single_seq as _unwrap_single_seq,
+    var_used_in_expr as _expr_depends_on_var,
 )
 
+# Cache built-in Ops to avoid repeated lookups
+_IF_THEN_ELSE_OP = Op.get("prim.if_then_else")
+_ALLOC_TENSOR_OP = Op.get("tirx.alloc_tensor")
 
-def is_local_buffer(buffer: Buffer) -> bool:
-    """Check if a buffer is local/register-level."""
-    if buffer is None:
+
+def is_local_buffer(tensor: Var) -> bool:
+    """Check if a tensor variable is local/register-level."""
+    if tensor is None or not tirx.is_tensor_var(tensor):
         return False
-    return is_local(buffer) or is_fragment(buffer) or is_local_var(buffer)
+    return is_local(tensor) or is_fragment(tensor) or is_local_var(tensor)
 
 
-def is_global_or_shared_buffer(buffer: Buffer) -> bool:
-    """Check if a buffer is a global or shared buffer."""
-    if buffer is None:
+def is_global_or_shared_buffer(tensor: Var) -> bool:
+    """Check if a tensor variable is a global or shared tensor."""
+    if tensor is None or not tirx.is_tensor_var(tensor):
         return False
-    return is_global(buffer) or is_shared(buffer)
+    return is_global(tensor) or is_shared(tensor)
 
 
 # ---------------------------------------------------------------------------
@@ -105,124 +77,120 @@ def is_global_or_shared_buffer(buffer: Buffer) -> bool:
 # ---------------------------------------------------------------------------
 
 
-@tirx.functor.visitor
-class _CastFinder(PyStmtExprVisitor):
-    """Find Cast nodes in a statement, skipping indices and branch conditions.
-
-    A Cast that only appears inside an index or condition expression is not a
-    mixed-precision compute, so it should not trigger the decoupling
-    transformation.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.found = False
-
-    def visit_cast_(self, op: Cast) -> None:
-        self.found = True
-        self.visit_expr(op.value)
-
-    def visit_if_then_else_(self, op: IfThenElse) -> None:
-        self.visit_stmt(op.then_case)
-        if op.else_case is not None:
-            self.visit_stmt(op.else_case)
-
-    def visit_select_(self, op: Select) -> None:
-        self.visit_expr(op.true_value)
-        self.visit_expr(op.false_value)
-
-    def visit_call_(self, op: Call) -> None:
-        if op.op.same_as(_IF_THEN_ELSE_OP):
-            self.visit_expr(op.args[1])
-            self.visit_expr(op.args[2])
-        else:
-            for arg in op.args:
-                self.visit_expr(arg)
-
-    def visit_buffer_store_(self, op: BufferStore) -> None:
-        self.visit_expr(op.value)
-
-    def visit_buffer_load_(self, op: BufferLoad) -> None:
-        pass
-
-
 def _has_cast(stmt: Stmt) -> bool:
     """Check if a statement tree contains any Cast node outside of indices."""
-    finder = _CastFinder()
-    finder.visit_stmt(stmt)
-    return finder.found
-
-
-def _expr_depends_on_var(expr: tirx.PrimExpr, var: Var) -> bool:
-    """Check if an expression references the given Var."""
     found = False
 
-    def visitor(node) -> None:
+    def on_cast(op: Cast, visitor):
         nonlocal found
-        if isinstance(node, Var) and node.same_as(var):
-            found = True
+        found = True
+        return tvm_ffi.VisitInterrupt(True)
 
-    post_order_visit(expr, visitor)
+    def on_if(op: If, visitor):
+        res = visitor.visit(op.then_case)
+        if res is not None:
+            return res
+        if op.else_case is not None and len(op.else_case.seq) > 0:
+            return visitor.visit(op.else_case)
+        return None
+
+    def on_select(op: Select, visitor):
+        res = visitor.visit(op.true_value)
+        if res is not None:
+            return res
+        return visitor.visit(op.false_value)
+
+    def on_call(op: Call, visitor):
+        nonlocal found
+        if isinstance(op.op, Op) and op.op.name == "tl.cast":
+            found = True
+            return tvm_ffi.VisitInterrupt(True)
+        if op.op.same_as(_IF_THEN_ELSE_OP):
+            res = visitor.visit(op.args[1])
+            if res is not None:
+                return res
+            return visitor.visit(op.args[2])
+        for arg in op.args:
+            res = visitor.visit(arg)
+            if res is not None:
+                return res
+        return None
+
+    def on_store(op: TensorStore, visitor):
+        return visitor.visit(op.value)
+
+    def on_load(op: TensorLoad, visitor):
+        return None
+
+    tvm_ffi.structural_visit(
+        stmt,
+        [
+            (Cast, on_cast),
+            (If, on_if),
+            (Select, on_select),
+            (Call, on_call),
+            (TensorStore, on_store),
+            (TensorLoad, on_load),
+        ],
+    )
     return found
 
 
 # ---------------------------------------------------------------------------
-# Collection: gather all shared/global BufferStores and BufferLoads
+# Collection: gather all shared/global TensorStores and TensorLoads
 # ---------------------------------------------------------------------------
 
 
-@tirx.functor.visitor
-class MemoryAccessCollector(PyStmtExprVisitor):
-    """Collect shared/global BufferStore and BufferLoad nodes.
+def _collect_memory_accesses(stmt: Stmt, loop_var: Var) -> tuple[list[TensorStore], list[TensorLoad]]:
+    """Collect shared/global TensorStore and TensorLoad nodes.
 
-    Skips indices traversal so that index expressions (which may contain
-    BufferLoads to index buffers) do not pollute the result.
-
-    BufferLoads in if_then_else conditions are skipped because conditions
-    don't participate in the type-cast compute path.
-
-    BufferLoads whose indices do not depend on ``loop_var`` are skipped
-    because they are scalar accesses (e.g. ``b[0]``) that should remain
-    in the compute loop as broadcasts.
+    Skips index expressions and branch conditions. Skips TensorLoads whose
+    indices do not depend on ``loop_var`` (scalar broadcasts).
     """
+    stores: list[TensorStore] = []
+    loads: list[TensorLoad] = []
 
-    def __init__(self, loop_var: Var):
-        super().__init__()
-        self.loop_var = loop_var
-        self.stores: list[BufferStore] = []
-        self.loads: list[BufferLoad] = []
+    def on_store(op: TensorStore, visitor):
+        if is_global_or_shared_buffer(op.dest):
+            stores.append(op)
+        return visitor.visit(op.value)
 
-    def visit_buffer_store_(self, op: BufferStore) -> None:
-        if is_global_or_shared_buffer(op.buffer):
-            self.stores.append(op)
-        # Visit value but skip indices
-        self.visit_expr(op.value)
+    def on_load(op: TensorLoad, visitor):
+        if is_global_or_shared_buffer(op.source) and any(_expr_depends_on_var(idx, loop_var) for idx in op.indices):
+            loads.append(op)
+        return None
 
-    def visit_buffer_load_(self, op: BufferLoad) -> None:
-        # Skip loads whose indices do not depend on loop_var (scalar access).
-        # Collect ALL qualifying loads (even from the same buffer with different
-        # indices, e.g. a[i] and a[i+32]) so each gets its own cast buffer.
-        if is_global_or_shared_buffer(op.buffer) and any(_expr_depends_on_var(idx, self.loop_var) for idx in op.indices):
-            self.loads.append(op)
-        # Skip indices traversal
+    def on_if(op: If, visitor):
+        visitor.visit(op.then_case)
+        if op.else_case is not None and len(op.else_case.seq) > 0:
+            visitor.visit(op.else_case)
+        return None
 
-    def visit_if_then_else_(self, op: IfThenElse) -> None:
-        self.visit_stmt(op.then_case)
-        if op.else_case is not None:
-            self.visit_stmt(op.else_case)
+    def on_select(op: Select, visitor):
+        visitor.visit(op.true_value)
+        visitor.visit(op.false_value)
+        return None
 
-    def visit_select_(self, op: Select) -> None:
-        self.visit_expr(op.true_value)
-        self.visit_expr(op.false_value)
-
-    def visit_call_(self, op: Call) -> None:
+    def on_call(op: Call, visitor):
         if op.op.same_as(_IF_THEN_ELSE_OP):
-            # Skip condition (args[0]), only visit true/false values
-            self.visit_expr(op.args[1])
-            self.visit_expr(op.args[2])
+            visitor.visit(op.args[1])
+            visitor.visit(op.args[2])
         else:
             for arg in op.args:
-                self.visit_expr(arg)
+                visitor.visit(arg)
+        return None
+
+    tvm_ffi.structural_visit(
+        stmt,
+        [
+            (TensorStore, on_store),
+            (TensorLoad, on_load),
+            (If, on_if),
+            (Select, on_select),
+            (Call, on_call),
+        ],
+    )
+    return stores, loads
 
 
 # ---------------------------------------------------------------------------
@@ -230,26 +198,31 @@ class MemoryAccessCollector(PyStmtExprVisitor):
 # ---------------------------------------------------------------------------
 
 
-BindEnv = dict[Var, tirx.PrimExpr]
+BindEnv = dict[Var, Expr]
 
 
 def _substitute_bind_env(node, env: BindEnv):
     """Apply the current flat-Bind environment to a statement or expression."""
     result = node
     for var, replacement in env.items():
-        result = substitute(result, {var: replacement})
+        result = _substitute_vars(result, {var: replacement})
     return result
 
 
-def _normalize_flat_binds(stmt: Stmt, env: BindEnv) -> Stmt | None:
-    """Inline flat Bind statements according to sequential dominance.
+def _is_tensor_bind(stmt: Bind) -> bool:
+    if tirx.is_tensor_var(stmt.var):
+        return True
+    return isinstance(stmt.value, Call) and isinstance(stmt.value.op, Op) and stmt.value.op.same_as(_ALLOC_TENSOR_OP)
 
-    ``Bind`` no longer has a body. A bind in ``SeqStmt`` dominates only later
-    sibling statements, while binds inside a branch or nested loop do not escape
-    that scope. This normalization exposes hidden BufferLoad/Cast nodes to the
-    decoupling analysis without treating Bind as a tree-shaped LetStmt.
+
+def _normalize_flat_binds(stmt: Stmt, env: BindEnv) -> Stmt | None:
+    """Inline primitive flat Bind statements according to sequential dominance.
+
+    Tensor allocation/declaration Binds are preserved untouched.
     """
     if isinstance(stmt, Bind):
+        if _is_tensor_bind(stmt):
+            return _substitute_bind_env(stmt, env)
         env[stmt.var] = _substitute_bind_env(stmt.value, env)
         return None
 
@@ -262,44 +235,37 @@ def _normalize_flat_binds(stmt: Stmt, env: BindEnv) -> Stmt | None:
                 result.append(normalized)
         if not result:
             return None
-        normalized = SeqStmt(result) if len(result) > 1 else result[0]
-        stamp_stmt_spans(normalized, get_stmt_span(stmt))
-        return normalized
+        return SeqStmt(result, loc=stmt.loc) if len(result) > 1 else result[0]
 
-    if isinstance(stmt, IfThenElse):
+    if isinstance(stmt, If):
         condition = _substitute_bind_env(stmt.condition, env)
         then_case = _normalize_flat_binds(stmt.then_case, dict(env))
-        else_case = _normalize_flat_binds(stmt.else_case, dict(env)) if stmt.else_case else None
+        has_else = stmt.else_case is not None and len(stmt.else_case.seq) > 0
+        else_case = _normalize_flat_binds(stmt.else_case, dict(env)) if has_else else None
         normalized_else = None
-        if stmt.else_case:
-            normalized_else = else_case if else_case is not None else Evaluate(0)
-        normalized_if = IfThenElse(
+        if has_else:
+            normalized_else = else_case if else_case is not None else Evaluate(0, loc=stmt.loc)
+        return If(
             condition,
-            then_case if then_case is not None else Evaluate(0),
+            then_case if then_case is not None else Evaluate(0, loc=stmt.loc),
             normalized_else,
+            loc=stmt.loc,
         )
-        stamp_stmt_spans(normalized_if, get_stmt_span(stmt))
-        return normalized_if
 
     if isinstance(stmt, For):
         body = _normalize_flat_binds(stmt.body, dict(env))
-        new_for = For(
-            stmt.loop_var,
-            _substitute_bind_env(stmt.min, env),
-            _substitute_bind_env(stmt.extent, env),
-            stmt.kind,
-            body if body is not None else Evaluate(0),
-            stmt.thread_binding,
-            stmt.annotations,
+        return For(
+            stmt.var,
+            _substitute_bind_env(stmt.begin, env),
+            _substitute_bind_env(stmt.end, env),
             _substitute_bind_env(stmt.step, env),
+            stmt.kind,
+            body if body is not None else Evaluate(0, loc=stmt.loc),
+            stmt.annotations,
+            loc=stmt.loc,
         )
-        stamp_stmt_spans(new_for, get_stmt_span(stmt))
-        return new_for
 
-    result = _substitute_bind_env(stmt, env)
-    # `substitute` rebuilds any node referencing a bind var, dropping its span.
-    stamp_stmt_spans(result, get_stmt_span(stmt))
-    return result
+    return _substitute_bind_env(stmt, env)
 
 
 def normalize_flat_binds(stmt: Stmt) -> Stmt:
@@ -308,16 +274,17 @@ def normalize_flat_binds(stmt: Stmt) -> Stmt:
     return normalized if normalized is not None else stmt
 
 
-def extract_if_condition(stmt: Stmt) -> tuple[tirx.PrimExpr | None, Stmt]:
+def extract_if_condition(stmt: Stmt) -> tuple[Expr | None, Stmt]:
     """Combine leading guards without evaluating an inner guard eagerly."""
-    condition: tirx.PrimExpr | None = None
-    while isinstance(stmt, IfThenElse) and stmt.else_case is None:
-        condition = stmt.condition if condition is None else tirx.if_then_else(condition, stmt.condition, tirx.const(False, "bool"))
-        stmt = stmt.then_case
-    return condition, stmt
+    condition: Expr | None = None
+    cur = _unwrap_single_seq(stmt)
+    while isinstance(cur, If) and (cur.else_case is None or len(cur.else_case.seq) == 0):
+        condition = cur.condition if condition is None else tirx.if_then_else(condition, cur.condition, tirx.const(False, "bool"))
+        cur = _unwrap_single_seq(cur.then_case)
+    return condition, cur
 
 
-def _can_repeat_condition(condition: tirx.PrimExpr | None) -> bool:
+def _can_repeat_condition(condition: Expr | None) -> bool:
     """Only repeat guards that cannot observe or modify mutable state."""
     if condition is None:
         return True
@@ -325,358 +292,238 @@ def _can_repeat_condition(condition: tirx.PrimExpr | None) -> bool:
 
     def visit(node):
         nonlocal pure
-        if isinstance(node, BufferLoad):
+        if isinstance(node, TensorLoad):
             pure = False
-        elif isinstance(node, Call):
+            return tvm_ffi.VisitInterrupt(False)
+        if isinstance(node, Call):
             effect = node.op.get_attr("TCallEffectKind") if isinstance(node.op, Op) else None
-            if effect is None or int(effect) > tirx.CallEffectKind.Pure.value:
+            if effect is None or int(effect) > CallEffectKind.Pure.value:
                 pure = False
+                return tvm_ffi.VisitInterrupt(False)
+        return None
 
-    post_order_visit(condition, visit)
+    tvm_ffi.structural_walk(condition, visit)
     return pure
 
 
-# Cast entry: (original buffer, original indices, cast buffer)
-# Each unique (buffer, indices) pair gets its own entry, so that accesses
-# like a[i] and a[i+32] from the same buffer are handled correctly.
-CastEntry = tuple[Buffer, list[tirx.PrimExpr], Buffer]
+# Cast entry: (original tensor var, original indices, cast tensor var)
+CastEntry = tuple[Var, list[Expr], Var]
 
 
 def _buf_indices_match(
-    buf_a: Buffer,
-    indices_a: list[tirx.PrimExpr],
-    buf_b: Buffer,
-    indices_b: list[tirx.PrimExpr],
+    buf_a: Var,
+    indices_a: list[Expr],
+    buf_b: Var,
+    indices_b: list[Expr],
 ) -> bool:
-    """Check if two (buffer, indices) pairs refer to the same access pattern."""
+    """Check if two (tensor, indices) pairs refer to the same access pattern."""
     if not buf_a.same_as(buf_b):
         return False
     if len(indices_a) != len(indices_b):
         return False
-    return all(tvm_ir.structural_equal(a, b) for a, b in zip(indices_a, indices_b))
+    return all(tvm_ffi.structural_equal(a, b) for a, b in zip(indices_a, indices_b))
 
 
 def _find_cast_entry(
     entries: list[CastEntry],
-    buffer: Buffer,
-    indices: list[tirx.PrimExpr],
-) -> Buffer | None:
-    """Find the cast buffer for a given (buffer, indices) pair, or None."""
+    tensor: Var,
+    indices: list[Expr],
+) -> Var | None:
+    """Find the cast tensor for a given (tensor, indices) pair, or None."""
     for orig_buf, orig_indices, cast_buf in entries:
-        if _buf_indices_match(orig_buf, orig_indices, buffer, indices):
+        if _buf_indices_match(orig_buf, orig_indices, tensor, indices):
             return cast_buf
     return None
 
 
-# ---------------------------------------------------------------------------
-# Mutator
-# ---------------------------------------------------------------------------
+def _replace_access(stmt: Stmt, store_entries: list[CastEntry], load_entries: list[CastEntry], ordinal: Expr) -> Stmt:
+    """Replace memory TensorStores/TensorLoads with cast tensor accesses."""
 
-
-@tirx.functor.mutator
-class DecoupleTypeCastMutator(tirx.PyStmtExprMutator):
-    """Mutator that decouples type cast vectorization constraints.
-
-    This mutator transforms vectorized loops that have mixed-precision
-    operations (detected by the presence of Cast nodes) by inserting local
-    cache buffers as intermediate stages.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self._var_counter = 0
-
-    def _make_unique_name(self, base: str) -> str:
-        """Generate a unique name with incrementing counter."""
-        name = f"{base}"
-        if self._var_counter > 0:
-            name += f"_{self._var_counter}"
-        self._var_counter += 1
-        return name
-
-    def _make_for(self, original: For, new_body: Stmt) -> For:
-        """Create a new For node with updated body, preserving other attributes."""
-        new_for = For(
-            original.loop_var,
-            original.min,
-            original.extent,
-            original.kind,
-            new_body,
-            original.thread_binding,
-            original.annotations,
-            original.step,
-        )
-        stamp_stmt_spans(new_for, get_stmt_span(original))
-        return new_for
-
-    # ----- entry point for each For loop -----
-
-    def visit_for_(self, op: For) -> Stmt:
-        """Visit For nodes, transforming vectorized loops with mixed-type stores."""
-        # Recursively visit body to handle nested loops
-        new_body = self.visit_stmt(op.body)
-
-        # Only transform unit-step vectorized loops with static positive extent.
-        if op.kind != ForKind.VECTORIZED:
-            return self._make_for(op, new_body) if new_body is not op.body else op
-        if not isinstance(op.extent, IntImm) or op.extent.value <= 0:
-            return self._make_for(op, new_body) if new_body is not op.body else op
-        if op.step is not None and (not isinstance(op.step, IntImm) or op.step.value != 1):
-            return self._make_for(op, new_body) if new_body is not op.body else op
-
-        # Normalize flat Bind statements before all analysis. Bind is a
-        # sequential SSA definition, not a tree-shaped LetStmt with a body.
-        normalized_body = normalize_flat_binds(new_body)
-
-        # Check if the normalized body has any Cast nodes.
-        if not _has_cast(normalized_body):
-            return self._make_for(op, new_body) if new_body is not op.body else op
-
-        # Decoupling splits a single BufferStore value edge. Only leading
-        # guards can apply to every generated copy stage; compound statements
-        # and opaque Evaluate intrinsics have no such common store edge.
-        condition, root_stmt = extract_if_condition(normalized_body)
-        # Copy-in, compute, and copy-out each evaluate the guard. A memory
-        # read or effectful call need not return the same value at each stage.
-        if not isinstance(root_stmt, BufferStore) or not _can_repeat_condition(condition):
-            return self._make_for(op, new_body) if new_body is not op.body else op
-
-        # Collect all shared/global stores and loads
-        collector = MemoryAccessCollector(op.loop_var)
-        collector.visit_stmt(normalized_body)
-
-        if not collector.stores and not collector.loads:
-            # Cast exists but no memory access → nothing to decouple
-            return self._make_for(op, new_body) if new_body is not op.body else op
-
-        extent = op.extent
-
-        # Create cast entries for stores and loads
-        store_entries = self._create_cast_entries(collector.stores, extent)
-        # For loads, skip those already covered by a store entry (read-modify-write)
-        # by matching (buffer, indices). Loads with different indices from the same
-        # buffer still get their own cast buffer.
-        uncovered_loads = [ld for ld in collector.loads if _find_cast_entry(store_entries, ld.buffer, list(ld.indices)) is None]
-        load_entries = self._create_cast_entries(uncovered_loads, extent)
-
-        # Build copy-from-memory loops (before compute)
-        # For read-modify-write, reuse the store-side cast buffer for copy-from.
-        rmw_entries = [
-            entry
-            for entry in store_entries
-            if any(_buf_indices_match(entry[0], entry[1], ld.buffer, list(ld.indices)) for ld in collector.loads)
-        ]
-        copy_from_loops = self._create_copy_loops(
-            op,
-            load_entries + rmw_entries,
-            direction="from_memory",
-            condition=condition,
-        )
-
-        # Build compute loop: replace stores and loads in the normalized body
-        # so that indices match what the collector saw (Bind vars are expanded).
-        # For RMW (a load whose (buffer, indices) matches a store entry), the load
-        # must be rewritten to the *same* cast buffer the store writes to, so we
-        # feed both store and load entries into the load-replacement table.
-        load_replacement_entries = store_entries + load_entries
-        compute_body = normalized_body
-        if store_entries or load_entries:
-            compute_body = self._replace_access(compute_body, store_entries, load_replacement_entries, op.loop_var - op.min)
-        compute_loop = self._make_vectorized_loop(op, compute_body)
-
-        # Build copy-to-memory loops (after compute)
-        copy_to_loops = self._create_copy_loops(
-            op,
-            store_entries,
-            direction="to_memory",
-            condition=condition,
-        )
-
-        # Combine: copy-from → compute → copy-to
-        all_stmts = copy_from_loops + [compute_loop] + copy_to_loops
-        result: Stmt = SeqStmt(all_stmts) if len(all_stmts) > 1 else all_stmts[0]
-
-        # Wrap with buffer declarations and allocations
-        result = self._wrap_with_allocations(result, store_entries + load_entries)
-
-        # The replacement subtree inherits the original loop's span. Nodes
-        # already stamped above (compute loop, normalized body) keep their own
-        # spans; the staging copies and the alloc-scope wrapper get stamped too.
-        stamp_stmt_spans(result, get_stmt_span(op))
-        return result
-
-    # ----- helpers -----
-
-    def _create_cast_entries(self, accesses: list[BufferStore | BufferLoad], extent: tirx.PrimExpr) -> list[CastEntry]:
-        """Create local cast buffers for memory accesses.
-
-        Each unique (buffer, indices) pair gets its own cast buffer.
-        """
-        entries: list[CastEntry] = []
-
-        for access in accesses:
-            indices = list(access.indices)
-            if _find_cast_entry(entries, access.buffer, indices) is not None:
-                continue
-
-            cache_name = self._make_unique_name(f"{access.buffer.name}_local_cast")
-            cast_buffer = tirx.decl_buffer(
-                shape=(extent,),
-                dtype=access.buffer.dtype,
-                name=cache_name,
-                scope="local",
-            )
-            entries.append((access.buffer, indices, cast_buffer))
-
-        return entries
-
-    def _make_vectorized_loop(self, original: For, body: Stmt) -> For:
-        """Create a vectorized For loop based on the original."""
-        new_for = For(
-            original.loop_var,
-            original.min,
-            original.extent,
-            ForKind.VECTORIZED,
-            body,
-            original.thread_binding,
-            original.annotations,
-            original.step,
-        )
-        stamp_stmt_spans(new_for, get_stmt_span(original))
-        return new_for
-
-    def _create_copy_loops(
-        self,
-        op: For,
-        entries: list[CastEntry],
-        direction: str,
-        condition: tirx.PrimExpr | None = None,
-    ) -> list[For]:
-        """Create vectorized copy loops between memory and cast buffers.
-
-        direction: "to_memory" (cast → memory) or "from_memory" (memory → cast).
-        """
-        copy_loops: list[For] = []
-
-        for orig_buffer, orig_indices, cast_buffer in entries:
-            # vectorized loop only has one iteration variable,
-            # so we use the same name for the copy variable
-            copy_var = Var(f"{op.loop_var.name}_copy", op.loop_var.dtype)
-
-            # Substitute loop_var with copy_var in original indices
-            new_indices = [substitute(idx, {op.loop_var: copy_var}) for idx in orig_indices]
-            ordinal = copy_var - op.min
-
-            if direction == "to_memory":
-                copy_store: Stmt = BufferStore(
-                    orig_buffer,
-                    BufferLoad(cast_buffer, [ordinal]),
-                    new_indices,
-                )
-            else:
-                copy_store = BufferStore(
-                    cast_buffer,
-                    BufferLoad(orig_buffer, new_indices),
-                    [ordinal],
-                )
-
-            # Wrap with condition if present
-            if condition is not None:
-                new_condition = substitute(condition, {op.loop_var: copy_var})
-                copy_store = IfThenElse(new_condition, copy_store, None)
-
-            copy_loop = For(
-                copy_var,
-                op.min,
-                op.extent,
-                ForKind.VECTORIZED,
-                copy_store,
-                op.thread_binding,
-                op.annotations,
-                op.step,
-            )
-            copy_loops.append(copy_loop)
-
-        return copy_loops
-
-    def _wrap_with_allocations(self, body: Stmt, entries: list[CastEntry]) -> Stmt:
-        """Wrap statement with buffer allocations inside a lexical alloc scope.
-
-        The cast buffers are tiny per-site staging arrays. Placing them in an
-        opaque block annotated with `lexical_alloc_scope` makes LowerOpaqueBlock
-        materialize a scope boundary, so StorageRewrite keeps the allocations
-        next to their use site instead of hoisting them to the kernel entry,
-        and codegen emits a `{ ... }` scope with the declarations inside.
-        """
-        if not entries:
-            return body
-        alloc_stmts: list[Stmt] = [AllocBuffer(cast_buffer) for _, _, cast_buffer in entries]
-        alloc_stmts.append(body)
-        block = SBlock(
-            iter_vars=[],
-            reads=[],
-            writes=[],
-            name_hint="decoupled_cast",
-            body=SeqStmt(alloc_stmts),
-            annotations={"lexical_alloc_scope": 1},
-        )
-        return SBlockRealize([], True, block)
-
-    def _replace_access(self, stmt: Stmt, store_entries: list[CastEntry], load_entries: list[CastEntry], ordinal: tirx.PrimExpr) -> Stmt:
-        """Replace memory accesses with cast buffer accesses."""
-        replacer = AccessReplacer(store_entries, load_entries, ordinal)
-        return replacer.visit_stmt(stmt)
-
-
-@tirx.functor.mutator
-class AccessReplacer(tirx.PyStmtExprMutator):
-    """Mutator to replace memory BufferStores/BufferLoads with cast buffer accesses.
-
-    Matches by both buffer and indices (structural equality) so that accesses
-    like a[i] and a[i+32] from the same buffer map to different cast buffers.
-    """
-
-    def __init__(self, store_entries: list[CastEntry], load_entries: list[CastEntry], ordinal: tirx.PrimExpr):
-        super().__init__()
-        self.store_entries = store_entries
-        self.load_entries = load_entries
-        self.ordinal = ordinal
-
-    def visit_buffer_store_(self, op: BufferStore) -> Stmt:
-        new_value = self.visit_expr(op.value)
-        cast_buf = _find_cast_entry(self.store_entries, op.buffer, list(op.indices))
+    def on_store(op: TensorStore, mutator):
+        new_value = mutator.mutate(op.value)
+        cast_buf = _find_cast_entry(store_entries, op.dest, list(op.indices))
         if cast_buf is not None:
-            return BufferStore(cast_buf, new_value, [self.ordinal])
-        if new_value is not op.value:
-            return BufferStore(op.buffer, new_value, list(op.indices))
+            return TensorStore(cast_buf, [ordinal], new_value, loc=op.loc)
+        if not new_value.same_as(op.value):
+            return TensorStore(op.dest, list(op.indices), new_value, loc=op.loc)
         return op
 
-    def visit_buffer_load_(self, op: BufferLoad) -> tirx.PrimExpr:
-        cast_buf = _find_cast_entry(self.load_entries, op.buffer, list(op.indices))
+    def on_load(op: TensorLoad, mutator):
+        cast_buf = _find_cast_entry(load_entries, op.source, list(op.indices))
         if cast_buf is not None:
-            return BufferLoad(cast_buf, [self.ordinal])
+            return TensorLoad(cast_buf, [ordinal], loc=op.loc)
         return op
+
+    return tvm_ffi.structural_mutate(
+        stmt,
+        [
+            (TensorStore, on_store),
+            (TensorLoad, on_load),
+        ],
+    )
 
 
 def DecoupleTypeCast():
-    """Create a TVM pass that decouples type cast vectorization constraints.
+    """Create a TIRx pass that decouples type cast vectorization constraints.
 
-    This pass inserts a local buffer as an intermediate stage for vectorized
+    This pass inserts a local tensor as an intermediate stage for vectorized
     loops where the body contains Cast nodes (mixed-precision operations).
 
-    This allows optimal vectorization for both computation and memory access.
-
-    Note:
-        This pass must be applied before VectorizeLoop and StorageRewrite passes,
-        while the IR still uses BufferLoad/BufferStore (not tvm_access_ptr).
-
     Returns:
-        A TVM PrimFunc pass.
+        A TIRx Function pass.
     """
 
-    def pass_fn(func: PrimFunc, mod, ctx) -> PrimFunc:
-        mutator = DecoupleTypeCastMutator()
-        new_body = mutator.visit_stmt(func.body)
-        return func.with_body(new_body, span=func.span)
+    def pass_fn(func: Function, mod, ctx) -> Function:
+        var_counter = 0
 
-    return prim_func_pass(pass_fn, opt_level=0, name="tl.DecoupleTypeCast")
+        def make_unique_name(base: str) -> str:
+            nonlocal var_counter
+            name = f"{base}"
+            if var_counter > 0:
+                name += f"_{var_counter}"
+            var_counter += 1
+            return name
+
+        def make_for(original: For, new_body: Stmt) -> For:
+            return For(
+                original.var,
+                original.begin,
+                original.end,
+                original.step,
+                original.kind,
+                new_body,
+                original.annotations,
+                loc=original.loc,
+            )
+
+        def create_cast_entries(accesses: list[TensorStore | TensorLoad], extent: IntImm) -> list[CastEntry]:
+            entries: list[CastEntry] = []
+            for access in accesses:
+                tensor = access.dest if isinstance(access, TensorStore) else access.source
+                indices = list(access.indices)
+                if _find_cast_entry(entries, tensor, indices) is not None:
+                    continue
+                cache_name = make_unique_name(f"{tensor.name}_local_cast")
+                cast_tensor = Var(cache_name, TensorType((extent,), tensor.dtype, "local"))
+                entries.append((tensor, indices, cast_tensor))
+            return entries
+
+        def create_copy_loops(
+            op: For,
+            entries: list[CastEntry],
+            direction: str,
+            condition: Expr | None = None,
+        ) -> list[For]:
+            copy_loops: list[For] = []
+            for orig_tensor, orig_indices, cast_tensor in entries:
+                copy_var = Var(f"{op.var.name}_copy", op.var.ty)
+                new_indices = [_substitute_vars(idx, {op.var: copy_var}) for idx in orig_indices]
+                ordinal = copy_var - op.begin
+
+                if direction == "to_memory":
+                    copy_store: Stmt = TensorStore(
+                        orig_tensor,
+                        new_indices,
+                        TensorLoad(cast_tensor, [ordinal], loc=op.loc),
+                        loc=op.loc,
+                    )
+                else:
+                    copy_store = TensorStore(
+                        cast_tensor,
+                        [ordinal],
+                        TensorLoad(orig_tensor, new_indices, loc=op.loc),
+                        loc=op.loc,
+                    )
+
+                if condition is not None:
+                    new_condition = _substitute_vars(condition, {op.var: copy_var})
+                    copy_store = If(new_condition, [copy_store], None, loc=op.loc)
+
+                copy_loop = For(
+                    copy_var,
+                    op.begin,
+                    op.end,
+                    op.step,
+                    ForKind.VECTORIZED,
+                    [copy_store],
+                    op.annotations,
+                    loc=op.loc,
+                )
+                copy_loops.append(copy_loop)
+            return copy_loops
+
+        def wrap_with_allocations(body: Stmt, entries: list[CastEntry], loc) -> Stmt:
+            if not entries:
+                return body
+            alloc_stmts: list[Stmt] = [
+                Bind(cast_tensor, Call(_ALLOC_TENSOR_OP, [], attrs=ir.DictAttrs({}), ty_args=[cast_tensor.ty], loc=loc), loc=loc)
+                for _, _, cast_tensor in entries
+            ]
+            if isinstance(body, SeqStmt):
+                alloc_stmts.extend(body.seq)
+            else:
+                alloc_stmts.append(body)
+            return RegionStmt(Op.get("tl.lexical_alloc_scope"), [], [], None, alloc_stmts, loc=loc)
+
+        def on_for(op: For, mutator) -> Stmt:
+            new_body = mutator.mutate(op.body)
+
+            # Only transform unit-step vectorized loops with static positive extent.
+            if op.kind != ForKind.VECTORIZED:
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+            extent_expr = sym.Analyzer().simplify(op.end - op.begin)
+            if not isinstance(extent_expr, IntImm):
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+            extent_val = int(extent_expr.value)
+            if extent_val <= 0:
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+            if not isinstance(op.step, IntImm) or int(op.step.value) != 1:
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+
+            normalized_body = normalize_flat_binds(new_body)
+            if not _has_cast(normalized_body):
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+
+            condition, root_stmt = extract_if_condition(normalized_body)
+            if not isinstance(root_stmt, TensorStore) or not _can_repeat_condition(condition):
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+
+            stores, loads = _collect_memory_accesses(normalized_body, op.var)
+            if not stores and not loads:
+                return make_for(op, new_body) if not new_body.same_as(op.body) else op
+
+            extent = ir.IntImm(op.var.ty.dtype, extent_val)
+            store_entries = create_cast_entries(stores, extent)
+            uncovered_loads = [ld for ld in loads if _find_cast_entry(store_entries, ld.source, list(ld.indices)) is None]
+            load_entries = create_cast_entries(uncovered_loads, extent)
+
+            rmw_entries = [
+                entry for entry in store_entries if any(_buf_indices_match(entry[0], entry[1], ld.source, list(ld.indices)) for ld in loads)
+            ]
+            copy_from_loops = create_copy_loops(op, load_entries + rmw_entries, direction="from_memory", condition=condition)
+
+            load_replacement_entries = store_entries + load_entries
+            compute_body = normalized_body
+            if store_entries or load_entries:
+                compute_body = _replace_access(compute_body, store_entries, load_replacement_entries, op.var - op.begin)
+            compute_loop = For(
+                op.var,
+                op.begin,
+                op.end,
+                op.step,
+                ForKind.VECTORIZED,
+                compute_body,
+                op.annotations,
+                loc=op.loc,
+            )
+
+            copy_to_loops = create_copy_loops(op, store_entries, direction="to_memory", condition=condition)
+
+            all_stmts: list[Stmt] = copy_from_loops + [compute_loop] + copy_to_loops
+            result: Stmt = SeqStmt(all_stmts, loc=op.loc) if len(all_stmts) > 1 else all_stmts[0]
+            return wrap_with_allocations(result, store_entries + load_entries, op.loc)
+
+        new_body = tvm_ffi.structural_mutate(func.body, (For, on_for))
+        return func.with_body(new_body, loc=func.loc)
+
+    return function_pass(pass_fn, opt_level=0, name="tl.DecoupleTypeCast")

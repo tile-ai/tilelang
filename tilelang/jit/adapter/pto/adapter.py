@@ -7,16 +7,19 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
-from tvm import arith, tirx
-from tvm.target import Target
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, sym, tirx
+from tvm_tirx.target import Target
 from tilelang_pto_wrapper import PTOKernelWrapper
 
-from tilelang import tvm
 from tilelang.backend.target import determine_target
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
 from tilelang.jit.adapter.utils import get_output_scalar_dim_map
-from tilelang.utils.language import prim_expr_equal, retrieve_func_from_module
+from tilelang.language.dtypes import dtype as tl_dtype
+from tilelang.language.utils import get_tensor_strides
+from tilelang.utils.language import retrieve_func_from_module
 
 from .libgen import PTOLibraryGenerator
 from .wrapper import TLPTOWrapper
@@ -46,12 +49,12 @@ def _device_providers():
 
 def is_symbolic_expr(expr) -> bool:
     """Check if the expression is a symbolic expression.
-    A symbolic expression can be a simple tvm.Var, or an tvm.PrimExpr containing tvm.Var.
+    A symbolic expression can be a simple ir.Var, or an ir.Expr containing ir.Var.
     """
-    return not isinstance(expr, tirx.IntImm) and isinstance(expr, tirx.PrimExpr)
+    return not isinstance(expr, ir.IntImm) and isinstance(expr, ir.Expr)
 
 
-def _storage_pack_factor(dtype: tvm.DataType) -> int:
+def _storage_pack_factor(dtype: tvm_ffi.dtype) -> int:
     """Return the number of PTO logical values stored in one Torch element."""
     # Bool uses one byte per value. Only int4/uint4 and FP4 use packed storage.
     dtype_name = str(dtype).removeprefix("torch.")
@@ -66,8 +69,8 @@ def _storage_pack_factor(dtype: tvm.DataType) -> int:
     return storage_bits // logical_bits
 
 
-def _accepted_storage_dtypes(dtype: tvm.DataType) -> torch.dtype | tuple[torch.dtype, ...]:
-    torch_dtype = dtype.as_torch()
+def _accepted_storage_dtypes(dtype: tvm_ffi.dtype) -> torch.dtype | tuple[torch.dtype, ...]:
+    torch_dtype = tl_dtype(dtype).as_torch()
     if _storage_pack_factor(dtype) > 1 and torch_dtype != torch.int8:
         return (torch_dtype, torch.int8)
     return torch_dtype
@@ -81,9 +84,9 @@ class PTOKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int] | int | None,
         target: str | dict[str, object] | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
-        host_mod: tvm.IRModule | None = None,
-        device_mod: tvm.IRModule | None = None,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
+        host_mod: tvm_tirx.IRModule | None = None,
+        device_mod: tvm_tirx.IRModule | None = None,
         device_kernel_source: str | None = None,
         verbose: bool = False,
         pass_configs: dict[str, Any] | None = None,
@@ -112,7 +115,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int] | int | None,
         target: str | dict[str, object] | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -133,8 +136,8 @@ class PTOKernelAdapter(BaseKernelAdapter):
         """Prepare the same argument metadata for fresh and cached kernels."""
         self.params = params
         self.result_idx = self._legalize_result_idx(result_idx)
-        if isinstance(func_or_mod, tirx.PrimFunc):
-            self.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
+        if isinstance(func_or_mod, tirx.Function):
+            self.ir_module = tvm_tirx.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             self.ir_module = func_or_mod
         self.target = Target(determine_target(target))
@@ -183,7 +186,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
         self.runtime_wrapper.set_ptr_map(self.ptr_map)
         self._post_init()
 
-    def _process_dynamic_symbolic(self) -> dict[tirx.Var, tuple[int, int, int, int]]:
+    def _process_dynamic_symbolic(self) -> dict[ir.Var, tuple[int, int, int, int]]:
         """Extract information about dynamic shapes from the TIR function.
 
         Maps symbolic variables to their corresponding (id, buffer_index, dimension, storage_scale)
@@ -198,7 +201,6 @@ class PTOKernelAdapter(BaseKernelAdapter):
 
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         dynamic_symbolic_map = {}
         # Inputs are visited first. An output's shape is resolved from these entries
         # while that output is being allocated, so a dimension mentioned by both an
@@ -208,18 +210,16 @@ class PTOKernelAdapter(BaseKernelAdapter):
         ordered += [i for i in range(len(params)) if i in self.result_idx]
         for i in ordered:
             param = params[i]
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                for j, shape in enumerate(buffer.shape):
-                    if isinstance(shape, tirx.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
-                        dynamic_symbolic_map[shape] = (0, i, j, shape_scale(buffer, j))
+            if tirx.is_tensor_var(param):
+                for j, shape in enumerate(param.shape):
+                    if isinstance(shape, ir.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
+                        dynamic_symbolic_map[shape] = (0, i, j, shape_scale(param, j))
         for i in ordered:
             param = params[i]
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                stride_scale = _storage_pack_factor(buffer.dtype)
-                for j, stride in enumerate(buffer.strides):
-                    if isinstance(stride, tirx.Var) and (stride not in dynamic_symbolic_map) and (stride not in params):
+            if tirx.is_tensor_var(param):
+                stride_scale = _storage_pack_factor(param.dtype)
+                for j, stride in enumerate(get_tensor_strides(param)):
+                    if isinstance(stride, ir.Var) and (stride not in dynamic_symbolic_map) and (stride not in params):
                         dynamic_symbolic_map[stride] = (1, i, j, stride_scale)
         return dynamic_symbolic_map
 
@@ -235,27 +235,25 @@ class PTOKernelAdapter(BaseKernelAdapter):
 
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         sources: dict[str, list[tuple[int, int, int]]] = {}
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                stride_scale = _storage_pack_factor(buffer.dtype)
-                for j, dim in enumerate(buffer.shape):
-                    if isinstance(dim, tirx.Var) and dim not in params:
+            if tirx.is_tensor_var(param):
+                stride_scale = _storage_pack_factor(param.dtype)
+                for j, dim in enumerate(param.shape):
+                    if isinstance(dim, ir.Var) and dim not in params:
                         key = str(dim)
                         if key not in sources:
                             sources[key] = []
-                        sources[key].append((i, j, shape_scale(buffer, j)))
-                for j, stride in enumerate(buffer.strides):
-                    if isinstance(stride, tirx.Var) and stride not in params:
+                        sources[key].append((i, j, shape_scale(param, j)))
+                for j, stride in enumerate(get_tensor_strides(param)):
+                    if isinstance(stride, ir.Var) and stride not in params:
                         key = str(stride)
                         if key not in sources:
                             sources[key] = []
                         sources[key].append((i, j, stride_scale))
         return sources
 
-    def _process_scalar_param_vars(self) -> list[tirx.Var | None]:
+    def _process_scalar_param_vars(self) -> list[ir.Var | None]:
         """Map scalar params to their TIR vars, None elsewhere.
 
         Stride expressions may reference explicit scalar params, which are
@@ -263,29 +261,25 @@ class PTOKernelAdapter(BaseKernelAdapter):
         values directly at launch.
         """
         func = self.prim_func
-        buffer_map = func.buffer_map
-        scalar_param_vars: list[tirx.Var | None] = []
+        scalar_param_vars: list[ir.Var | None] = []
         for param in func.params:
-            if param not in buffer_map and param.dtype != "handle":
+            if not tirx.is_tensor_var(param) and isinstance(param.ty, ir.PrimType):
                 scalar_param_vars.append(param)
             else:
                 scalar_param_vars.append(None)
         return scalar_param_vars
 
-    def _process_buffer_dtype(self) -> dict[tirx.Var, tuple[int, torch.dtype | tuple[torch.dtype, ...]]]:
+    def _process_buffer_dtype(self) -> dict[str, tuple[int, torch.dtype | tuple[torch.dtype, ...]]]:
         """Extract information about buffer dtypes from the TIR function.
 
         Maps buffer variables to their corresponding dtypes.
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         buffer_dtype_map = {}
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                name, dtype = buffer.name, buffer.dtype
-                buffer_dtype_map[name] = (i, _accepted_storage_dtypes(dtype))
+            if tirx.is_tensor_var(param):
+                buffer_dtype_map[param.name] = (i, _accepted_storage_dtypes(param.dtype))
         return buffer_dtype_map
 
     def _process_param_storage_metadata(self) -> list[tuple[int, int]]:
@@ -315,7 +309,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
         params = func.params
         ptr_map = {}
         for i, param in enumerate(params):
-            if param.dtype == "handle":
+            if tirx.is_tensor_var(param) or isinstance(param.ty, ir.PtrType):
                 ptr_map[i] = param.name
         return ptr_map
 
@@ -325,7 +319,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
         dict[str, tuple[int, list[tuple[int, int]]]],
         dict[str, tuple[int, list[tuple[int, int]]]],
         list[tuple[int, str]],
-        dict[str, tuple[int, list[tuple[int, tirx.PrimExpr, int]]]],
+        dict[str, tuple[int, list[tuple[int, ir.Expr, int]]]],
     ]:
         """Extract information about static shapes from the TIR function.
 
@@ -333,25 +327,23 @@ class PTOKernelAdapter(BaseKernelAdapter):
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         static_shape_map = {}
         static_strides_map = {}
         dynamic_strides_map = {}
         static_contiguous_list = list()
-        analyzer = arith.Analyzer()
+        analyzer = sym.Analyzer()
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
+            if tirx.is_tensor_var(param):
                 static_shape, static_strides, dynamic_strides = [], [], []
-                packing_factor = _storage_pack_factor(buffer.dtype)
-                innermost_dim = len(buffer.shape) - 1
-                for j, s in enumerate(buffer.shape):
-                    if isinstance(s, tirx.IntImm):
-                        extent = s.value
+                packing_factor = _storage_pack_factor(param.dtype)
+                innermost_dim = len(param.shape) - 1
+                for j, s in enumerate(param.shape):
+                    if isinstance(s, ir.IntImm):
+                        extent = int(s.value)
                         if j == innermost_dim and packing_factor > 1:
                             if extent % packing_factor:
                                 raise ValueError(
-                                    f"The innermost dimension of {buffer.dtype} must be divisible by "
+                                    f"The innermost dimension of {param.dtype} must be divisible by "
                                     f"its packing factor ({packing_factor}), got {extent}"
                                 )
                             extent //= packing_factor
@@ -360,39 +352,40 @@ class PTOKernelAdapter(BaseKernelAdapter):
                         static_shape.append((j, -1))  # -1 for symbolic
                     else:
                         raise ValueError(f"Unsupported shape type: {type(s)}")
-                for j, s in enumerate(buffer.strides):
+                strides = get_tensor_strides(param)
+                for j, s in enumerate(strides):
                     if j != innermost_dim and packing_factor > 1 and is_symbolic_expr(s):
                         dynamic_strides.append((j, s, packing_factor))
-                    if j == innermost_dim and packing_factor > 1 and (not isinstance(s, tirx.IntImm) or s.value != 1):
-                        raise ValueError(f"Packed {buffer.dtype} buffers require a static innermost stride of 1")
-                    if isinstance(s, tirx.IntImm):
-                        stride = s.value
+                    if j == innermost_dim and packing_factor > 1 and (not isinstance(s, ir.IntImm) or int(s.value) != 1):
+                        raise ValueError(f"Packed {param.dtype} buffers require a static innermost stride of 1")
+                    if isinstance(s, ir.IntImm):
+                        stride = int(s.value)
                         if j != innermost_dim and packing_factor > 1:
                             if stride % packing_factor:
                                 raise ValueError(
-                                    f"The stride of packed {buffer.dtype} must be divisible by "
+                                    f"The stride of packed {param.dtype} must be divisible by "
                                     f"its packing factor ({packing_factor}), got {stride}"
                                 )
                             stride //= packing_factor
                         static_strides.append((j, stride))
                 is_contiguous, prod = True, 1
-                for dim, stride in reversed(list(zip(buffer.shape, buffer.strides))):
-                    if not (prim_expr_equal(stride, prod) or analyzer.can_prove_equal(stride, prod)):
+                for dim, stride in reversed(list(zip(param.shape, strides))):
+                    if not analyzer.can_prove_equal(stride, prod):
                         is_contiguous = False
                         break
                     prod *= dim
-                static_shape_map[buffer.name] = (i, static_shape)
-                static_strides_map[buffer.name] = (i, static_strides)
+                static_shape_map[param.name] = (i, static_shape)
+                static_strides_map[param.name] = (i, static_strides)
                 if dynamic_strides:
-                    dynamic_strides_map[buffer.name] = (i, dynamic_strides)
+                    dynamic_strides_map[param.name] = (i, dynamic_strides)
                 if is_contiguous:
-                    static_contiguous_list.append((i, buffer.name))
+                    static_contiguous_list.append((i, param.name))
         return static_shape_map, static_strides_map, static_contiguous_list, dynamic_strides_map
 
     def _process_buffer_device(self) -> dict[str, tuple[int, torch.device]]:
         device = torch.device("npu")
         func = self.prim_func
-        return {func.buffer_map[param].name: (i, device) for i, param in enumerate(func.params) if param in func.buffer_map}
+        return {param.name: (i, device) for i, param in enumerate(func.params) if tirx.is_tensor_var(param)}
 
     def _forward_from_prebuild_lib(self, *args, stream: int | None = None):
         """Low-level function to call the compiled PTO kernel.
@@ -419,7 +412,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
         return lambda_forward
 
     @property
-    def prim_func(self) -> tirx.PrimFunc:
+    def prim_func(self) -> tirx.Function:
         """Returns the primary TIR function from the IR module."""
         return retrieve_func_from_module(self.ir_module)
 

@@ -4,7 +4,7 @@ import torch
 import tilelang
 import tilelang.language as language
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 from tilelang.contrib import nvcc
 
 
@@ -60,8 +60,8 @@ def _compile_ptx(program, arch):
         pytest.skip("SM100f compilation requires CUDA 12.9+")
     if arch.startswith("sm_103") and nvcc.get_cuda_version() < (12, 9):
         pytest.skip("SM103 compilation requires CUDA 12.9+")
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
-    with tvm.transform.PassContext(), target:
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
+    with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(program, target=target)
     ptx = nvcc.compile_cuda(
         artifact.kernel_source,

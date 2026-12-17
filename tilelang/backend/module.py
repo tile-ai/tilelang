@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeVar
 
-from tvm import IRModule
-from tvm.target import Target
+from tvm_tirx import IRModule
+from tvm_tirx.target import Target
 
 if TYPE_CHECKING:
     from tilelang.backend.device_codegen import DeviceCodegen
@@ -238,8 +238,7 @@ class BackendContext:
     def lower(self, mod: IRModule) -> IRModule:
         """Run the selected backend's lowering pipeline."""
 
-        with self.target:
-            return self.module.lower(mod, self.target)
+        return self.module.lower(mod, self.target)
 
     def codegen_device(self, mod: IRModule, *, compile_device: bool | None = None) -> IRModule:
         """Generate device code using the selected execution policy by default."""
@@ -347,7 +346,7 @@ def create_backend_context(
 ) -> BackendContext:
     """Resolve user inputs into the immutable context for one compilation."""
 
-    from tilelang import tvm
+    import tvm_tirx
     from tilelang.backend.target import determine_target, normalize_target_for_execution
 
     normalized_target = determine_target(target, return_object=True)
@@ -355,7 +354,7 @@ def create_backend_context(
     normalized_target = normalize_target_for_execution(normalized_target, execution_backend)
 
     if target_host is None:
-        target_host = "llvm" if tvm.runtime.enabled("llvm") else "c"
+        target_host = "llvm" if tvm_tirx.runtime.enabled("llvm") else "c"
     normalized_target_host = Target(target_host)
     normalized_target = Target(normalized_target, normalized_target_host)
 

@@ -167,7 +167,7 @@ __device__ __forceinline__ void tl_fp8x2_set_lane(PackedType &packed, int lane,
 // to it, and NaN converts to 0xFF.
 struct fp8_e8_t {
   unsigned char data;
-  __device__ fp8_e8_t() {}
+  __device__ fp8_e8_t() = default;
   __device__ fp8_e8_t(float val) {
     uint32_t bits = __float_as_uint(val);
     uint32_t exponent = (bits >> 23) & 0xFF;
@@ -303,18 +303,38 @@ struct __align__(16) fp8_e5_16_t {
   fp8_e5_8_t y;
 };
 
-// FP8 E8M0 vector types - not supported in current HIP version
-/*
-struct fp8_e8_4_t {
+// FP8 E8M0 vector types
+using fp8_e8_2_storage_t = uint16_t;
+using fp8_e8_4_storage_t = uint32_t;
+
+struct __align__(2) fp8_e8_2_t {
   union {
-    __hip_fp8x4_e8m0_fnuz data;
+    fp8_e8_2_storage_t __x;
     struct {
-      fp8_e8_t x, y, z, w;
+      fp8_e8_t x;
+      fp8_e8_t y;
+    };
+  };
+  __device__ fp8_e8_2_t() = default;
+  __device__ fp8_e8_2_t(const fp8_e8_2_storage_t &val) : __x(val) {}
+};
+
+struct __align__(4) fp8_e8_4_t {
+  union {
+    fp8_e8_4_storage_t data;
+    struct {
+      fp8_e8_t x;
+      fp8_e8_t y;
+      fp8_e8_t z;
+      fp8_e8_t w;
     };
   };
   __device__ fp8_e8_4_t() = default;
-  __device__ fp8_e8_4_t(const __hip_fp8x4_e8m0_fnuz &val) : data(val) {}
-  __device__ operator __hip_fp8x4_e8m0_fnuz() const { return data; }
+  __device__ fp8_e8_4_t(const fp8_e8_4_storage_t &val) : data(val) {}
+  __device__ fp8_e8_4_t &operator=(const fp8_e8_4_storage_t &val) {
+    data = val;
+    return *this;
+  }
 };
 
 struct __align__(8) fp8_e8_8_t {
@@ -326,7 +346,44 @@ struct __align__(16) fp8_e8_16_t {
   fp8_e8_8_t x;
   fp8_e8_8_t y;
 };
-*/
+
+__device__ fp8_e8_2_t make_fp8_e8_2_t(fp8_e8_t x, fp8_e8_t y) {
+  fp8_e8_2_t res;
+  res.x = x;
+  res.y = y;
+  return res;
+}
+
+__device__ fp8_e8_4_t make_fp8_e8_4_t(fp8_e8_t x, fp8_e8_t y, fp8_e8_t z,
+                                      fp8_e8_t w) {
+  fp8_e8_4_t res;
+  res.x = x;
+  res.y = y;
+  res.z = z;
+  res.w = w;
+  return res;
+}
+
+__device__ fp8_e8_8_t make_fp8_e8_8_t(fp8_e8_t x, fp8_e8_t y, fp8_e8_t z,
+                                      fp8_e8_t w, fp8_e8_t v, fp8_e8_t u,
+                                      fp8_e8_t t, fp8_e8_t s) {
+  fp8_e8_8_t res;
+  res.x = make_fp8_e8_4_t(x, y, z, w);
+  res.y = make_fp8_e8_4_t(v, u, t, s);
+  return res;
+}
+
+__device__ fp8_e8_16_t make_fp8_e8_16_t(fp8_e8_t x0, fp8_e8_t x1, fp8_e8_t x2,
+                                        fp8_e8_t x3, fp8_e8_t x4, fp8_e8_t x5,
+                                        fp8_e8_t x6, fp8_e8_t x7, fp8_e8_t y0,
+                                        fp8_e8_t y1, fp8_e8_t y2, fp8_e8_t y3,
+                                        fp8_e8_t y4, fp8_e8_t y5, fp8_e8_t y6,
+                                        fp8_e8_t y7) {
+  fp8_e8_16_t res;
+  res.x = make_fp8_e8_8_t(x0, x1, x2, x3, x4, x5, x6, x7);
+  res.y = make_fp8_e8_8_t(y0, y1, y2, y3, y4, y5, y6, y7);
+  return res;
+}
 
 __device__ fp8_e4_4_t make_fp8_e4_4_t(fp8_e4_t x, fp8_e4_t y, fp8_e4_t z,
                                       fp8_e4_t w) {

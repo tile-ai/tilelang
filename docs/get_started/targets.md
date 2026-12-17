@@ -45,11 +45,11 @@ same input forms:
 target = "auto"  # detect CUDA, HIP, or Metal
 target = "cuda"  # bare TVM target kind
 target = {"kind": "cuda", "arch": "sm_90"}  # target config dict
-target = tvm.target.Target({"kind": "cuda"})  # already-built TVM Target
+target = tvm_tirx.target.Target({"kind": "cuda"})  # already-built Target
 ```
 
 Use the bare string form for simple cases. Use a config dictionary when you need target attributes such as CUDA
-`arch`, CUDA `code`, HIP `mcpu`, or LLVM CPU options. Dictionary keys must be valid attributes for that target kind;
+`arch`, CUDA `code`, ROCm `mcpu` (target kind `"rocm"`, with `"hip"` accepted as an alias), or LLVM CPU options. Dictionary keys must be valid attributes for that target kind;
 invalid attributes are rejected when TVM constructs the target.
 
 ## Default target
@@ -148,8 +148,8 @@ GPU and set it in the target config or use the corresponding target tag—for ex
 | `sm_90a` | `nvidia/nvidia-h100` (DPX profile) |
 | `sm_100a` | `nvidia/nvidia-b100` |
 
-Refer to NVIDIA’s [CUDA GPUs](https://developer.nvidia.com/cuda-gpus) page or the TVM source
-(`3rdparty/tvm/src/target/tag.cc`) for the latest mapping between devices and compute capabilities.
+Refer to NVIDIA’s [CUDA GPUs](https://developer.nvidia.com/cuda-gpus) page or `tvm_tirx` target tags
+(`tvm_tirx.backend.cuda.target_tags`) for the latest mapping between devices and compute capabilities.
 
 ## Creating targets programmatically
 
@@ -169,7 +169,7 @@ kernel = tilelang.compile(func, target=tvm_target)
 You can also build targets directly through TVM:
 
 ```python
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 target = Target("cuda", host="llvm")
 target = target.with_host(Target({"kind": "llvm", "mcpu": "skylake"}))

@@ -1,8 +1,7 @@
 import torch
 import torch.backends
+import tilelang
 import tilelang.testing
-from tilelang import tvm as tvm
-from tvm import DataType
 import tilelang.language as T
 from tilelang import JITKernel
 from tilelang.transform.simplify import apply_simplify
@@ -35,7 +34,7 @@ def gemv_simt(
     assert trans_B is True, "Dequantize only implement for trans_B=TRue currently"
 
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    micro_size_k = MAX_TRANSACTION_SIZE_IN_BITS // DataType(in_dtype).bits
+    micro_size_k = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(in_dtype).bits
 
     block_K = reduce_thread * micro_size_k
 
@@ -88,21 +87,16 @@ def gemv_simt(
                     for ki in T.serial(micro_size_k):
                         accum_res[0] += A_local[ki].astype(accum_dtype) * B_local[ki].astype(accum_dtype)
 
-            with T.attr(
-                T.comm_reducer(lambda x, y: x + y, [T.cast(0, accum_dtype)]),
-                "reduce_scope",
-                T.reinterpret(T.uint64(0), dtype="handle"),
-            ):
-                T.evaluate(
-                    T.tvm_thread_allreduce(
-                        T.uint32(1),
-                        accum_res[0],
-                        True,
-                        reduced_accum_res[0],
-                        kr,
-                        dtype="handle",
-                    )
+            T.evaluate(
+                T.tvm_thread_allreduce(
+                    T.Lambda([accum_dtype, accum_dtype], lambda x, y: (x + y,)),
+                    (T.cast(0, accum_dtype),),
+                    (accum_res[0],),
+                    True,
+                    (reduced_accum_res[0],),
+                    (kr,),
                 )
+            )
             if kr == 0:
                 if with_bias:
                     C[by, bx * n_partition + ni] = reduced_accum_res[0] + Bias[bx * n_partition + ni]

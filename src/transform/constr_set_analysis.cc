@@ -9,12 +9,14 @@
  * (src/transform/common/constr_visitor.h) stay testable from Python
  * without staging a full pass pipeline around them.
  *
- * Entry specs, one array per entry (kind as StringImm):
+ * Entry specs, one array per entry (kind as StringImm or String):
  *   ["pred",   PrimExpr]                     -- branch/assert predicate
  *   ["assume", PrimExpr]                     -- trusted assume predicate
  *   ["bind",   Var, PrimExpr]                -- flat `v = expr` bind
  *   ["range",  Var, PrimExpr, PrimExpr]      -- `v in [min, min+extent)`
  */
+#include <tvm/ffi/reflection/registry.h>
+
 #include "common/constr_visitor.h"
 
 namespace tvm {
@@ -25,45 +27,49 @@ using namespace ffi;
 
 namespace {
 
-Constr ParseConstr(const Array<ObjectRef> &spec) {
+Constr ParseConstr(const Array<Any> &spec) {
   ICHECK(!spec.empty()) << "ConstrSetsProve: empty entry spec";
-  const auto *kind_imm = spec[0].as<StringImmNode>();
-  ICHECK(kind_imm != nullptr)
-      << "ConstrSetsProve: entry kind must be a StringImm";
-  const std::string kind = kind_imm->value;
+  std::string kind;
+  if (const auto *kind_imm = spec[0].as<StringImmObj>()) {
+    kind = kind_imm->value;
+  } else if (auto kind_str = spec[0].try_cast<String>()) {
+    kind = kind_str.value();
+  } else {
+    TVM_FFI_THROW(TypeError)
+        << "ConstrSetsProve: entry kind must be a StringImm or String";
+  }
   if (kind == "pred" || kind == "assume") {
     ICHECK_EQ(spec.size(), 2U)
         << "ConstrSetsProve: [\"" << kind << "\", PrimExpr] expects 2 fields";
-    return Constr(Downcast<PrimExpr>(spec[1]), /*is_assume=*/kind == "assume");
+    return Constr(spec[1].cast<PrimExpr>(), /*is_assume=*/kind == "assume");
   }
   if (kind == "bind") {
     ICHECK_EQ(spec.size(), 3U)
         << "ConstrSetsProve: [\"bind\", Var, PrimExpr] expects 3 fields";
-    return Constr(Downcast<Var>(spec[1]), Downcast<PrimExpr>(spec[2]));
+    return Constr(spec[1].cast<Var>(), spec[2].cast<PrimExpr>());
   }
   if (kind == "range") {
     ICHECK_EQ(spec.size(), 4U)
         << "ConstrSetsProve: [\"range\", Var, min, extent] expects 4 fields";
-    return Constr(Downcast<Var>(spec[1]),
-                  Range::FromMinExtent(Downcast<PrimExpr>(spec[2]),
-                                       Downcast<PrimExpr>(spec[3])));
+    return Constr(spec[1].cast<Var>(),
+                  Range::FromMinExtent(spec[2].cast<PrimExpr>(),
+                                       spec[3].cast<PrimExpr>()));
   }
-  LOG(FATAL) << "ConstrSetsProve: unknown entry kind '" << kind
-             << "' (expected pred/assume/bind/range)";
-  return Constr();
+  TVM_FFI_THROW(ValueError) << "ConstrSetsProve: unknown entry kind '" << kind
+                            << "' (expected pred/assume/bind/range)";
 }
 
-ConstrSet ParseSet(const Array<Array<ObjectRef>> &specs) {
+ConstrSet ParseSet(const Array<Array<Any>> &specs) {
   ConstrSet set;
   set.constrs_.reserve(specs.size());
-  for (const Array<ObjectRef> &spec : specs) {
+  for (const Array<Any> &spec : specs) {
     set.constrs_.push_back(ParseConstr(spec));
   }
   return set;
 }
 
-bool ConstrSetsProve(Array<Array<ObjectRef>> first,
-                     Array<Array<ObjectRef>> second, PrimExpr goal) {
+bool ConstrSetsProve(Array<Array<Any>> first, Array<Array<Any>> second,
+                     PrimExpr goal) {
   return ParseSet(first).Merge(ParseSet(second)).CanProve(goal);
 }
 

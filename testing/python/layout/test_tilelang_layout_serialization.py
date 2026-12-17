@@ -4,10 +4,12 @@ import multiprocessing
 import pickle
 
 import pytest
+import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import _ffi_api, tvm
+from tilelang import _ffi_api
+import tvm_tirx
 from tilelang.layout import (
     Fragment,
     Layout,
@@ -17,8 +19,8 @@ from tilelang.layout import (
     make_swizzled_layout,
     try_extract_fractal_layout,
 )
-from tvm import tirx
-from tvm.target import Target
+from tvm_tirx import tirx
+from tvm_tirx.target import Target
 
 
 def _roundtrip_pickle_twice(obj):
@@ -27,8 +29,7 @@ def _roundtrip_pickle_twice(obj):
 
 def _lower_in_worker(func):
     target = Target({"kind": "cuda", "arch": "sm_80"})
-    with target:
-        artifact = tilelang.lower(func, target=target)
+    artifact = tilelang.lower(func, target=target)
     return artifact.kernel_source
 
 
@@ -36,13 +37,13 @@ def test_layout_pickle_and_json_roundtrip():
     layout_1d = Layout([32], lambda i: i)
     for restored in (
         _roundtrip_pickle_twice(layout_1d),
-        tvm.ir.load_json(tvm.ir.save_json(layout_1d)),
+        tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(layout_1d)),
     ):
         assert list(restored.map_forward_index([7])) == [7]
         assert list(restored.get_output_shape()) == [32]
         assert list(restored.inverse().map_forward_index([7])) == [7]
         assert restored.is_equal(layout_1d)
-        assert tvm.ir.structural_equal(restored, layout_1d)
+        assert tvm_ffi.structural_equal(restored, layout_1d)
 
     layout_2d = Layout([16, 8], lambda i, j: [j, i])
     restored_2d = _roundtrip_pickle_twice(layout_2d)
@@ -52,7 +53,7 @@ def test_layout_pickle_and_json_roundtrip():
 
 
 def test_ascend_fractal_layout_pickle_roundtrip():
-    buf = tirx.decl_buffer((32, 64), "float16", name="A_l1")
+    buf = tirx.Var("A_l1", tirx.TensorType((32, 64), "float16"))
     nz = make_ascend_nz_layout(buf)
     restored = _roundtrip_pickle_twice(nz)
     assert restored.is_equal(nz)
@@ -67,8 +68,8 @@ def test_ascend_fractal_layout_pickle_roundtrip():
         expected_info.c0_axis,
         expected_info.row16_axis,
     )
-    assert tvm.ir.structural_equal(restored_info.outer0, expected_info.outer0)
-    assert tvm.ir.structural_equal(restored_info.outer1, expected_info.outer1)
+    assert tvm_ffi.structural_equal(restored_info.outer0, expected_info.outer0)
+    assert tvm_ffi.structural_equal(restored_info.outer1, expected_info.outer1)
 
 
 def test_fragment_and_partial_fragment_pickle_roundtrip():
@@ -80,8 +81,8 @@ def test_fragment_and_partial_fragment_pickle_roundtrip():
     )
     restored_frag = _roundtrip_pickle_twice(frag)
     assert restored_frag.is_equal(frag)
-    assert tvm.ir.structural_equal(restored_frag, frag)
-    assert tvm.ir.structural_hash(restored_frag) == tvm.ir.structural_hash(frag)
+    assert tvm_ffi.structural_equal(restored_frag, frag)
+    assert tvm_ffi.structural_hash(restored_frag) == tvm_ffi.structural_hash(frag)
     assert int(restored_frag.get_thread_size()) == int(frag.get_thread_size())
     assert list(restored_frag.map_forward_thread([1, 11, 3])) == [47]
     assert list(restored_frag.map_forward_index([1, 11, 3])) == [1]
@@ -90,7 +91,7 @@ def test_fragment_and_partial_fragment_pickle_roundtrip():
     partial = PartialFragment([1], forward_thread_fn=lambda i, rep: rep, replicate=128, combine=8)
     restored_partial = _roundtrip_pickle_twice(partial)
     assert restored_partial.is_equal(partial)
-    assert tvm.ir.structural_equal(restored_partial, partial)
+    assert tvm_ffi.structural_equal(restored_partial, partial)
     expected_steps = [tuple(map(int, s)) for s in _ffi_api.PartialFragment_combine_steps(partial)]
     actual_steps = [tuple(map(int, s)) for s in _ffi_api.PartialFragment_combine_steps(restored_partial)]
     assert actual_steps == expected_steps
@@ -112,15 +113,15 @@ def test_layout_pickle_preserves_outer_symbolic_vars_with_placeholder_names():
 
     # Pack into one TVM container (matching PrimFunc serialization) so all nodes
     # share a single ToJSONGraph / FromJSONGraph object graph.
-    u_i, u_rep, u_layout, u_frag = pickle.loads(pickle.dumps(tvm.runtime.convert([outer_i, outer_rep, layout, frag])))
+    u_i, u_rep, u_layout, u_frag = pickle.loads(pickle.dumps(tvm_ffi.convert([outer_i, outer_rep, layout, frag])))
     assert u_layout.get_input_shape()[0].same_as(u_i)
     mapped_idx = u_layout.map_forward_index([7])[0]
-    assert tvm.ir.structural_equal(mapped_idx, u_i + tirx.IntImm("int32", 7))
+    assert tvm_ffi.structural_equal(mapped_idx, u_i + tvm_tirx.ir.IntImm("int32", 7))
     assert mapped_idx.a.same_as(u_i)
 
     # For replicate > 1, get_forward_vars() orders [_rep, _i].
     mapped_thread = u_frag.map_forward_thread([3, 5])[0]
-    assert tvm.ir.structural_equal(mapped_thread, u_rep + tirx.IntImm("int32", 3))
+    assert tvm_ffi.structural_equal(mapped_thread, u_rep + tvm_tirx.ir.IntImm("int32", 3))
     assert mapped_thread.a.same_as(u_rep)
 
 
@@ -133,7 +134,7 @@ def test_layout_owned_vars_no_cross_node_aliasing_and_high_rank():
     clone_b = Fragment([8, 4], forward_thread_fn=lambda m, n, k: m * 4 + n + k * 32, replicate=2).replicate(2)
     assert not frag_a.forward_vars[0].same_as(frag_b.forward_vars[0])
     assert not frag_a.replicate_var.same_as(frag_b.replicate_var)
-    assert tvm.ir.structural_equal(tvm.runtime.convert([frag_a, frag_b]), tvm.runtime.convert([clone_a, clone_b]))
+    assert tvm_ffi.structural_equal(tvm_ffi.convert([frag_a, frag_b]), tvm_ffi.convert([clone_a, clone_b]))
 
     # Layouts with > 16 dimensions are no longer capped by static placeholders.
     ndim = 20
@@ -143,9 +144,9 @@ def test_layout_owned_vars_no_cross_node_aliasing_and_high_rank():
     coords = [i % 2 for i in range(ndim)]
     assert list(restored_high_rank.map_forward_index(coords)) == list(reversed(coords))
     assert list(restored_high_rank.inverse().map_forward_index(list(reversed(coords)))) == coords
-    assert tvm.ir.structural_equal(restored_high_rank, high_rank)
+    assert tvm_ffi.structural_equal(restored_high_rank, high_rank)
 
-    high_rank_linear = make_linear_layout(tirx.decl_buffer(shape, "float16"))
+    high_rank_linear = make_linear_layout(tirx.Var("A", tirx.TensorType(shape, "float16")))
     expected_linear = sum(c * (1 << (ndim - 1 - idx)) for idx, c in enumerate(coords))
     assert [int(x) for x in high_rank_linear.map_forward_index(coords)] == [expected_linear]
 

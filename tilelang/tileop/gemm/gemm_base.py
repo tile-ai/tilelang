@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from tilelang import tvm as tvm
-from tvm.target import Target
-from tvm.ir import Range
-from tvm import tirx
+import tvm_tirx
+from tvm_tirx.target import Target
+from tvm_tirx.ir import Expr, Node, Range, TensorLoad, Var
 from tilelang import language as T
 from tilelang.utils.language import is_shared, is_fragment, is_tensor_memory
 from tilelang.tileop.base import GemmWarpPolicy
-from tilelang.language.dtypes import validate_gemm_ab_dtypes
-from tvm.ir.base import Node
-from tvm.ir import PrimExpr
+from tilelang.language.dtypes import get_tvm_dtype, validate_gemm_ab_dtypes
 
 
 @dataclass
@@ -26,8 +23,8 @@ class GemmBase:
 
     def __post_init__(self) -> None:
         validate_gemm_ab_dtypes(
-            self.A.dtype,
-            self.B.dtype,
+            self.a_dtype,
+            self.b_dtype,
             a_in_tmem=is_tensor_memory(self.A),
             allow_f8f6f4_mixed=self.allow_f8f6f4_mixed_dtypes,
         )
@@ -45,8 +42,8 @@ class GemmBase:
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         raise NotImplementedError("lower is not implemented")
 
@@ -92,12 +89,18 @@ class GemmBase:
 
     @property
     def a_dtype(self):
-        """A operand dtype."""
+        """A operand dtype (resolving logical dtype tag dtype_tags if present)."""
+        dtype_tags = getattr(self.gemm_node, "dtype_tags", None)
+        if dtype_tags is not None and self.A in dtype_tags:
+            return get_tvm_dtype(dtype_tags[self.A])
         return self.A.dtype
 
     @property
     def b_dtype(self):
-        """B operand dtype."""
+        """B operand dtype (resolving logical dtype tag dtype_tags if present)."""
+        dtype_tags = getattr(self.gemm_node, "dtype_tags", None)
+        if dtype_tags is not None and self.B in dtype_tags:
+            return get_tvm_dtype(dtype_tags[self.B])
         return self.B.dtype
 
     @property
@@ -109,15 +112,15 @@ class GemmBase:
         return self.K
 
     @property
-    def A(self) -> tirx.Buffer:
+    def A(self) -> Var:
         return getattr(self.gemm_node, "a", None)
 
     @property
-    def B(self) -> tirx.Buffer:
+    def B(self) -> Var:
         return getattr(self.gemm_node, "b", None)
 
     @property
-    def C(self) -> tirx.Buffer:
+    def C(self) -> Var:
         return getattr(self.gemm_node, "c", None)
 
     @property
@@ -133,7 +136,7 @@ class GemmBase:
         return getattr(self.gemm_node, "cRegion", None)
 
     @property
-    def clear_accum(self) -> PrimExpr:
+    def clear_accum(self) -> Expr:
         return getattr(self.gemm_node, "clearAccum", None)
 
     @property
@@ -153,37 +156,37 @@ class GemmBase:
         return getattr(self.gemm_node, "policy", None)
 
     @property
-    def mbarptr(self) -> PrimExpr:
-        return getattr(self.gemm_node, "mbarPtr", tvm.tirx.const(0, T.uint32))
+    def mbarptr(self) -> Expr:
+        return getattr(self.gemm_node, "mbarPtr", tvm_tirx.tirx.const(0, T.uint32))
 
     @property
-    def mbar(self) -> tirx.BufferLoad | None:
+    def mbar(self) -> TensorLoad | None:
         return getattr(self.gemm_node, "mbar", None)
 
     @property
     def C_coords(self):
         coords = getattr(self.gemm_node, "cCoords", None)
         if coords is None or len(coords) == 0:
-            zero = tvm.tirx.const(0, T.int32)
+            zero = tvm_tirx.tirx.const(0, T.int32)
             return [zero, zero]
         return [coords[i] for i in range(len(coords))]
 
     def get_region_base_offsets(self, region):
         """
-        Get the base offset (start index) for each dimension from a BufferRegion.
+        Get the base offset (start index) for each dimension from a TensorRegion.
 
         For example, if region is A_shared[ko % 2, 0:128, 0:64],
         this returns [ko % 2, 0, 0]
 
         Args:
-            region: BufferRegion object
+            region: TensorRegion object
 
         Returns:
-            List of PrimExpr representing the base offset for each dimension
+            List of Expr representing the base offset for each dimension
         """
         if region is None:
             return []
-        return [r.min for r in region.region]
+        return [r.begin for r in region.region]
 
     @property
     def A_base_offsets(self):

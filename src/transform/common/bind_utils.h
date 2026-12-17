@@ -5,9 +5,13 @@
 #ifndef TVM_TL_TRANSFORM_COMMON_BIND_UTILS_H_
 #define TVM_TL_TRANSFORM_COMMON_BIND_UTILS_H_
 
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/type.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/op/memory.h>
 
 #include <unordered_set>
 
@@ -16,21 +20,61 @@ namespace tl {
 
 using namespace tirx;
 
-using BufferSet =
-    std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+using BufferSet = std::unordered_set<tirx::TensorVar, ffi::ObjectPtrHash,
+                                     ffi::ObjectPtrEqual>;
 
-inline bool IsReplayableScalarBind(const Stmt &stmt,
-                                   const ffi::Array<BufferRegion> &reads,
-                                   const BufferSet &write_buffers) {
-  const auto *bind = stmt.as<BindNode>();
+inline bool IsAllocTensorBind(const BindObj *bind) {
   if (bind == nullptr) {
     return false;
   }
-  if (!bind->var.dtype().is_scalar() || bind->var.dtype().is_handle() ||
-      bind->var->type_annotation.as<PointerTypeNode>()) {
+  const auto *call = bind->value.as<CallObj>();
+  return call != nullptr && call->op.same_as(tirx::alloc_tensor_op());
+}
+
+inline bool IsAllocTensorBind(const Stmt &stmt) {
+  return IsAllocTensorBind(stmt.as<BindObj>());
+}
+
+inline bool IsDeclTensorBind(const BindObj *bind) {
+  if (bind == nullptr) {
     return false;
   }
-  if (!bind->value.dtype().is_scalar() || bind->value.dtype().is_handle()) {
+  const auto *call = bind->value.as<CallObj>();
+  return call != nullptr && call->op.same_as(tirx::decl_tensor_op());
+}
+
+inline bool IsDeclTensorBind(const Stmt &stmt) {
+  return IsDeclTensorBind(stmt.as<BindObj>());
+}
+
+inline bool IsTensorAllocOrDeclBind(const Stmt &stmt) {
+  const auto *bind = stmt.as<BindObj>();
+  return IsAllocTensorBind(bind) || IsDeclTensorBind(bind);
+}
+
+inline ffi::Optional<tirx::TensorVar> AsAllocTensorBind(const Stmt &stmt) {
+  const auto *bind = stmt.as<BindObj>();
+  if (!IsAllocTensorBind(bind)) {
+    return std::nullopt;
+  }
+  return bind->var.as<tirx::TensorVar>();
+}
+
+inline bool IsReplayableScalarBind(const Stmt &stmt,
+                                   const ffi::Array<TensorRegion> &reads,
+                                   const BufferSet &write_buffers) {
+  const auto *bind = stmt.as<BindObj>();
+  if (bind == nullptr) {
+    return false;
+  }
+  auto var_ty = bind->var->ty.as<PrimType>();
+  if (!var_ty.has_value() || !var_ty.value().IsScalar() ||
+      var_ty.value().IsVoid()) {
+    return false;
+  }
+  auto val_ty = bind->value->ty.as<PrimType>();
+  if (!val_ty.has_value() || !val_ty.value().IsScalar() ||
+      val_ty.value().IsVoid()) {
     return false;
   }
   // A bind value that carries a side effect (e.g. an atomic RMW returning the
@@ -41,9 +85,11 @@ inline bool IsReplayableScalarBind(const Stmt &stmt,
   if (SideEffect(bind->value) > CallEffectKind::kReadState) {
     return false;
   }
-  for (const BufferRegion &read : reads) {
-    if (write_buffers.count(read->buffer)) {
-      return false;
+  for (const TensorRegion &read : reads) {
+    if (auto tv = read->source.as<tirx::TensorVar>()) {
+      if (write_buffers.count(tv.value())) {
+        return false;
+      }
     }
   }
   return true;

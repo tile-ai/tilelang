@@ -107,6 +107,7 @@ HIPDriverAPI CreateHIPDriverAPI(void *handle, std::string *missing_symbol) {
   LOOKUP(hipGetErrorName_, "hipGetErrorName")
   LOOKUP(hipGetErrorString_, "hipGetErrorString")
   LOOKUP(hipGetLastError_, "hipGetLastError")
+  LOOKUP(hipPeekAtLastError_, "hipPeekAtLastError")
   LOOKUP(hipSetDevice_, "hipSetDevice")
   LOOKUP(hipGetDevice_, "hipGetDevice")
   LOOKUP(hipGetDeviceCount_, "hipGetDeviceCount")
@@ -238,6 +239,11 @@ const char *hipGetErrorString(hipError_t error) {
 hipError_t hipGetLastError(void) {
   // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
   return HIPDriverAPI::get()->hipGetLastError_();
+}
+
+hipError_t hipPeekAtLastError(void) {
+  // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage)
+  return HIPDriverAPI::get()->hipPeekAtLastError_();
 }
 
 hipError_t hipSetDevice(int deviceId) {

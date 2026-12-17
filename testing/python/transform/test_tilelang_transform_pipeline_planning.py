@@ -1,23 +1,23 @@
-from tilelang import tvm as tvm
+import tvm_tirx
 import tilelang as tl
 import pytest
+import tvm_ffi
 import tilelang.testing
 from tilelang.testing.ir import collect_nodes
 from tilelang.backend.target import determine_target
 import tilelang.language as T
-from tvm.tirx.stmt_functor import post_order_visit
 
-auto_target = tvm.target.Target(determine_target("auto"))
-sm80_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
-sm90_target = tvm.target.Target({"kind": "cuda", "arch": "sm_90a"})
-sm100_target = tvm.target.Target({"kind": "cuda", "arch": "sm_100"})
+auto_target = tvm_tirx.target.Target(determine_target("auto"))
+sm80_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
+sm90_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90a"})
+sm100_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"})
 
 
 def _supports_software_pipelining(target) -> bool:
     # PipelinePlanning strips the pipeline annotations on ROCm targets other than
     # gfx950, which fall back to a plain sequential loop.
     # See the TargetIsRocm/TargetIsGfx950 guard in src/transform/pipeline_planning.cc.
-    if target.kind.name == "hip":
+    if target.kind.name == "rocm":
         from tilelang.rocm.target import target_is_gfx950
 
         return target_is_gfx950(target)
@@ -26,30 +26,30 @@ def _supports_software_pipelining(target) -> bool:
 
 def _check(original, transformed, target=auto_target):
     func = original
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.IfStmtBinding()(mod)
     mod = tl.transform.PipelinePlanning()(mod)
     mod = tl.transform.Simplify()(mod)
-    transformed = tvm.IRModule.from_expr(transformed.with_attr("global_symbol", "main"))
-    transformed = tvm.tirx.transform.BindTarget(target)(transformed)
-    tvm.ir.assert_structural_equal(mod["main"], transformed["main"], True)
+    transformed = tvm_tirx.IRModule.from_expr(transformed.with_attr("global_symbol", "main"))
+    transformed = tvm_tirx.tirx.transform.BindTarget(target)(transformed)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], transformed["main"], True)
 
 
 def _collect_pipeline_loop_annotations(func):
     annos = []
 
     def _visit(node):
-        if isinstance(node, tvm.tirx.For) and "software_pipeline_stage" in node.annotations:
+        if isinstance(node, tvm_tirx.ir.For) and "software_pipeline_stage" in node.annotations:
             annos.append(node.annotations)
 
-    post_order_visit(func.body, _visit)
+    tvm_ffi.structural_walk(func.body, _visit, order="post")
     return annos
 
 
 def _run_pipeline_planning(func, target=auto_target):
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.IfStmtBinding()(mod)
     mod = tl.transform.PipelinePlanning()(mod)
     return mod
@@ -128,14 +128,14 @@ def test_pipeline_planning_before_after_copy_gemm_num_stages_plan():
 def test_pipeline_planning_before_after_copy_consumer_num_stages_plan():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.Pipelined(4, num_stages=2):
             T.copy(A[i * 16], S)
             T.copy(S, C[i * 16])
 
     @T.prim_func
     def after(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.serial(
             4,
             annotations={
@@ -160,7 +160,7 @@ def test_pipeline_planning_before_after_loop_local_alloc_plan():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
         for i in T.Pipelined(4, num_stages=2):
-            S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+            S = T.alloc_shared((16,), T.float16)
             T.copy(A[i * 16], S)
             T.copy(S, C[i * 16])
 
@@ -180,7 +180,7 @@ def test_pipeline_planning_before_after_loop_local_alloc_plan():
                 "tl_pipelined_num_stages": T.int32(2),
             },
         ):
-            S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+            S = T.alloc_shared((16,), T.float16)
             T.copy(A[i * 16], S)
             T.copy(S, C[i * 16])
 
@@ -501,7 +501,7 @@ def test_pipeline_planning_before_after_tcgen05_gemm_plan():
 def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.Pipelined(4, order=[1, 0], stage=[0, 1]):
             base: T.int32 = i * 16
             T.copy(A[base], S)
@@ -509,7 +509,7 @@ def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot
 
     @T.prim_func
     def after(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.serial(
             4,
             annotations={
@@ -537,7 +537,7 @@ def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot
 def test_pipeline_planning_before_after_explicit_plan_keeps_pipeline_buffer_bind_slot():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.Pipelined(4, order=[0, 1, 2], stage=[0, 1, 1]):
             base: T.int32 = i * 16
             T.copy(A[base], S)
@@ -546,7 +546,7 @@ def test_pipeline_planning_before_after_explicit_plan_keeps_pipeline_buffer_bind
 
     @T.prim_func
     def after(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.serial(
             4,
             annotations={
@@ -605,8 +605,8 @@ def test_simple_pipeline():
             T.copy(C_local, C[by * 128, bx * 128])
 
     func = before
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(auto_target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
     mod = tl.transform.IfStmtBinding()(mod)
     mod = tl.transform.PipelinePlanning()(mod)
     mod = tl.transform.Simplify()(mod)
@@ -702,7 +702,7 @@ def test_pipeline_planning_marks_async_producers_per_statement():
 
 
 def test_pipeline_planning_keeps_plain_hopper_pipeline_copies_sync():
-    hopper_target = tvm.target.Target({"kind": "cuda", "arch": "sm_90a"})
+    hopper_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90a"})
 
     @T.prim_func
     def before(
@@ -887,15 +887,14 @@ def test_pipeline_planning_keeps_disjoint_thread_copy_regions(threads_x, threads
                 B[k * 64 + tx + threads_x * ty] = shared[tx + threads_x * ty]
                 B[k * 64 + tx + threads_x * ty + 32] = shared[tx + threads_x * ty + 32]
 
-    mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm.IRModule.from_expr(before))
+    mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm_tirx.IRModule.from_expr(before))
     mod = _run_pipeline_planning(mod["before"], sm80_target)
     anno = _collect_pipeline_loop_annotations(mod["main"])[0]
     stages = [int(value) for value in anno["software_pipeline_stage"]]
     assert stages[:2] == [0, 0]
     assert all(stage > 0 for stage in stages[2:])
     tl.transform.InjectSoftwarePipeline()(mod)
-    with sm80_target:
-        tl.lower(before, target=sm80_target)
+    tl.lower(before, target=sm80_target)
 
 
 @tilelang.testing.requires_cuda
@@ -915,7 +914,7 @@ def test_pipeline_planning_tracks_cross_thread_index_producers(materialize_launc
                 B[k * 32 + tx] = data[tx]
 
     if materialize_launch:
-        before = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm.IRModule.from_expr(before))["before"]
+        before = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm_tirx.IRModule.from_expr(before))["before"]
     mod = _run_pipeline_planning(before, sm80_target)
     anno = _collect_pipeline_loop_annotations(mod["main"])[0]
     assert [int(value) for value in anno["software_pipeline_stage"]] == [0, 0, 0, 0, 1]
@@ -1058,7 +1057,7 @@ def test_pipeline_planning_skips_transitive_tma_pipeline():
 
     mod = _run_pipeline_planning(before, sm90_target)
     assert not _collect_pipeline_loop_annotations(mod["main"])
-    loops = collect_nodes(mod["main"], tvm.tirx.For)
+    loops = collect_nodes(mod["main"], tvm_tirx.ir.For)
     assert all("num_stages" not in loop.annotations for loop in loops)
     tl.transform.InjectSoftwarePipeline()(mod)
 

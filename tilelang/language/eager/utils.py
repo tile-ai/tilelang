@@ -7,7 +7,7 @@ from typing import Any, Literal
 from collections.abc import Callable, Sequence
 from tilelang import env
 from hashlib import sha256
-from tvm import tirx
+from tvm_tirx import ir
 import linecache
 
 
@@ -106,6 +106,6 @@ def construct_strides(shape: Sequence[Any], allow_prim_expr: bool = True) -> tup
     for s in reversed(shape):
         strides.append(stride)
         stride *= s
-        if not allow_prim_expr and isinstance(stride, tirx.PrimExpr):
+        if not allow_prim_expr and ir.is_prim_expr(stride):
             raise ValueError("Cannot construct strides with PrimExpr when allow_prim_expr is False.")
     return tuple(reversed(strides))

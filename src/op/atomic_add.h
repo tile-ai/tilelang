@@ -25,15 +25,16 @@ public:
                                     TileOperatorNode);
 
   /// Override Lower to add TMA support
-  Stmt Lower(const LowerArgs &lower_args, arith::Analyzer *analyzer) const;
+  Stmt Lower(const LowerArgs &lower_args,
+             AnalyzerContext *analyzer) const override;
 
   /// Override InferLayout to add TMA layout inference
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
-                        InferLevel level) const;
+                        InferLevel level) const override;
 
   static const Op &Get();
   const Op &GetElemOp() const override;
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
@@ -58,20 +59,18 @@ struct AtomicAddImpl {
                             InferLevel level);
 
   Stmt (*lower)(const AtomicAddNode &op, const LowerArgs &lower_args,
-                arith::Analyzer *analyzer);
+                AnalyzerContext *analyzer);
 };
 
-void RegisterAtomicAddImpl(AtomicAddImpl impl);
+TL_DLL void RegisterAtomicAddImpl(AtomicAddImpl impl);
 
 /// Wrapper class for atomic addition operations
 class AtomicAdd : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(AtomicAdd, TileOperator,
                                              AtomicAddNode);
-  TVM_DLL
-  AtomicAdd(ffi::Array<PrimExpr> args,
-            ffi::Map<ffi::String, ffi::ObjectRef> annotations =
-                ffi::Map<ffi::String, ffi::ObjectRef>());
+  TL_DLL
+  AtomicAdd(ffi::Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

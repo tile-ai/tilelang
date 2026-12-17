@@ -6,6 +6,7 @@
 #include "backend/common/op/reduce.h"
 
 #include "backend/common/target_utils.h"
+#include "cuda/op/builtin.h"
 
 #include <tvm/ir/transform.h>
 
@@ -26,19 +27,16 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
   static bool IsFAdd2Enabled(const ReduceOpNode &op) {
     auto pass_ctx = tvm::transform::PassContext::Current();
     bool globally_enabled =
-        pass_ctx->GetConfig<Bool>(kEnableFP32x2Reduction, Bool(true)).value();
+        pass_ctx->GetConfig<bool>(kEnableFP32x2Reduction).value_or(true);
     if (!globally_enabled) {
       return false;
     }
 
     constexpr const char *kEnableFAdd2 = "enable_fadd2";
-    if (auto value = op.annotations.Get(kEnableFAdd2)) {
-      if (auto enabled = value.value().as<Bool>()) {
-        return enabled.value();
-      }
-      if (auto enabled = value.value().as<IntImm>()) {
-        return enabled.value()->value != 0;
-      }
+    if (auto enabled = TryGetBoolAnnotation(op.annotations, kEnableFAdd2)) {
+      return *enabled;
+    }
+    if (op.annotations.count(kEnableFAdd2)) {
       LOG(FATAL) << "CUDA ReduceOp annotation `" << kEnableFAdd2
                  << "` must be a boolean";
     }
@@ -54,9 +52,11 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
       return 1;
     }
     bool supports_fp32x2 = TargetHasSMVersionGE(target, 100);
-    int vsize = backend::reduce::GetPreferredVectorizedSize(op.dst->dtype,
-                                                            supports_fp32x2);
-    if (vsize == 2 && op.dst->dtype.is_float() && op.dst->dtype.bits() == 32 &&
+    PrimType dst_dtype = op.dst.dtype();
+    int vsize =
+        backend::reduce::GetPreferredVectorizedSize(dst_dtype, supports_fp32x2);
+    if (vsize == 2 &&
+        dst_dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 32) &&
         (op.type->IsSum() || op.type->IsAbsSum()) && !IsFAdd2Enabled(op)) {
       return 1;
     }

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import tilelang
-from tilelang import tvm as tvm
-from tvm.tirx import PrimFunc
-from tvm.target import Target
+from tvm_tirx.tirx import Function
+from tvm_tirx.target import Target
 from typing import TYPE_CHECKING, Literal, Any
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from tilelang import logger
 import json
 import hashlib
 import uuid
-from tvm.runtime import Executable
+from tvm_tirx.codegen import Executable
 
 if TYPE_CHECKING:
     from tilelang.backend.module import BackendContext
@@ -67,7 +66,7 @@ class CompileArgs:
     pass_configs: dict[str, Any] | None = None
     compile_flags: list[str] | str | None = None
 
-    def compile_program(self, program: PrimFunc):
+    def compile_program(self, program: Function):
         """Compile one candidate program using this compile configuration."""
         return tilelang.compile(
             program,

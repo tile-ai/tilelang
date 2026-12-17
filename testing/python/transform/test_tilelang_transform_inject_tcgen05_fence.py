@@ -1,20 +1,20 @@
 # ruff: noqa
-from tilelang import tvm as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_nodes
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 
-sm100_target = tvm.target.Target({"kind": "cuda", "arch": "sm_100"})
-sm90_target = tvm.target.Target({"kind": "cuda", "arch": "sm_90a"})
+sm100_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"})
+sm90_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90a"})
 
 
 def _apply(func, target=sm100_target):
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.cuda.transform.InjectTcgen05Fence()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
     return mod
@@ -22,10 +22,10 @@ def _apply(func, target=sm100_target):
 
 def _check(original, expected, target=sm100_target):
     mod = _apply(original, target)
-    expected_mod = tvm.IRModule.from_expr(expected.with_attr("global_symbol", "main"))
-    expected_mod = tvm.tirx.transform.BindTarget(target)(expected_mod)
+    expected_mod = tvm_tirx.IRModule.from_expr(expected.with_attr("global_symbol", "main"))
+    expected_mod = tvm_tirx.tirx.transform.BindTarget(target)(expected_mod)
     expected_mod = tl.transform.LowerOpaqueBlock()(expected_mod)
-    tvm.ir.assert_structural_equal(mod["main"], expected_mod["main"], True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], expected_mod["main"], True)
 
 
 def _count_extern_calls_with_prefix(stmt, prefix: str):
@@ -34,20 +34,20 @@ def _count_extern_calls_with_prefix(stmt, prefix: str):
     return sum(
         1
         for call in collect_calls(stmt, op="tirx.call_extern")
-        if call.args and isinstance(call.args[0], tirx.StringImm) and call.args[0].value.startswith(prefix)
+        if call.args and isinstance(call.args[0], ir.StringImm) and call.args[0].value.startswith(prefix)
     )
 
 
 def _tcgen05_ld_call(tmem_ref, local_buf):
     return T.call_intrin(
-        "handle",
-        tirx.op.Op.get("tl.tcgen05_ld"),
+        "void",
+        ir.Op.get("tl.tcgen05_ld"),
         32,
         128,
         False,
         tmem_ref,
         0,
-        T.tvm_access_ptr(T.type_annotation(T.float32), local_buf.data, 0, 128, 2),
+        T.access_ptr(local_buf[0], "w", 128),
     )
 
 
@@ -58,16 +58,16 @@ def test_storage_sync_is_wrapped_with_tcgen05_fences():
     @T.prim_func
     def before():
         with T.Kernel(1):
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.tvm_storage_sync("shared")
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
 
     @T.prim_func
     def after():
         with T.Kernel(1):
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.tcgen05_before_thread_sync()
             T.tvm_storage_sync("shared")
             T.tcgen05_after_thread_sync()
@@ -102,10 +102,10 @@ def test_lower_tmem_copy_uses_tcgen05_ld_intrin():
             T.copy(C_tmem, C_local)
             T.copy(C_local, Y[0, 0])
 
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    with sm100_target:
-        mod = CUDAPassPipelineBodyPrologue(mod, sm100_target)
-        mod = tl.cuda.transform.LowerSharedTmem()(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(sm100_target)(mod)
+    mod = CUDAPassPipelineBodyPrologue(mod, sm100_target)
+    mod = tl.cuda.transform.LowerSharedTmem()(mod)
 
     body = mod["main"].body
     assert_call_count(body, op="tl.tcgen05_ld", count=1)
@@ -117,24 +117,24 @@ def test_blockscaled_issue_without_arrive_gets_handoff_fences():
     @T.prim_func
     def before():
         with T.Kernel(1):
-            barrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            desc = T.decl_buffer((1,), T.uint64, scope="local")
-            c = T.decl_buffer((128, 128), T.float32, scope="shared.tmem")
-            sfa = T.decl_buffer((128, 4), T.uint32, scope="shared.tmem")
-            sfb = T.decl_buffer((128, 4), T.uint32, scope="shared.tmem")
+            barrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            desc = T.allocate((1,), T.uint64, scope="local")
+            c = T.allocate((128, 128), T.float32, scope="tmem")
+            sfa = T.allocate((128, 4), T.uint32, scope="tmem")
+            sfb = T.allocate((128, 4), T.uint32, scope="tmem")
             T.mbarrier_wait_parity(barrier[0], 0)
             T.ptx_tcgen05_mma_blockscaled_ss("e4m3", desc.data, 0, desc.data, 0, c.data, 0, 0, 1, sfa.data, 0, sfb.data, 0)
             T.ptx_arrive_barrier(barrier[0])
 
     body = _apply(before)["main"].body
-    calls = [str(getattr(call.op, "name", "")) for call in collect_nodes(body, tirx.Call)]
+    calls = [str(getattr(call.op, "name", "")) for call in collect_nodes(body, ir.Call)]
     assert_call_count(body, op="tl.tcgen05_after_thread_sync", count=1)
     assert_call_count(body, op="tl.tcgen05_before_thread_sync", count=1)
     assert_call_count(body, op="tl.tcgen05_mma_arrive", count=0)
     assert calls.index("tl.mbarrier_wait_parity") < calls.index("tl.tcgen05_after_thread_sync")
     assert calls.index("tl.tcgen05_after_thread_sync") < calls.index("tl.ptx_tcgen05_mma_blockscaled_ss")
     assert calls.index("tl.ptx_tcgen05_mma_blockscaled_ss") < calls.index("tl.tcgen05_before_thread_sync")
-    assert calls.index("tl.tcgen05_before_thread_sync") < calls.index("tirx.ptx_arrive_barrier")
+    assert calls.index("tl.tcgen05_before_thread_sync") < calls.index("tl.ptx_arrive_barrier")
 
 
 @tilelang.testing.requires_cuda
@@ -178,10 +178,10 @@ def test_lower_tmem_copy_uses_tcgen05_st_intrin():
                 clear_accum=True,
             )
 
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    with sm100_target:
-        mod = CUDAPassPipelineBodyPrologue(mod, sm100_target)
-        mod = tl.cuda.transform.LowerSharedTmem()(mod)
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(sm100_target)(mod)
+    mod = CUDAPassPipelineBodyPrologue(mod, sm100_target)
+    mod = tl.cuda.transform.LowerSharedTmem()(mod)
 
     body = mod["main"].body
     assert_call_count(body, op="tl.tcgen05_st", count=1)
@@ -195,9 +195,9 @@ def test_wait_and_arrive_are_rewritten_only_at_tmem_handoffs():
     @T.prim_func
     def before():
         with T.Kernel(1):
-            mbarrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
             T.ptx_arrive_barrier(mbarrier[0])
@@ -205,9 +205,9 @@ def test_wait_and_arrive_are_rewritten_only_at_tmem_handoffs():
     @T.prim_func
     def after():
         with T.Kernel(1):
-            mbarrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
             T.tcgen05_after_thread_sync()
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
@@ -224,26 +224,26 @@ def test_wait_and_arrive_scan_across_neutral_statements():
     @T.prim_func
     def before():
         with T.Kernel(1):
-            mbarrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.ptx_arrive_barrier(mbarrier[0])
 
     @T.prim_func
     def after():
         with T.Kernel(1):
-            mbarrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
             T.tcgen05_after_thread_sync()
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.tcgen05_before_thread_sync()
             T.ptx_arrive_barrier(mbarrier[0])
 
@@ -257,11 +257,11 @@ def test_sync_boundary_stops_wait_lookahead():
     @T.prim_func
     def func():
         with T.Kernel(1):
-            mbarrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.ptx_arrive_barrier(mbarrier[0])
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
 
@@ -276,9 +276,9 @@ def test_existing_manual_fences_are_not_duplicated():
     @T.prim_func
     def func():
         with T.Kernel(1):
-            mbarrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
             T.tcgen05_after_thread_sync()
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
@@ -298,8 +298,8 @@ def test_non_sm100_targets_are_left_untouched():
     @T.prim_func
     def func():
         with T.Kernel(1):
-            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
-            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            C_tmem = T.allocate((1,), T.uint32, scope="shared")
+            C_local = T.allocate((128,), T.float32, scope="local")
             T.tvm_storage_sync("shared")
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
 

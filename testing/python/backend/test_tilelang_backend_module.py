@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+import tvm_ffi
 
-from tilelang import tvm
+import tvm_tirx
 from tilelang.backend import BackendContext, create_backend_context, get_backend, list_backends, register_backend
 
 
@@ -12,7 +13,7 @@ def test_builtin_backend_modules_are_explicit():
     expected = {
         "cuda": (("cuda",), ["tvm_ffi", "nvrtc", "cython"]),
         "cutedsl": (("cuda",), ["cutedsl"]),
-        "rocm": (("hip",), ["tvm_ffi", "cython"]),
+        "rocm": (("rocm",), ["tvm_ffi", "cython"]),
         "cpu": (("c", "llvm"), ["cython", "tvm_ffi"]),
         "metal": (("metal",), ["torch", "tvm_ffi"]),
         "webgpu": (("webgpu",), ["tvm_ffi"]),
@@ -66,7 +67,8 @@ def test_backend_variants_require_target_predicates():
         ("c", "cpu", "c"),
         ("llvm", "cpu", "llvm"),
         ("cuda", "cuda", "cuda"),
-        ("hip", "rocm", "hip"),
+        ("rocm", "rocm", "rocm"),
+        ("hip", "rocm", "rocm"),
         ("metal", "metal", "metal"),
         ("webgpu", "webgpu", "webgpu"),
     ],
@@ -81,20 +83,20 @@ def test_backend_methods_are_the_primary_component_interface(target_kind: str, b
     assert backend.get_device_codegen(target).name == component_name
     assert context.execution_backend.name in backend.allowed_execution_backends(target)
     if any(spec.enable_host_codegen for spec in backend.execution_backends):
-        assert backend.get_host_codegen(tvm.target.Target("c")).name == "c"
+        assert backend.get_host_codegen(tvm_tirx.target.Target("c")).name == "c"
 
 
 def test_backend_owns_compile_callbacks():
     assert "tilelang_callback_cuda_validate" in get_backend("cuda").callbacks
     assert "tilelang_callback_cuda_compile" in get_backend("cuda").callbacks
     assert "tilelang_callback_hip_compile" in get_backend("rocm").callbacks
-    assert tvm.ffi.get_global_func("tilelang_callback_cuda_compile")
-    assert tvm.ffi.get_global_func("tilelang_callback_hip_compile")
+    assert tvm_ffi.get_global_func("tilelang_callback_cuda_compile")
+    assert tvm_ffi.get_global_func("tilelang_callback_hip_compile")
 
 
 def test_cutedsl_backend_reuses_cuda_pipeline():
-    cuda_target = tvm.target.Target("cuda")
-    cutedsl_target = tvm.target.Target({"kind": "cuda", "keys": ["cuda", "gpu", "cutedsl"]})
+    cuda_target = tvm_tirx.target.Target("cuda")
+    cutedsl_target = tvm_tirx.target.Target({"kind": "cuda", "keys": ["cuda", "gpu", "cutedsl"]})
     cuda_backend = get_backend("cuda")
     cutedsl_backend = get_backend("cutedsl")
 
@@ -106,7 +108,7 @@ def test_cutedsl_backend_reuses_cuda_pipeline():
 
 
 def test_webgpu_only_exposes_tvm_ffi_execution():
-    target = tvm.target.Target("webgpu")
+    target = tvm_tirx.target.Target("webgpu")
     backend = get_backend("webgpu")
 
     assert backend.allowed_execution_backends(target) == ("tvm_ffi",)
@@ -122,12 +124,12 @@ def test_create_backend_context_binds_compile_state():
     assert context.execution_backend.name == "tvm_ffi"
 
     with pytest.raises(AttributeError):
-        context.target = tvm.target.Target("llvm")
+        context.target = tvm_tirx.target.Target("llvm")
 
 
 def test_backend_toolchain_stamp_supports_zero_and_two_arg_callables():
     cpu_backend = get_backend("cpu")
-    target = tvm.target.Target("c")
+    target = tvm_tirx.target.Target("c")
     spec = cpu_backend.execution_backends[0]
 
     zero_arg = replace(cpu_backend, name="unit-zero", toolchain_stamp=lambda: {"cc": "1.0"})

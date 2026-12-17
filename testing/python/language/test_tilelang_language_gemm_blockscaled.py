@@ -8,41 +8,42 @@ and `T.mma_gemm_blockscaled` are explicit CUDA variants.
 """
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
-from tvm import tirx
-from tvm.tirx.stmt_functor import post_order_visit
+import tvm_tirx
+
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
 
-def _gemm_calls(func) -> list[tirx.Call]:
+def _gemm_calls(func) -> list[ir.Call]:
     found = []
 
     def visit(node):
-        if isinstance(node, tirx.Call) and str(getattr(node.op, "name", "")).startswith("tl.tileop.") and "gemm" in str(node.op.name):
+        if isinstance(node, ir.Call) and str(getattr(node.op, "name", "")).startswith("tl.tileop.") and "gemm" in str(node.op.name):
             found.append(node)
 
-    post_order_visit(func.body, visit)
+    tvm_ffi.structural_walk(func.body, visit, order="post")
     return found
 
 
-def _annotations(call: tirx.Call) -> dict:
-    return {str(k): v for k, v in call.annotations.items()}
+def _annotations(call: ir.Call) -> dict:
+    return {str(k): v for k, v in call.attrs.items()}
 
 
-def _make_blockscaled_op(gemm_api="gemm_blockscaled", *, a_scope="shared", c_scope="shared.tmem", use_2cta=False, **kwargs):
-    ab_dtype = "float8_e4m3fn" if c_scope == "shared.tmem" else "float4_e2m1fn"
-    sf_scope = "shared.tmem" if c_scope == "shared.tmem" else "shared"
-    sf_granularity = 128 if c_scope == "shared.tmem" else 16
-    a = tirx.decl_buffer((128, 128), ab_dtype, name="A", scope=a_scope)
-    b = tirx.decl_buffer((128, 128), ab_dtype, name="B", scope="shared")
-    c = tirx.decl_buffer((128, 256 if use_2cta else 128), "float32", name="C", scope=c_scope)
-    sfa = tirx.decl_buffer((128, 4), "uint32", name="SFA", scope=sf_scope)
-    sfb = tirx.decl_buffer((128, 8 if use_2cta else 4), "uint32", name="SFB", scope=sf_scope)
+def _make_blockscaled_op(gemm_api="gemm_blockscaled", *, a_scope="shared", c_scope="tmem", use_2cta=False, **kwargs):
+    ab_dtype = "float8_e4m3fn" if c_scope == "tmem" else "float4_e2m1fn"
+    sf_scope = "tmem" if c_scope == "tmem" else "shared"
+    sf_granularity = 128 if c_scope == "tmem" else 16
+    a = ir.Var("A", tirx.TensorType((128, 128), ab_dtype, scope=a_scope))
+    b = ir.Var("B", tirx.TensorType((128, 128), ab_dtype, scope="shared"))
+    c = ir.Var("C", tirx.TensorType((128, 256 if use_2cta else 128), "float32", scope=c_scope))
+    sfa = ir.Var("SFA", tirx.TensorType((128, 4), "uint32", scope=sf_scope))
+    sfb = ir.Var("SFB", tirx.TensorType((128, 8 if use_2cta else 4), "uint32", scope=sf_scope))
     if gemm_api != "mma_gemm_blockscaled":
-        done = tirx.decl_buffer((1,), "uint64", name="done", scope="shared")
+        done = ir.Var("done", tirx.TensorType((1,), "uint64", scope="shared"))
         kwargs.update(mbar=done[0], use_2cta=use_2cta)
     call = getattr(T, gemm_api)(
         a,
@@ -56,16 +57,16 @@ def _make_blockscaled_op(gemm_api="gemm_blockscaled", *, a_scope="shared", c_sco
         sf_b_granularity_k=sf_granularity,
         **kwargs,
     )
-    return call.op.get_attr("TLOpBuilder")(call.args, call.annotations)
+    return call.op.get_attr("TLOpBuilder")(call.args, _annotations(call))
 
 
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize(
     "gemm_api, arch, c_scope, use_2cta, expected",
     [
-        ("gemm_blockscaled", "sm_100", "shared.tmem", False, "cuda.tcgen05.blockscaled"),
-        ("gemm_blockscaled", "sm_100", "shared.tmem", True, "cuda.tcgen05.blockscaled"),
-        ("tcgen05_gemm_blockscaled", "sm_100", "shared.tmem", False, "cuda.tcgen05.blockscaled"),
+        ("gemm_blockscaled", "sm_100", "tmem", False, "cuda.tcgen05.blockscaled"),
+        ("gemm_blockscaled", "sm_100", "tmem", True, "cuda.tcgen05.blockscaled"),
+        ("tcgen05_gemm_blockscaled", "sm_100", "tmem", False, "cuda.tcgen05.blockscaled"),
         ("gemm_blockscaled", "sm_120", "local.fragment", False, "cuda.mma.blockscaled"),
         ("mma_gemm_blockscaled", "sm_120", "local.fragment", False, "cuda.mma.blockscaled"),
     ],
@@ -77,21 +78,21 @@ def test_blockscaled_instruction_selection(gemm_api, arch, c_scope, use_2cta, ex
     from tilelang.tileop.gemm_blockscaled.gemm_blockscaled_base import GemmBlockScaledMixin
 
     op = _make_blockscaled_op(gemm_api, c_scope=c_scope, use_2cta=use_2cta)
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
     inst = op._select_gemm_instruction(128, target)
     assert inst == expected
     impl_class = op._get_implementation_class(inst, target)
     assert issubclass(impl_class, GemmBlockScaledMixin), impl_class
     impl = impl_class(op)
-    assert impl.SFARegion.buffer.name == "SFA" and impl.SFBRegion.buffer.name == "SFB"
-    assert (impl.sf_a_granularity_k, impl.sf_b_granularity_k) == ((128, 128) if c_scope == "shared.tmem" else (16, 16))
+    assert impl.SFARegion.source.name == "SFA" and impl.SFBRegion.source.name == "SFB"
+    assert (impl.sf_a_granularity_k, impl.sf_b_granularity_k) == ((128, 128) if c_scope == "tmem" else (16, 16))
 
 
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("gemm_api", ["gemm_blockscaled", "mma_gemm_blockscaled"])
 def test_blockscaled_sm120_selects_fragment_a(gemm_api):
     op = _make_blockscaled_op(gemm_api, a_scope="local.fragment", c_scope="local.fragment")
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_120"})
     assert op._select_gemm_instruction(256, target) == "cuda.mma.blockscaled"
 
 
@@ -99,9 +100,9 @@ def test_blockscaled_sm120_selects_fragment_a(gemm_api):
 @pytest.mark.parametrize("gemm_api", ["gemm_blockscaled", "tcgen05_gemm_blockscaled"])
 @pytest.mark.parametrize("use_2cta", [False, True])
 def test_blockscaled_tcgen05_rejects_tmem_a(gemm_api, use_2cta):
-    op = _make_blockscaled_op(gemm_api, a_scope="shared.tmem", use_2cta=use_2cta)
+    op = _make_blockscaled_op(gemm_api, a_scope="tmem", use_2cta=use_2cta)
     with pytest.raises(Exception, match="Block-scaled GEMM requires.*A/B in shared memory"):
-        op._select_gemm_instruction(128, tvm.target.Target({"kind": "cuda", "arch": "sm_100"}))
+        op._select_gemm_instruction(128, tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}))
 
 
 @tilelang.testing.requires_cuda
@@ -109,14 +110,14 @@ def test_blockscaled_tcgen05_rejects_tmem_a(gemm_api, use_2cta):
 def test_blockscaled_tcgen05_request_cannot_select_sm120_mma(gemm_api, use_2cta):
     op = _make_blockscaled_op(gemm_api, c_scope="local.fragment", use_2cta=use_2cta)
     with pytest.raises(Exception, match="Block-scaled GEMM requires Blackwell SM100 TCGEN5MMA"):
-        op._select_gemm_instruction(128, tvm.target.Target({"kind": "cuda", "arch": "sm_120"}))
+        op._select_gemm_instruction(128, tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_120"}))
 
 
 @tilelang.testing.requires_cuda
 def test_blockscaled_gemm_rejects_wgmma_annotation():
     op = _make_blockscaled_op(annotations={"is_wgmma": 1})
     with pytest.raises(Exception, match="Block-scaled GEMM does not support WGMMA"):
-        op._select_gemm_instruction(128, tvm.target.Target({"kind": "cuda", "arch": "sm_100"}))
+        op._select_gemm_instruction(128, tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}))
 
 
 # ---------------------------------------------------------------------------
@@ -192,24 +193,24 @@ def test_gemm_blockscaled_parses_to_its_own_tile_op():
             )
 
     (call,) = _gemm_calls(main)
-    op = call.op.get_attr("TLOpBuilder")(call.args, call.annotations)
+    op = call.op.get_attr("TLOpBuilder")(call.args, _annotations(call))
     assert isinstance(op, GemmBlockScaled)
     assert isinstance(op, Gemm)
     assert op.is_blockscaled
     # Inherited dense fields and the block-scaled fields both resolve.
     assert (int(op.m), int(op.n), int(op.k)) == (128, 128, 128)
-    assert op.sfaRegion.buffer.name == "sfa"
-    assert op.sfbRegion.buffer.name == "sfb"
+    assert op.sfaRegion.source.name == "sfa"
+    assert op.sfbRegion.source.name == "sfb"
     assert int(op.sfKStart) == 256
     assert op.transB and not op.transA
 
     # The dense op refuses the 16-slot protocol rather than ignoring SFA/SFB,
     # and a short call is rejected up front instead of indexing out of range.
-    dense_builder = tvm.ir.Op.get("tl.tileop.gemm").get_attr("TLOpBuilder")
-    with pytest.raises(Exception, match="exactly 13 positional slots, but got 16"):
-        dense_builder(call.args, call.annotations)
-    with pytest.raises(Exception, match="exactly 13 positional slots, but got 12"):
-        dense_builder(call.args[:12], call.annotations)
+    dense_builder = tvm_tirx.ir.Op.get("tl.tileop.gemm").get_attr("TLOpBuilder")
+    with pytest.raises(Exception, match=r"13 positional slots \(or 14 with explicit mbar_phase\), but got 16"):
+        dense_builder(call.args, _annotations(call))
+    with pytest.raises(Exception, match=r"13 positional slots \(or 14 with explicit mbar_phase\), but got 12"):
+        dense_builder(call.args[:12], _annotations(call))
 
 
 def test_gemm_blockscaled_records_use_2cta_and_sf_layout():
@@ -240,7 +241,7 @@ def test_gemm_blockscaled_records_use_2cta_and_sf_layout():
     (call,) = _gemm_calls(main)
     ann = _annotations(call)
     assert int(ann["use_2cta"]) == 1
-    assert isinstance(ann["sf_layout"], tirx.StringImm)
+    assert isinstance(ann["sf_layout"], ir.StringImm)
     assert ann["sf_layout"].value == "rowmajor"
 
 
@@ -308,8 +309,8 @@ def test_tcgen05_gemm_blockscaled_pins_tcgen05_path():
     op = call.op.get_attr("TLOpBuilder")(call.args, annotations)
     assert isinstance(op, GemmBlockScaled)
     assert op.isTcgen05
-    assert op.sfaRegion.buffer.name == "sfa"
-    assert op.sfbRegion.buffer.name == "sfb"
+    assert op.sfaRegion.source.name == "sfa"
+    assert op.sfbRegion.source.name == "sfb"
 
 
 @tilelang.testing.requires_cuda
@@ -336,22 +337,21 @@ def test_blockscaled_gemm_without_mbar_requires_explicit_async(gemm_api):
             )
 
     (call,) = _gemm_calls(main)
-    op = call.op.get_attr("TLOpBuilder")(call.args, call.annotations)
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100"})
-    with target:
-        layouts = op.infer_layout(target, 128)
+    op = call.op.get_attr("TLOpBuilder")(call.args, _annotations(call))
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"})
+    layouts = op.infer_layout(target, 128)
 
-        def lower():
-            return op.lower(layouts, target, tvm.ir.Range(0, 128), tirx.Var("tx", "int32"), tirx.const(0, "int32"))
+    def lower():
+        return op.lower(layouts, target, tvm_tirx.ir.Range(0, 128), ir.Var("tx", "int32"), ir.const(0, "int32"))
 
-        if gemm_api == "gemm_blockscaled":
-            with pytest.raises(ValueError, match="requires a valid mbarrier"):
-                lower()
-        else:
-            lowered = str(lower())
-            assert "ptx_tcgen05_mma_blockscaled_ss" in lowered
-            assert "tcgen05_mma_arrive" not in lowered
-            assert "mbarrier_wait_parity" not in lowered
+    if gemm_api == "gemm_blockscaled":
+        with pytest.raises(ValueError, match="requires a valid mbarrier"):
+            lower()
+    else:
+        lowered = str(lower())
+        assert "ptx_tcgen05_mma_blockscaled_ss" in lowered
+        assert "tcgen05_mma_arrive" not in lowered
+        assert "mbarrier_wait_parity" not in lowered
 
 
 @tilelang.testing.requires_cuda
@@ -385,12 +385,11 @@ def test_gemm_blockscaled_waits_implicitly_like_gemm(gemm_api):
             )
 
     (call,) = _gemm_calls(main)
-    op = call.op.get_attr("TLOpBuilder")(call.args, call.annotations)
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100"})
-    loop_phase = tirx.Var("loop_phase", "int32")
-    with target:
-        layouts = op.infer_layout(target, 128)
-        lowered = str(op.lower(layouts, target, tvm.ir.Range(0, 128), tirx.Var("tx", "int32"), loop_phase))
+    op = call.op.get_attr("TLOpBuilder")(call.args, _annotations(call))
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"})
+    loop_phase = ir.Var("loop_phase", "int32")
+    layouts = op.infer_layout(target, 128)
+    lowered = str(op.lower(layouts, target, tvm_tirx.ir.Range(0, 128), ir.Var("tx", "int32"), loop_phase))
 
     assert "ptx_tcgen05_mma_blockscaled_ss" in lowered
     assert "tcgen05_mma_arrive" in lowered
@@ -429,7 +428,7 @@ def test_mma_gemm_blockscaled_records_sf_layout():
     assert len(call.args) == 16
     # No mbarrier for the synchronous warp-level path: the slot holds the
     # integer placeholder the C++ side ignores.
-    assert isinstance(call.args[10], tirx.IntImm)
+    assert isinstance(call.args[10], ir.IntImm)
     ann = _annotations(call)
     assert "is_tcgen05" not in ann
     assert ann["sf_layout"].value == "blockscaled_chunk_kmajor"
@@ -470,11 +469,11 @@ def test_blockscaled_gemm_rejected_by_backend_without_support():
             )
             T.copy(c, C)
 
-    mod = tvm.IRModule.from_expr(main.with_attr("global_symbol", "main"))
-    target = tvm.target.Target("c")
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(main.with_attr("global_symbol", "main"))
+    target = tvm_tirx.target.Target("c")
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
-    with target, pytest.raises(Exception, match="Block-scaled GEMM is not supported by the cpu.Gemm backend"):
+    with pytest.raises(Exception, match="Block-scaled GEMM is not supported by the cpu.Gemm backend"):
         tilelang.transform.LayoutInference()(mod)
 
 

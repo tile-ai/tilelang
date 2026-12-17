@@ -7,12 +7,14 @@ import torch
 
 from typing import Any
 from collections.abc import Callable
-from tilelang import tvm as tvm
-from tvm.target import Target
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, tirx
+from tvm_tirx.target import Target
 from tilelang.engine.param import KernelParam
 from tilelang.engine.host_mapped import get_host_mapped_params
-from tvm import tirx
-from tvm.relax import TensorType
+from tilelang.language.dtypes import dtype as tl_dtype
+from tilelang.language.utils import get_tensor_strides
 
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
 from tilelang.jit.adapter.wrapper import TLWrapper
@@ -60,9 +62,9 @@ def _device_providers():
 
 def is_symbolic_expr(expr) -> bool:
     """Check if the expression is a symbolic expression.
-    A symbolic expression can be a simple tvm.Var, or an tvm.PrimExpr containing tvm.Var.
+    A symbolic expression can be a simple ir.Var, or an ir.Expr containing ir.Var.
     """
-    return not isinstance(expr, tirx.IntImm) and isinstance(expr, tirx.PrimExpr)
+    return not isinstance(expr, ir.IntImm) and isinstance(expr, ir.Expr)
 
 
 class CythonKernelAdapter(BaseKernelAdapter):
@@ -76,7 +78,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
 
     # Class attributes to store compiled kernel information
     target: str | Target = "cuda"
-    ir_module: tvm.IRModule | None = None
+    ir_module: tvm_tirx.IRModule | None = None
     # The global source code of the kernel -> global means the source code of the kernel
     # that is not wrapped by the wrapper code
     host_kernel_source: str | None = None
@@ -109,9 +111,9 @@ class CythonKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
-        host_mod: tvm.IRModule | None = None,
-        device_mod: tvm.IRModule | None = None,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
+        host_mod: tvm_tirx.IRModule | None = None,
+        device_mod: tvm_tirx.IRModule | None = None,
         device_kernel_source: str | None = None,
         verbose: bool = False,
         pass_configs: dict[str, Any] | None = None,
@@ -131,8 +133,8 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.device_kernel_source = device_kernel_source
         self.kernel_global_source = device_kernel_source  # Set alias for compatibility
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
-            self.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
+        if isinstance(func_or_mod, tirx.Function):
+            self.ir_module = tvm_tirx.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             self.ir_module = func_or_mod
 
@@ -194,10 +196,10 @@ class CythonKernelAdapter(BaseKernelAdapter):
     @classmethod
     def from_database(
         cls,
-        params: list[TensorType],
+        params: list[KernelParam],
         result_idx: list[int],
         target: str,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -213,13 +215,12 @@ class CythonKernelAdapter(BaseKernelAdapter):
         adapter.kernel_global_source = device_kernel_source.text  # Set alias for compatibility
         adapter.pass_configs = pass_configs
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
-            adapter.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
+        if isinstance(func_or_mod, tirx.Function):
+            adapter.ir_module = tvm_tirx.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             adapter.ir_module = func_or_mod
 
-        target = determine_target(target, return_object=True)
-        adapter.target = Target(determine_target(target))
+        adapter.target = determine_target(target, return_object=True)
 
         adapter.dynamic_symbolic_map = adapter._process_dynamic_symbolic()
         adapter.dynamic_symbolic_sources = adapter._process_dynamic_symbolic_sources()
@@ -265,7 +266,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         adapter._post_init()
         return adapter
 
-    def _process_dynamic_symbolic(self) -> dict[tirx.Var, tuple[int, int, int, int]]:
+    def _process_dynamic_symbolic(self) -> dict[ir.Var, tuple[int, int, int, int]]:
         """Extract information about dynamic shapes from the TIR function.
 
         Maps symbolic variables to their corresponding (id, buffer_index, dimension, stride_scale)
@@ -276,7 +277,6 @@ class CythonKernelAdapter(BaseKernelAdapter):
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         dynamic_symbolic_map = {}
         # Inputs are visited first. An output's shape is resolved from these entries
         # while that output is being allocated, so a dimension mentioned by both an
@@ -286,19 +286,17 @@ class CythonKernelAdapter(BaseKernelAdapter):
         ordered += [i for i in range(len(params)) if i in self.result_idx]
         for i in ordered:
             param = params[i]
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                for j, shape in enumerate(buffer.shape):
-                    if isinstance(shape, tirx.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
+            if tirx.is_tensor_var(param):
+                for j, shape in enumerate(param.shape):
+                    if isinstance(shape, ir.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
                         dynamic_symbolic_map[shape] = (0, i, j, 1)
         for i in ordered:
             param = params[i]
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                element_bits = buffer.dtype.bits * buffer.dtype.lanes
+            if tirx.is_tensor_var(param):
+                element_bits = param.dtype.bits * param.dtype.lanes
                 stride_scale = 8 // element_bits if element_bits < 8 else 1
-                for j, stride in enumerate(buffer.strides):
-                    if isinstance(stride, tirx.Var) and (stride not in dynamic_symbolic_map) and (stride not in params):
+                for j, stride in enumerate(get_tensor_strides(param)):
+                    if isinstance(stride, ir.Var) and (stride not in dynamic_symbolic_map) and (stride not in params):
                         dynamic_symbolic_map[stride] = (1, i, j, stride_scale)
         return dynamic_symbolic_map
 
@@ -311,41 +309,36 @@ class CythonKernelAdapter(BaseKernelAdapter):
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         sources: dict[str, list[tuple[int, int, int, int]]] = {}
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                element_bits = buffer.dtype.bits * buffer.dtype.lanes
+            if tirx.is_tensor_var(param):
+                element_bits = param.dtype.bits * param.dtype.lanes
                 stride_scale = 8 // element_bits if element_bits < 8 else 1
-                for j, dim in enumerate(buffer.shape):
-                    if isinstance(dim, tirx.Var) and dim not in params:
+                for j, dim in enumerate(param.shape):
+                    if isinstance(dim, ir.Var) and dim not in params:
                         key = str(dim)
                         if key not in sources:
                             sources[key] = []
                         sources[key].append((0, i, j, 1))
-                for j, stride in enumerate(buffer.strides):
-                    if isinstance(stride, tirx.Var) and stride not in params:
+                for j, stride in enumerate(get_tensor_strides(param)):
+                    if isinstance(stride, ir.Var) and stride not in params:
                         key = str(stride)
                         if key not in sources:
                             sources[key] = []
                         sources[key].append((1, i, j, stride_scale))
         return sources
 
-    def _process_buffer_dtype(self) -> dict[tirx.Var, tuple[int, torch.dtype]]:
+    def _process_buffer_dtype(self) -> dict[ir.Var, tuple[int, torch.dtype]]:
         """Extract information about buffer dtypes from the TIR function.
 
         Maps buffer variables to their corresponding dtypes.
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         buffer_dtype_map = {}
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                name, dtype = buffer.name, buffer.dtype
-                buffer_dtype_map[name] = (i, dtype.as_torch())
+            if tirx.is_tensor_var(param):
+                buffer_dtype_map[param.name] = (i, tl_dtype(param.dtype).as_torch())
         return buffer_dtype_map
 
     def _process_ptr_map(self) -> dict[int, str]:
@@ -358,36 +351,34 @@ class CythonKernelAdapter(BaseKernelAdapter):
         params = func.params
         ptr_map = {}
         for i, param in enumerate(params):
-            if param.dtype == "handle":
+            if tirx.is_tensor_var(param) or isinstance(param.ty, ir.PtrType):
                 ptr_map[i] = param.name
         return ptr_map
 
     def _process_static_buffer_infos(
         self,
-    ) -> tuple[dict[tirx.Var, tuple[int, list[tuple[int, int]]]], dict[tirx.Var, tuple[int, list[tuple[int, int]]]], list[tuple[tirx.Var]]]:
+    ) -> tuple[dict[ir.Var, tuple[int, list[tuple[int, int]]]], dict[ir.Var, tuple[int, list[tuple[int, int]]]], list[tuple[ir.Var]]]:
         """Extract information about static shapes from the TIR function.
 
         Maps buffer variables to their corresponding static shapes.
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         static_shape_map = {}
         static_strides_map = {}
         static_contiguous_list = list()
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
+            if tirx.is_tensor_var(param):
                 static_shape, static_strides = [], []
                 packing_factor = 1
-                innermost_dim = len(buffer.shape) - 1
-                for j, s in enumerate(buffer.shape):
-                    if isinstance(s, tirx.IntImm):
-                        extent = s.value
+                innermost_dim = len(param.shape) - 1
+                for j, s in enumerate(param.shape):
+                    if isinstance(s, ir.IntImm):
+                        extent = int(s.value)
                         if j == innermost_dim and packing_factor > 1:
                             if extent % packing_factor:
                                 raise ValueError(
-                                    f"The innermost dimension of {buffer.dtype} must be divisible by "
+                                    f"The innermost dimension of {param.dtype} must be divisible by "
                                     f"its packing factor ({packing_factor}), got {extent}"
                                 )
                             extent //= packing_factor
@@ -396,47 +387,47 @@ class CythonKernelAdapter(BaseKernelAdapter):
                         static_shape.append((j, -1))  # -1 for symbolic
                     else:
                         raise ValueError(f"Unsupported shape type: {type(s)}")
-                for j, s in enumerate(buffer.strides):
+                strides = get_tensor_strides(param)
+                for j, s in enumerate(strides):
                     if j != innermost_dim and packing_factor > 1 and is_symbolic_expr(s):
                         raise ValueError(
-                            f"Packed {buffer.dtype} buffers do not support dynamic outer strides; "
+                            f"Packed {param.dtype} buffers do not support dynamic outer strides; "
                             f"stride index {j} must be a compile-time storage-aligned value"
                         )
-                    if j == innermost_dim and packing_factor > 1 and (not isinstance(s, tirx.IntImm) or s.value != 1):
-                        raise ValueError(f"Packed {buffer.dtype} buffers require a static innermost stride of 1")
-                    if isinstance(s, tirx.IntImm):
-                        stride = s.value
+                    if j == innermost_dim and packing_factor > 1 and (not isinstance(s, ir.IntImm) or int(s.value) != 1):
+                        raise ValueError(f"Packed {param.dtype} buffers require a static innermost stride of 1")
+                    if isinstance(s, ir.IntImm):
+                        stride = int(s.value)
                         if j != innermost_dim and packing_factor > 1:
                             if stride % packing_factor:
                                 raise ValueError(
-                                    f"The stride of packed {buffer.dtype} must be divisible by "
+                                    f"The stride of packed {param.dtype} must be divisible by "
                                     f"its packing factor ({packing_factor}), got {stride}"
                                 )
                             stride //= packing_factor
                         static_strides.append((j, stride))
                 is_contiguous, prod = True, 1
-                for dim, stride in reversed(list(zip(buffer.shape, buffer.strides))):
+                for dim, stride in reversed(list(zip(param.shape, strides))):
                     is_contiguous &= bool(stride == prod)
                     prod *= dim
-                static_shape_map[buffer.name] = (i, static_shape)
-                static_strides_map[buffer.name] = (i, static_strides)
+                static_shape_map[param.name] = (i, static_shape)
+                static_strides_map[param.name] = (i, static_strides)
                 if is_contiguous:
-                    static_contiguous_list.append((i, buffer.name))
+                    static_contiguous_list.append((i, param.name))
         return static_shape_map, static_strides_map, static_contiguous_list
 
     def _get_host_mapped_pointer(self):
         if is_ascend_target(self.target) and get_host_mapped_params(self.prim_func):
-            return tvm.get_global_func("tl.ascend.get_host_mapped_pointer")
+            return tvm_ffi.get_global_func("tl.ascend.get_host_mapped_pointer")
         return None
 
-    def _process_buffer_device(self) -> dict[tirx.Var, tuple[int, torch.device]]:
+    def _process_buffer_device(self) -> dict[ir.Var, tuple[int, torch.device]]:
         """Extract information about buffer devices from the TIR function.
 
         Maps buffer variables to their corresponding devices.
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
         buffer_device_map = {}
         host_mapped_params = get_host_mapped_params(func)
         device = None
@@ -452,10 +443,8 @@ class CythonKernelAdapter(BaseKernelAdapter):
             raise ValueError(f"Unsupported target: {self.target}")
 
         for i, param in enumerate(params):
-            if param in buffer_map:
-                buffer = buffer_map[param]
-                name = buffer.name
-                buffer_device_map[name] = (i, torch.device("cpu") if i in host_mapped_params else device)
+            if tirx.is_tensor_var(param):
+                buffer_device_map[param.name] = (i, torch.device("cpu") if i in host_mapped_params else device)
         return buffer_device_map
 
     def _forward_from_prebuild_lib(self, *args, stream: int | None = None):
@@ -483,7 +472,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         return lambda_forward
 
     @property
-    def prim_func(self) -> tirx.PrimFunc:
+    def prim_func(self) -> tirx.Function:
         """Returns the primary TIR function from the IR module."""
         return retrieve_func_from_module(self.ir_module)
 

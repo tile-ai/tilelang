@@ -6,10 +6,9 @@ from tilelang.rocm.intrinsics.mfma_macro_generator import (
     MatrixCoreIntrinEmitter,
 )
 from tilelang.utils.language import is_shared, is_fragment, is_full_region
-from tilelang import tvm as tvm
-from tvm.target import Target
-from tvm.ir import Range
-from tvm import tirx
+from tvm_tirx import ir
+from tvm_tirx.ir import Range
+from tvm_tirx.target import Target
 from tilelang import language as T
 from tilelang.transform.simplify import _Simplify
 
@@ -69,8 +68,8 @@ class GemmMFMA(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: ir.Expr,
+        mbar_phase_expr: ir.Expr | None = None,
     ):
         thread_nums = thread_bounds.extent
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_MFMA)
@@ -108,9 +107,9 @@ class GemmMFMA(GemmBase):
         B_region = self.BRegion
         C_region = self.CRegion
 
-        A_buf = A_region.buffer
-        B_buf = B_region.buffer
-        C_buf = C_region.buffer
+        A_buf = A_region.source
+        B_buf = B_region.source
+        C_buf = C_region.source
 
         clear_accum = self.clear_accum
 

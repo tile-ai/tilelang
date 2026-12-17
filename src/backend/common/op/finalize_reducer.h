@@ -6,17 +6,19 @@
 #ifndef TVM_TL_BACKEND_COMMON_OP_FINALIZE_REDUCER_H_
 #define TVM_TL_BACKEND_COMMON_OP_FINALIZE_REDUCER_H_
 
-#include "backend/common/op/reduce.h"
-#include "op/reducer.h"
-#include "support/check.h"
-
-#include <tvm/tirx/builtin.h>
-
 #include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/memory.h>
+
+#include "backend/common/op/reduce.h"
+#include "op/reducer.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -27,33 +29,38 @@ using namespace ffi;
 
 template <typename Impl> struct FinalizeReducerLowerer {
   static Stmt Lower(const FinalizeReducerOpNode &op,
-                    const LowerArgs &lower_args, arith::Analyzer *) {
-    auto buffer = lower_args.buffer_remap[op.reducer];
+                    const LowerArgs &lower_args, AnalyzerContext *) {
+    tirx::TensorVar buffer = lower_args.buffer_remap[op.reducer];
     auto opt_layout = lower_args.layout_map.Get(op.reducer);
-    ICHECK(opt_layout);
-    ICHECK(opt_layout->as<Fragment>());
-    auto layout = opt_layout->as<Fragment>().value();
+    ICHECK(opt_layout.has_value());
+    auto frag_opt = opt_layout.value().as<Fragment>();
+    ICHECK(frag_opt.has_value());
+    Fragment layout = frag_opt.value();
+
+    Array<PrimVar> loop_vars;
     Array<PrimExpr> indices_0;
+    loop_vars.reserve(layout->OutputDim());
     indices_0.reserve(layout->OutputDim());
-    for (int i = 0; i < layout->OutputDim(); ++i) {
-      indices_0.push_back(Var("__finred_" + std::to_string(i)));
+    for (size_t i = 0; i < layout->OutputDim(); ++i) {
+      PrimVar v("__finred_" + std::to_string(i), PrimType::Int(32));
+      loop_vars.push_back(v);
+      indices_0.push_back(v);
     }
 
     // Collective steps: explicit narrow plan when present, otherwise the
-    // legacy wide plan (one participant-extent step derived from the
-    // storage layout's replicate extent).
+    // legacy wide plan.
     std::vector<std::pair<int, int>> steps;
     if (op.explicit_plan) {
       for (size_t i = 0; i + 1 < op.plan_steps.size(); i += 2) {
-        steps.emplace_back(static_cast<int>(op.plan_steps[i]->value),
-                           static_cast<int>(op.plan_steps[i + 1]->value));
+        steps.emplace_back(static_cast<int>(op.plan_steps[i]),
+                           static_cast<int>(op.plan_steps[i + 1]));
       }
     } else {
-      const int64_t *p_extent = as_const_int(layout->ReplicateExtent());
-      ICHECK(p_extent);
-      int extent = *p_extent;
+      auto extent_opt = AsConstInt(layout->ReplicateExtent());
+      ICHECK(extent_opt.has_value());
+      int extent = static_cast<int>(*extent_opt);
       ICHECK(extent == 1 ||
-             extent == *as_const_int(lower_args.thread_bounds->extent))
+             extent == *AsConstInt(lower_args.thread_bounds->extent))
           << "Illegal finalize_reducer: extent=" << extent
           << "; T.thread_bounds=" << lower_args.thread_bounds;
 
@@ -65,12 +72,12 @@ template <typename Impl> struct FinalizeReducerLowerer {
     std::array op_names{"tl::SumOp",    "tl::MaxOp",   "tl::MinOp",
                         "tl::BitAndOp", "tl::BitOrOp", "tl::BitXorOp"};
     auto op_str = op_names[static_cast<int>(op.op)];
-    auto thread_offset = lower_args.thread_bounds->min;
+    PrimExpr thread_offset = lower_args.thread_bounds->begin;
 
     int64_t layout_batch_size = 1;
-    for (int i = 0; i < layout->OutputDim(); ++i) {
-      const int64_t *p = as_const_int(layout->OutputShape()[i]);
-      if (p == nullptr) {
+    for (size_t i = 0; i < layout->OutputDim(); ++i) {
+      auto p = AsConstInt(layout->OutputShape()[i]);
+      if (!p.has_value()) {
         layout_batch_size = -1;
         break;
       }
@@ -89,33 +96,58 @@ template <typename Impl> struct FinalizeReducerLowerer {
           << ")";
     }
 
+    // Precompute row-major strides of `buffer` for multi-dim chunk indexing.
+    Array<PrimExpr> buf_shape = buffer.shape();
+    int buf_ndim = static_cast<int>(buf_shape.size());
+    std::vector<int64_t> buf_shape_vals;
+    std::vector<int64_t> buf_strides(buf_ndim, 1);
+    bool has_const_buf_shape = true;
+    for (const auto &s : buf_shape) {
+      auto v = AsConstInt(s);
+      if (!v.has_value()) {
+        has_const_buf_shape = false;
+        break;
+      }
+      buf_shape_vals.push_back(*v);
+    }
+    if (has_const_buf_shape && buf_ndim > 0) {
+      for (int d = buf_ndim - 2; d >= 0; --d) {
+        buf_strides[d] = buf_strides[d + 1] * buf_shape_vals[d + 1];
+      }
+    }
+
     Array<Stmt> step_stmts;
     for (const auto &[reducing_threads, scale] : steps) {
       reduce::CheckAllReduceWidth(reducing_threads, scale,
                                   "tl.finalize_reducer");
 
       bool use_batch = effective_batch > 1 && layout_batch_size > 0 &&
+                       has_const_buf_shape &&
                        reducing_threads > Impl::WarpSize(lower_args.target);
 
       if (use_batch) {
         int workspace_stride =
-            static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
+            static_cast<int>(*AsConstInt(lower_args.thread_bounds->extent));
         std::string allreduce = Impl::MakeBatchAllReduce(
             op_str, reducing_threads, scale, thread_offset,
             lower_args.thread_bounds->extent, static_cast<int>(effective_batch),
             workspace_stride, lower_args.target);
         int ws_size = workspace_stride * static_cast<int>(effective_batch);
-        PrimExpr workspace = lower_args.add_workspace(ws_size, buffer->dtype);
+        Expr workspace = lower_args.add_workspace(ws_size, buffer.dtype());
 
-        // The remapped buffer has compact physical storage.
-        Buffer flat_buffer = buffer.GetFlattenedBuffer();
         for (int64_t offset = 0; offset < layout_batch_size;
              offset += effective_batch) {
-          PrimExpr ptr = Call(DataType::Handle(), builtin::address_of(),
-                              {BufferLoad(flat_buffer, {Integer(offset)})});
-          Array<PrimExpr> args = {StringImm(allreduce), ptr, workspace};
+          Array<PrimExpr> chunk_indices;
+          chunk_indices.reserve(buf_ndim);
+          for (int d = 0; d < buf_ndim; ++d) {
+            int64_t idx = (offset / buf_strides[d]) % buf_shape_vals[d];
+            chunk_indices.push_back(IntImm::Int32(idx));
+          }
+          Expr ptr = Call(buffer.ty()->DataPtrType(), tirx::address_of_op(),
+                          {TensorLoad(buffer, chunk_indices)});
+          Array<Expr> args = {StringImm(allreduce), ptr, workspace};
           step_stmts.push_back(
-              Evaluate(Call(DataType::Handle(), builtin::call_extern(), args)));
+              Evaluate(Call(PrimType::Void(), tirx::call_extern_op(), args)));
         }
         continue;
       }
@@ -123,42 +155,40 @@ template <typename Impl> struct FinalizeReducerLowerer {
       std::string allreduce = Impl::MakeScalarAllReduce(
           op_str, reducing_threads, scale, thread_offset,
           lower_args.thread_bounds->extent, lower_args.target);
-      Array<PrimExpr> thread_reduce_args = {StringImm(allreduce),
-                                            BufferLoad(buffer, indices_0)};
+      Array<Expr> thread_reduce_args = {StringImm(allreduce),
+                                        TensorLoad(buffer, indices_0)};
       if (reducing_threads > Impl::WarpSize(lower_args.target)) {
-        PrimExpr workspace = lower_args.add_workspace(
-            *as_const_int(lower_args.thread_bounds->extent), buffer->dtype);
+        Expr workspace = lower_args.add_workspace(
+            static_cast<int>(*AsConstInt(lower_args.thread_bounds->extent)),
+            buffer.dtype());
         thread_reduce_args.push_back(workspace);
       }
-      auto call =
-          Call(buffer->dtype, builtin::call_extern(), thread_reduce_args);
-      Stmt body = BufferStore(buffer, call, indices_0);
+      PrimExpr call =
+          Call(buffer.dtype(), tirx::call_extern_op(), thread_reduce_args)
+              .as_or_throw<PrimExpr>();
+      Stmt body = TensorStore(buffer, indices_0, call);
 
-      for (int i = layout->OutputDim() - 1; i >= 0; i--) {
-        body = For(indices_0[i].as<Var>().value(), 0, layout->OutputShape()[i],
-                   ForKind::kParallel, body);
+      for (int i = static_cast<int>(layout->OutputDim()) - 1; i >= 0; i--) {
+        body = For(loop_vars[i], IntImm::Int32(0), layout->OutputShape()[i],
+                   IntImm::Int32(1), ForKind::kParallel, SeqStmt({body}));
       }
       step_stmts.push_back(body);
     }
 
-    // Optional logical seed: after the collective every physical slot holds
-    // the final combined value (replicas are equal), so combining the seed
-    // uniformly into each slot applies it exactly once per logical output.
-    if (op.seed.defined()) {
+    if (op.seed.has_value()) {
       Stmt body =
-          BufferStore(buffer,
-                      ReducerV2Combine(op.op, BufferLoad(buffer, indices_0),
-                                       op.seed.value()),
-                      indices_0);
-      for (int i = layout->OutputDim() - 1; i >= 0; i--) {
-        body = For(indices_0[i].as<Var>().value(), 0, layout->OutputShape()[i],
-                   ForKind::kParallel, body);
+          TensorStore(buffer, indices_0,
+                      ReducerV2Combine(op.op, TensorLoad(buffer, indices_0),
+                                       op.seed.value()));
+      for (int i = static_cast<int>(layout->OutputDim()) - 1; i >= 0; i--) {
+        body = For(loop_vars[i], IntImm::Int32(0), layout->OutputShape()[i],
+                   IntImm::Int32(1), ForKind::kParallel, SeqStmt({body}));
       }
       step_stmts.push_back(body);
     }
 
     if (step_stmts.empty()) {
-      return Evaluate(0);
+      return Evaluate(IntImm::Int32(0));
     }
     return step_stmts.size() == 1 ? step_stmts[0] : SeqStmt(step_stmts);
   }

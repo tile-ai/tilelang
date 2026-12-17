@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tilelang import tvm
+import tvm_ffi
 
 import tilelang.cache.kernel_cache as kernel_cache_mod
 from tilelang.backend import create_backend_context
@@ -34,7 +34,7 @@ class _FakeKernel:
     def __init__(self, libpath: str):
         self.adapter = _FakeAdapter(libpath)
         self.kernel_source = "// device kernel"
-        self.params = [KernelParam(tvm.DataType("float32"), [4])]
+        self.params = [KernelParam(tvm_ffi.dtype("float32"), [4])]
 
 
 @pytest.fixture
@@ -152,7 +152,7 @@ def test_legacy_entry_requires_whole_entry_removal(cache_dirs, tmp_path, monkeyp
     (cache_path / cache.device_kernel_path).write_text("// device kernel")
     (cache_path / cache.host_kernel_path).write_text("// host kernel")
     (cache_path / cache.kernel_lib_path).write_bytes(b"legacy-truncated")
-    (cache_path / cache.params_path).write_text(dump_kernel_params([KernelParam(tvm.DataType("float32"), [4])]))
+    (cache_path / cache.params_path).write_text(dump_kernel_params([KernelParam(tvm_ffi.dtype("float32"), [4])]))
 
     with pytest.raises(ValueError):
         _load_expecting_no_build(cache, key, monkeypatch)

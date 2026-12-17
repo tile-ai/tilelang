@@ -9,15 +9,17 @@
 #ifndef TVM_TL_ASCEND_TRANSFORM_ONCHIP_MEMORY_LIMITS_H_
 #define TVM_TL_ASCEND_TRANSFORM_ONCHIP_MEMORY_LIMITS_H_
 
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/optional.h>
 #include <tvm/target/target.h>
 #include <tvm/tirx/stmt.h>
-#include <tvm/tirx/stmt_functor.h>
 
 #include <cstdint>
 #include <optional>
 #include <string>
 
 #include "ascend/target_utils.h"
+#include "ascend/transform/vf_regions.h"
 
 namespace tvm {
 namespace tl {
@@ -32,24 +34,17 @@ struct OnChipMemoryPoolSpec {
 
 // SIMT_VF (asc_vf_call) reserves 32 KiB of the usable Unified Buffer for its
 // data cache, after compiler reservations are applied. SIMD_VF does not.
-// vf_regions.h's IsVFRegion also matches SIMD_VF, so it is not a substitute
-// for this detector.
-class SimtVFDetector : public tirx::StmtVisitor {
-public:
+inline bool HasSimtVF(const Stmt &stmt) {
   bool found = false;
-
-  void VisitStmt_(const tirx::SBlockNode *op) final {
-    if (op->name_hint == "SIMT_VF") {
-      found = true;
-    }
-    tirx::StmtVisitor::VisitStmt_(op);
-  }
-};
-
-inline bool HasSimtVF(const tirx::Stmt &stmt) {
-  SimtVFDetector detector;
-  detector(stmt);
-  return detector.found;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
+        if (IsSimtVFRegion(op)) {
+          found = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return found;
 }
 
 /*!
@@ -101,9 +96,11 @@ GetOnChipMemoryPoolSpec(const std::string &scope, bool has_simt_vf = false,
  * reserve release; PTO does not forward `tl.device_compile_flags` to ptoas.
  */
 inline std::optional<OnChipMemoryPoolSpec>
-GetOnChipMemoryPoolSpec(const std::string &scope, const Target &target,
+GetOnChipMemoryPoolSpec(const std::string &scope,
+                        const ffi::Optional<Target> &target,
                         bool has_simt_vf = false) {
-  return GetOnChipMemoryPoolSpec(scope, has_simt_vf, !TargetIsPTO(target));
+  const bool is_pto = target.has_value() && TargetIsPTO(target.value());
+  return GetOnChipMemoryPoolSpec(scope, has_simt_vf, !is_pto);
 }
 
 } // namespace ascend

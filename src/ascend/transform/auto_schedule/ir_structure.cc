@@ -22,18 +22,16 @@
  * \brief IRStructure node cloning and debug helpers for TileLang.
  */
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/buffer.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -56,6 +54,8 @@
 #include "./ir_structure.h"
 #include "./task_analysis.h"
 #include "op/builtin.h"
+#include "support/analyzer_context.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/collector.h"
 
@@ -72,7 +72,7 @@ bool GuardsStructurallyEqual(const PrimExpr &a, const PrimExpr &b) {
   return a.same_as(b) || ffi::StructuralEqual()(a, b);
 }
 
-bool GuardsEquivalentWithAnalyzer(arith::Analyzer *analyzer, const PrimExpr &a,
+bool GuardsEquivalentWithAnalyzer(AnalyzerContext *analyzer, const PrimExpr &a,
                                   const PrimExpr &b) {
   ICHECK(a.defined() && b.defined());
   if (GuardsStructurallyEqual(a, b))
@@ -81,54 +81,56 @@ bool GuardsEquivalentWithAnalyzer(arith::Analyzer *analyzer, const PrimExpr &a,
   return analyzer->CanProve(a == b);
 }
 
-bool GuardImpliesWithAnalyzer(arith::Analyzer *analyzer,
+bool GuardImpliesWithAnalyzer(AnalyzerContext *analyzer,
                               const PrimExpr &premise,
                               const PrimExpr &conclusion) {
   ICHECK(premise.defined() && conclusion.defined());
   if (GuardsStructurallyEqual(premise, conclusion))
     return true;
-  auto exit_constraint = analyzer->EnterConstraint(premise);
-  bool result = analyzer->CanProve(conclusion);
-  exit_constraint();
-  return result;
+  auto guard = analyzer->WithConstraint(premise);
+  return analyzer->CanProve(conclusion);
 }
 
 } // namespace
 
 bool GuardsEquivalent(const PrimExpr &a, const PrimExpr &b,
                       const ConstrSet &outer_ctx) {
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
   outer_ctx.Populate(analyzer);
   return GuardsEquivalentWithAnalyzer(&analyzer, a, b);
 }
 
 bool GuardImplies(const PrimExpr &premise, const PrimExpr &conclusion,
                   const ConstrSet &outer_ctx) {
-  if (is_zero(premise) || is_one(conclusion) ||
+  if (prim::IsZero(premise) || prim::IsOne(conclusion) ||
       GuardsStructurallyEqual(premise, conclusion))
     return true;
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
   outer_ctx.Populate(analyzer);
   return GuardImpliesWithAnalyzer(&analyzer, premise, conclusion);
 }
 
 PrimExpr IRStructure::GetConditionGuard() const {
-  PrimExpr guard = Bool(true);
+  PrimExpr guard = IntImm::Bool(true);
   for (const auto &item : GetGuards()) {
     if (!item->IsCondition())
       continue;
     const PrimExpr &condition =
         static_cast<const ConditionGuard *>(item.get())->condition;
-    guard = is_one(guard) ? condition : guard && condition;
+    guard = prim::IsOne(guard) ? condition : guard && condition;
   }
   return guard;
 }
 
 bool IRStructure::GuardsTouchStorage(const Var &storage) const {
+  const TensorStorageRootMap *roots =
+      GetStorageRoots() ? GetStorageRoots().get() : nullptr;
   auto touches_storage = [&](const PrimExpr &expression) {
     return expression.defined() &&
-           TaskAccessesStorage(AnalyzeTaskAccesses(Evaluate(expression)),
-                               storage);
+           TaskAccessesStorage(
+               AnalyzeTaskAccesses(Evaluate(expression), {},
+                                   roots ? *roots : TensorStorageRootMap()),
+               storage);
   };
 
   for (const auto &guard : GetGuards()) {
@@ -149,7 +151,8 @@ bool IRStructure::GuardsTouchStorage(const Var &storage) const {
 
 Stmt WrapWithGuard(Stmt stmt, const PrimExpr &guard) {
   ICHECK(guard.defined());
-  return is_one(guard) ? stmt : IfThenElse(guard, std::move(stmt));
+  return prim::IsOne(guard) ? stmt
+                            : If(guard, SeqStmt(std::move(stmt)), std::nullopt);
 }
 
 ConstrSet TaskNode::GetContextBeforeConditionGuards() const {
@@ -179,25 +182,31 @@ ConstrSet TaskNode::GetContextBeforeConditionGuards() const {
 void ControlNode::InitializeLoopBodyContext() {
   ICHECK(task != nullptr);
   ConstrSet result = task->outer_ctx;
-  result.AddConstr(control->loop_var,
-                   Range::FromMinExtent(control->min, control->extent));
-  result.AddConstr(control->extent > 0);
+  PrimExpr extent = Range::GetExtentFromBeginEnd(control->begin, control->end);
+  result.AddConstr(Var(control->var),
+                   Range::FromMinExtent(control->begin, extent));
+  result.AddConstr(extent > MakeZero(extent.ty()));
   for (const auto &child : children) {
     if (!child->IsTask())
       continue;
     const auto *body_task = static_cast<const TaskNode *>(child.get());
     if (ffi::Optional<Bind> bind = GetFlatTaskBind(body_task->stmt);
-        bind.defined()) {
+        bind.has_value()) {
+      auto pty = bind.value()->var->ty.as<PrimType>();
+      auto val = bind.value()->value.as<PrimExpr>();
+      if (!pty.has_value() || !val.has_value())
+        continue;
       PrimExpr definition_guard = body_task->GetConditionGuard();
-      if (is_one(definition_guard)) {
-        result.AddConstr(bind.value()->var, bind.value()->value);
-      } else if (!bind.value()->var.dtype().is_vector()) {
+      if (prim::IsOne(definition_guard)) {
+        result.AddConstr(bind.value()->var, val.value());
+      } else if (pty.value().IsScalar()) {
         // A condition snapshot defined under another condition is arbitrary
         // outside that condition. Preserve its definition domain instead of
         // globally binding the snapshot and proving facts from an assignment
         // that may not execute.
-        PrimExpr value = FreshenMutableReads()(bind.value()->value);
-        result.AddConstr(!definition_guard || bind.value()->var == value);
+        PrimExpr value = FreshenMutableReads()(val.value());
+        result.AddConstr(!definition_guard ||
+                         (bind.value()->var.as_or_throw<PrimExpr>() == value));
       }
     }
   }
@@ -271,16 +280,21 @@ int CompareIRStructure(IRStructure *lhs, IRStructure *rhs) {
 }
 
 PrimExpr CalculateIterationCount(ControlNode *loop) {
-  PrimExpr total_iter = IntImm(DataType::Int(32), 0);
-  PrimExpr total_multiplier = IntImm(DataType::Int(32), 1);
+  if (loop == nullptr) {
+    return IntImm(tirx::DefaultIndexType(), 0);
+  }
+  PrimType idx_ty = loop->control->var.ty();
+  PrimExpr total_iter = MakeZero(idx_ty);
+  PrimExpr total_multiplier = MakeOne(idx_ty);
   for (; loop != nullptr; loop = loop->GetParentControl()) {
-    const ForNode *for_node = loop->control.get();
-    PrimExpr step = for_node->step.has_value() ? for_node->step.value()
-                                               : IntImm(DataType::Int(32), 1);
-    total_iter =
-        total_iter +
-        indexdiv(for_node->loop_var - for_node->min, step) * total_multiplier;
-    total_multiplier = total_multiplier * ceildiv(for_node->extent, step);
+    const ForObj *for_node = loop->control.get();
+    PrimExpr step = prim::cast(for_node->step, idx_ty);
+    PrimExpr begin = prim::cast(for_node->begin, idx_ty);
+    PrimExpr end = prim::cast(for_node->end, idx_ty);
+    PrimExpr var = prim::cast(for_node->var, idx_ty);
+    PrimExpr extent = Range::GetExtentFromBeginEnd(begin, end);
+    total_iter = total_iter + indexdiv(var - begin, step) * total_multiplier;
+    total_multiplier = total_multiplier * ceildiv(extent, step);
   }
   return total_iter;
 }
@@ -333,9 +347,9 @@ std::shared_ptr<IRStructure> ControlNode::Clone() const {
   return new_ctrl;
 }
 
-std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>
+std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
 CollectIterationVariantVars(ControlNode *scope) {
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> result;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> result;
   if (scope == nullptr)
     return result;
 
@@ -351,7 +365,7 @@ CollectIterationVariantVars(ControlNode *scope) {
       return;
     }
     auto *control = static_cast<ControlNode *>(node);
-    result.insert(control->control->loop_var);
+    result.insert(control->control->var);
     if (control->task) {
       for (const Var &var : control->task->GetWriteVars())
         result.insert(var);

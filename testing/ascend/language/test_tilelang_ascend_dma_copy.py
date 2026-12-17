@@ -7,6 +7,7 @@ import tilelang.testing
 from tilelang.ascend import language as T
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("src_width,ub_width,cols", [(4, 64, 4), (8, 16, 4), (64, 1, 1)])
 def test_strided_dma_roundtrip(src_width, ub_width, cols):
     @T.prim_func
@@ -21,6 +22,7 @@ def test_strided_dma_roundtrip(src_width, ub_width, cols):
     torch.testing.assert_close(kernel(src), src[:, :cols])
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("rows", [0, 1, 4])
 def test_dynamic_rows_with_fixed_middle_axis(rows):
     @T.prim_func
@@ -69,6 +71,7 @@ def l0c_to_strided_gm_copy():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 def test_l0c_to_strided_gm_uses_runtime_row_stride():
     kernel = tilelang.compile(l0c_to_strided_gm_copy(), target="ascend")
     device = torch.device("npu")
@@ -98,6 +101,7 @@ def fp4_copy():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.skipif(
     not hasattr(torch, "float4_e2m1fn_x2"),
     reason="PyTorch float4_e2m1fn_x2 dtype is unavailable",
@@ -141,3 +145,35 @@ def test_gm_to_ub_pad_value(reuse_pad_register):
     expected = torch.full((2, 32), -1.0)
     expected[:, :30] = a
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_dynamic_unit_flag_ctrl_survives_lowering(target):
+    """Dynamic Var-bound unit_flag_ctrl on T.gemm/T.copy must survive DCE/MakePackedAPI."""
+
+    @T.prim_func
+    def kernel(
+        a: T.Tensor((16, 128), "bfloat16"),
+        b: T.Tensor((16, 128), "bfloat16"),
+        out: T.Tensor((16, 16), "float32"),
+    ):
+        with T.Kernel(1):
+            a_l1 = T.alloc_l1((16, 64), "bfloat16")
+            b_l1 = T.alloc_l1((16, 64), "bfloat16")
+            acc = T.alloc_l0c((16, 16), "float32")
+            for k in T.serial(2):
+                unit_flag_ctrl = T.Select(k == 1, 3, 2)
+                T.copy(a[:, k * 64 : (k + 1) * 64], a_l1)
+                T.copy(b[:, k * 64 : (k + 1) * 64], b_l1)
+                T.gemm(
+                    a_l1,
+                    b_l1,
+                    acc,
+                    transpose_B=True,
+                    clear_accum=(k == 0),
+                    unit_flag_ctrl=unit_flag_ctrl,
+                )
+            T.copy(acc, out, unit_flag_ctrl=3)
+
+    artifact = tilelang.lower(kernel, target=target, enable_device_compile=False)
+    assert artifact.kernel_source

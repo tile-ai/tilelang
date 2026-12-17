@@ -156,6 +156,7 @@ template <typename T> T GetSymbol(void *handle, const char *name) {
 }
 
 struct CUDARuntimeAPI {
+  decltype(&::cudaGetErrorName) cudaGetErrorName_{nullptr};
   decltype(&::cudaGetErrorString) cudaGetErrorString_{nullptr};
   decltype(&::cudaGetLastError) cudaGetLastError_{nullptr};
   decltype(&::cudaPeekAtLastError) cudaPeekAtLastError_{nullptr};
@@ -239,6 +240,8 @@ CUDARuntimeAPI CreateCUDARuntimeAPI() {
 
   // NOTE: cudaGetErrorString is optional in the sense that we can provide a
   // fallback string, but when libcudart is present it should always exist.
+  api.cudaGetErrorName_ =
+      GetSymbol<decltype(api.cudaGetErrorName_)>(handle, "cudaGetErrorName");
   api.cudaGetErrorString_ = GetSymbol<decltype(api.cudaGetErrorString_)>(
       handle, "cudaGetErrorString");
 
@@ -320,6 +323,14 @@ cudaError_t GraphInstantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph,
 } // namespace
 
 extern "C" {
+
+TILELANG_CUDART_STUB_API const char *cudaGetErrorName(cudaError_t error) {
+  auto *api = GetCUDARuntimeAPI();
+  if (api->cudaGetErrorName_ != nullptr) {
+    return api->cudaGetErrorName_(error);
+  }
+  return FallbackCudaErrorString(error);
+}
 
 TILELANG_CUDART_STUB_API const char *cudaGetErrorString(cudaError_t error) {
   auto *api = GetCUDARuntimeAPI();

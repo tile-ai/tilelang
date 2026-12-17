@@ -3,8 +3,9 @@
 import pytest
 import torch
 import tilelang
+import tilelang.testing
 from tilelang.ascend import language as T
-from tvm import tirx
+from tvm_tirx import ir, tirx
 from tilelang.layout import make_ascend_compact_nz_layout
 
 ROWS, COLS, C0 = 16, 128, 16
@@ -43,14 +44,15 @@ def _copy_to_l1(mode):
 
 
 def test_compact_nz_layout_keeps_stages_tightly_packed():
-    buffer = tirx.decl_buffer((2, PADDED_ROWS, 256), "float32", name="A", scope="shared")
+    buffer = tirx.Var("A", tirx.TensorType((2, PADDED_ROWS, 256), "float32", "shared"))
     layout = make_ascend_compact_nz_layout(buffer)
-    mapped = layout.map_forward_index([tirx.IntImm("int32", value) for value in (1, PADDED_ROWS - 1, 255)])
+    mapped = layout.map_forward_index([ir.IntImm("int32", value) for value in (1, PADDED_ROWS - 1, 255)])
 
     assert [int(value) for value in layout.get_output_shape()] == [64, PADDED_ROWS, 8]
     assert [int(value) for value in mapped] == [63, PADDED_ROWS - 1, 7]
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("mode", ["inserted", "explicit", "prepacked"])
 def test_nz_copy_preserves_logical_elements(mode):
     identity = torch.eye(COLS, dtype=torch.bfloat16, device="npu")
@@ -112,6 +114,7 @@ def _partial_copy_to_l1(padding, parts, physical_view=False, staged=False):
     return kernel
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("padding,parts,staged", [(0, 2, False), (1, 2, False), (7, 4, False), (1, 8, False), (3, 4, True)])
 def test_partial_copies_keep_full_buffer_pitch(padding, parts, staged):
     identity = torch.eye(64, dtype=torch.bfloat16, device="npu")
@@ -120,6 +123,7 @@ def test_partial_copies_keep_full_buffer_pitch(padding, parts, staged):
     torch.testing.assert_close(kernel(identity, x), x.float(), rtol=0, atol=0)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("parts", [1, 2, 4])
 def test_existing_bf16_physical_view_keeps_owner_and_pitch(parts):
     identity = torch.eye(64, dtype=torch.bfloat16, device="npu")
@@ -130,6 +134,7 @@ def test_existing_bf16_physical_view_keeps_owner_and_pitch(parts):
     torch.testing.assert_close(kernel(identity, packed.flatten()), x.float(), rtol=0, atol=0)
 
 
+@tilelang.testing.requires_ascend
 def test_post_copy_from_offset_physical_view():
     offset, size = 16, 32 * 64
 
@@ -137,7 +142,7 @@ def test_post_copy_from_offset_physical_view():
     def main(identity: T.Tensor((64, 64), "bfloat16"), x: T.Tensor((2, offset + size), "bfloat16"), out: T.Tensor((64, 64), "float32")):
         with T.MixedKernel(1) as (_, sid):
             owner = T.alloc_shared((offset + size,), "bfloat16")
-            view = tirx.decl_buffer((size,), "bfloat16", data=owner.data, elem_offset=offset, scope="shared.dyn")
+            view = T.match_buffer(owner.data, (size,), dtype="bfloat16", elem_offset=offset, scope="shared.dyn")
             x_l1 = T.alloc_l1((64, 64), "bfloat16")
             identity_l1 = T.alloc_l1((64, 64), "bfloat16")
             result = T.alloc_l0c((64, 64), "float32")

@@ -4,8 +4,10 @@ import pytest
 import torch
 import tilelang
 import tilelang.ascend.language as T
+import tilelang.testing
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "dtype,transpose,k_tiles,stages",
     [

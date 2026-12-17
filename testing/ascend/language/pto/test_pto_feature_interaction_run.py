@@ -35,16 +35,19 @@ from contextlib import contextmanager
 
 import pytest
 import torch
-import torch_npu  # noqa: F401,E402  (must import before tilelang/ptodsl)
+
+torch_npu = pytest.importorskip("torch_npu")  # noqa: F401,E402  (must import before tilelang/ptodsl)
+
+import tvm_ffi
+import tvm_tirx
+from tvm_tirx import ir, prim, tirx
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 
-tirx = tvm.tirx
 START = 131
 VL = 64
 REDUCE_LANES = 128
@@ -115,33 +118,44 @@ def _capture_final_module():
 def _final_vload_descriptor_offsets(func):
     """Lower to the pass boundary and return every VMI load descriptor offset."""
     target = normalize_pto_target("pto")
-    with _capture_final_module() as captured, target:
+    with _capture_final_module() as captured:
         _lower(func, target=target)
     module = captured["module"]
     offsets = []
 
     def visit(node):
-        if isinstance(node, tirx.Call) and hasattr(node.op, "name") and node.op.name == "tl.vmi.vload":
-            offsets.append(node.args[0].args[2])
+        if isinstance(node, ir.Call) and hasattr(node.op, "name") and node.op.name == "tl.vmi.vload":
+            ptr = node.args[0]
+            if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.address_of":
+                offsets.append(ptr.args[0].indices[0])
+            elif isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.ptr_byte_offset":
+                dt = ptr.ty.element_type.dtype
+                bits = dt.bits * dt.lanes
+                byte_off = ptr.args[1]
+                offsets.append(
+                    prim.floordiv(byte_off, ir.IntImm(byte_off.ty.dtype, bits // 8))
+                    if bits % 8 == 0
+                    else byte_off * ir.IntImm(byte_off.ty.dtype, 8 // bits)
+                )
+            elif isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.tensor_data_ptr":
+                offsets.append(ir.IntImm("int32", 0))
+            else:
+                raise AssertionError(f"expected native pointer op, got {ptr}")
 
     for func in module.functions.values():
-        if isinstance(func, tirx.PrimFunc):
-            tirx.stmt_functor.post_order_visit(func.body, visit)
+        if isinstance(func, tirx.Function):
+            tvm_ffi.structural_walk(func.body, visit, order="post")
     assert offsets, "expected a lowered VMI load"
     return offsets
 
 
 def _constant_term(expr):
-    variables = []
-
-    def visit(node):
-        if isinstance(node, tirx.Var):
-            variables.append(node)
-
-    tirx.stmt_functor.post_order_visit(expr, visit)
-    substitution = {var: tirx.IntImm(str(var.dtype), 0) for var in variables}
-    simplified = tvm.arith.Analyzer().simplify(tirx.stmt_functor.substitute(expr, substitution))
-    assert isinstance(simplified, tirx.IntImm), simplified
+    zeroed = tvm_ffi.structural_map(
+        expr,
+        (ir.Var, lambda var: ir.IntImm(str(var.ty), 0) if isinstance(var.ty, ir.PrimType) else var),
+    )
+    simplified = tvm_tirx.sym.Analyzer().simplify(zeroed)
+    assert isinstance(simplified, ir.IntImm), simplified
     return int(simplified.value)
 
 

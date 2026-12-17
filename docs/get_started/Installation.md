@@ -160,19 +160,6 @@ Some useful CMake options you can toggle while configuring:
 - `-DUSE_CUDA=ON|OFF` builds against NVIDIA CUDA (default ON when a CUDA toolkit is found, except on macOS).
 - `-DUSE_ROCM=ON|OFF` enables ROCm support (default ON on Linux).
 - `-DUSE_ASCEND=ON|OFF` enables Ascend support (default ON on Linux).
-- `-DUSE_LLVM=ON` enables the LLVM backend for CPU codegen.
-
-(using-existing-tvm)=
-
-### Building with Customized TVM Path
-
-If you already have a TVM codebase, use the `TVM_ROOT` environment variable to specify the location of your existing TVM repository when building tilelang:
-
-```bash
-TVM_ROOT=<your-tvm-repo> pip install . -v
-```
-
-> **Note**: This will still rebuild the TVM-related libraries (stored in `TL_LIBS`). And this method often leads to some path issues. Check `env.py` to see some environment variables which are not set properly.
 
 (install-using-docker)=
 
@@ -299,14 +286,14 @@ chmod +x /usr/local/bin/llvm-config-16
 
 # Install TileLang's Python build requirements before disabling build isolation.
 pip install --no-cache-dir "cython>=3.1.0" \
-  "z3-solver>=4.13.0,<4.15.5" "patchelf>=0.17.2"
+  "z3-solver>=4.13.0,<4.15.5"
 
 # Clone + build TileLang (ROCm)
 # Default location: /opt/tilelang (adjust if you prefer a different path).
 git clone --recursive https://github.com/tile-ai/tilelang.git /opt/tilelang
 cd /opt/tilelang
 git submodule update --init --recursive
-export CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=ON -DROCM_PATH=/opt/rocm -DLLVM_CONFIG=${LLVM_CONFIG}"
+export CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=ON -DROCM_PATH=/opt/rocm"
 
 # Avoid pulling CUDA wheels / reinstalling torch by skipping dependency resolution.
 # Assume torch is already installed in the container.
@@ -314,13 +301,13 @@ pip install -e . -v --no-build-isolation --no-deps
 
 # Manually install required runtime deps when using --no-deps.
 # Note: skip torch-c-dlpack-ext on ROCm (its wheel expects CUDA libs).
-pip install "apache-tvm-ffi>=0.1.11,<0.1.13"
+pip install "apache-tvm-ffi>=0.1.16" "apache-tvm-tirx>=0.1.1.dev0"
 # If you already installed torch-c-dlpack-ext and hit `libtorch_cuda.so` errors:
 # pip uninstall -y torch-c-dlpack-ext
 
 # If you hit Cython compile errors like `PyLong_SHIFT`/`digit` not declared,
 # disable the stable ABI (abi3) for editable builds:
-# export CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=ON -DROCM_PATH=/opt/rocm -DLLVM_CONFIG=${LLVM_CONFIG} -DSKBUILD_SABI_VERSION="
+# export CMAKE_ARGS="-DUSE_CUDA=OFF -DUSE_ROCM=ON -DROCM_PATH=/opt/rocm -DSKBUILD_SABI_VERSION="
 # pip install -e . -v --no-build-isolation --no-deps
 
 # Verify
@@ -355,10 +342,6 @@ Backend options are independent. CMake variables, including `-DUSE_*=...` argume
 Running kernels still requires the selected backend's compiler, runtime, and device. Set `USE_CUDA=OFF USE_ROCM=OFF USE_ASCEND=OFF` to disable all three backends.
 
 `USE_METAL`: If to enable Metal support, default: `ON` on Darwin.
-
-`USE_LLVM`: If to enable LLVM support for CPU codegen, default: `OFF`. Set `USE_LLVM=1` for auto-detection, or pass `-DUSE_LLVM=/path/to/llvm-config` through `CMAKE_ARGS` when you need a specific LLVM installation. LLVM 15 or newer is required.
-
-`TVM_ROOT`: TVM source root to use.
 
 `WITH_PIP_CUDA_TOOLCHAIN`: Path to a pip-installed CUDA toolkit directory (e.g., `/path/to/venv/lib/python3.x/site-packages/nvidia/cu13`). When set, the build system uses this directory instead of a host CUDA installation. If not set and no host CUDA is found, the build system will attempt to auto-detect pip-installed CUDA packages from the current Python environment.
 

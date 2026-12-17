@@ -18,12 +18,11 @@ from typing import Literal
 
 import tilelang.language.common as T
 from tilelang import _ffi_api
-from tilelang import tvm as tvm
-from tvm import tirx
-from tvm.ir import Range
-from tvm.target import Target
-from tvm.tirx import Buffer, BufferLoad, BufferRegion, IndexMap, PrimExpr, Var
-from tvm.runtime import convert
+from tvm_ffi import convert
+from tvm_tirx import tirx
+from tvm_tirx.ir import Expr as PrimExpr, IntImm, Range, TensorLoad, TensorRegion, TensorRegionType, Var
+from tvm_tirx.target import Target
+from tvm_tirx.tirx import IndexMap
 
 from tilelang.language.utils import get_buffer_region_from_load
 from tilelang.utils import is_fragment
@@ -186,11 +185,11 @@ class WMMAIntrinEmitter:
 
         # legalize shared buffer to region
         A_region = self._legalize_to_buffer_region(A_shared_buf)
-        A_buf = A_region.buffer
-        A_base0 = A_region.region[-2].min
-        A_base1 = A_region.region[-1].min
+        A_buf = A_region.source
+        A_base0 = A_region.region[-2].begin
+        A_base1 = A_region.region[-1].begin
         # Leading dimensions (e.g. pipeline stage axis) – empty for 2-D buffers
-        A_other = [r.min for r in A_region.region[:-2]]
+        A_other = [r.begin for r in A_region.region[:-2]]
 
         @T.macro
         def _warp_ldmatrix_a(A_local_buf, A_shared_buf, ki, thread_binding, rk=0):
@@ -240,11 +239,11 @@ class WMMAIntrinEmitter:
 
         # legalize shared buffer to region
         B_region = self._legalize_to_buffer_region(B_shared_buf)
-        B_buf = B_region.buffer
-        B_base0 = B_region.region[-2].min
-        B_base1 = B_region.region[-1].min
+        B_buf = B_region.source
+        B_base0 = B_region.region[-2].begin
+        B_base1 = B_region.region[-1].begin
         # Leading dimensions (e.g. pipeline stage axis) – empty for 2-D buffers
-        B_other = [r.min for r in B_region.region[:-2]]
+        B_other = [r.begin for r in B_region.region[:-2]]
 
         @T.macro
         def _warp_ldmatrix_b(B_local_buf, B_shared_buf, ki, thread_binding, rk=0):
@@ -280,7 +279,7 @@ class WMMAIntrinEmitter:
     # Issue WMMA
     # ─────────────────────────────────────────────────────────────────────────
 
-    def wmma(self, A_local_buf: Buffer, B_local_buf: Buffer, C_local_buf: Buffer, k_inner: PrimExpr | None = 0):
+    def wmma(self, A_local_buf: Var, B_local_buf: Var, C_local_buf: Var, k_inner: PrimExpr | None = 0):
         # Import lazily to avoid a rocm.language -> rocm.intrinsics cycle.
         from tilelang.rocm.language.tir import tvm_rdna_wmma
 
@@ -385,7 +384,7 @@ class WMMAIntrinEmitter:
     # Layout inference helpers (used by GemmWMMA.infer_layout)
     # ─────────────────────────────────────────────────────────────────────────
 
-    def make_wmma_load_layout(self, local_buf: Buffer, matrix: Literal["A", "B"] = "A") -> T.Fragment:
+    def make_wmma_load_layout(self, local_buf: Var, matrix: Literal["A", "B"] = "A") -> T.Fragment:
         assert is_fragment(local_buf), "local_buf must be a fragment"
         assert matrix in ("A", "B")
 
@@ -462,7 +461,7 @@ class WMMAIntrinEmitter:
 
         return block_fragment
 
-    def make_wmma_store_layout(self, local_buf: Buffer) -> T.Fragment:
+    def make_wmma_store_layout(self, local_buf: Var) -> T.Fragment:
         assert is_fragment(local_buf), "local_buf must be a fragment"
         shape = local_buf.shape
         # inverse_store_layout: (row, col) -> (thread_id, local_id) within 16x16 atom
@@ -495,19 +494,19 @@ class WMMAIntrinEmitter:
     # ─────────────────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _legalize_to_buffer_region(obj) -> BufferRegion:
-        if isinstance(obj, BufferRegion):
+    def _legalize_to_buffer_region(obj) -> TensorRegion:
+        if isinstance(obj, TensorRegion):
             return obj
-        if isinstance(obj, Buffer):
-            mins = [tirx.IntImm("int32", 0) for _ in obj.shape]
+        if tirx.is_tensor_var(obj):
+            mins = [IntImm("int32", 0) for _ in obj.shape]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, obj.shape)]
-            return BufferRegion(obj, ranges)
-        if isinstance(obj, BufferLoad):
+            return TensorRegion(obj, ranges, TensorRegionType())
+        if isinstance(obj, TensorLoad):
             region = get_buffer_region_from_load(obj)
             if region is not None:
                 return region
             mins = list(obj.indices)
-            ones = [tirx.IntImm("int32", 1) for _ in obj.indices]
+            ones = [IntImm("int32", 1) for _ in obj.indices]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, ones)]
-            return BufferRegion(obj.buffer, ranges)
+            return TensorRegion(obj.source, ranges, TensorRegionType())
         raise ValueError(f"Unsupported argument type: {type(obj)}")

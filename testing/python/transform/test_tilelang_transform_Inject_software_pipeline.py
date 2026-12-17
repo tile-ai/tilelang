@@ -1,28 +1,32 @@
 from collections import Counter
 
 import pytest
+import tvm_ffi
 
-from tilelang import tvm as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 from tilelang.layout import Layout
 import tilelang.testing
 from tilelang.testing.ir import collect_calls, collect_nodes
+from tvm_tirx.tirx.layout import Iter, TileLayout
+
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
 
 def _check(original, transformed):
     func = original
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
     mod = tl.transform.Simplify()(mod)
-    tvm.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), True)
 
 
 @pytest.mark.parametrize("stages,orders", [([1, 0], [0, 1]), ([0, 0], [1, 0])])
 @pytest.mark.parametrize("offset", [1, 32])
-@pytest.mark.parametrize("thread_form", ["unmaterialized", "attr", "for"])
+@pytest.mark.parametrize("thread_form", ["unmaterialized", "launch_thread"])
 def test_inject_software_pipeline_checks_cross_thread_raw_reordering(stages, orders, offset, thread_form):
     @T.prim_func
     def before(B: T.Tensor((64,), T.int32)):
@@ -34,103 +38,86 @@ def test_inject_software_pipeline_checks_cross_thread_raw_reordering(stages, ord
                 shared[tx] = k
                 B[k * 32 + tx] = shared[tx + offset]
 
-    mod = tvm.IRModule.from_expr(before)
+    mod = tvm_tirx.IRModule.from_expr(before)
     if thread_form != "unmaterialized":
         mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(mod)
-    if thread_form == "for":
-
-        def to_thread_binding(node):
-            if isinstance(node, tvm.tirx.AttrStmt) and node.attr_key == "thread_extent":
-                iv = node.node
-                return tvm.tirx.For(iv.var, 0, node.value, tvm.tirx.ForKind.THREAD_BINDING, node.body, thread_binding=iv)
-
-        func = mod["before"]
-        mod = tvm.IRModule.from_expr(func.with_body(tvm.tirx.stmt_functor.ir_transform(func.body, None, to_thread_binding)))
     # Without materialized thread bounds, even the two halves may overlap.
     if offset == 1 or thread_form == "unmaterialized":
-        with pytest.raises(tvm.error.InternalError, match="later stage|cannot be reordered"):
+        with pytest.raises(RuntimeError, match="later stage|cannot be reordered"):
             tl.transform.InjectSoftwarePipeline()(mod)
     else:
         tl.transform.InjectSoftwarePipeline()(mod)
 
 
 def _count_attrs_and_calls(func):
-    attr_count = Counter(node.attr_key for node in collect_nodes(func, tvm.tirx.AttrStmt))
-    call_count = Counter(call.op.name for call in collect_nodes(func, tvm.tirx.Call) if isinstance(call.op, tvm.ir.Op))
+    attr_count = Counter()
+    for node in collect_nodes(func, ir.RegionStmt):
+        if node.attrs is not None:
+            for key in node.attrs.dict:
+                attr_count[str(key)] += 1
+    call_count = Counter(call.op.name for call in collect_nodes(func, ir.Call) if isinstance(call.op, ir.Op))
     return attr_count, call_count
-
-
-def _collect_attr_values(func, attr_key):
-    return [int(value) for value in _collect_attr_value_nodes(func, attr_key) if isinstance(value, tvm.tirx.IntImm)]
-
-
-def _collect_attr_value_nodes(func, attr_key):
-    return [node.value for node in collect_nodes(func, tvm.tirx.AttrStmt) if node.attr_key == attr_key]
-
-
-def _collect_call_annotation_values(root, op_name, annotation_key):
-    return [call.annotations[annotation_key] for call in collect_calls(root, op=op_name) if annotation_key in call.annotations]
 
 
 def _collect_wait_args(func):
     return [
         int(call.args[0])
-        for call in collect_calls(func, op="tirx.ptx_wait_group")
-        if len(call.args) == 1 and isinstance(call.args[0], tvm.tirx.IntImm)
+        for call in collect_calls(func, op="tl.ptx_wait_group")
+        if len(call.args) == 1 and isinstance(call.args[0], ir.IntImm)
     ]
 
 
 def _find_pipelined_loop(func):
-    loops = [loop for loop in collect_nodes(func, tvm.tirx.For) if "tl_pipelined_num_stages" in loop.annotations]
+    loops = [loop for loop in collect_nodes(func, ir.For) if "tl_pipelined_num_stages" in loop.annotations]
     assert loops, "Expected at least one loop annotated with tl_pipelined_num_stages"
     return loops[0]
 
 
 def _count_copy_calls_with_annotation(func, annotation_key):
     calls = collect_calls(func, op="tl.tileop.copy") + collect_calls(func, op="tl.tileop.async_copy")
-    values = [call.annotations.get(annotation_key) for call in calls]
-    return sum(isinstance(value, tvm.tirx.IntImm) and int(value) != 0 for value in values), len(calls)
+    values = [call.attrs.get(annotation_key) if call.attrs is not None else None for call in calls]
+    return sum(isinstance(value, ir.IntImm) and int(value) != 0 for value in values), len(calls)
 
 
 def _find_block_with_layout_map(func):
-    blocks = [block for block in collect_nodes(func, tvm.tirx.SBlock) if "layout_map" in block.annotations]
+    blocks = [node for node in collect_nodes(func, ir.RegionStmt) if node.attrs is not None and "layout_map" in node.attrs]
     assert blocks, "Expected at least one block with layout_map"
     return blocks[0]
 
 
 def _find_alloc_buffer(func, data):
-    buffers = [node.buffer for node in collect_nodes(func, tvm.tirx.AllocBuffer) if node.buffer.data.same_as(data)]
+    buffers = [
+        node.var
+        for node in collect_nodes(func, ir.Bind)
+        if tirx.is_tensor_var(node.var) and (node.var.same_as(data) or node.var.data.same_as(data))
+    ]
     assert len(buffers) == 1, f"Expected exactly one allocation for {data}, got {len(buffers)}"
     return buffers[0]
 
 
 def _assert_single_stage_pipeline(func):
-    loops = collect_nodes(func, tvm.tirx.For)
+    loops = collect_nodes(func, ir.For)
     assert all("tl_pipelined_num_stages" not in loop.annotations for loop in loops)
-    (pipeline_loop,) = [loop for loop in loops if loop.kind == tvm.tirx.ForKind.SERIAL]
-    assert int(pipeline_loop.min) == 0 and int(pipeline_loop.extent) == 4
+    (pipeline_loop,) = [loop for loop in loops if loop.kind == ir.ForKind.DEFAULT]
+    assert int(pipeline_loop.begin) == 0 and int(pipeline_loop.end) == 4
     (frag,) = [
-        buf
-        for block in collect_nodes(func, tvm.tirx.SBlock)
-        for buf in block.alloc_buffers
-        if buf.scope() == "local.fragment" and buf.dtype == "float16"
+        b.var
+        for b in collect_nodes(func, ir.Bind)
+        if tirx.is_tensor_var(b.var) and str(b.var.scope()) == "local.fragment" and str(b.var.dtype) == "float16"
     ]
     assert [int(dim) for dim in frag.shape] == [4, 128]
-    (load,) = [load for load in collect_nodes(pipeline_loop.body, tvm.tirx.BufferLoad) if load.buffer.data.same_as(frag.data)]
+    (load,) = [load for load in collect_nodes(pipeline_loop.body, ir.TensorLoad) if load.source.same_as(frag)]
     (read_loop,) = [
         loop
-        for loop in collect_nodes(pipeline_loop.body, tvm.tirx.For)
-        if any(node.same_as(load) for node in collect_nodes(loop.body, tvm.tirx.BufferLoad))
+        for loop in collect_nodes(pipeline_loop.body, ir.For)
+        if any(node.same_as(load) for node in collect_nodes(loop.body, ir.TensorLoad))
     ]
-    assert read_loop.kind == tvm.tirx.ForKind.PARALLEL and int(read_loop.extent) == 128
-    tvm.ir.assert_structural_equal(load.indices, tvm.runtime.convert([pipeline_loop.loop_var, read_loop.loop_var]))
+    assert read_loop.kind == ir.ForKind.PARALLEL and int(read_loop.end) - int(read_loop.begin) == 128
+    ir.assert_structural_equal(load.indices, tvm_ffi.convert([pipeline_loop.var, read_loop.var]))
 
 
 def _assert_no_undefined_vars(func):
-    # Buffer data variables are bound by the PrimFunc buffer_map, separately
-    # from the handle parameters seen by a body-only analysis.
-    bound = [*func.params, *(buf.data for buf in func.buffer_map.values())]
-    assert not tvm.tirx.analysis.undefined_vars(func.body, bound)
+    assert not tirx.analysis.undefined_vars(func.body, list(func.params))
 
 
 def test_async_pipeline_groups_multiple_copy_producers():
@@ -141,8 +128,8 @@ def test_async_pipeline_groups_multiple_copy_producers():
         C: T.Tensor((16, 16), T.float32),
     ):
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
-            A_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
-            B_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
+            A_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
+            B_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
             for i in T.serial(
                 0,
                 4,
@@ -154,20 +141,11 @@ def test_async_pipeline_groups_multiple_copy_producers():
                     "software_pipeline_async_producer_groups": [0, 0, -1],
                 },
             ):
-                with T.sblock("copy_a"):
-                    T.reads(A[tx, i])
-                    T.writes(A_shared[tx, 0])
-                    A_shared[tx, 0] = A[tx, i]
-                with T.sblock("copy_b"):
-                    T.reads(B[tx, i])
-                    T.writes(B_shared[tx, 0])
-                    B_shared[tx, 0] = B[tx, i]
-                with T.sblock("consume"):
-                    T.reads(A_shared[tx, 0], B_shared[tx, 0])
-                    T.writes(C[tx, i])
-                    C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
+                A_shared[tx, 0] = A[tx, i]
+                B_shared[tx, 0] = B[tx, i]
+                C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -177,7 +155,7 @@ def test_async_pipeline_groups_multiple_copy_producers():
     assert attrs.get("async_commit_queue_scope", 0) == 0
     assert attrs.get("async_wait_queue_scope", 0) == 0
     assert attrs.get("async_wait_inflight_count", 0) == 0
-    assert calls.get("tirx.ptx_commit_group", 0) > 0
+    assert calls.get("tl.ptx_commit_group", 0) > 0
     assert 1 in _collect_wait_args(mod["main"])
 
 
@@ -190,9 +168,9 @@ def test_async_pipeline_waits_for_individual_physical_commit_group():
         C: T.Tensor((16, 16), T.float32),
     ):
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
-            A_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
-            B_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
-            D_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
+            A_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
+            B_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
+            D_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
             for i in T.serial(
                 0,
                 8,
@@ -205,32 +183,14 @@ def test_async_pipeline_waits_for_individual_physical_commit_group():
                     "tl_pipelined_num_stages": 3,
                 },
             ):
-                with T.sblock("copy_a"):
-                    T.reads(A[tx, i])
-                    T.writes(A_shared[tx, 0])
-                    A_shared[tx, 0] = A[tx, i]
-                with T.sblock("consume_a"):
-                    T.reads(A_shared[tx, 0])
-                    T.writes(C[tx, i])
-                    C[tx, i] = A_shared[tx, 0]
-                with T.sblock("copy_b"):
-                    T.reads(B[tx, i])
-                    T.writes(B_shared[tx, 0])
-                    B_shared[tx, 0] = B[tx, i]
-                with T.sblock("consume_b"):
-                    T.reads(B_shared[tx, 0])
-                    T.writes(C[tx, i])
-                    C[tx, i] = C[tx, i] + B_shared[tx, 0]
-                with T.sblock("copy_d"):
-                    T.reads(D[tx, i])
-                    T.writes(D_shared[tx, 0])
-                    D_shared[tx, 0] = D[tx, i]
-                with T.sblock("consume_d"):
-                    T.reads(D_shared[tx, 0])
-                    T.writes(C[tx, i])
-                    C[tx, i] = C[tx, i] + D_shared[tx, 0]
+                A_shared[tx, 0] = A[tx, i]
+                C[tx, i] = A_shared[tx, 0]
+                B_shared[tx, 0] = B[tx, i]
+                C[tx, i] = C[tx, i] + B_shared[tx, 0]
+                D_shared[tx, 0] = D[tx, i]
+                C[tx, i] = C[tx, i] + D_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -266,8 +226,8 @@ def test_async_pipeline_only_wraps_producer_statements_from_explicit_group_annot
         C: T.Tensor((16, 16), T.float32),
     ):
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
-            A_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
-            B_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
+            A_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
+            B_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
             for i in T.serial(
                 0,
                 4,
@@ -279,24 +239,12 @@ def test_async_pipeline_only_wraps_producer_statements_from_explicit_group_annot
                     "software_pipeline_async_producer_groups": [-1, 0, 0, -1],
                 },
             ):
-                with T.sblock("fill"):
-                    T.reads()
-                    T.writes(A_shared[tx, 0])
-                    A_shared[tx, 0] = T.float32(0)
-                with T.sblock("copy_a"):
-                    T.reads(A[tx, i])
-                    T.writes(A_shared[tx, 0])
-                    A_shared[tx, 0] = A[tx, i]
-                with T.sblock("copy_b"):
-                    T.reads(B[tx, i])
-                    T.writes(B_shared[tx, 0])
-                    B_shared[tx, 0] = B[tx, i]
-                with T.sblock("consume"):
-                    T.reads(A_shared[tx, 0], B_shared[tx, 0])
-                    T.writes(C[tx, i])
-                    C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
+                A_shared[tx, 0] = T.float32(0)
+                A_shared[tx, 0] = A[tx, i]
+                B_shared[tx, 0] = B[tx, i]
+                C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -304,7 +252,7 @@ def test_async_pipeline_only_wraps_producer_statements_from_explicit_group_annot
 
     attrs, calls = _count_attrs_and_calls(mod["main"])
     assert attrs.get("async_commit_queue_scope", 0) == 0
-    assert calls.get("tirx.ptx_commit_group", 0) == 2
+    assert calls.get("tl.ptx_commit_group", 0) == 2
 
 
 def test_async_pipeline_marks_copy_ops_for_pipeline_managed_cp_async_sync():
@@ -315,8 +263,8 @@ def test_async_pipeline_marks_copy_ops_for_pipeline_managed_cp_async_sync():
         C: T.Tensor((16, 16), T.float32),
     ):
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
-            A_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
-            B_shared = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
+            A_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
+            B_shared = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
             for i in T.serial(
                 0,
                 4,
@@ -332,7 +280,7 @@ def test_async_pipeline_marks_copy_ops_for_pipeline_managed_cp_async_sync():
                 T.copy(B[tx, i : i + 1], B_shared[tx, 0:1])
                 C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     annotated, total = _count_copy_calls_with_annotation(mod["main"], "no_implicit_async_commit_wait")
@@ -365,14 +313,15 @@ def test_pipeline_explicit_gemm_mbar_uses_logical_epoch(num_stages):
                 T.copy(B[i, 0:16, 0:16], B_shared)
                 T.gemm(A_shared, B_shared, C_local, mbar=mbar)
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     loop = _find_pipelined_loop(mod["main"])
-    phases = _collect_call_annotation_values(loop, "tl.tileop.gemm", "tl.pipeline_mbar_phase_expr")
+    gemm_calls = collect_calls(loop, op="tl.tileop.gemm")
+    phases = [call.args[13] for call in gemm_calls if len(call.args) >= 14]
 
     assert len(phases) == 1
-    expected = (loop.loop_var - loop.min) % 2
-    assert tvm.arith.Analyzer().can_prove_equal(phases[0], expected)
+    expected = (loop.var - loop.begin) % 2
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(phases[0], expected)
 
 
 def test_async_pipeline_does_not_mark_non_cp_async_compatible_copy():
@@ -382,7 +331,7 @@ def test_async_pipeline_does_not_mark_non_cp_async_compatible_copy():
         C: T.Tensor((16, 16), T.float32),
     ):
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
-            S = T.alloc_buffer((16, 1), dtype=T.float32, scope="shared")
+            S = T.alloc_shared((16, 1), dtype=T.float32, scope="shared")
             for i in T.serial(
                 0,
                 4,
@@ -397,7 +346,7 @@ def test_async_pipeline_does_not_mark_non_cp_async_compatible_copy():
                 T.copy(A[tx, i : i + 1], S[tx, 0:1])
                 C[tx, i] = S[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     annotated, total = _count_copy_calls_with_annotation(mod["main"], "no_implicit_async_commit_wait")
@@ -408,7 +357,7 @@ def test_async_pipeline_does_not_mark_non_cp_async_compatible_copy():
 def test_async_pipeline_relaxes_loop_wait_and_descends_trailing_drain():
     @T.prim_func
     def before(A: T.Tensor((40,), T.uint8), B: T.Tensor((40,), T.uint8)):
-        S = T.alloc_buffer((4,), dtype=T.uint8, scope="shared")
+        S = T.alloc_shared((4,), dtype=T.uint8, scope="shared")
         for i in T.serial(
             0,
             5,
@@ -420,17 +369,11 @@ def test_async_pipeline_relaxes_loop_wait_and_descends_trailing_drain():
                 "software_pipeline_async_producer_groups": [0, -1],
             },
         ):
-            with T.sblock("copy"):
-                T.reads(A[i * 4 : i * 4 + 4])
-                T.writes(S[0:4])
-                T.copy(A[i * 4 : i * 4 + 4], S[0:4])
-            with T.sblock("consume"):
-                T.reads(S[0:4])
-                T.writes(B[i * 4 : i * 4 + 4])
-                for j in range(4):
-                    B[i * 4 + j] = S[j]
+            T.copy(A[i * 4 : i * 4 + 4], S[0:4])
+            for j in range(4):
+                B[i * 4 + j] = S[j]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
 
@@ -460,13 +403,13 @@ def test_degenerate_pipeline_with_single_stage_is_not_expanded():
                     scale[i] = split[i]
                     B[i] = scale[i]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
 
     func = mod["main"]
     attrs, calls = _count_attrs_and_calls(func)
-    assert calls.get("tirx.ptx_wait_group", 0) == 0
+    assert calls.get("tl.ptx_wait_group", 0) == 0
     _assert_single_stage_pipeline(func)
 
 
@@ -475,146 +418,125 @@ def test_inject_software_pipeline_expands_annotated_layout():
 
     @T.prim_func
     def before(A: T.Tensor((4, 8, 16), T.float16), B: T.Tensor((4, 8, 16), T.float16)):
-        with T.sblock("root"):
-            shared = T.alloc_buffer((8, 16), T.float16, scope="shared.dyn")
+        with T.region("tl.kernel_root", [], attrs={"tl.block_name": "root"}):
+            shared = T.alloc_shared((8, 16), T.float16, scope="shared.dyn")
             T.annotate_layout({shared: layout})
             for k in T.serial(
                 4,
                 annotations={"software_pipeline_stage": [0, 1], "software_pipeline_order": [0, 1]},
             ):
-                with T.sblock("load"):
-                    T.reads(A[k, 0:8, 0:16])
-                    T.writes(shared[0:8, 0:16])
-                    for i in T.serial(8):
-                        for j in T.serial(16):
-                            shared[i, j] = A[k, i, j]
-                with T.sblock("store"):
-                    T.reads(shared[0:8, 0:16])
-                    T.writes(B[k, 0:8, 0:16])
-                    for i in T.serial(8):
-                        for j in T.serial(16):
-                            B[k, i, j] = shared[i, j]
+                for i in T.serial(8):
+                    for j in T.serial(16):
+                        shared[i, j] = A[k, i, j]
+                for i in T.serial(8):
+                    for j in T.serial(16):
+                        B[k, i, j] = shared[i, j]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     block = _find_block_with_layout_map(mod["main"])
-    layout_map = block.annotations["layout_map"]
+    layout_map = block.attrs["layout_map"]
     shared_data = next(iter(layout_map.keys()))
     shared = _find_alloc_buffer(mod["main"], shared_data)
 
     assert [int(dim) for dim in shared.shape] == [2, 8, 16]
-    assert list(layout_map[shared.data].get_input_shape()) == [2, 8, 16]
-    assert layout_map[shared.data].is_equal(layout.expand([2]))
+    assert list(layout_map[shared_data].get_input_shape()) == [2, 8, 16]
+    assert layout_map[shared_data].is_equal(layout.expand([2]))
 
 
 @pytest.mark.parametrize("first,second", [(2, 4), (4, 2), (3, 1), (1, 3), (3, 3)])
-@pytest.mark.parametrize("flat_alloc", [False, True])
-def test_inject_software_pipeline_sibling_buffers(first, second, flat_alloc):
+def test_inject_software_pipeline_sibling_buffers(first, second):
     layout = Layout([8, 16], lambda i, j: i * 16 + j)
-    allocate = T.alloc_buffer if flat_alloc else T.sblock_alloc_buffer
 
     @T.prim_func
     def before(A: T.Tensor((16, 8, 16), T.float16), B: T.Tensor((16, 8, 16), T.float16)):
-        with T.sblock("root"):
-            shared = allocate((8, 16), T.float16, scope="shared.dyn")
+        with T.region("tl.kernel_root", [], attrs={"tl.block_name": "root"}):
+            shared = T.alloc_shared((8, 16), T.float16, scope="shared.dyn")
             T.annotate_layout({shared: layout})
             for k in T.serial(
                 8,
                 annotations={"software_pipeline_stage": [0, first - 1], "software_pipeline_order": [0, 1]},
             ):
-                with T.sblock("load_first"):
-                    T.reads(A[k, 0:8, 0:16])
-                    T.writes(shared[0:8, 0:16])
-                    for i, j in T.grid(8, 16):
-                        shared[i, j] = A[k, i, j]
-                with T.sblock("store_first"):
-                    T.reads(shared[0:8, 0:16])
-                    T.writes(B[k, 0:8, 0:16])
-                    for i, j in T.grid(8, 16):
-                        B[k, i, j] = shared[i, j]
+                for i, j in T.grid(8, 16):
+                    shared[i, j] = A[k, i, j]
+                for i, j in T.grid(8, 16):
+                    B[k, i, j] = shared[i, j]
             for k in T.serial(
                 8,
                 16,
                 annotations={"software_pipeline_stage": [0, second - 1], "software_pipeline_order": [0, 1]},
             ):
-                with T.sblock("load_second"):
-                    T.reads(A[k, 0:8, 0:16])
-                    T.writes(shared[0:8, 0:16])
-                    for i, j in T.grid(8, 16):
-                        shared[i, j] = A[k, i, j]
-                with T.sblock("store_second"):
-                    T.reads(shared[0:8, 0:16])
-                    T.writes(B[k, 0:8, 0:16])
-                    for i, j in T.grid(8, 16):
-                        B[k, i, j] = shared[i, j]
+                for i, j in T.grid(8, 16):
+                    shared[i, j] = A[k, i, j]
+                for i, j in T.grid(8, 16):
+                    B[k, i, j] = shared[i, j]
             # Ordinary scratch-buffer uses must also address the expanded view.
             shared[0, 0] = A[0, 0, 0]
             B[0, 0, 0] = shared[0, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     func = mod["main"]
     block = _find_block_with_layout_map(func)
-    layout_map = block.annotations["layout_map"]
+    layout_map = block.attrs["layout_map"]
     shared_data = next(iter(layout_map.keys()))
-    if flat_alloc:
-        shared = _find_alloc_buffer(func, shared_data)
-    else:
-        shared = next(buffer for buffer in block.alloc_buffers if buffer.data.same_as(shared_data))
+    shared = _find_alloc_buffer(func, shared_data)
 
     capacity = max(first, second)
     assert [int(dim) for dim in shared.shape] == [capacity, 8, 16]
-    assert layout_map[shared.data].is_equal(layout.expand([capacity]))
+    assert layout_map[shared_data].is_equal(layout.expand([capacity]))
 
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     moduli = set()
     accesses = [
         node
-        for node_type in (tvm.tirx.BufferLoad, tvm.tirx.BufferStore)
+        for node_type in (ir.TensorLoad, ir.TensorStore)
         for node in collect_nodes(func, node_type)
-        if node.buffer.data.same_as(shared.data)
+        if (node.source if isinstance(node, ir.TensorLoad) else node.dest).same_as(shared)
     ]
     for node in accesses:
-        assert node.buffer.same_as(shared)
+        target_buf = node.source if isinstance(node, ir.TensorLoad) else node.dest
+        assert target_buf.same_as(shared)
         assert len(node.indices) == 3
         version = analyzer.simplify(node.indices[0])
         bound = analyzer.const_int_bound(version)
         assert 0 <= bound.min_value <= bound.max_value < capacity
-        if isinstance(version, tvm.tirx.FloorMod):
+        if isinstance(version, tvm_tirx.prim.FloorMod):
             moduli.add(int(version.b))
-    for node in collect_nodes(func, tvm.tirx.SBlock):
-        for region in list(node.reads) + list(node.writes):
-            if region.buffer.data.same_as(shared.data):
-                assert region.buffer.same_as(shared)
-                assert len(region.region) == 3
 
     assert accesses
     assert moduli == {stages for stages in (first, second) if stages > 1}
 
 
-def _collect_leading_bind_names(mod, block_names):
-    leading_binds = {name: [] for name in block_names}
-    for node in collect_nodes(mod["main"], tvm.tirx.SBlock):
-        if str(node.name_hint) not in leading_binds:
-            continue
-        body = node.body
-        assert isinstance(body, tvm.tirx.SeqStmt), f"{node.name_hint} body should start with scalar Bind"
-        names = []
-        for stmt in body.seq:
-            if not isinstance(stmt, tvm.tirx.Bind):
-                break
-            names.append(str(stmt.var.name))
-        assert names, f"{node.name_hint} body should start with scalar Bind"
-        leading_binds[str(node.name_hint)].append(names)
+def _collect_leading_bind_names(mod, target_names):
+    leading_binds = {name: [] for name in target_names}
 
+    def visit(node):
+        if not isinstance(node, ir.SeqStmt):
+            return
+        pending_binds = []
+        for stmt in node.seq:
+            if isinstance(stmt, ir.Bind):
+                if not tirx.is_tensor_var(stmt.var):
+                    pending_binds.append(str(stmt.var.name))
+            elif isinstance(stmt, ir.TensorStore):
+                dest_name = str(stmt.dest.name)
+                if dest_name in leading_binds:
+                    assert pending_binds, f"Expected leading scalar Bind before {dest_name} store"
+                    leading_binds[dest_name].append(list(pending_binds))
+                pending_binds = []
+            else:
+                pending_binds = []
+
+    tvm_ffi.structural_walk(mod["main"].body, visit, order="pre")
     return leading_binds
 
 
 def test_inject_software_pipeline_replays_scalar_bind_without_annotation_slot():
     @T.prim_func
     def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
-        shared = T.alloc_buffer((16,), dtype=T.float32, scope="shared")
+        shared = T.alloc_shared((16,), dtype=T.float32, scope="shared")
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
             for i in T.serial(
                 0,
@@ -628,24 +550,18 @@ def test_inject_software_pipeline_replays_scalar_bind_without_annotation_slot():
                 },
             ):
                 base: T.int32 = i * 16
-                with T.sblock("copy"):
-                    T.reads(A[base + tx])
-                    T.writes(shared[tx])
-                    shared[tx] = A[base + tx]
-                with T.sblock("store"):
-                    T.reads(shared[tx])
-                    T.writes(B[base + tx])
-                    B[base + tx] = shared[tx]
+                shared[tx] = A[base + tx]
+                B[base + tx] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
-    leading_binds = _collect_leading_bind_names(mod, {"copy", "store"})
+    leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
 
-    assert leading_binds["copy"]
-    assert leading_binds["store"]
-    assert all(names[0].startswith("base") for names in leading_binds["copy"])
-    assert all(names[0].startswith("base") for names in leading_binds["store"])
+    assert leading_binds["shared"]
+    assert leading_binds["B"]
+    assert all(names[0].startswith("base") for names in leading_binds["shared"])
+    assert all(names[0].startswith("base") for names in leading_binds["B"])
     _assert_no_undefined_vars(mod["main"])
 
 
@@ -656,7 +572,7 @@ def test_inject_software_pipeline_replays_readonly_bufferload_bind():
         Ids: T.Tensor((4,), T.int32),
         B: T.Tensor((128,), T.float32),
     ):
-        shared = T.alloc_buffer((16,), dtype=T.float32, scope="shared")
+        shared = T.alloc_shared((16,), dtype=T.float32, scope="shared")
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
             for i in T.serial(
                 0,
@@ -671,24 +587,18 @@ def test_inject_software_pipeline_replays_readonly_bufferload_bind():
                 },
             ):
                 idx: T.int32 = Ids[i] * 16
-                with T.sblock("copy"):
-                    T.reads(A[idx + tx])
-                    T.writes(shared[tx])
-                    shared[tx] = A[idx + tx]
-                with T.sblock("store"):
-                    T.reads(shared[tx])
-                    T.writes(B[idx + tx])
-                    B[idx + tx] = shared[tx]
+                shared[tx] = A[idx + tx]
+                B[idx + tx] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
-    leading_binds = _collect_leading_bind_names(mod, {"copy", "store"})
+    leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
 
-    assert leading_binds["copy"]
-    assert leading_binds["store"]
-    assert all(names[0].startswith("idx") for names in leading_binds["copy"])
-    assert all(names[0].startswith("idx") for names in leading_binds["store"])
+    assert leading_binds["shared"]
+    assert leading_binds["B"]
+    assert all(names[0].startswith("idx") for names in leading_binds["shared"])
+    assert all(names[0].startswith("idx") for names in leading_binds["B"])
     _assert_no_undefined_vars(mod["main"])
 
 
@@ -711,8 +621,8 @@ def test_inject_software_pipeline_rejects_side_effecting_replay_mask():
             out[i * 2] = pos
             out[i * 2 + 1] = pos
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
-    with pytest.raises(tvm.TVMError, match="cannot be replayed safely"):
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    with pytest.raises(RuntimeError, match="cannot be replayed safely"):
         tl.transform.InjectSoftwarePipeline()(mod)
 
 
@@ -720,7 +630,7 @@ def test_inject_software_pipeline_rejects_side_effecting_replay_mask():
 def test_inject_software_pipeline_schedules_bind_that_reads_pipeline_buffer(replay_input):
     @T.prim_func
     def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
-        shared = T.alloc_buffer((16,), dtype=T.float32, scope="shared")
+        shared = T.alloc_shared((16,), dtype=T.float32, scope="shared")
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
             for i in T.serial(
                 0,
@@ -735,35 +645,33 @@ def test_inject_software_pipeline_schedules_bind_that_reads_pipeline_buffer(repl
                 },
             ):
                 base: T.int32 = i * 16
-                with T.sblock("copy"):
-                    T.reads(A[base + tx])
-                    T.writes(shared[tx])
-                    shared[tx] = A[base + tx]
+                shared[tx] = A[base + tx]
                 value: T.float32 = shared[tx] + T.cast(base, T.float32) if replay_input else shared[tx]
-                with T.sblock("store"):
-                    T.reads()
-                    T.writes(B[base + tx])
-                    B[base + tx] = value
+                B[base + tx] = value
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
-    leading_binds = _collect_leading_bind_names(mod, {"copy", "store"})
-    value_binds = [node for node in collect_nodes(mod["main"], tvm.tirx.Bind) if str(node.var.name).startswith("value")]
+    leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
+    value_binds = [node for node in collect_nodes(mod["main"], ir.Bind) if str(node.var.name).startswith("value")]
+    store_binds = []
+    for names in leading_binds["B"]:
+        value_indices = [idx for idx, name in enumerate(names) if name.startswith("value")]
+        store_binds.append(names[value_indices[0] + 1 :] if value_indices else names)
 
-    assert leading_binds["copy"]
-    assert leading_binds["store"]
-    assert all(names[0].startswith("base") for names in leading_binds["copy"])
-    assert all(names[0].startswith("base") for names in leading_binds["store"])
-    assert value_binds
+    assert leading_binds["shared"]
+    assert store_binds
+    assert all(names and names[0].startswith("base") for names in leading_binds["shared"])
+    assert all(names and names[0].startswith("base") for names in store_binds)
+    assert len(value_binds) == 2
     _assert_no_undefined_vars(mod["main"])
-    assert all(not any(name.startswith("value") for name in names) for names in leading_binds["store"])
+    assert all(not any(name.startswith("value") for name in names) for names in store_binds)
 
 
 def test_inject_software_pipeline_ignores_legacy_scalar_bind_annotation_slot():
     @T.prim_func
     def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
-        shared = T.alloc_buffer((16,), dtype=T.float32, scope="shared")
+        shared = T.alloc_shared((16,), dtype=T.float32, scope="shared")
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
             for i in T.serial(
                 0,
@@ -777,31 +685,25 @@ def test_inject_software_pipeline_ignores_legacy_scalar_bind_annotation_slot():
                 },
             ):
                 base: T.int32 = i * 16
-                with T.sblock("copy"):
-                    T.reads(A[base + tx])
-                    T.writes(shared[tx])
-                    shared[tx] = A[base + tx]
-                with T.sblock("store"):
-                    T.reads(shared[tx])
-                    T.writes(B[base + tx])
-                    B[base + tx] = shared[tx]
+                shared[tx] = A[base + tx]
+                B[base + tx] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
-    leading_binds = _collect_leading_bind_names(mod, {"copy", "store"})
+    leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
 
-    assert leading_binds["copy"]
-    assert leading_binds["store"]
-    assert all(names[0].startswith("base") for names in leading_binds["copy"])
-    assert all(names[0].startswith("base") for names in leading_binds["store"])
+    assert leading_binds["shared"]
+    assert leading_binds["B"]
+    assert all(names[0].startswith("base") for names in leading_binds["shared"])
+    assert all(names[0].startswith("base") for names in leading_binds["B"])
     _assert_no_undefined_vars(mod["main"])
 
 
 def test_inject_software_pipeline_replays_scalar_bind_dependencies():
     @T.prim_func
     def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
-        shared = T.alloc_buffer((16,), dtype=T.float32, scope="shared")
+        shared = T.alloc_shared((16,), dtype=T.float32, scope="shared")
         for tx in T.thread_binding(0, 16, thread="threadIdx.x"):
             for i in T.serial(
                 0,
@@ -813,23 +715,17 @@ def test_inject_software_pipeline_replays_scalar_bind_dependencies():
             ):
                 base: T.int32 = i * 16
                 offset: T.int32 = base + tx
-                with T.sblock("copy"):
-                    T.reads(A[offset])
-                    T.writes(shared[tx])
-                    shared[tx] = A[offset]
-                with T.sblock("store"):
-                    T.reads(shared[tx])
-                    T.writes(B[offset])
-                    B[offset] = shared[tx]
+                shared[tx] = A[offset]
+                B[offset] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
-    leading_binds = _collect_leading_bind_names(mod, {"copy", "store"})
+    leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
 
-    assert leading_binds["copy"]
-    assert leading_binds["store"]
-    for names in leading_binds["copy"] + leading_binds["store"]:
+    assert leading_binds["shared"]
+    assert leading_binds["B"]
+    for names in leading_binds["shared"] + leading_binds["B"]:
         assert len(names) >= 2
         assert names[0].startswith("base")
         assert names[1].startswith("offset")
@@ -846,27 +742,34 @@ def test_inject_software_pipeline_replays_scalar_bind_dependencies():
     ],
 )
 def test_inject_software_pipeline_checks_physical_strided_regions(stages, orders, shape, strides, write_index, read_index, aliases):
-    tir = tvm.tirx
-    shared = tir.decl_buffer(shape, "int32", name="shared", scope="shared", strides=strides)
-    output = tir.decl_buffer((2,), "int32", name="B")
-    k = tir.Var("k", "int32")
-    loop = tir.For(
+    shared_layout = TileLayout.from_iters(shard=[Iter(e, s, "m") for e, s in zip(shape, strides)], replica=[])
+    shared = tirx.Var("shared", tirx.TensorType([ir.IntImm("int32", d) for d in shape], "int32", "shared", layout=shared_layout))
+    output = tirx.Var("B", tirx.TensorType([ir.IntImm("int32", 2)], "int32", "global"))
+    k = tirx.Var("k", "int32")
+    loop = ir.For(
         k,
-        0,
-        2,
-        tir.ForKind.SERIAL,
-        tir.SeqStmt(
+        ir.IntImm("int32", 0),
+        ir.IntImm("int32", 2),
+        ir.IntImm("int32", 1),
+        ir.ForKind.DEFAULT,
+        ir.SeqStmt(
             [
-                tir.BufferStore(shared, k, list(write_index)),
-                tir.BufferStore(output, tir.BufferLoad(shared, list(read_index)), [k]),
+                ir.TensorStore(shared, list(write_index), k),
+                ir.TensorStore(output, [k], ir.TensorLoad(shared, list(read_index))),
             ]
         ),
         annotations={"software_pipeline_stage": stages, "software_pipeline_order": orders},
     )
-    body = tir.SeqStmt([tir.AllocBuffer(shared), tir.BufferStore(shared, 0, list(read_index)), loop])
-    mod = tvm.IRModule.from_expr(tir.PrimFunc([output.data], body, buffer_map={output.data: output}))
+    body = ir.SeqStmt(
+        [
+            ir.Bind(shared, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[shared.ty], ty=shared.ty)),
+            ir.TensorStore(shared, list(read_index), ir.IntImm("int32", 0)),
+            loop,
+        ]
+    )
+    mod = tvm_tirx.IRModule.from_expr(tirx.Function([output], body, None, ir.DictAttrs({"global_symbol": "main"})))
     if aliases:
-        with pytest.raises(tvm.error.InternalError, match="later stage|cannot be reordered"):
+        with pytest.raises(RuntimeError, match="later stage|cannot be reordered"):
             tl.transform.InjectSoftwarePipeline()(mod)
     else:
         tl.transform.InjectSoftwarePipeline()(mod)
@@ -874,28 +777,39 @@ def test_inject_software_pipeline_checks_physical_strided_regions(stages, orders
 
 @pytest.mark.parametrize("row_stride", [0, 16, 32])
 def test_inject_software_pipeline_checks_threaded_strided_regions(row_stride):
-    tir = tvm.tirx
-    shared = tir.decl_buffer((2, 32), "int32", name="shared", scope="shared", strides=(row_stride, 1))
-    output = tir.decl_buffer((64,), "int32", name="B")
-    tx, k = tir.Var("tx", "int32"), tir.Var("k", "int32")
-    loop = tir.For(
+    shared_layout = TileLayout.from_iters(shard=[Iter(2, row_stride, "m"), Iter(32, 1, "m")], replica=[])
+    shared = tirx.Var("shared", tirx.TensorType([ir.IntImm("int32", 2), ir.IntImm("int32", 32)], "int32", "shared", layout=shared_layout))
+    output = tirx.Var("B", tirx.TensorType([ir.IntImm("int32", 64)], "int32", "global"))
+    tx, k = tirx.Var("tx", "int32"), tirx.Var("k", "int32")
+    loop = ir.For(
         k,
-        0,
-        2,
-        tir.ForKind.SERIAL,
-        tir.SeqStmt(
+        ir.IntImm("int32", 0),
+        ir.IntImm("int32", 2),
+        ir.IntImm("int32", 1),
+        ir.ForKind.DEFAULT,
+        ir.SeqStmt(
             [
-                tir.BufferStore(shared, k, [0, tx]),
-                tir.BufferStore(output, tir.BufferLoad(shared, [1, tx]), [k * 32 + tx]),
+                ir.TensorStore(shared, [ir.IntImm("int32", 0), tx], k),
+                ir.TensorStore(output, [k * 32 + tx], ir.TensorLoad(shared, [ir.IntImm("int32", 1), tx])),
             ]
         ),
         annotations={"software_pipeline_stage": [1, 0], "software_pipeline_order": [0, 1]},
     )
-    thread = tir.IterVar(tvm.ir.Range(0, 32), tx, tir.IterVar.ThreadIndex, "threadIdx.x")
-    body = tir.SeqStmt([tir.AllocBuffer(shared), tir.For(tx, 0, 32, tir.ForKind.THREAD_BINDING, loop, thread_binding=thread)])
-    mod = tvm.IRModule.from_expr(tir.PrimFunc([output.data], body, buffer_map={output.data: output}))
+    body = ir.SeqStmt(
+        [
+            ir.Bind(shared, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[shared.ty], ty=shared.ty)),
+            ir.RegionStmt(
+                ir.Op.get("tirx.launch_thread"),
+                [ir.StringImm("threadIdx.x"), ir.IntImm("int32", 32)],
+                [tx],
+                None,
+                ir.SeqStmt([loop]),
+            ),
+        ]
+    )
+    mod = tvm_tirx.IRModule.from_expr(tirx.Function([output], body, None, ir.DictAttrs({"global_symbol": "main"})))
     if row_stride < 32:
-        with pytest.raises(tvm.error.InternalError, match="later stage"):
+        with pytest.raises(RuntimeError, match="later stage"):
             tl.transform.InjectSoftwarePipeline()(mod)
     else:
         tl.transform.InjectSoftwarePipeline()(mod)
@@ -913,9 +827,9 @@ def test_inject_software_pipeline_versions_thread_regions(offset, versions):
                 shared[tx] = A[k * 32 + tx]
                 B[k * 32 + tx] = shared[tx + offset]
 
-    mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm.IRModule.from_expr(before))
+    mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm_tirx.IRModule.from_expr(before))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
-    buffers = [buffer for block in collect_nodes(mod["before"], tvm.tirx.SBlock) for buffer in block.alloc_buffers]
+    buffers = [b.var for b in collect_nodes(mod["before"], ir.Bind) if tirx.is_tensor_var(b.var)]
     (shared,) = [buffer for buffer in buffers if buffer.name == "shared"]
     assert [int(dim) for dim in shared.shape] == ([2, 64] if versions == 2 else [64])
 

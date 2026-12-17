@@ -6,6 +6,14 @@
 namespace tl {
 namespace limits {
 
+// --- double (fp64) ---
+inline constexpr double kDoubleInf =
+    std::bit_cast<double>(0x7FF0000000000000ull);
+inline constexpr double kDoubleNInf =
+    std::bit_cast<double>(0xFFF0000000000000ull);
+inline constexpr double kDoubleNaN =
+    std::bit_cast<double>(0x7FF8000000000000ull);
+
 // --- float (fp32) ---
 inline constexpr float kFloatInf = std::bit_cast<float>(0x7F800000u);
 inline constexpr float kFloatNInf = std::bit_cast<float>(0xFF800000u);

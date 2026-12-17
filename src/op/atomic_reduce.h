@@ -24,11 +24,12 @@ using namespace ffi;
  */
 class AtomicOpBaseNode : public TileOperatorNode {
 public:
-  PrimExpr src_value; ///< Source values, for cases src is not a buffer
-  Buffer src, dst;    ///< Source and destination buffers
+  Optional<PrimExpr> src_value;  ///< Source value, when src is a scalar expr
+  Optional<tirx::TensorVar> src; ///< Optional source tensor
+  tirx::TensorVar dst{ffi::UnsafeInit{}}; ///< Destination tensor
   Array<Range> src_range,
-      dst_range; ///< Access ranges for source and destination
-  Map<String, ObjectRef> annotations; ///< Annotations for the atomic operation
+      dst_range;             ///< Access ranges for source and destination
+  OpAnnotations annotations; ///< Annotations for the atomic operation
   // Supported annotation keys:
   //   - "coalesced_width": IntImm, width for memory coalescing optimization
   //   - "memory_order": IntImm, memory order for atomic operations
@@ -37,20 +38,16 @@ public:
 
   /// Lower through the registered target implementation.
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
 
   /// Infer layout through the registered target implementation.
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
-                        InferLevel level) const;
+                        InferLevel level) const override;
 
   /// Get memory order from annotations (default: relaxed = 0)
   int GetMemoryOrder() const {
-    if (auto val = annotations.Get("memory_order")) {
-      if (auto int_val = val->as<IntImmNode>()) {
-        return int_val->value;
-      }
-    }
-    return 0;
+    return static_cast<int>(
+        TryGetIntAnnotation(annotations, "memory_order").value_or(0));
   }
 
   /// Get the element-wise operation Op (pure virtual, implemented by derived)
@@ -68,10 +65,10 @@ struct AtomicReduceImpl {
                             InferLevel level);
 
   Stmt (*lower)(const AtomicOpBaseNode &op, const LowerArgs &lower_args,
-                arith::Analyzer *analyzer);
+                AnalyzerContext *analyzer);
 };
 
-void RegisterAtomicReduceImpl(AtomicReduceImpl impl);
+TL_DLL void RegisterAtomicReduceImpl(AtomicReduceImpl impl);
 
 /// Node class for atomic maximum operations
 class AtomicMaxNode : public AtomicOpBaseNode {
@@ -81,7 +78,7 @@ public:
 
   static const Op &Get();
   const Op &GetElemOp() const override;
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
 
   static void RegisterReflection() {
     namespace refl = reflection;
@@ -100,9 +97,8 @@ class AtomicMax : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(AtomicMax, TileOperator,
                                              AtomicMaxNode);
-  TVM_DLL
-  AtomicMax(Array<PrimExpr> args,
-            Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL
+  AtomicMax(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 
@@ -114,7 +110,7 @@ public:
 
   static const Op &Get();
   const Op &GetElemOp() const override;
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
 
   static void RegisterReflection() {
     namespace refl = reflection;
@@ -133,9 +129,8 @@ class AtomicMin : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(AtomicMin, TileOperator,
                                              AtomicMinNode);
-  TVM_DLL
-  AtomicMin(Array<PrimExpr> args,
-            Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL
+  AtomicMin(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

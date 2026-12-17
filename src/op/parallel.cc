@@ -4,25 +4,35 @@
  */
 
 #include "parallel.h"
-#include "support/check.h"
-#include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
 
 #include <algorithm>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/op.h>
+#include <functional>
+#include <optional>
+#include <sstream>
+#include <string>
 #include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/sym/iter_affine_map.h>
+#include <tvm/tirx/analysis.h>
 
 #include "../layout/layout.h"
 #include "../layout/utils.h"
 #include "../transform/loop_partition.h"
 #include "../transform/loop_vectorize.h"
-#include "arith/int_operator.h"
 #include "backend/common/target_utils.h"
 #include "builtin.h"
 #include "reducer.h"
 #include "span_utils.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {
@@ -33,77 +43,122 @@ using namespace ffi;
 
 namespace {
 
+std::pair<Array<PrimExpr>, Array<PrimVar>>
+SplitLoopVars(const LoopVarRanges &loop_vars) {
+  Array<PrimExpr> shapes;
+  Array<PrimVar> vars;
+  shapes.reserve(loop_vars.size());
+  vars.reserve(loop_vars.size());
+  for (const auto &[var, dom] : loop_vars) {
+    shapes.push_back(dom->extent);
+    vars.push_back(var);
+  }
+  return {std::move(shapes), std::move(vars)};
+}
+
+Array<PrimExpr> LoopVarExprs(const LoopVarRanges &loop_vars) {
+  Array<PrimExpr> result;
+  result.reserve(loop_vars.size());
+  for (const auto &[var, _] : loop_vars) {
+    result.push_back(var);
+  }
+  return result;
+}
+
 class IfBufferRemapLoopGenerator : public StmtExprMutator {
 public:
-  static For run(Stmt stmt, Map<Buffer, Buffer> buffer_remap,
-                 Map<Buffer, Layout> layout_map) {
-    IfBufferRemapLoopGenerator generator(buffer_remap, layout_map);
-    return Downcast<For>(generator(std::move(stmt)));
+  static For run(const For &stmt, Map<tirx::TensorVar, tirx::TensorVar> remap,
+                 LayoutMap layout_map) {
+    auto generator = ffi::make_object<IfBufferRemapLoopGenerator>(
+        std::move(remap), std::move(layout_map));
+    Stmt res = generator->Mutate(Stmt(stmt)).ValueOrUnchanged(stmt);
+    return res.as_or_throw<For>();
   }
+
+  IfBufferRemapLoopGenerator(Map<tirx::TensorVar, tirx::TensorVar> remap,
+                             LayoutMap layout_map)
+      : buffer_remap_(std::move(remap)), layout_map_(std::move(layout_map)) {}
 
 private:
-  IfBufferRemapLoopGenerator(Map<Buffer, Buffer> buffer_remap,
-                             Map<Buffer, Layout> layout_map)
-      : buffer_remap_(buffer_remap), layout_map_(layout_map) {}
+  using StmtExprMutator::Mutate_;
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-
-    if (buffer_remap_.count(load->buffer)) {
-      auto new_indices = layout_map_[load->buffer]->Forward(load->indices);
-      auto new_buffer = buffer_remap_[load->buffer];
-
-      return BufferLoad(new_buffer, new_indices);
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                InplaceMode inplace_mode) final {
+    PrimExpr base = StmtExprMutator::Mutate_(op, inplace_mode)
+                        .ValueOrUnchanged(GetRef<PrimExpr>(op));
+    if (auto load_opt = base.as<TensorLoad>()) {
+      const TensorLoad &load = load_opt.value();
+      if (auto tv = load->source.as<tirx::TensorVar>()) {
+        if (auto remap_it = buffer_remap_.find(tv.value());
+            remap_it != buffer_remap_.end()) {
+          Array<PrimExpr> new_indices = load->indices;
+          if (auto layout_it = layout_map_.find(tv.value());
+              layout_it != layout_map_.end()) {
+            new_indices = (*layout_it).second->Forward(load->indices);
+          }
+          tirx::TensorVar new_buffer = (*remap_it).second;
+          return TensorLoad(new_buffer, new_indices, load->loc);
+        }
+      }
     }
-    return load;
+    if (base.get() == op) {
+      return ffi::Unchanged();
+    }
+    return base;
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    if (buffer_remap_.count(store->buffer)) {
-      auto new_indices = layout_map_[store->buffer]->Forward(store->indices);
-      auto new_buffer = buffer_remap_[store->buffer];
-      return BufferStore(new_buffer, store->value, new_indices);
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                            InplaceMode inplace_mode) final {
+    Stmt base = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op));
+    if (auto store_opt = base.as<TensorStore>()) {
+      const TensorStore &store = store_opt.value();
+      if (auto tv = store->dest.as<tirx::TensorVar>()) {
+        if (auto remap_it = buffer_remap_.find(tv.value());
+            remap_it != buffer_remap_.end()) {
+          Array<PrimExpr> new_indices = store->indices;
+          if (auto layout_it = layout_map_.find(tv.value());
+              layout_it != layout_map_.end()) {
+            new_indices = (*layout_it).second->Forward(store->indices);
+          }
+          tirx::TensorVar new_buffer = (*remap_it).second;
+          return TensorStore(new_buffer, new_indices, store->value, store->loc);
+        }
+      }
     }
-    return store;
+    if (base.get() == op) {
+      return ffi::Unchanged();
+    }
+    return base;
   }
 
-  Map<Buffer, Buffer> buffer_remap_;
-  Map<Buffer, Layout> layout_map_;
+  Map<tirx::TensorVar, tirx::TensorVar> buffer_remap_;
+  LayoutMap layout_map_;
 };
 
 // Choose a vector width for non-fragment SIMT loops while keeping the full
-// thread extent active.  The loop partitioner covers work in chunks of
-// `thread_extent * vector_size`; when the logical loop size is ragged, the
-// excess points are guarded as padding.  Prefer the candidate that introduces
-// the fewest padded points, and keep the wider vector width on ties.
+// thread extent active.
 int SelectMinPaddingVectorSize(int max_vector_size, PrimExpr loop_total_size,
                                PrimExpr thread_extent,
-                               arith::Analyzer *analyzer) {
+                               AnalyzerContext *analyzer) {
   ICHECK_GT(max_vector_size, 0);
-  const int64_t *total = as_const_int(analyzer->Simplify(loop_total_size));
-  const int64_t *threads = as_const_int(analyzer->Simplify(thread_extent));
-  // This is a compile-time planning heuristic.  If the size is symbolic, keep
-  // the vectorizer's original choice and rely on the existing runtime guard.
-  if (total == nullptr || threads == nullptr || *threads <= 0) {
+  auto total = AsConstInt(analyzer->Simplify(loop_total_size));
+  auto threads = AsConstInt(analyzer->Simplify(thread_extent));
+  if (!total.has_value() || !threads.has_value() || *threads <= 0) {
     return max_vector_size;
   }
 
   int best_vector_size = max_vector_size;
   int64_t best_padding = 0;
   bool has_best = false;
-  PrimExpr total_i64 = cast(DataType::Int(64), loop_total_size);
-  // Candidate vector widths are generated by halving the maximum legal width,
-  // matching the rest of the vectorization planner's power-of-two choices.
+  PrimExpr total_i64 = prim::cast(loop_total_size, PrimType::Int(64));
   for (int candidate = max_vector_size; candidate >= 1; candidate /= 2) {
     PrimExpr partition_width =
-        IntImm(DataType::Int(64), (*threads) * static_cast<int64_t>(candidate));
-    // Use tirx::ceildiv instead of hand-rolled integer arithmetic so the same
-    // simplification and constant-folding rules are used as TIR expressions.
+        IntImm::Int64((*threads) * static_cast<int64_t>(candidate));
     PrimExpr covered_expr = analyzer->Simplify(
-        ceildiv(total_i64, partition_width) * partition_width);
-    const int64_t *covered = as_const_int(covered_expr);
-    if (covered == nullptr) {
+        tvm::ceildiv(total_i64, partition_width) * partition_width);
+    auto covered = AsConstInt(covered_expr);
+    if (!covered.has_value()) {
       return max_vector_size;
     }
     int64_t padding = *covered - *total;
@@ -120,71 +175,103 @@ int SelectMinPaddingVectorSize(int max_vector_size, PrimExpr loop_total_size,
   return best_vector_size;
 }
 
+class CrossThreadAccessCollector : public StmtExprVisitor {
+public:
+  CrossThreadAccessCollector(bool *has_cross_thread,
+                             std::vector<tirx::TensorVar> *store_shared_global,
+                             std::vector<tirx::TensorVar> *store_fragment)
+      : has_cross_thread_(has_cross_thread),
+        store_shared_global_(store_shared_global),
+        store_fragment_(store_fragment) {}
+
+private:
+  using StmtExprVisitor::Visit_;
+
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<tirx::TensorVar>()) {
+      const tirx::TensorVar &buffer = tv.value();
+      if (IsSharedBuffer(buffer) || IsGlobalBuffer(buffer)) {
+        *has_cross_thread_ = true;
+        store_shared_global_->emplace_back(buffer);
+      } else if (IsFragmentBuffer(buffer)) {
+        store_fragment_->emplace_back(buffer);
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<tirx::TensorVar>()) {
+      if (IsSharedBuffer(tv.value()) || IsGlobalBuffer(tv.value())) {
+        *has_cross_thread_ = true;
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  bool *has_cross_thread_;
+  std::vector<tirx::TensorVar> *store_shared_global_;
+  std::vector<tirx::TensorVar> *store_fragment_;
+};
+
 } // anonymous namespace
 
-/**
- * @brief Handle a parallel For node during traversal, collecting loop metadata.
- *
- * Visits a parallel loop, asserts the loop is parallel, records a data-parallel
- * IterVar for the loop, and binds the loop variable range into the analyzer
- * scope. Continues traversal into the loop body.
- */
-void ParallelLoopNestVisitor::VisitStmt_(const ForNode *op) {
+Optional<VisitInterrupt> ParallelLoopNestVisitor::Visit_(const ForObj *op) {
+  Range dom = Range::FromMinExtent(op->begin,
+                                   p->analyzer_.Simplify(op->end - op->begin));
   if (op->kind == ForKind::kParallel)
-    p->loop_vars_.push_back(IterVar(Range(op->min, op->extent), op->loop_var,
-                                    IterVarType::kDataPar));
+    p->loop_vars_.emplace_back(op->var, dom);
   else
-    p->inner_vars_.Set(op->loop_var,
-                       IterVar(Range(op->min, op->extent), op->loop_var,
-                               IterVarType::kOrdered));
-  p->analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent));
-  StmtExprVisitor::VisitStmt_(op);
+    p->inner_vars_.Set(op->var, dom);
+  p->analyzer_.Bind(op->var, dom);
+  return StmtExprVisitor::Visit_(op);
 }
 
-void ParallelLoopNestVisitor::VisitStmt_(const BufferStoreNode *op) {
-  if (IsFragmentBuffer(op->buffer)) {
-    p->RecordBufferAccess(op->buffer, op->indices, /*is_write=*/true);
+Optional<VisitInterrupt>
+ParallelLoopNestVisitor::Visit_(const TensorStoreObj *op) {
+  if (auto tv = op->dest.as<tirx::TensorVar>()) {
+    if (IsFragmentBuffer(tv.value())) {
+      p->RecordBufferAccess(tv.value(), op->indices, /*is_write=*/true);
+    }
   }
-  StmtExprVisitor::VisitStmt_(op);
+  return StmtExprVisitor::Visit_(op);
 }
 
-void ParallelLoopNestVisitor::VisitExpr_(const BufferLoadNode *op) {
-  if (IsFragmentBuffer(op->buffer)) {
-    p->RecordBufferAccess(op->buffer, op->indices, /*is_write=*/false);
+Optional<VisitInterrupt>
+ParallelLoopNestVisitor::Visit_(const TensorLoadObj *op) {
+  if (auto tv = op->source.as<tirx::TensorVar>()) {
+    if (IsFragmentBuffer(tv.value())) {
+      p->RecordBufferAccess(tv.value(), op->indices, /*is_write=*/false);
+    }
   }
-  StmtExprVisitor::VisitExpr_(op);
+  return StmtExprVisitor::Visit_(op);
 }
 
-void ParallelLoopNestVisitor::VisitExpr_(const CallNode *op) {
+Optional<VisitInterrupt> ParallelLoopNestVisitor::Visit_(const CallObj *op) {
   if (op->op.same_as(reducer_update())) {
     ReducerUpdateArgs update = ParseReducerUpdate(op);
     p->reducer_updates_.push_back(ParallelOpNode::ReducerUpdateRecord{
         update.reducer, update.indices, update.value});
   }
   // Recurse into the args: the contribution's fragment loads must still be
-  // recorded (the reducer's own BufferLoad descriptor is scope-filtered out).
-  StmtExprVisitor::VisitExpr_(op);
+  // recorded (the reducer's own TensorLoad descriptor is scope-filtered out).
+  return StmtExprVisitor::Visit_(op);
 }
 
-ParallelOpNode::ParallelOpNode(For root) : root_(root), V(this) {
-  V.VisitStmt(root);
-  // Cache any annotated layout/predicate on the outermost loop.
+ParallelOpNode::ParallelOpNode(For root) : root_(std::move(root)) {
+  auto visitor = ffi::make_object<ParallelLoopNestVisitor>(this);
+  visitor->Visit(root_);
+  // Cache any annotated layout on the outermost loop.
   using namespace attr;
   if (root_->annotations.count(kParallelLoopLayout)) {
     annotated_layout_unbound_ =
-        Downcast<Fragment>(root_->annotations.Get(kParallelLoopLayout).value());
-  }
-  if (root_->annotations.count(kParallelLoopPredicate)) {
-    annotated_predicate_ = Downcast<PrimExpr>(
-        root_->annotations.Get(kParallelLoopPredicate).value());
+        root_->annotations.Get(kParallelLoopLayout).value().cast<Fragment>();
   }
   if (auto padding_guard_anno =
           root_->annotations.Get(kParallelLoopRequiresPaddingGuard)) {
-    if (auto padding_guard_bool = padding_guard_anno.value().try_cast<Bool>()) {
-      annotated_requires_padding_guard_ = padding_guard_bool.value()->value;
-    } else if (auto padding_guard_int =
-                   padding_guard_anno.value().as<IntImmNode>()) {
-      annotated_requires_padding_guard_ = padding_guard_int->value != 0;
+    if (auto b = TryGetBoolAnnotation(root_->annotations,
+                                      kParallelLoopRequiresPaddingGuard)) {
+      annotated_requires_padding_guard_ = *b;
     } else {
       LOG(WARNING) << "Loop annotation `" << kParallelLoopRequiresPaddingGuard
                    << "` expects Bool value (True/False), but got "
@@ -193,21 +280,10 @@ ParallelOpNode::ParallelOpNode(For root) : root_(root), V(this) {
     }
   }
   // Collect cross-thread access info and buffer store info.
-  PostOrderVisit(root_, [&](const ObjectRef &obj) {
-    if (const auto *store = obj.as<BufferStoreNode>()) {
-      auto buffer = store->buffer;
-      if (IsSharedBuffer(buffer) || IsGlobalBuffer(buffer)) {
-        has_cross_thread_access_ = true;
-        store_shared_global_buffers_.emplace_back(buffer);
-      } else if (IsFragmentBuffer(buffer)) {
-        store_fragment_buffers_.emplace_back(buffer);
-      }
-    } else if (const auto *load = obj.as<BufferLoadNode>()) {
-      if (IsSharedBuffer(load->buffer) || IsGlobalBuffer(load->buffer)) {
-        has_cross_thread_access_ = true;
-      }
-    }
-  });
+  auto collector = ffi::make_object<CrossThreadAccessCollector>(
+      &has_cross_thread_access_, &store_shared_global_buffers_,
+      &store_fragment_buffers_);
+  collector->Visit(root_);
 }
 
 TileOperator ParallelOpNode::Clone() const {
@@ -220,32 +296,44 @@ void ParallelOpNode::ExpandBindValues(
   if (bind_var_to_expr.empty())
     return;
 
-  // Helper function to recursively find BufferLoads through Bind values
+  // Helper function to recursively find TensorLoads through Bind values.
   std::function<void(const PrimExpr &)> expand = [&](const PrimExpr &expr) {
-    PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (auto bl = node.as<BufferLoadNode>()) {
-        if (IsFragmentBuffer(bl->buffer)) {
-          RecordBufferAccess(bl->buffer, bl->indices, /*is_write=*/false);
-        }
-      } else if (auto var_node = node.as<VarNode>()) {
-        auto var = GetRef<Var>(var_node);
-        if (bind_var_to_expr.count(var)) {
-          expand(bind_var_to_expr[var]);
-        }
-      }
-    });
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        expr,
+        [&](const TensorLoadObj *bl) -> ffi::Expected<ffi::WalkResult> {
+          if (auto tv = bl->source.as<tirx::TensorVar>()) {
+            if (IsFragmentBuffer(tv.value())) {
+              RecordBufferAccess(tv.value(), bl->indices, /*is_write=*/false);
+            }
+          }
+          return ffi::WalkResult::Advance();
+        },
+        [&](const VarObj *var_node,
+            TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+          if (kind == kTVMFFIDefRegionKindNone) {
+            Var var = GetRef<Var>(var_node);
+            if (bind_var_to_expr.count(var)) {
+              expand(bind_var_to_expr[var]);
+            }
+            return ffi::WalkResult::Skip();
+          }
+          return ffi::WalkResult::Advance();
+        });
   };
 
-  // Only expand Bind values that are used in root_
-  // First, collect all vars used in root_
-  std::unordered_set<const VarNode *> used_vars;
-  PostOrderVisit(root_, [&](const ObjectRef &node) {
-    if (auto var_node = node.as<VarNode>()) {
-      used_vars.insert(var_node);
-    }
-  });
+  // Only expand Bind values that are used in root_.
+  std::unordered_set<const VarObj *> used_vars;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      root_,
+      [&](const VarObj *var_node,
+          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+        if (kind == kTVMFFIDefRegionKindNone) {
+          used_vars.insert(var_node);
+          return ffi::WalkResult::Skip();
+        }
+        return ffi::WalkResult::Advance();
+      });
 
-  // Only expand Bind values for vars that are actually used in root_
   for (const auto &[var, expr] : bind_var_to_expr) {
     if (used_vars.count(var.get())) {
       expand(expr);
@@ -253,14 +341,14 @@ void ParallelOpNode::ExpandBindValues(
   }
 }
 
-void ParallelOpNode::RecordBufferAccess(const Buffer &buffer,
+void ParallelOpNode::RecordBufferAccess(const tirx::TensorVar &buffer,
                                         const Array<PrimExpr> &indices,
                                         bool is_write) {
   auto it = indice_map_.find(buffer);
   if (it != indice_map_.end()) {
     ICHECK(StructuralEqual()(it->second.indices, indices))
         << buffer << ": " << indices << " and " << it->second.indices
-        << SpanHintSuffix(buffer->span);
+        << SpanHintSuffix(buffer->loc);
   } else {
     BufferAccessInfo info;
     info.indices = indices;
@@ -275,7 +363,7 @@ void ParallelOpNode::RecordBufferAccess(const Buffer &buffer,
 }
 
 const ParallelOpNode::BufferAccessInfo &
-ParallelOpNode::GetAccessInfo(const Buffer &buffer) const {
+ParallelOpNode::GetAccessInfo(const tirx::TensorVar &buffer) const {
   auto it = indice_map_.find(buffer);
   ICHECK(it != indice_map_.end())
       << "Missing access info for buffer " << buffer;
@@ -283,15 +371,15 @@ ParallelOpNode::GetAccessInfo(const Buffer &buffer) const {
 }
 
 bool ParallelOpNode::IsBufferCompletelyReplicated(
-    const Buffer &buffer, const LayoutMap &layout_map) const {
+    const tirx::TensorVar &buffer, const LayoutMap &layout_map) const {
   if (!IsFragmentBuffer(buffer))
     return false;
   auto frag = layout_map[buffer].as<Fragment>().value();
-  // buffer indices should be IntImm
   for (const auto &index : GetAccessInfo(buffer).indices) {
-    if (!index.as<IntImmNode>()) {
+    auto val = AsConstInt(index);
+    if (!val.has_value()) {
       return false;
-    } else if (index.as<IntImmNode>()->value != 0) {
+    } else if (*val != 0) {
       LOG(FATAL) << "buffer " << buffer << " is not completed replicated";
     }
   }
@@ -299,46 +387,18 @@ bool ParallelOpNode::IsBufferCompletelyReplicated(
 }
 
 Stmt ParallelOpNode::Lower(const LowerArgs &lower_args,
-                           arith::Analyzer *analyzer) const {
+                           AnalyzerContext *analyzer) const {
   return root_;
 }
 
-// (annotations parsed in ctor; adoption happens in InferLayout)
-
-bool ParallelOpNode::IsCommonAccessIndice(const Buffer &buffer) const {
-  auto common_indice = loop_vars_.Map([](const auto &iv) { return iv->var; });
+bool ParallelOpNode::IsCommonAccessIndice(const tirx::TensorVar &buffer) const {
+  Array<PrimExpr> common_indice = LoopVarExprs(loop_vars_);
   return StructuralEqual()(GetAccessInfo(buffer).indices, common_indice);
 }
 
-/*! \brief Infer the layout for parallel operations based on different inference
- * levels
- *
- * The inference level controls how aggressively we try to infer and optimize
- * layouts:
- * - kStrict (2): Most conservative level. Only allows explicitly defined
- * layouts. Returns empty layout map if loop_layout_ is not already defined.
- *                Used when exact layout control is required.
- *
- * - kCommon (1): Intermediate level between strict and free.
- *                Allows common layout patterns while maintaining some
- * constraints.
- *
- * - kFree (0):   Most permissive level. Allows maximum optimization freedom.
- *                Will attempt layout inference even without source buffers.
- *                Can generate new layouts based on vectorization and thread
- * bounds. Used when maximum performance optimization is desired.
- */
 LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
                                       InferLevel level) const {
   if (loop_layout_inferred_) {
-    // Fragments this loop touches can receive their layouts only after the
-    // loop itself was solved (the engine re-enqueues the loop when such a
-    // late layout lands; a reserved reducer destination always arrives
-    // late). The frozen loop layout must then be re-checked against the
-    // current fragment layouts: a mismatch means this attempt paired a
-    // solved loop with fragments it cannot address, and the thrown
-    // LayoutConflictException lets free mode discard the attempt. Strict and
-    // common levels have no discard channel, so they keep the early-out.
     if (level == InferLevel::kFree && loop_layout_.defined()) {
       ValidateCandidateAgainstFragments(loop_layout_, layout_args,
                                         /*throw_on_error=*/true,
@@ -356,11 +416,6 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
 
   if (level == InferLevel::kStrict) {
     LayoutMap results;
-    // Deduce buffers that should be complicated replicated.
-    // For example:
-    // for i in T.Parallel(m):
-    //   fragment[0] = x[i]
-    // then fragment[0] must be replicated on all threads.
     for (const auto &buffer : access_order_) {
       const auto &access = GetAccessInfo(buffer);
       if (layout_args.layout_map.count(buffer)) {
@@ -372,38 +427,27 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
       // Check if all indices are zero
       bool all_indices_zero = true;
       for (const auto &index : access.indices) {
-        if (const auto *imm = index.as<IntImmNode>()) {
-          if (imm->value != 0) {
+        if (auto val = AsConstInt(index)) {
+          if (*val != 0) {
             all_indices_zero = false;
             LOG(FATAL)
-                << "Fragment buffer access with non-zero index [" << imm->value
+                << "Fragment buffer access with non-zero index [" << *val
                 << "] is not supported. "
                 << "Only fragment[0] access is allowed within T.Parallel loop."
-                << SpanHintSuffix(buffer->span);
+                << SpanHintSuffix(buffer->loc);
           }
         } else {
-          // Non-constant index, not all zero
           all_indices_zero = false;
         }
       }
 
       // Only set layout if all indices are zero
       if (all_indices_zero) {
-        Array<IterVar> forward_vars;
-        for (const auto &s : buffer->shape) {
-          forward_vars.push_back(
-              IterVar(Range(0, s), Var(), IterVarType::kDataPar));
-        }
-        Var rep;
-        auto rep_iter = IterVar({0, layout_args.thread_bounds->extent}, rep,
-                                IterVarType::kDataPar);
-
-        // Use default fragment indexing (single output dim) to
-        // stay consistent with other ops (e.g., ReduceOp), and
-        // bind the thread range for comparability.
-        const PrimExpr &forward_thread = rep;
-        auto frag = Fragment(forward_vars, /*forward_index=*/{}, forward_thread,
-                             rep_iter)
+        Array<PrimExpr> shape = buffer.shape();
+        Array<PrimVar> forward_vars = MakeLayoutVars(shape.size());
+        PrimVar rep = MakeReplicateVar();
+        auto frag = Fragment(shape, forward_vars, /*forward_index=*/{}, rep,
+                             layout_args.thread_bounds->extent, rep)
                         ->BindThreadRange(layout_args.thread_bounds);
         results.Set(buffer, frag);
       }
@@ -412,7 +456,7 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
   }
 
   // Collect fragment buffers with const index and all fragment_buffers
-  std::vector<Buffer> const_index_fragment_buffer, fragment_buffers;
+  std::vector<tirx::TensorVar> const_index_fragment_buffer, fragment_buffers;
   for (const auto &buffer : access_order_) {
     const auto &access = GetAccessInfo(buffer);
     if (!IsFragmentBuffer(buffer))
@@ -421,7 +465,7 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
 
     bool is_const_index = true;
     for (const auto &index : access.indices) {
-      if (!index.as<IntImmNode>()) {
+      if (!prim::IsConstInt(index)) {
         is_const_index = false;
         break;
       }
@@ -431,109 +475,65 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
     }
   }
 
-  // Determine if common layout propagation should be applied.
-  // If there are fragment buffers with non-constant indices, we need to
-  // propagate the common layout pattern to ensure consistency across all
-  // fragments. Example cases:
-  //   - Need propagation: frag_a[0] = T.min(frag_a[0], frag_b[i])
-  //     (const index frag_a interacts with non-const index frag_b)
-  //   - No propagation needed: shared_a[i] = frag_a[0]
-  //     (const index frag_a with non-fragment buffer)
-
   bool allow_layout_propgate =
       const_index_fragment_buffer.empty() ||
       (fragment_buffers.size() > const_index_fragment_buffer.size());
 
   // Step 1: try to infer loop's partition from a source fragment
-  Buffer source_buffer, read_source_buffer;
+  Optional<tirx::TensorVar> source_buffer, read_source_buffer;
   bool source_buffer_is_write = false;
 
   for (const auto &buffer : access_order_) {
     const auto &access = GetAccessInfo(buffer);
     if (layout_args.layout_map.count(buffer)) {
-      // Validation side effect only (fatals on constant non-zero fragment
-      // indices); the replication status itself does not steer source
-      // selection — replicated reads are down-ranked by the ReplicateExtent
-      // check below and by ChooseBestCandidate's heuristics.
       (void)IsBufferCompletelyReplicated(buffer, layout_args.layout_map);
 
       if (access.is_write) {
         source_buffer = buffer;
         source_buffer_is_write = true;
       } else {
-        // Keep the buffer with largest number of indices
-        // (which means the inference based on that buffer is more accurate)
-        // as read_source_buffer to get more accurate layout
-        // if the buffer is completed replicated, we don't need to infer the
-        // layout from this buffer.
-        if ((!read_source_buffer.defined() ||
+        if ((!read_source_buffer.has_value() ||
              access.indices.size() >
-                 GetAccessInfo(read_source_buffer).indices.size())) {
+                 GetAccessInfo(read_source_buffer.value()).indices.size())) {
           read_source_buffer = buffer;
         }
-        // If the buffer is not replicated and shape is equal to the
-        // source_buffer, use it as source_buffer because the layout inference
-        // is more accurate
         auto frag = layout_args.layout_map[buffer].as<Fragment>();
-        if (frag.has_value() && is_one(frag.value()->ReplicateExtent()) &&
-            !source_buffer.defined()) {
+        if (frag.has_value() && prim::IsOne(frag.value()->ReplicateExtent()) &&
+            !source_buffer.has_value()) {
           source_buffer = buffer;
           source_buffer_is_write = false;
         }
       }
     }
   }
-  // moved to ComputeLoopLayoutFromBuffer
 
-  // A strict (user-annotated) reducer partial pins this nest's placement:
-  // derive the loop layout from it ahead of any source-buffer heuristic.
-  // Free mode only — a candidate that conflicts with already-solved
-  // fragments throws in Step 2, and the attempt search may find an ordering
-  // (this nest first, fragments completed from it) that satisfies the
-  // annotation.
   Fragment pinned_reducer_candidate;
   if (!loop_layout_.defined() && level == InferLevel::kFree &&
       !reducer_updates_.empty()) {
     pinned_reducer_candidate = ComputeReducerPinnedCandidate(layout_args);
   }
 
-  // Try to infer loop layout from buffers in order of preference only if we
-  // don't already have a layout (e.g., from annotations):
-  // 1. Annotated loop layout
-  // 2. Loop layout pinned by an annotated reducer partial
-  // 3. Non-replicated write buffer (most reliable)
-  // 4. Non-replicated read buffer
-  // 5. Fully replicated write buffer (backup, may cause issues)
-  // 6. Free inference mode (no source buffer)
-  if (!loop_layout_.defined() && annotated_layout_unbound_.defined()) {
+  if (!loop_layout_.defined() && annotated_layout_unbound_.has_value()) {
     loop_layout_ = annotated_layout_unbound_.value()->BindThreadRange(
         layout_args.thread_bounds);
     loop_layout_requires_padding_guard_ = annotated_requires_padding_guard_;
-    if (annotated_predicate_.defined()) {
-      predicate_ = annotated_predicate_.value();
-    }
   } else if (!loop_layout_.defined() && pinned_reducer_candidate.defined()) {
     loop_layout_ = pinned_reducer_candidate;
-  } else if (!loop_layout_.defined() && source_buffer.defined() &&
+  } else if (!loop_layout_.defined() && source_buffer.has_value() &&
              (allow_layout_propgate || source_buffer_is_write)) {
-    loop_layout_ = ComputeLoopLayoutFromBuffer(source_buffer, layout_args);
+    loop_layout_ =
+        ComputeLoopLayoutFromBuffer(source_buffer.value(), layout_args);
   } else if (!loop_layout_.defined() && level == InferLevel::kFree) {
-    // For free layout inference
-    // In free inference, try two mechanisms and prefer the one that
-    // minimizes replication while remaining compatible:
-    // 1) compute_loop_layout_from_buffer (always correct but may
-    // over-replicate) 2) PlanLoopPartition (often smaller replication)
     Fragment candidate_from_buffer;
     Fragment candidate_from_plan;
     bool selected_plan_candidate = false;
 
-    if (read_source_buffer.defined() && allow_layout_propgate) {
+    if (read_source_buffer.has_value() && allow_layout_propgate) {
       candidate_from_buffer =
-          ComputeLoopLayoutFromBuffer(read_source_buffer, layout_args);
+          ComputeLoopLayoutFromBuffer(read_source_buffer.value(), layout_args);
     }
     candidate_from_plan = ComputePlanCandidate(layout_args);
 
-    // Choose the best candidate:
     if (candidate_from_buffer.defined() && candidate_from_plan.defined()) {
       loop_layout_ = ChooseBestCandidate(candidate_from_buffer,
                                          candidate_from_plan, layout_args);
@@ -550,14 +550,9 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
     loop_layout_requires_padding_guard_ =
         selected_plan_candidate && indice_map_.empty();
   } else if (!loop_layout_.defined()) {
-    // In non-free mode without a source buffer, if we don't have any layout
-    // yet (e.g., no annotation), we have nothing to infer here.
     return {};
   }
 
-  // Non-fragment SIMT loops may deliberately over-cover a ragged iteration
-  // space; PartitionLoop emits guards for the padded points. Fragment/reducer
-  // loops stay strict because padding would change per-thread ownership.
   auto injective_res =
       loop_layout_->DetectInjective(loop_layout_requires_padding_guard_);
   if (!injective_res->errors.empty()) {
@@ -573,22 +568,23 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
 
   auto block_size = layout_args.thread_bounds->extent;
   if (loop_layout_.defined()) {
-    if (loop_layout_->ThreadRange().defined()) {
-      auto thread_range = loop_layout_->ThreadRange();
+    if (auto thread_range_opt = loop_layout_->ThreadRange()) {
+      Range thread_range = thread_range_opt.value();
       block_size = thread_range->extent;
-      AddPredicate(GE(predicate_thread_var_, thread_range->min));
-      AddPredicate(
-          LT(predicate_thread_var_, thread_range->min + thread_range->extent));
+      AddPredicate(prim::GE(predicate_thread_var_, thread_range->begin));
+      AddPredicate(prim::LT(predicate_thread_var_,
+                            thread_range->begin + thread_range->extent));
     }
   }
 
   if (!analyzer_.CanProveEqual(loop_thread_extent, block_size)) {
-    AddPredicate(LT(predicate_thread_var_,
-                    loop_thread_extent + layout_args.thread_bounds->min));
+    AddPredicate(
+        prim::LT(predicate_thread_var_,
+                 loop_thread_extent + layout_args.thread_bounds->begin));
   }
 
   // Step 2: Check that the loop's partition can correctly align with all source
-  // fragment, and infer layout only when it's not yet layout-ed.
+  // fragments.
   ValidateCandidateAgainstFragments(
       loop_layout_, layout_args, /*throw_on_error=*/true,
       /*check_forward_index=*/false, source_buffer);
@@ -609,9 +605,6 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
   }
 
   // Step 5: propose the partial layout of every reducer this nest updates.
-  // Deliberately proposed even when the reducer is already mapped: the
-  // engine's widen-on-conflict commit rule arbitrates between update sites
-  // whose induced layouts disagree.
   for (const auto &update : reducer_updates_) {
     results.Set(update.buffer, ProposeReducerPartial(update, layout_args));
   }
@@ -626,42 +619,39 @@ PartialFragment ParallelOpNode::ProposeReducerPartial(
   const Range &thread_bounds = layout_args.thread_bounds;
   auto wide = [&]() {
     return PartialFragment::FullyReplicated(
-        update.buffer->shape, thread_bounds->extent, thread_bounds);
+        update.buffer.shape(), thread_bounds->extent, thread_bounds);
   };
   PartialFragment proposal;
   std::string narrow_reject;
-  const int64_t *extent_ptr = as_const_int(thread_bounds->extent);
-  const int64_t *min_ptr = as_const_int(thread_bounds->min);
-  if (extent_ptr == nullptr || min_ptr == nullptr) {
+  auto extent_opt = AsConstInt(thread_bounds->extent);
+  auto min_opt = AsConstInt(thread_bounds->begin);
+  if (!extent_opt.has_value() || !min_opt.has_value()) {
     narrow_reject = "non-constant thread bounds";
     proposal = wide();
   } else if (tvm::transform::PassContext::Current()
-                 ->GetConfig<Bool>(kReducerForceBaseline, Bool(false))
-                 .value()) {
-    // tl.reducer_force_baseline pins the whole epoch to the wide plan; the
-    // decision now lives in the solved partial layout, so the pin applies at
-    // the proposal, and the materializer just reads it back.
+                 ->GetConfig<bool>(kReducerForceBaseline)
+                 .value_or(false)) {
     narrow_reject = "forced baseline (tl.reducer_force_baseline)";
     proposal = wide();
   } else {
     ReducerUpdateSiteHint hint;
     hint.loop_layout = loop_layout_;
-    hint.loop_vars = loop_vars_.Map([](const IterVar &iv) { return iv->var; });
+    hint.loop_vars.reserve(loop_vars_.size());
+    for (const auto &[var, _] : loop_vars_) {
+      hint.loop_vars.push_back(var);
+    }
     hint.indices = update.indices;
     hint.value = update.value;
     ReducerSiteAnalysis analysis = AnalyzeReducerUpdateSite(
-        hint, update.buffer->shape, *extent_ptr, *min_ptr, &analyzer_);
+        hint, update.buffer.shape(), *extent_opt, *min_opt, &analyzer_);
     if (analysis.narrow_eligible) {
       proposal = PartialFragment::FromInduced(
-          analysis.induced, IntImm(DataType::Int(32), analysis.combine_size));
+          analysis.induced, IntImm::Int32(analysis.combine_size));
     } else {
       narrow_reject = analysis.reason;
       proposal = wide();
     }
   }
-  // A strict partial (user annotation) is authoritative. Failing here, at
-  // the site, carries the narrow-rejection reason — far more actionable
-  // than the commit point's bare layout mismatch.
   if (layout_args.strict_layout_map.count(update.buffer)) {
     const auto *pinned =
         layout_args.strict_layout_map[update.buffer].as<PartialFragmentNode>();
@@ -693,16 +683,14 @@ Fragment ParallelOpNode::ComputeReducerPinnedCandidate(
     if (pinned == nullptr) {
       continue;
     }
-    // Map each reducer dim to the loop var driving it (const-zero on unit
-    // dims), and mark the surviving loop dims; the rest are reduction dims.
     std::vector<bool> is_output_dim(loop_vars_.size(), false);
     Array<PrimExpr> acc_args;
     bool mappable = true;
     for (const PrimExpr &index : update.indices) {
-      if (const auto *var = index.as<VarNode>()) {
+      if (const auto *var = index.as<VarObj>()) {
         int pos = -1;
         for (size_t i = 0; i < loop_vars_.size(); ++i) {
-          if (loop_vars_[i]->var.get() == var) {
+          if (loop_vars_[i].first.get() == var) {
             pos = static_cast<int>(i);
             break;
           }
@@ -712,9 +700,9 @@ Fragment ParallelOpNode::ComputeReducerPinnedCandidate(
           break;
         }
         is_output_dim[pos] = true;
-        acc_args.push_back(loop_vars_[pos]->var);
-      } else if (is_zero(index)) {
-        acc_args.push_back(make_zero(DataType::Int(32)));
+        acc_args.push_back(loop_vars_[pos].first);
+      } else if (prim::IsZero(index)) {
+        acc_args.push_back(IntImm::Int32(0));
       } else {
         mappable = false;
         break;
@@ -723,57 +711,52 @@ Fragment ParallelOpNode::ComputeReducerPinnedCandidate(
     if (!mappable || acc_args.size() != pinned->InputShape().size()) {
       continue;
     }
-    // Flatten the reduction space and split it into the partial's combine
-    // lanes in contiguous chunks (chunk-contiguous k per lane keeps the
-    // per-thread reduction slice vectorizable).
-    DataType dtype =
-        loop_vars_.empty() ? DataType::Int(32) : loop_vars_[0]->var.dtype();
-    PrimExpr flat = make_zero(dtype);
+    PrimType dtype =
+        loop_vars_.empty() ? PrimType::Int(32) : loop_vars_[0].first.ty();
+    PrimExpr flat = MakeZero(dtype);
     int64_t flat_extent = 1;
     for (size_t i = 0; i < loop_vars_.size(); ++i) {
       if (is_output_dim[i]) {
         continue;
       }
-      const int64_t *ext = as_const_int(loop_vars_[i]->dom->extent);
-      if (ext == nullptr) {
+      auto ext = AsConstInt(loop_vars_[i].second->extent);
+      if (!ext.has_value()) {
         mappable = false;
         break;
       }
-      flat = flat * loop_vars_[i]->dom->extent + loop_vars_[i]->var;
+      flat = flat * loop_vars_[i].second->extent + loop_vars_[i].first;
       flat_extent *= *ext;
     }
-    const int64_t *lanes_ptr = as_const_int(pinned->CombineSize());
-    const int64_t *rep_ptr = as_const_int(pinned->ReplicateExtent());
-    if (!mappable || lanes_ptr == nullptr || rep_ptr == nullptr) {
+    auto lanes_opt = AsConstInt(pinned->CombineSize());
+    auto rep_opt = AsConstInt(pinned->ReplicateExtent());
+    if (!mappable || !lanes_opt.has_value() || !rep_opt.has_value()) {
       continue;
     }
-    int64_t lanes = *lanes_ptr;
-    int64_t copies = *rep_ptr / lanes; // ctor guarantees divisibility
-    PrimExpr lane_expr;
+    int64_t lanes = *lanes_opt;
+    int64_t copies = *rep_opt / lanes;
+    PrimExpr lane_expr = MakeZero(dtype);
     if (lanes <= 1) {
-      lane_expr = make_zero(dtype);
+      lane_expr = MakeZero(dtype);
     } else if (flat_extent % lanes != 0) {
-      // Cannot split evenly; the annotation conflict (if any) is reported
-      // by ProposeReducerPartial once the loop layout is solved elsewhere.
       continue;
     } else {
-      lane_expr = FloorDiv(flat, make_const(dtype, flat_extent / lanes));
+      lane_expr = prim::FloorDiv(flat, MakeConst(dtype, flat_extent / lanes));
     }
-    // Copy groups (annotated combine < replicate) come from the loop's own
-    // replication: give the candidate a replicate var on the high side of
-    // the pinned partial's `_rep = lane + combine * copy` coordinate, so
-    // the projection at the update site reproduces the annotation.
-    IterVar loop_rep; // stays null when the partial has no copy groups
+    PrimExpr rep_size = MakeOne(dtype);
+    Optional<PrimVar> loop_rep = std::nullopt;
     PrimExpr rep_expr = lane_expr;
     if (copies > 1) {
-      loop_rep = IterVar(Range(make_zero(dtype), make_const(dtype, copies)),
-                         Var("rep", dtype), IterVarType::kDataPar);
-      rep_expr = lane_expr + make_const(dtype, lanes) * loop_rep->var;
+      rep_size = MakeConst(dtype, copies);
+      PrimVar rv("rep", dtype);
+      loop_rep = rv;
+      rep_expr = lane_expr + MakeConst(dtype, lanes) * rv;
     }
     PrimExpr loop_var_to_thread =
         analyzer_.Simplify(pinned->ForwardThread(acc_args, rep_expr));
+    auto [input_size, forward_vars] = SplitLoopVars(loop_vars_);
     try {
-      return Fragment(loop_vars_, {}, loop_var_to_thread, loop_rep)
+      return Fragment(input_size, forward_vars, {}, loop_var_to_thread,
+                      rep_size, loop_rep)
           ->BindThreadRange(layout_args.thread_bounds);
     } catch (const Error &) {
       continue;
@@ -783,42 +766,45 @@ Fragment ParallelOpNode::ComputeReducerPinnedCandidate(
 }
 
 Optional<PrimExpr> ParallelOpNode::GetPredicate(PrimExpr thread_index) const {
-  if (predicate_.defined()) {
-    return Substitute(predicate_.value(),
-                      {{predicate_thread_var_, thread_index}});
+  if (predicate_.has_value()) {
+    Map<Var, PrimExpr> vmap;
+    vmap.Set(predicate_thread_var_, std::move(thread_index));
+    return SubstituteMap(predicate_.value(), vmap);
   } else {
     return std::nullopt;
   }
 }
 
-Fragment ParallelOpNode::CompleteBufferFragment(const Buffer &buffer) const {
+Fragment
+ParallelOpNode::CompleteBufferFragment(const tirx::TensorVar &buffer) const {
   ICHECK(loop_layout_.defined());
   if (IsCommonAccessIndice(buffer)) {
     return loop_layout_;
   }
-  // Prefer a simple path: if original 2D indices form a bijective map, invert
+  auto [input_size, forward_vars] = SplitLoopVars(loop_vars_);
+  // Prefer a simple path: if original indices form a bijective map, invert
   // them directly and avoid introducing a synthetic replicate dimension.
   {
-    auto res2d =
-        arith::DetectIterMap(GetAccessInfo(buffer).indices, ToVMap(loop_vars_),
-                             1, arith::IterMapLevel::Bijective,
-                             const_cast<arith::Analyzer *>(&analyzer_));
+    auto res2d = sym::DetectIterMap(
+        GetAccessInfo(buffer).indices, ToVMap(loop_vars_), IntImm::Bool(true),
+        sym::IterMapLevel::Bijective, analyzer_.RawAnalyzer());
     if (res2d->errors.empty()) {
       Layout ind_inv2d =
-          Layout(loop_vars_, GetAccessInfo(buffer).indices)->Inverse();
-      PrimExpr indice_rep_extent = 1;
+          Layout(input_size, forward_vars, GetAccessInfo(buffer).indices)
+              ->Inverse();
+      PrimExpr indice_rep_extent = IntImm::Int32(1);
       PrimExpr loop_rep_extent = loop_layout_->ReplicateExtent();
       PrimExpr dest_buffer_rep_extent = indice_rep_extent * loop_rep_extent;
-      Array<Var> vars2 = MakeLayoutVars(buffer->shape.size());
-      Var rep2 = MakeReplicateVar();
+      Array<PrimVar> vars2 = MakeLayoutVars(buffer.shape().size());
+      PrimVar rep2 = MakeReplicateVar();
       Array<PrimExpr> fwd2;
       fwd2.reserve(vars2.size());
-      for (const Var &v : vars2) {
+      for (const PrimVar &v : vars2) {
         fwd2.push_back(v);
       }
       PrimExpr thd_b2 =
           loop_layout_->ForwardThread(ind_inv2d->Forward(fwd2), rep2);
-      return Fragment(buffer->shape, vars2, {}, thd_b2, dest_buffer_rep_extent,
+      return Fragment(buffer.shape(), vars2, {}, thd_b2, dest_buffer_rep_extent,
                       rep2)
           ->CondenseReplicateVar();
     }
@@ -829,56 +815,34 @@ Fragment ParallelOpNode::CompleteBufferFragment(const Buffer &buffer) const {
       GetAccessInfo(buffer).indices, loop_vars_, &analyzer_));
   auto bijective_indice = GetAccessInfo(buffer).indices;
   bijective_indice.push_back(rep_b);
-  Layout ind_inv = Layout(loop_vars_, bijective_indice)->Inverse();
+  Layout ind_inv =
+      Layout(input_size, forward_vars, bijective_indice)->Inverse();
 
-  PrimExpr indice_rep_extent =
-      ind_inv->InputShape().back(); // this is the size of rep_b
+  PrimExpr indice_rep_extent = ind_inv->InputShape().back();
   PrimExpr loop_rep_extent = loop_layout_->ReplicateExtent();
   PrimExpr dest_buffer_rep_extent = indice_rep_extent * loop_rep_extent;
-  Array<Var> vars = MakeLayoutVars(buffer->shape.size());
-  Var rep = MakeReplicateVar();
+  Array<PrimVar> vars = MakeLayoutVars(buffer.shape().size());
+  PrimVar rep = MakeReplicateVar();
   Array<PrimExpr> fwd;
   fwd.reserve(vars.size() + 1);
-  for (const Var &v : vars) {
+  for (const PrimVar &v : vars) {
     fwd.push_back(v);
   }
-  fwd.push_back(FloorMod(rep, indice_rep_extent));
+  fwd.push_back(prim::FloorMod(rep, indice_rep_extent));
   PrimExpr thd_b = loop_layout_->ForwardThread(
-      ind_inv->Forward(fwd), FloorDiv(rep, indice_rep_extent));
+      ind_inv->Forward(fwd), prim::FloorDiv(rep, indice_rep_extent));
   Fragment completed =
-      Fragment(buffer->shape, vars, {}, thd_b, dest_buffer_rep_extent, rep)
+      Fragment(buffer.shape(), vars, {}, thd_b, dest_buffer_rep_extent, rep)
           ->CondenseReplicateVar();
-  // Broadcast reads touched many times per thread produce an
-  // occurrence-indexed replication whose (logical, replica) -> physical map
-  // wraps around the thread extent and stops being injective; every
-  // consumer that partitions by such a fragment throws.
-  //
-  // Example (issue #1729): a (2,) fragment read as `src[i]` inside a
-  // coalesced `T.Parallel(2, 2560)` over 256 threads. The unused iterator
-  // j becomes the replicate axis (2560 occurrences per element, condensed
-  // to 640), yielding
-  //   Fragment((2,) -> (2,), replicate: 640,
-  //            thread: (_i * 640 + _rep) % 256, index: (_i,))
-  // 2 x 640 (logical, replica) points cannot fit 256 x 2 physical cells:
-  // replicas 0 / 256 / 512 of element 0 all land on (thread 0, slot 0).
-  //
-  // The thread OWNERSHIP the map describes is still sound -- the wrap
-  // covering the whole thread extent means every thread reads the element
-  // -- so for a buffer this loop only READS, fall back to the injective
-  // canonical form of exactly that ownership:
-  //   Fragment((2,) -> (2,), replicate: 256, thread: _rep, index: (_i,))
-  // i.e. full replication. (For written buffers replication changes
-  // execution multiplicity, so those keep the exact form and fail loudly
-  // downstream.)
   if (!GetAccessInfo(buffer).is_write &&
       !completed->DetectInjective()->errors.empty()) {
     PrimExpr thread_extent = loop_layout_->ThreadExtent();
-    const int64_t *extent_ptr = as_const_int(thread_extent);
-    if (extent_ptr != nullptr) {
-      Fragment replicated = Fragment::FullyReplicated(
-          buffer->shape, static_cast<int>(*extent_ptr));
-      if (loop_layout_->ThreadRange().defined()) {
-        replicated = replicated->BindThreadRange(loop_layout_->ThreadRange());
+    auto extent_opt = AsConstInt(thread_extent);
+    if (extent_opt.has_value()) {
+      Fragment replicated =
+          Fragment::FullyReplicated(buffer.shape(), IntImm::Int32(*extent_opt));
+      if (auto tr = loop_layout_->ThreadRange()) {
+        replicated = replicated->BindThreadRange(tr);
       }
       return replicated;
     }
@@ -886,14 +850,22 @@ Fragment ParallelOpNode::CompleteBufferFragment(const Buffer &buffer) const {
   return completed;
 }
 
-TVM_FFI_STATIC_INIT_BLOCK() { ParallelOpNode::RegisterReflection(); }
+TVM_FFI_STATIC_INIT_BLOCK() {
+  ParallelOpNode::RegisterReflection();
+  RegisterMetadataDocTranslate<ParallelOpNode>();
+}
 
 bool ParallelOpNode::ValidateCandidateAgainstFragments(
     const Fragment &candidate, const LayoutInferArgs &layout_args,
     bool throw_on_error, bool check_forward_index,
-    const Buffer &source_buffer) const {
-  auto vars =
-      loop_vars_.Map([](const IterVar &iv) { return PrimExpr(iv->var); });
+    const Optional<tirx::TensorVar> &source_buffer) const {
+  Array<PrimExpr> vars = LoopVarExprs(loop_vars_);
+  auto source_name = [&]() -> std::string {
+    if (source_buffer.has_value()) {
+      return std::string(source_buffer.value()->name);
+    }
+    return "<none>";
+  };
   for (const auto &buffer : access_order_) {
     const auto &access = GetAccessInfo(buffer);
     if (!layout_args.layout_map.count(buffer))
@@ -906,7 +878,7 @@ bool ParallelOpNode::ValidateCandidateAgainstFragments(
                                analyzer_, check_forward_index)) {
       if (throw_on_error) {
         oss << "Layout infer conflict between " << buffer << " and "
-            << source_buffer << " in T.Parallel loop:" << '\n'
+            << source_name() << " in T.Parallel loop:" << '\n'
             << "    loop " << candidate->DebugOutput() << '\n'
             << "    fragment " << fragment->DebugOutput() << '\n'
             << "    Loop threads read elements that " << buffer
@@ -918,9 +890,6 @@ bool ParallelOpNode::ValidateCandidateAgainstFragments(
       }
       success = false;
     }
-    // Fragment writes need exact owner-thread compatibility. Coverage alone
-    // allows extra loop threads to write local slots that belong to different
-    // logical fragment elements under the buffer layout.
     if (access.is_write &&
         (!ProveFragmentContains(fragment, candidate, access.indices, vars,
                                 analyzer_, check_forward_index) ||
@@ -928,7 +897,7 @@ bool ParallelOpNode::ValidateCandidateAgainstFragments(
                                 analyzer_, check_forward_index))) {
       if (throw_on_error) {
         oss << "Layout infer conflict between " << buffer << " and "
-            << source_buffer << " in T.Parallel loop:" << '\n'
+            << source_name() << " in T.Parallel loop:" << '\n'
             << "    loop " << candidate->DebugOutput() << '\n'
             << "    fragment " << fragment->DebugOutput() << '\n';
       }
@@ -945,7 +914,7 @@ bool ParallelOpNode::ValidateCandidateAgainstFragments(
 }
 
 Fragment ParallelOpNode::ComputeLoopLayoutFromBuffer(
-    const Buffer &buffer, const LayoutInferArgs &layout_args) const {
+    const tirx::TensorVar &buffer, const LayoutInferArgs &layout_args) const {
   Fragment src_layout = layout_args.layout_map[buffer].as<Fragment>().value();
   DLOG(INFO) << "[compute_loop_layout_from_buffer] infer from buffer `"
              << buffer << "` of layout " << src_layout->DebugOutput() << '\n';
@@ -955,31 +924,44 @@ Fragment ParallelOpNode::ComputeLoopLayoutFromBuffer(
   if (IsCommonAccessIndice(buffer)) {
     result = src_layout;
   } else {
-    Var rep("_rep");
-    auto rep_iter =
-        IterVar({0, src_layout->ReplicateExtent()}, rep, IterVarType::kDataPar);
+    PrimVar rep("_rep", PrimType::Int(32));
     PrimExpr loop_var_to_thread =
         src_layout->ForwardThread(GetAccessInfo(buffer).indices, rep);
     loop_var_to_thread = analyzer_.Simplify(loop_var_to_thread);
-    PostOrderVisit(loop_var_to_thread, [&](const ObjectRef &objref) {
-      if (auto opt_var = objref.as<Var>();
-          opt_var && inner_vars_.count(*opt_var)) {
-        std::ostringstream oss;
-        oss << "Cannot lower access to thread-distributed fragment `"
-            << buffer->name
-            << "`: its elements are spread across CUDA threads, so the "
-               "non-parallel loop variable `"
-            << *opt_var
-            << "` cannot be used to address them safely (thread map: "
-            << loop_var_to_thread
-            << "). Use T.reduce_sum for reductions, T.Parallel for elementwise "
-               "access, or stage through shared memory to change the layout.";
-        throw LayoutConflictException(oss.str());
-      }
-    });
+    std::optional<std::string> conflict_msg;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        loop_var_to_thread,
+        [&](const VarObj *var_node,
+            TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+          if (kind == kTVMFFIDefRegionKindNone) {
+            if (auto pv = GetRef<Var>(var_node).as<PrimVar>();
+                pv.has_value() && inner_vars_.count(pv.value())) {
+              std::ostringstream oss;
+              oss << "Cannot lower access to thread-distributed fragment `"
+                  << buffer->name
+                  << "`: its elements are spread across CUDA threads, so the "
+                     "non-parallel loop variable `"
+                  << pv.value()
+                  << "` cannot be used to address them safely (thread map: "
+                  << loop_var_to_thread
+                  << "). Use T.reduce_sum for reductions, T.Parallel for "
+                     "elementwise access, or stage through shared memory to "
+                     "change the layout.";
+              conflict_msg = oss.str();
+              return ffi::WalkResult::Interrupt();
+            }
+            return ffi::WalkResult::Skip();
+          }
+          return ffi::WalkResult::Advance();
+        });
+    if (conflict_msg.has_value()) {
+      throw LayoutConflictException(*conflict_msg);
+    }
 
+    auto [input_size, forward_vars] = SplitLoopVars(loop_vars_);
     try {
-      result = Fragment(loop_vars_, {}, loop_var_to_thread, rep_iter)
+      result = Fragment(input_size, forward_vars, {}, loop_var_to_thread,
+                        src_layout->ReplicateExtent(), rep)
                    ->BindThreadRange(layout_args.thread_bounds);
     } catch (const Error &err) {
       std::ostringstream msg;
@@ -990,47 +972,40 @@ Fragment ParallelOpNode::ComputeLoopLayoutFromBuffer(
       msg << "\nProblematic loop AST:\n " << root_;
       msg << "\nHint: ensure the loop extent divides the thread binding or "
              "adjust the fragment mapping.";
-      LOG(FATAL) << msg.str() << SpanHintSuffix(buffer->span);
+      LOG(FATAL) << msg.str() << SpanHintSuffix(buffer->loc);
     }
   }
   DLOG(INFO) << "[compute_loop_layout_from_buffer] ... and get "
              << result->DebugOutput() << '\n';
-  // Lei: This is a tradeoff, disable it for now.
-  // // Try DeReplicate first to reduce replication if possible.
-  // Fragment dereplicated_layout = candidate_from_buffer->DeReplicate();
-  // if (ValidateCandidateAgainstFragments(
-  //         dereplicated_layout, T, /*throw_on_error=*/false,
-  //         /*check_forward_index=*/false,
-  //         /*source_buffer=*/read_source_buffer)) {
-  //   candidate_from_buffer = dereplicated_layout;
-  // }
   return result;
 }
 
 Fragment
 ParallelOpNode::ComputePlanCandidate(const LayoutInferArgs &layout_args) const {
-  // Vectorize Size must be aware of the buffer_remap
-  // As the pass will do post processing to the layout
   auto maybe_remapped_root_ = IfBufferRemapLoopGenerator::run(
       root_, layout_args.buffer_remap, layout_args.layout_map);
-  int vector_size = GetVectorizeSize(maybe_remapped_root_, layout_args.analyzer,
-                                     layout_args.layout_map);
+  int vector_size = GetVectorizeSize(
+      maybe_remapped_root_, layout_args.analyzer, layout_args.layout_map,
+      /*defer_cast_constraints=*/true, layout_args.target);
   if (layout_args.candidate_vector_size_limit > 0) {
     vector_size =
         std::min(vector_size, layout_args.candidate_vector_size_limit);
   }
   DLOG(INFO) << "[PlanLoopPartition] vector_size = " << vector_size << '\n';
 
-  PrimExpr loop_total_size = 1;
-  for (Stmt l = root_; l.as<For>().has_value(); l = l.as<For>().value()->body)
-    loop_total_size = loop_total_size * l.as<For>().value()->extent;
+  PrimExpr loop_total_size = IntImm::Int32(1);
+  for (Optional<For> cur = root_; cur.has_value();
+       cur = UnwrapSingleFor(cur.value()->body)) {
+    loop_total_size = loop_total_size * (cur.value()->end - cur.value()->begin);
+  }
   DLOG(INFO) << "[PlanLoopPartition] loop_total_size = " << loop_total_size
              << '\n';
   bool has_fragment_access = !indice_map_.empty();
   if (has_fragment_access) {
-    while (!analyzer_.CanProve(
-               floormod(loop_total_size, layout_args.thread_bounds->extent *
-                                             vector_size) == 0) &&
+    while (!analyzer_.CanProve(tvm::floormod(loop_total_size,
+                                             layout_args.thread_bounds->extent *
+                                                 IntImm::Int32(vector_size)) ==
+                               IntImm::Int32(0)) &&
            vector_size > 1) {
       vector_size /= 2;
     }
@@ -1043,16 +1018,15 @@ ParallelOpNode::ComputePlanCandidate(const LayoutInferArgs &layout_args) const {
              << vector_size << '\n';
 
   // Check if coalesced_width is defined
-  if (auto coalesced_width = root_->annotations.Get(attr::kCoalescedWidth)) {
-    if (const auto *imm = coalesced_width->as<IntImmNode>()) {
-      int64_t expected = imm->value;
+  if (root_->annotations.count(attr::kCoalescedWidth)) {
+    auto expected_opt =
+        TryGetIntAnnotation(root_->annotations, attr::kCoalescedWidth);
+    if (expected_opt.has_value()) {
+      int64_t expected = *expected_opt;
       if (expected <= 0) {
         LOG(FATAL) << "coalesced_width must be a positive integer, but got "
                    << expected;
       }
-      // The hint is an upper bound: take the widest width the geometry
-      // supports without exceeding it. Any divisor of vector_size inherits
-      // the alignment and contiguity already proven for vector_size.
       int64_t effective = std::min<int64_t>(expected, vector_size);
       while (vector_size % effective != 0)
         --effective;
@@ -1064,7 +1038,7 @@ ParallelOpNode::ComputePlanCandidate(const LayoutInferArgs &layout_args) const {
       }
       vector_size = static_cast<int>(effective);
     } else {
-      LOG(FATAL) << "coalesced_width should be an IntImmNode.";
+      LOG(FATAL) << "coalesced_width should be an integer.";
     }
   }
   DLOG(INFO) << "[PlanLoopPartition] root_ = " << root_
@@ -1078,11 +1052,11 @@ ParallelOpNode::ComputePlanCandidate(const LayoutInferArgs &layout_args) const {
 
 void ParallelOpNode::BuildReplicationGuardsIfNeeded(
     const LayoutInferArgs &layout_args,
-    const std::vector<Buffer> &store_shared_global_buffers,
-    const std::vector<Buffer> &store_fragment_buffers,
+    const std::vector<tirx::TensorVar> &store_shared_global_buffers,
+    const std::vector<tirx::TensorVar> &store_fragment_buffers,
     bool has_cross_thread_access,
-    const std::vector<Buffer> &const_index_fragment_buffer) const {
-  if (is_one(loop_layout_->ReplicateExtent()))
+    const std::vector<tirx::TensorVar> &const_index_fragment_buffer) const {
+  if (prim::IsOne(loop_layout_->ReplicateExtent()))
     return;
   if (!has_cross_thread_access)
     return;
@@ -1096,7 +1070,7 @@ void ParallelOpNode::BuildReplicationGuardsIfNeeded(
 
       auto fragment_layout =
           layout_args.layout_map[fragment].as<Fragment>().value();
-      if (is_one(fragment_layout->ReplicateExtent()))
+      if (prim::IsOne(fragment_layout->ReplicateExtent()))
         continue;
 
       if (analyzer_.CanProveEqual(fragment_layout->ReplicateExtent(),
@@ -1120,31 +1094,19 @@ void ParallelOpNode::BuildReplicationGuardsIfNeeded(
     auto inv = loop_layout_->Inverse();
     Array<PrimExpr> fwd;
     for (size_t i = 0; i < loop_layout_->OutputDim(); i++)
-      fwd.push_back(0);
-    fwd.push_back(predicate_thread_var_ - layout_args.thread_bounds->min);
+      fwd.push_back(IntImm::Int32(0));
+    fwd.push_back(predicate_thread_var_ - layout_args.thread_bounds->begin);
     auto rep = inv->Forward(fwd).back();
-    AddPredicate(EQ(rep, 0));
+    AddPredicate(prim::EQ(rep, MakeZero(rep.ty())));
   }
 }
+
 Fragment
 ParallelOpNode::ChooseBestCandidate(const Fragment &candidate_from_buffer,
                                     const Fragment &candidate_from_plan,
                                     const LayoutInferArgs &layout_args) const {
-  // Strategy overview:
-  // 1) Validate each candidate against all known source fragments. If only one
-  //    is compatible, choose it immediately.
-  // 2) If both are compatible, compare their containment relation:
-  //      - If buffer-based contains plan-based, prefer plan (usually smaller
-  //      rep).
-  //      - If plan-based contains buffer-based, prefer buffer.
-  // 3) If neither contains the other, prefer the one with provably smaller or
-  //    equal replication extent; otherwise fall back to buffer-based candidate.
-  // Note: Final global validation happens after selection elsewhere.
-  auto vars =
-      loop_vars_.Map([](const IterVar &iv) { return PrimExpr(iv->var); });
+  Array<PrimExpr> vars = LoopVarExprs(loop_vars_);
   auto contains = [&](const Fragment &big, const Fragment &small) {
-    // contains(A, B) means: for any loop index, the threads that access
-    // B's elements are a subset of those that access A's elements.
     return ProveFragmentContains(small, big, vars, vars, analyzer_);
   };
 
@@ -1164,25 +1126,9 @@ ParallelOpNode::ChooseBestCandidate(const Fragment &candidate_from_buffer,
     return candidate_from_plan;
   }
   if (!(buf_ok && plan_ok)) {
-    // Both invalid here; let the caller continue to final validation/throw.
-    // Returning buffer-based candidate keeps behavior deterministic.
-    return candidate_from_buffer; // arbitrary; caller will catch later
+    return candidate_from_buffer;
   }
 
-  // Both candidates may be semantically valid for reads from a fully
-  // replicated fragment.  The plan candidate often minimizes replication by
-  // assigning one logical element to each CUDA thread, but that can turn a
-  // register fragment access into `fragment[threadIdx.x]`.  CUDA cannot keep a
-  // register array with runtime indexing in scalar registers, so this shape
-  // spills the whole fragment to local memory — a catastrophe regardless of
-  // where the loop's stores go (a fragment->fragment publication copy spills
-  // exactly the same way as a fragment->global one), so the preference is
-  // unconditional: when exactly one valid candidate keeps every fragment
-  // physical index independent of the thread variable, choose it.  For a
-  // fully replicated readback this selects the fragment-derived layout;
-  // BuildReplicationGuardsIfNeeded then emits the single-replica guard for
-  // shared/global stores, and fragment stores legitimately execute on every
-  // replica.
   {
     bool buf_thread_index =
         HasThreadDependentFragmentIndex(candidate_from_buffer, layout_args);
@@ -1199,53 +1145,41 @@ ParallelOpNode::ChooseBestCandidate(const Fragment &candidate_from_buffer,
   auto rep_buf = candidate_from_buffer->ReplicateExtent();
   auto rep_plan = candidate_from_plan->ReplicateExtent();
 
-  // Prefer the contained candidate (tends to minimize replication while
-  // respecting access coverage):
   if (buf_contains_plan && !plan_contains_buf) {
     return candidate_from_plan;
   }
   if (plan_contains_buf && !buf_contains_plan) {
     return candidate_from_buffer;
   }
-  // Neither strictly contains the other; prefer the one with smaller/equal rep.
   if (analyzer_.CanProve(rep_plan <= rep_buf)) {
     return candidate_from_plan;
   }
-  // Safe fallback: buffer-based candidate is always correct.
   return candidate_from_buffer;
 }
 
 FragmentThreadIndexProbe::FragmentThreadIndexProbe(
-    const Fragment &loop_layout, const Array<IterVar> &loop_vars,
-    arith::Analyzer *analyzer)
-    : thread_var_("__tl_candidate_thread"), analyzer_(analyzer) {
-  // Mirror the index substitution that PartitionLoop would apply for this
-  // loop layout without actually rebuilding the loop: symbolic per-thread
-  // output coordinates plus a symbolic thread variable, inverted back to
-  // the original loop variables.
+    const Fragment &loop_layout, const LoopVarRanges &loop_vars,
+    AnalyzerContext *analyzer)
+    : thread_var_("__tl_candidate_thread", PrimType::Int(32)),
+      analyzer_(analyzer) {
   if (!loop_layout.defined() || loop_layout->InputDim() != loop_vars.size()) {
     return;
   }
   Array<PrimExpr> partition_vars;
   for (size_t i = 0; i < loop_layout->OutputDim(); ++i) {
-    Var coord("__tl_candidate_i" + std::to_string(i));
-    // Bind every symbolic coordinate's range: the thread-cancellation proofs
-    // below are range-dependent (e.g. `(o0*512 + t*4 + o1) // 512 -> o0`
-    // only holds for t*4 + o1 < 512), and an unbound var makes Simplify
-    // keep the thread term, flagging clean strided layouts as spilling.
-    analyzer->Bind(coord, Range::FromMinExtent(make_zero(DataType::Int(32)),
+    PrimVar coord("__tl_candidate_i" + std::to_string(i), PrimType::Int(32));
+    analyzer->Bind(coord, Range::FromMinExtent(IntImm::Int32(0),
                                                loop_layout->OutputShape()[i]));
     partition_vars.push_back(coord);
   }
   partition_vars.push_back(thread_var_);
-  if (loop_layout->ThreadRange().defined()) {
+  if (auto tr = loop_layout->ThreadRange()) {
     analyzer->Bind(thread_var_,
-                   Range::FromMinExtent(loop_layout->ThreadRange()->min,
-                                        loop_layout->ThreadRange()->extent));
+                   Range::FromMinExtent(tr.value()->begin, tr.value()->extent));
   } else {
-    analyzer->Bind(thread_var_,
-                   Range::FromMinExtent(make_zero(DataType::Int(32)),
-                                        loop_layout->ThreadExtent()));
+    analyzer->Bind(
+        thread_var_,
+        Range::FromMinExtent(IntImm::Int32(0), loop_layout->ThreadExtent()));
   }
 
   Array<PrimExpr> recovered_indices;
@@ -1253,17 +1187,14 @@ FragmentThreadIndexProbe::FragmentThreadIndexProbe(
     auto inv_loop = loop_layout->InverseWithLevel().first;
     recovered_indices = inv_loop->Forward(partition_vars);
   } catch (const std::exception &) {
-    // Non-invertible layout: leave the probe invalid — callers must treat
-    // this as "unknown", never as "clean".
     return;
   }
 
   for (size_t i = 0; i < loop_vars.size(); ++i) {
-    loop_var_map_.Set(loop_vars[i]->var, recovered_indices[i]);
+    loop_var_map_.Set(loop_vars[i].first, recovered_indices[i]);
   }
-  if (loop_layout->ThreadRange().defined()) {
-    auto range = loop_layout->ThreadRange();
-    thread_offset_map_.Set(thread_var_, thread_var_ - range->min);
+  if (auto tr = loop_layout->ThreadRange()) {
+    thread_offset_map_.Set(thread_var_, thread_var_ - tr.value()->begin);
     has_thread_offset_ = true;
   }
   valid_ = true;
@@ -1275,16 +1206,20 @@ bool FragmentThreadIndexProbe::AccessUsesThread(
   if (!valid_ || !fragment_layout.defined()) {
     return false;
   }
-  Array<PrimExpr> indices = access_indices.Map(
-      [&](const PrimExpr &index) { return Substitute(index, loop_var_map_); });
-  if (has_thread_offset_) {
-    indices = Substitute(indices, thread_offset_map_);
+  Array<PrimExpr> indices;
+  indices.reserve(access_indices.size());
+  for (const PrimExpr &index : access_indices) {
+    PrimExpr sub = SubstituteMap(index, loop_var_map_);
+    if (has_thread_offset_) {
+      sub = SubstituteMap(sub, thread_offset_map_);
+    }
+    indices.push_back(std::move(sub));
   }
   Array<PrimExpr> physical_indices = fragment_layout->Forward(indices);
   for (const auto &index : physical_indices) {
     PrimExpr simplified = analyzer_->Simplify(index);
-    if (tirx::UsesVar(simplified, [&](const VarNode *var_node) {
-          return GetRef<Var>(var_node).same_as(thread_var_);
+    if (UsesVar(simplified, [&](const VarObj *var_node) {
+          return var_node == thread_var_.get();
         })) {
       return true;
     }
@@ -1294,9 +1229,6 @@ bool FragmentThreadIndexProbe::AccessUsesThread(
 
 bool ParallelOpNode::HasThreadDependentFragmentIndex(
     const Fragment &candidate, const LayoutInferArgs &layout_args) const {
-  // If any physical fragment index still contains the symbolic thread
-  // variable, lowering this candidate would emit a runtime-thread-indexed
-  // register array access such as `fragment[threadIdx.x]`.
   FragmentThreadIndexProbe probe(candidate, loop_vars_, &analyzer_);
   if (!probe.valid()) {
     return false;

@@ -18,774 +18,921 @@
  */
 
 /*!
- * \file common.h
- * \brief Common utilities for TL transforms
+ * \file loop_vectorization_utils.h
+ * \brief Loop vectorization utilities for TL transforms.
  */
+#ifndef TVM_TL_TRANSFORM_COMMON_LOOP_VECTORIZATION_UTILS_H_
+#define TVM_TL_TRANSFORM_COMMON_LOOP_VECTORIZATION_UTILS_H_
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/vector_expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/utils.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
-#include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
-#include <queue>
+#include <algorithm>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
-#include "../../op/parallel.h"
-#include "../loop_partition.h"
-#include "../loop_vectorize.h"
-#include "arith/ir_mutator_with_analyzer.h"
+#include "op/operator.h"
+#include "op/tl_ops.h"
+#include "op/utils.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
-using namespace ffi;
 
-// Vectorize Part
-// Use the same code as tir.transform.vectorize_loop
+inline int GetLanesOrVScaleFactor(const PrimType &ty) {
+  return ty.IsScalableVector() ? ty.VScaleFactor() : ty.lanes();
+}
+
+inline bool IsVectorType(const PrimType &ty) {
+  return ty.IsScalableVector() || ty.IsFixedLengthVector();
+}
+
+inline PrimType WithLanesOrVScaleFactor(const PrimType &ty, int lanes,
+                                        bool is_scalable) {
+  if (is_scalable) {
+    return PrimType::ScalableVector(ty.code(), ty.bits(), lanes);
+  }
+  return ty.WithLanes(lanes);
+}
+
+// Vectorize helpers matching tirx.transform.vectorize_loop.
 inline PrimExpr CreateNewLanes(bool is_scalable, int lanes_or_vscale_factor) {
   if (is_scalable) {
-    return Mul(Call(DataType::Int(32), builtin::vscale(), {}),
-               lanes_or_vscale_factor);
-  } else {
-    return lanes_or_vscale_factor;
+    return prim::Mul(
+        Call(PrimType::Int(32), prim::vscale_op(), {}).as_or_throw<PrimExpr>(),
+        lanes_or_vscale_factor);
   }
+  return lanes_or_vscale_factor;
 }
 
 inline PrimExpr BroadcastTo(PrimExpr e, int lanes, bool is_scalable) {
-  // Check if e is already in the expected form
-  if (e.dtype().get_lanes_or_vscale_factor() == lanes &&
-      e.dtype().is_scalable_vector() == is_scalable)
+  // Check if e is already in the expected form.
+  if (GetLanesOrVScaleFactor(e.ty()) == lanes &&
+      e.ty().IsScalableVector() == is_scalable) {
     return e;
+  }
 
-  if (const BroadcastNode *op = e.as<BroadcastNode>()) {
-    ICHECK(op->dtype.is_scalable_vector() == is_scalable)
+  if (const prim::BroadcastObj *op = e.as<prim::BroadcastObj>()) {
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    ICHECK(op_ty.IsScalableVector() == is_scalable)
         << "Can't broadcast between scalable and fixed length vectors.";
-    int e_lanes = op->dtype.get_lanes_or_vscale_factor();
+    int e_lanes = GetLanesOrVScaleFactor(op_ty);
 
     if (lanes % e_lanes == 0) {
-      return Broadcast(op->value, CreateNewLanes(is_scalable, lanes));
+      return prim::Broadcast(op->value, CreateNewLanes(is_scalable, lanes));
     }
   }
 
-  ICHECK(e.dtype().is_scalar())
-      << "Cannot broadcast lanes=" << e.dtype().get_lanes_or_vscale_factor()
-      << " is_scalable=" << e.dtype().is_scalable_vector() << " to " << lanes;
+  ICHECK(e.ty().IsScalar())
+      << "Cannot broadcast lanes=" << GetLanesOrVScaleFactor(e.ty())
+      << " is_scalable=" << e.ty().IsScalableVector() << " to " << lanes;
 
-  return Broadcast(e, CreateNewLanes(is_scalable, lanes));
+  return prim::Broadcast(std::move(e), CreateNewLanes(is_scalable, lanes));
 }
 
-// Rewrite vectorized allocation access
-// This is necessary for making each vector component containing its own
-// workspace. Originates from Halide's loop vectorizer
-//
-// s[i] = s[i * lanes + var]
-//
-// The same principle applies when using one thread to simulate multiple
-// context.
-//
-class VecAllocAccess : public StmtExprMutator {
+/*!
+ * \brief Base mutator that vectorizes expressions and statements over a single
+ *        loop variable.
+ *
+ * When \p scalarize_whole_body is false (the default, used by tl::Vectorizer),
+ * individual statements that require scalarization are scalarized in place.
+ * When \p scalarize_whole_body is true, setting \c need_scalarize_ aborts
+ * vectorization so the caller can scalarize the whole loop body.
+ */
+class VectorizerBase : public tirx::StmtExprMutator {
 public:
-  VecAllocAccess(const VarNode *buf, Var var, PrimExpr var_lanes)
-      : buf_(buf), var_(std::move(var)), var_lanes_(std::move(var_lanes)) {}
+  using tirx::StmtExprMutator::Mutate;
+  using tirx::StmtExprMutator::Mutate_;
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    return UpdateBufferAccess(load);
+  VectorizerBase(const Var &var, const PrimExpr &var_lanes,
+                 bool scalarize_whole_body = false)
+      : var_(var.as_or_throw<PrimVar>()), var_lanes_(var_lanes),
+        ramp_(prim::Ramp(MakeZero(var_.ty()), MakeOne(var_.ty()), var_lanes_)),
+        scalarize_whole_body_(scalarize_whole_body) {}
+
+  PrimExpr VisitExprEntry(const PrimExpr &expr) {
+    need_scalarize_ = false;
+    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    return UpdateBufferAccess(store);
+  bool NeedScalarize() const { return need_scalarize_; }
+
+  Stmt Scalarize(Stmt stmt) {
+    PrimType ty = var_.ty();
+    PrimVar idx(var_->name + ".s", ty);
+    stmt = SubstituteMap(stmt, {{Var(var_), PrimExpr(idx)}});
+    PrimExpr end =
+        var_lanes_.ty() == ty ? var_lanes_ : prim::cast(var_lanes_, ty);
+    return For(std::move(idx), MakeZero(ty), std::move(end), MakeOne(ty),
+               ForKind::kDefault, SeqStmt(std::move(stmt)));
   }
 
-private:
-  template <typename Node> Node UpdateBufferAccess(Node node) {
-    // Only update the buffer that's being replaced.
-    if (node->buffer->data.get() != buf_) {
-      return node;
-    }
-
-    // Find/make a Buffer object with the correct updated shape.
-    Buffer buf;
-    auto it = buffer_map_.find(node->buffer.get());
-    if (it != buffer_map_.end()) {
-      buf = it->second;
-    } else {
-      // Extend the least significant dimension by a factor of
-      // var_lanes_.  Typically, this will be a 1-d index into a flat
-      // memory space.
-      Array<PrimExpr> shape = node->buffer->shape;
-      shape.Set(shape.size() - 1,
-                analyzer_.Simplify(shape[shape.size() - 1] * var_lanes_));
-
-      // TODO(Lunderberg): Move this pass to be prior to
-      // StorageFlatten/FlattenBuffer, implement by appending a
-      // dimension to the buffer.  Since it is currently after the
-      // flattening, the strides are not technically necessary, but
-      // are updated for consistency.
-
-      // Update strides if defined.
-      Array<PrimExpr> strides;
-      for (size_t i = 0; i < strides.size(); i++) {
-        PrimExpr stride = strides[i];
-        if (i != strides.size() - 1) {
-          stride *= var_lanes_;
-        }
-        strides.push_back(analyzer_.Simplify(stride));
+  ffi::UnchangedOr<ffi::Any>
+  Mutate(ffi::AnyView value,
+         ffi::InplaceMode inplace_mode = ffi::InplaceMode::kDisallow) override {
+    if (scalarize_whole_body_) {
+      if (need_scalarize_) {
+        return ffi::Unchanged();
       }
-
-      // Copy everything into the new buffer.
-      buf = node->buffer;
-      auto buf_writer = buf.CopyOnWrite();
-      buf_writer->shape = shape;
-      buf_writer->strides = strides;
-      buffer_map_[buf.get()] = buf;
+      return tirx::StmtExprMutator::Mutate(value, inplace_mode);
     }
-
-    // Extend the last index by the number of lanes in the vectorized
-    // variable.
-    Array<PrimExpr> indices = node->indices;
-    indices.Set(
-        indices.size() - 1,
-        analyzer_.Simplify(indices[indices.size() - 1] * var_lanes_ + var_));
-
-    auto writer = node.CopyOnWrite();
-    writer->buffer = buf;
-    writer->indices = indices;
-    return node;
-  }
-
-  // buffer var
-  const VarNode *buf_;
-  // Updated buffer objects.
-  std::unordered_map<const BufferNode *, Buffer> buffer_map_;
-  // variable to be replaced
-  Var var_;
-  // the lanes.
-  PrimExpr var_lanes_;
-  // Analyzer for simplifications
-  arith::Analyzer analyzer_;
-};
-
-// We use ExprFunctor directly instead of StmtExprMutator
-// This is because the transformation can change the dtype of the Expr
-// The existing ExprMutator transformation rules may not be well defined.
-class Vectorizer : public StmtMutator,
-                   public ExprFunctor<PrimExpr(const PrimExpr &)> {
-public:
-  using ExprFunctor::VisitExpr;
-  using StmtMutator::operator();
-
-  Vectorizer(const Var &var, const PrimExpr &var_lanes)
-      : var_(var), var_lanes_(var_lanes) {
-    ramp_ = Ramp(IntImm(var->dtype, 0), IntImm(var->dtype, 1), var_lanes);
-  }
-
-  Stmt VisitStmt(const Stmt &stmt) final {
-    ICHECK(!need_scalarize_);
-    Stmt ret = StmtMutator::VisitStmt(stmt);
-    if (need_scalarize_) {
-      need_scalarize_ = false;
-      return Scalarize(stmt);
-    } else {
-      return ret;
+    if (auto stmt_opt = value.as<Stmt>()) {
+      ICHECK(!need_scalarize_);
+      auto res =
+          tirx::StmtExprMutator::Mutate(value, ffi::InplaceMode::kDisallow);
+      if (need_scalarize_) {
+        need_scalarize_ = false;
+        return ffi::Any(Scalarize(stmt_opt.value()));
+      }
+      return res;
     }
+    return tirx::StmtExprMutator::Mutate(value, inplace_mode);
   }
 
-  PrimExpr VisitExpr(const PrimExpr &e) final {
-    return ExprFunctor::VisitExpr(e);
-  }
-
-  PrimExpr VisitExpr_(const AddNode *op) final {
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::AddObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
     return AddSubVec(
-        op, [](PrimExpr a, PrimExpr b) { return std::move(a) + std::move(b); });
+        op, [](PrimExpr a, PrimExpr b) { return std::move(a) + std::move(b); },
+        inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const SubNode *op) final {
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::SubObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
     return AddSubVec(
-        op, [](PrimExpr a, PrimExpr b) { return std::move(a) - std::move(b); });
+        op, [](PrimExpr a, PrimExpr b) { return std::move(a) - std::move(b); },
+        inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const MulNode *op) final {
-    PrimExpr a = this->VisitExpr(op->a);
-    PrimExpr b = this->VisitExpr(op->b);
-    if (a.same_as(op->a) && b.same_as(op->b)) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      bool is_vec_a = a.dtype().is_scalable_or_fixed_length_vector();
-      bool is_vec_b = b.dtype().is_scalable_or_fixed_length_vector();
-      if (is_vec_a && is_vec_b) {
-        // Let's not multiply scalable and fixed length vectors
-        ICHECK(a.dtype().is_scalable_vector() == b.dtype().is_scalable_vector())
-            << "Fixed length and scalable vectors can't be mixed in "
-               "multiplication.";
-      }
-      if (is_vec_a || is_vec_b) {
-        const RampNode *b_ramp = b.as<RampNode>();
-        const RampNode *a_ramp = a.as<RampNode>();
-        if (a_ramp && b.dtype().is_scalar() && analyzer_.CanProve(b > 0)) {
-          PrimExpr lanes = a_ramp->lanes;
-          return Ramp(a_ramp->base * b, a_ramp->stride * b, lanes);
-        }
-        if (b_ramp && a.dtype().is_scalar() && analyzer_.CanProve(a > 0)) {
-          PrimExpr lanes = b_ramp->lanes;
-          return Ramp(b_ramp->base * a, b_ramp->stride * a, lanes);
-        }
-        int a_lanes = a.dtype().get_lanes_or_vscale_factor();
-        int b_lanes = b.dtype().get_lanes_or_vscale_factor();
-        int max_lanes = std::max(a_lanes, b_lanes);
-        bool is_scalable =
-            a.dtype().is_scalable_vector() || b.dtype().is_scalable_vector();
-        return Mul(BroadcastTo(a, max_lanes, is_scalable),
-                   BroadcastTo(b, max_lanes, is_scalable));
-      }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::MulObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    auto a_res = Mutate(op->a, inplace_mode);
+    bool a_unchanged = a_res.UnchangedOrSameAs(op->a);
+    PrimExpr a = std::move(a_res).ValueOrUnchanged(op->a);
+
+    auto b_res = Mutate(op->b, inplace_mode);
+    bool b_unchanged = b_res.UnchangedOrSameAs(op->b);
+    PrimExpr b = std::move(b_res).ValueOrUnchanged(op->b);
+
+    if (a_unchanged && b_unchanged) {
+      return ffi::Unchanged();
     }
-    return BinaryVec<Mul>(op);
-  }
-  PrimExpr VisitExpr_(const DivNode *op) final { return BinaryVec<Div>(op); }
-  PrimExpr VisitExpr_(const ModNode *op) final { return BinaryVec<Mod>(op); }
-  PrimExpr VisitExpr_(const FloorDivNode *op) final {
-    return BinaryVec<FloorDiv>(op);
-  }
-  PrimExpr VisitExpr_(const FloorModNode *op) final {
-    return BinaryVec<FloorMod>(op);
-  }
-  PrimExpr VisitExpr_(const MinNode *op) final { return BinaryVec<Min>(op); }
-  PrimExpr VisitExpr_(const MaxNode *op) final { return BinaryVec<Max>(op); }
-  PrimExpr VisitExpr_(const EQNode *op) final { return BinaryVec<EQ>(op); }
-  PrimExpr VisitExpr_(const NENode *op) final { return BinaryVec<NE>(op); }
-  PrimExpr VisitExpr_(const LTNode *op) final { return BinaryVec<LT>(op); }
-  PrimExpr VisitExpr_(const LENode *op) final { return BinaryVec<LE>(op); }
-  PrimExpr VisitExpr_(const GTNode *op) final { return BinaryVec<GT>(op); }
-  PrimExpr VisitExpr_(const GENode *op) final { return BinaryVec<GE>(op); }
-  PrimExpr VisitExpr_(const AndNode *op) final { return BinaryVec<And>(op); }
-  PrimExpr VisitExpr_(const OrNode *op) final { return BinaryVec<Or>(op); }
-
-  PrimExpr VisitExpr_(const NotNode *op) final {
-    PrimExpr a = this->VisitExpr(op->a);
-    if (a.same_as(op->a)) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      return !(a);
+    bool is_vec_a = IsVectorType(a.ty());
+    bool is_vec_b = IsVectorType(b.ty());
+    if (is_vec_a && is_vec_b) {
+      ICHECK(a.ty().IsScalableVector() == b.ty().IsScalableVector())
+          << "Fixed length and scalable vectors can't be mixed in "
+             "multiplication.";
     }
+    if (is_vec_a || is_vec_b) {
+      const prim::RampObj *b_ramp = b.as<prim::RampObj>();
+      const prim::RampObj *a_ramp = a.as<prim::RampObj>();
+      if (a_ramp && b.ty().IsScalar() && analyzer_->CanProve(b > 0)) {
+        return prim::Ramp(a_ramp->base * b, a_ramp->stride * b, a_ramp->lanes);
+      }
+      if (b_ramp && a.ty().IsScalar() && analyzer_->CanProve(a > 0)) {
+        return prim::Ramp(b_ramp->base * a, b_ramp->stride * a, b_ramp->lanes);
+      }
+      int max_lanes = std::max(GetLanesOrVScaleFactor(a.ty()),
+                               GetLanesOrVScaleFactor(b.ty()));
+      bool is_scalable = a.ty().IsScalableVector() || b.ty().IsScalableVector();
+      return prim::Mul(BroadcastTo(std::move(a), max_lanes, is_scalable),
+                       BroadcastTo(std::move(b), max_lanes, is_scalable),
+                       op->loc);
+    }
+    return prim::Mul(std::move(a), std::move(b), op->loc);
   }
 
-  PrimExpr VisitExpr_(const RampNode *op) final {
-    PrimExpr base = this->VisitExpr(op->base);
-    PrimExpr stride = this->VisitExpr(op->stride);
-    ICHECK(!base.dtype().is_scalable_vector())
-        << "Creating scalable vectors from existing vectors is not supported.";
-    ICHECK(!stride.dtype().is_scalable_vector())
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::DivObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::Div>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::ModObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::Mod>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::FloorDiv>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::FloorMod>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::MinObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::Min>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::Max>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::EQObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::EQ>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::NEObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::NE>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LTObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::LT>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LEObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::LE>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::GTObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::GT>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::GEObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::GE>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::AndObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::And>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::OrObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::Or>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LShiftObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::LShift>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::RShiftObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::RShift>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseAndObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::BitwiseAnd>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseOrObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::BitwiseOr>(op, inplace_mode);
+  }
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseXorObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    return BinaryVec<prim::BitwiseXor>(op, inplace_mode);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseNotObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    auto a_res = Mutate(op->a, inplace_mode);
+    if (a_res.UnchangedOrSameAs(op->a)) {
+      return ffi::Unchanged();
+    }
+    return prim::BitwiseNot(std::move(a_res).ValueOrUnchanged(op->a), op->loc);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::NotObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    auto a_res = Mutate(op->a, inplace_mode);
+    if (a_res.UnchangedOrSameAs(op->a)) {
+      return ffi::Unchanged();
+    }
+    return !std::move(a_res).ValueOrUnchanged(op->a);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::RampObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr base = Mutate(op->base, inplace_mode).ValueOrUnchanged(op->base);
+    PrimExpr stride =
+        Mutate(op->stride, inplace_mode).ValueOrUnchanged(op->stride);
+    if (base.same_as(op->base) && stride.same_as(op->stride)) {
+      return ffi::Unchanged();
+    }
+    ICHECK(!base.ty().IsScalableVector())
+        << "Creating scalable vectors from existing vectors is not "
+           "supported.";
+    ICHECK(!stride.ty().IsScalableVector())
         << "Ramp stride with scalable dtype is not supported";
-    if (base.dtype().is_fixed_length_vector() && stride.dtype().is_scalar()) {
-      ICHECK(op->lanes->IsInstance<IntImmNode>())
+    if (base.ty().IsFixedLengthVector() && stride.ty().IsScalar()) {
+      const auto *op_lanes_imm = op->lanes.as<IntImmObj>();
+      ICHECK(op_lanes_imm != nullptr)
           << "Vectorizing over existing scalable vectors is not supported.";
-      const RampNode *base_ramp = base.as<RampNode>();
-      int op_lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
-      int base_ramp_lanes =
-          static_cast<int>(Downcast<IntImm>(base_ramp->lanes)->value);
-      if (analyzer_.CanProve(base_ramp->stride ==
-                             stride *
-                                 make_const(stride.dtype(), base_ramp_lanes))) {
-        return Ramp(base_ramp->base, stride, op_lanes * base_ramp_lanes);
+      if (const auto *base_ramp = base.as<prim::RampObj>()) {
+        int op_lanes = static_cast<int>(IntImmVal(op_lanes_imm));
+        int base_ramp_lanes =
+            static_cast<int>(IntImmVal(base_ramp->lanes.as_or_throw<IntImm>()));
+        if (analyzer_->CanProve(base_ramp->stride ==
+                                stride *
+                                    MakeConst(stride.ty(), base_ramp_lanes))) {
+          return prim::Ramp(base_ramp->base, stride, op_lanes * base_ramp_lanes,
+                            op->loc);
+        }
       }
     }
-    int lanes = std::max(base.dtype().lanes(), stride.dtype().lanes());
-    base = BroadcastTo(base, lanes, false);
-    stride = BroadcastTo(stride, lanes, false);
-    Array<PrimExpr> elems;
+    int lanes = std::max(base.ty().lanes(), stride.ty().lanes());
+    base = BroadcastTo(std::move(base), lanes, false);
+    stride = BroadcastTo(std::move(stride), lanes, false);
+    ffi::Array<PrimExpr> elems;
+    elems.reserve(lanes);
     for (int i = 0; i < lanes; ++i) {
-      elems.push_back(Ramp(Shuffle::ExtractElement(base, i),
-                           Shuffle::ExtractElement(stride, i), op->lanes));
+      elems.push_back(prim::Ramp(prim::Shuffle::ExtractElement(base, i),
+                                 prim::Shuffle::ExtractElement(stride, i),
+                                 op->lanes));
     }
-    return Shuffle::Concat(elems);
+    return prim::Shuffle::Concat(std::move(elems), op->loc);
   }
 
-  PrimExpr VisitExpr_(const BroadcastNode *op) final {
-    PrimExpr value = this->VisitExpr(op->value);
-    if (value.dtype().is_scalable_or_fixed_length_vector()) {
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::BroadcastObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr value =
+        Mutate(op->value, inplace_mode).ValueOrUnchanged(op->value);
+    if (IsVectorType(value.ty())) {
       need_scalarize_ = true;
-      return GetRef<PrimExpr>(op);
+      return ffi::Unchanged();
     }
     if (value.same_as(op->value)) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      return Broadcast(op->value, op->lanes);
+      return ffi::Unchanged();
     }
+    return prim::Broadcast(std::move(value), op->lanes, op->loc);
   }
 
-  PrimExpr VisitExpr_(const SelectNode *op) final {
-    PrimExpr cond = this->VisitExpr(op->condition);
-    PrimExpr t = this->VisitExpr(op->true_value);
-    PrimExpr f = this->VisitExpr(op->false_value);
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::SelectObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr cond =
+        Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
+    PrimExpr t =
+        Mutate(op->true_value, inplace_mode).ValueOrUnchanged(op->true_value);
+    PrimExpr f =
+        Mutate(op->false_value, inplace_mode).ValueOrUnchanged(op->false_value);
     if (cond.same_as(op->condition) && t.same_as(op->true_value) &&
         f.same_as(op->false_value)) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      int cond_lanes = cond.dtype().get_lanes_or_vscale_factor();
-      int t_lanes = t.dtype().get_lanes_or_vscale_factor();
-      int f_lanes = f.dtype().get_lanes_or_vscale_factor();
-      int lanes = std::max(std::max(cond_lanes, t_lanes), f_lanes);
-      bool is_scalable = cond.dtype().is_scalable_vector() ||
-                         t.dtype().is_scalable_vector() ||
-                         f.dtype().is_scalable_vector();
-      return Select(BroadcastTo(cond, lanes, is_scalable),
-                    BroadcastTo(t, lanes, is_scalable),
-                    BroadcastTo(f, lanes, is_scalable));
+      return ffi::Unchanged();
     }
-  }
-
-  PrimExpr VisitExpr_(const CastNode *op) final {
-    PrimExpr value = this->VisitExpr(op->value);
-
-    // Vectorize PrimExpr values inside annotations (e.g. "rbits" for
-    // stochastic-rounding casts). Keys and non-PrimExpr values pass through
-    // unchanged.
-    ffi::Map<ffi::String, ffi::Any> new_annotations;
-    bool annotations_changed = false;
-    for (const auto &kv : op->annotations) {
-      if (auto opt = kv.second.as<PrimExpr>()) {
-        PrimExpr new_val = this->VisitExpr(opt.value());
-        new_annotations.Set(kv.first, new_val);
-        if (!new_val.same_as(opt.value()))
-          annotations_changed = true;
-      } else {
-        new_annotations.Set(kv.first, kv.second);
-      }
+    if (const auto *bc = cond.as<prim::BroadcastObj>();
+        bc != nullptr && bc->value.ty().IsScalar()) {
+      cond = bc->value;
     }
-    if (value.same_as(op->value) && !annotations_changed) {
-      return tvm::ffi::GetRef<PrimExpr>(op);
+    if (cond.ty().IsScalar()) {
+      int lanes = std::max(GetLanesOrVScaleFactor(t.ty()),
+                           GetLanesOrVScaleFactor(f.ty()));
+      bool is_scalable = t.ty().IsScalableVector() || f.ty().IsScalableVector();
+      return prim::Select(
+          std::move(cond), BroadcastTo(std::move(t), lanes, is_scalable),
+          BroadcastTo(std::move(f), lanes, is_scalable), op->loc);
     }
-    DataType new_dtype = value.dtype().is_scalable_vector()
-                             ? op->dtype.with_scalable_vscale_factor(
-                                   value.dtype().vscale_factor())
-                             : op->dtype.with_lanes(value.dtype().lanes());
-    if (op->annotations.empty()) {
-      return Cast(new_dtype, value);
+    int lanes = std::max({GetLanesOrVScaleFactor(cond.ty()),
+                          GetLanesOrVScaleFactor(t.ty()),
+                          GetLanesOrVScaleFactor(f.ty())});
+    bool is_scalable = cond.ty().IsScalableVector() ||
+                       t.ty().IsScalableVector() || f.ty().IsScalableVector();
+    return prim::Select(BroadcastTo(std::move(cond), lanes, is_scalable),
+                        BroadcastTo(std::move(t), lanes, is_scalable),
+                        BroadcastTo(std::move(f), lanes, is_scalable), op->loc);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::CastObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr value =
+        Mutate(op->value, inplace_mode).ValueOrUnchanged(op->value);
+    if (value.same_as(op->value)) {
+      return ffi::Unchanged();
     }
-    return Cast(new_dtype, value,
-                annotations_changed ? new_annotations : op->annotations);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    PrimType new_dtype =
+        WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                value.ty().IsScalableVector());
+    return prim::Cast(new_dtype, std::move(value), op->loc);
   }
 
-  PrimExpr VisitExpr_(const FloatImmNode *op) final {
-    return GetRef<PrimExpr>(op);
+  ffi::UnchangedOr<PrimExpr> Mutate_(const FloatImmObj *op,
+                                     ffi::InplaceMode) final {
+    (void)op;
+    return ffi::Unchanged();
   }
 
-  PrimExpr VisitExpr_(const IntImmNode *op) final {
-    return GetRef<PrimExpr>(op);
+  ffi::UnchangedOr<PrimExpr> Mutate_(const IntImmObj *op,
+                                     ffi::InplaceMode) final {
+    (void)op;
+    return ffi::Unchanged();
   }
 
-  PrimExpr VisitExpr_(const StringImmNode *op) final {
-    return GetRef<PrimExpr>(op);
+  ffi::UnchangedOr<Expr> Mutate_(const StringImmObj *op,
+                                 ffi::InplaceMode) final {
+    (void)op;
+    return ffi::Unchanged();
   }
 
-  // Variable
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    Var var = GetRef<Var>(op);
-
-    if (var.same_as(var_)) {
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op, ffi::InplaceMode) final {
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      return ffi::Unchanged();
+    }
+    if (op == var_.get()) {
       return ramp_;
     }
-    auto it = let_binding_.find(var);
+    auto it = let_binding_.find(op);
     if (it != let_binding_.end()) {
       return it->second;
-    } else {
-      return std::move(var);
     }
+    return ffi::Unchanged();
   }
-  // IfThenElse expr
-  PrimExpr MutateIfThenElseExpr_(const CallNode *op) {
-    PrimExpr cond = this->VisitExpr(op->args[0]);
-    if (cond.dtype().is_scalable_or_fixed_length_vector()) {
-      need_scalarize_ = true;
-      return GetRef<PrimExpr>(op);
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode inplace_mode) override {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3 &&
+        op->ty.as<PrimTypeObj>() != nullptr) {
+      return MutateIfThenElseExpr_(op, inplace_mode);
     }
-    PrimExpr t = this->VisitExpr(op->args[1]);
-    PrimExpr f = this->VisitExpr(op->args[2]);
-    if (cond.same_as(op->args[0]) && t.same_as(op->args[1]) &&
-        f.same_as(op->args[2])) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      int t_lanes = t.dtype().get_lanes_or_vscale_factor();
-      int f_lanes = f.dtype().get_lanes_or_vscale_factor();
-      int lanes = std::max(t_lanes, f_lanes);
-      bool is_scalable =
-          t.dtype().is_scalable_vector() || f.dtype().is_scalable_vector();
-      t = BroadcastTo(t, lanes, is_scalable);
-      f = BroadcastTo(f, lanes, is_scalable);
-      if (is_scalable) {
-        return Call(op->dtype.with_scalable_vscale_factor(lanes), op->op,
-                    {cond, t, f});
-      } else {
-        return Call(op->dtype.with_lanes(lanes), op->op, {cond, t, f});
-      }
+    if (op->op.same_as(tirx::reinterpret_op()) && op->args.size() == 1 &&
+        op->ty.as<PrimTypeObj>() != nullptr) {
+      return MutateReinterpretExpr_(op, inplace_mode);
     }
-  }
-  // Reinterpret expr
-  PrimExpr MutateReinterpretExpr_(const CallNode *op) {
-    ICHECK(op->op.same_as(builtin::reinterpret()));
-    PrimExpr value = this->VisitExpr(op->args[0]);
-    if (value.same_as(op->args[0])) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      int lanes = value.dtype().get_lanes_or_vscale_factor();
-      if (value.dtype().is_scalable_vector()) {
-        return Call(op->dtype.with_scalable_vscale_factor(lanes), op->op,
-                    {value});
-      } else {
-        return Call(op->dtype.with_lanes(lanes), op->op, {value});
-      }
+    if (op->op.same_as(tl_cast_op()) && !op->args.empty() &&
+        op->ty.as<PrimTypeObj>() != nullptr) {
+      return MutateAnnotatedCastExpr_(op, inplace_mode);
     }
-  }
-  // Call
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::if_then_else())) {
-      return MutateIfThenElseExpr_(op);
-    } else if (op->op.same_as(builtin::texture2d_load())) {
-      int lane = 0;
-      Array<PrimExpr> fcd = MutateArray({op->args.back()}, &lane);
-      auto new_args = op->args;
-      new_args.pop_back();
-      new_args.push_back(fcd[0]);
-      return Call(op->dtype.with_lanes(4), op->op, new_args);
-    } else if (op->op.same_as(builtin::texture2d_store())) {
-      int lane = 0;
-      // Vectorize the value to store
-      Array<PrimExpr> value{op->args.back()};
-      Array<PrimExpr> mutated_value = MutateArray(value, &lane);
-      Array<PrimExpr> new_args{op->args[0], op->args[1], op->args[2],
-                               mutated_value[0]};
-      return Call(op->dtype.with_lanes(lane), op->op, new_args);
-    } else if (op->op.same_as(builtin::reinterpret())) {
-      return MutateReinterpretExpr_(op);
-    }
+
     auto optional_op = op->op.as<Op>();
-    bool vectorizable = optional_op &&
+    auto opt_prim_ty = op->ty.as<PrimType>();
+    bool vectorizable = optional_op.has_value() && opt_prim_ty.has_value() &&
                         op_vectorizable_.get(optional_op.value(), false) &&
-                        !op->dtype.is_scalable_vector();
+                        !opt_prim_ty.value().IsScalableVector();
 
     if (!vectorizable) {
-      // Cannot vectorize this op
-      Array<PrimExpr> new_args;
-      for (auto arg : op->args) {
-        auto new_arg = this->VisitExpr(arg);
-        if (new_arg.dtype().is_scalable_or_fixed_length_vector()) {
-          need_scalarize_ = true;
-          return GetRef<PrimExpr>(op);
+      ffi::Array<Expr> new_args;
+      new_args.reserve(op->args.size());
+      bool changed = false;
+      for (const Expr &arg : op->args) {
+        if (auto pe = arg.as<PrimExpr>()) {
+          PrimExpr new_arg =
+              Mutate(pe.value(), inplace_mode).ValueOrUnchanged(pe.value());
+          if (IsVectorType(new_arg.ty())) {
+            need_scalarize_ = true;
+            return ffi::Unchanged();
+          }
+          if (!new_arg.same_as(pe.value())) {
+            changed = true;
+          }
+          new_args.push_back(std::move(new_arg));
+        } else {
+          Expr new_arg = Mutate(arg, inplace_mode).ValueOrUnchanged(arg);
+          if (!new_arg.same_as(arg)) {
+            changed = true;
+          }
+          new_args.push_back(std::move(new_arg));
         }
-        new_args.push_back(new_arg);
       }
-      if (op->args.same_as(new_args)) {
-        return GetRef<PrimExpr>(op);
-      } else {
-        return Call(op->dtype, op->op, new_args);
+      if (!changed) {
+        return ffi::Unchanged();
       }
-    } else {
-      int lane = 0;
-      Array<PrimExpr> new_args = MutateArray(op->args, &lane);
-      // normal code path.
-      if (op->args.same_as(new_args)) {
-        return GetRef<PrimExpr>(op);
-      } else {
-        return Call(op->dtype.with_lanes(lane), op->op, new_args);
-      }
-    }
-  }
-  // BufferLoad
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto load = GetRef<BufferLoad>(op);
-
-    auto fmutate = [this](const PrimExpr &index) {
-      return this->VisitExpr(index);
-    };
-    Array<PrimExpr> indices = op->indices.Map(fmutate);
-
-    if (!indices.same_as(op->indices)) {
-      return BufferLoad(op->buffer, indices, op->predicate, op->span);
+      return Call(op->ty, op->op, std::move(new_args), op->attrs, op->ty_args,
+                  op->loc);
     }
 
-    return std::move(load);
+    int lane = 0;
+    ffi::Array<PrimExpr> prim_args;
+    prim_args.reserve(op->args.size());
+    for (const Expr &arg : op->args) {
+      prim_args.push_back(arg.as_or_throw<PrimExpr>());
+    }
+    ffi::Array<PrimExpr> new_prim_args = MutateArray(prim_args, &lane);
+    if (prim_args.same_as(new_prim_args)) {
+      return ffi::Unchanged();
+    }
+    ffi::Array<Expr> new_args;
+    new_args.reserve(new_prim_args.size());
+    for (const PrimExpr &a : new_prim_args) {
+      new_args.push_back(a);
+    }
+    return Call(opt_prim_ty.value().WithLanes(lane), op->op,
+                std::move(new_args), op->attrs, op->ty_args, op->loc);
   }
-  // Let
-  PrimExpr VisitExpr_(const LetNode *op) final {
-    PrimExpr value = this->VisitExpr(op->value);
-    // Weaker SSA condition
-    // A single var can be binded in multiple lets
-    // but they have to bind to the same value.
-    // This is used to allow cases when we reuse a single let
-    // expression to construct a nested expr.
-    // (let x = 1 in x + 1) * (let x = 1 in x + 1)
-    auto it = let_binding_.find(op->var);
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    ffi::Array<PrimExpr> indices;
+    indices.reserve(op->indices.size());
+    bool changed = false;
+    for (const PrimExpr &index : op->indices) {
+      PrimExpr new_idx = Mutate(index, inplace_mode).ValueOrUnchanged(index);
+      if (!new_idx.same_as(index)) {
+        changed = true;
+      }
+      indices.push_back(std::move(new_idx));
+    }
+    if (!changed) {
+      return ffi::Unchanged();
+    }
+    return TensorLoad(op->source, std::move(indices), op->loc);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr value =
+        Mutate(op->value, inplace_mode).ValueOrUnchanged(op->value);
+    auto it = let_binding_.find(op->var.get());
     if (it != let_binding_.end()) {
       ICHECK(deep_equal_(it->second, value))
           << "Let cannot bind the same var to two different values";
     }
-    if (value.dtype().get_lanes_or_vscale_factor() !=
-        op->value.dtype().get_lanes_or_vscale_factor()) {
-      Var new_var(op->var->name_hint, value.dtype());
-      let_binding_[op->var] = new_var;
-      return Let(new_var, value, this->VisitExpr(op->body));
-    } else {
-      let_binding_[op->var] = op->var;
-      PrimExpr body = this->VisitExpr(op->body);
-      if (value.same_as(op->value) && body.same_as(op->body)) {
-        return GetRef<PrimExpr>(op);
-      } else {
-        return Let(op->var, value, body);
-      }
+    if (GetLanesOrVScaleFactor(value.ty()) !=
+        GetLanesOrVScaleFactor(op->value.ty())) {
+      Var new_var = op->var.CopyWithDType(value.ty());
+      let_binding_.insert_or_assign(op->var.get(),
+                                    new_var.as_or_throw<PrimExpr>());
+      PrimExpr body = Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+      return prim::Let(std::move(new_var), std::move(value), std::move(body),
+                       op->loc);
     }
+    let_binding_.insert_or_assign(op->var.get(),
+                                  op->var.as_or_throw<PrimExpr>());
+    PrimExpr body = Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    if (value.same_as(op->value) && body.same_as(op->body)) {
+      return ffi::Unchanged();
+    }
+    return prim::Let(op->var, std::move(value), std::move(body), op->loc);
   }
-  // BufferStore
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto store = GetRef<BufferStore>(op);
 
-    auto fmutate = [this](const PrimExpr &index) {
-      return this->VisitExpr(index);
-    };
-    Array<PrimExpr> indices = op->indices.Map(fmutate);
-
-    PrimExpr value = this->VisitExpr(op->value);
-
-    if (!indices.same_as(op->indices) || !value.same_as(op->value)) {
-      ICHECK(!op->buffer->dtype.is_scalable_vector())
-          << "Vectorizing over scalable buffer elements is not supported in "
-             "vectorizer.";
-      // How many lanes of indexing are present in the index and
-      // buffer element type, excluding the last index.
-      int other_index_lanes = op->buffer->dtype.lanes();
-      for (size_t i = 0; i < indices.size() - 1; i++) {
-        other_index_lanes *= indices[i].dtype().lanes();
-        // Only allow the last index to be scalable
-        ICHECK(!indices[i].dtype().is_scalable_vector())
-            << "Only the last index can be scalable.";
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    ffi::Array<PrimExpr> indices;
+    indices.reserve(op->indices.size());
+    bool indices_changed = false;
+    for (const PrimExpr &index : op->indices) {
+      PrimExpr new_idx = Mutate(index, inplace_mode).ValueOrUnchanged(index);
+      if (!new_idx.same_as(index)) {
+        indices_changed = true;
       }
-
-      // The total number of lanes of indexing, including the last index.
-      auto last_index_dtype = indices[indices.size() - 1].dtype();
-      int lanes_in_last_index = last_index_dtype.get_lanes_or_vscale_factor();
-      int index_lanes = other_index_lanes * lanes_in_last_index;
-
-      // The total number of lanes in this store operation.  Either
-      // the index or the value will be broadcast out to this number
-      // of lanes, depending on which has more lanes.
-      int value_dtype_lanes = value.dtype().get_lanes_or_vscale_factor();
-      bool is_last_index_scalable = last_index_dtype.is_scalable_vector();
-      int total_lanes = std::max(index_lanes, value_dtype_lanes);
-
-      ICHECK_EQ(total_lanes % other_index_lanes, 0)
-          << "When storing to buffer " << op->buffer->name
-          << ", cannot produce " << total_lanes
-          << " lanes of storage location by changing the last index.";
-      int last_index_lanes = total_lanes / other_index_lanes;
-
-      // Broadcast the last index such that the total number of index
-      // lanes matches the desired number.
-      indices.Set(indices.size() - 1,
-                  BroadcastTo(indices[indices.size() - 1], last_index_lanes,
-                              is_last_index_scalable));
-
-      auto writer = store.CopyOnWrite();
-      writer->indices = indices;
-      writer->value = BroadcastTo(value, total_lanes, is_last_index_scalable);
+      indices.push_back(std::move(new_idx));
     }
 
-    return std::move(store);
+    PrimExpr value =
+        Mutate(op->value, inplace_mode).ValueOrUnchanged(op->value);
+    if (need_scalarize_) {
+      return ffi::Unchanged();
+    }
+
+    if (!indices_changed && value.same_as(op->value)) {
+      return ffi::Unchanged();
+    }
+
+    tirx::TensorVar dest = op->dest.as_or_throw<tirx::TensorVar>();
+    ICHECK(!dest.dtype().IsScalableVector())
+        << "Vectorizing over scalable tensor elements is not supported in "
+           "vectorizer.";
+    int other_index_lanes = dest.dtype().lanes();
+    for (size_t i = 0; i + 1 < indices.size(); ++i) {
+      other_index_lanes *= indices[i].ty().lanes();
+      ICHECK(!indices[i].ty().IsScalableVector())
+          << "Only the last index can be scalable.";
+    }
+
+    PrimType last_index_dtype = indices[indices.size() - 1].ty();
+    int lanes_in_last_index = GetLanesOrVScaleFactor(last_index_dtype);
+    int index_lanes = other_index_lanes * lanes_in_last_index;
+
+    int value_dtype_lanes = GetLanesOrVScaleFactor(value.ty());
+    bool is_last_index_scalable = last_index_dtype.IsScalableVector();
+    int total_lanes = std::max(index_lanes, value_dtype_lanes);
+
+    ICHECK_EQ(total_lanes % other_index_lanes, 0)
+        << "When storing to tensor " << dest->name << ", cannot produce "
+        << total_lanes
+        << " lanes of storage location by changing the last index.";
+    int last_index_lanes = total_lanes / other_index_lanes;
+
+    indices.Set(indices.size() - 1,
+                BroadcastTo(indices[indices.size() - 1], last_index_lanes,
+                            is_last_index_scalable));
+    PrimExpr new_value =
+        BroadcastTo(std::move(value), total_lanes, is_last_index_scalable);
+    return TensorStore(op->dest, std::move(indices), std::move(new_value),
+                       op->loc);
   }
-  // For
-  Stmt VisitStmt_(const ForNode *op) final {
+
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     if (op->kind == ForKind::kVectorized) {
       LOG(WARNING) << "Detect vectorize inside vectorized loop, ignoring...";
     }
-    ICHECK(is_zero(op->min));
-    ICHECK(!op->extent.dtype().is_scalable_or_fixed_length_vector());
-    PrimExpr extent = this->VisitExpr(op->extent);
-    if (extent.dtype().is_scalable_or_fixed_length_vector()) {
-      return Scalarize(GetRef<Stmt>(op));
+    ICHECK(prim::IsZero(op->begin));
+    ICHECK(!IsVectorType(op->end.ty()));
+    PrimExpr end = Mutate(op->end, inplace_mode).ValueOrUnchanged(op->end);
+    if (need_scalarize_ || IsVectorType(end.ty())) {
+      if (scalarize_whole_body_) {
+        need_scalarize_ = true;
+        return ffi::Unchanged();
+      }
+      need_scalarize_ = false;
+      return Scalarize(ffi::GetRef<Stmt>(op));
     }
-    Stmt body = this->VisitStmt(op->body);
-    if (extent.same_as(op->extent) && body.same_as(op->body)) {
-      return GetRef<Stmt>(op);
-    } else {
-      return For(op->loop_var, op->min, extent, op->kind, body,
-                 op->thread_binding, op->annotations, op->step, op->span);
+    SeqStmt body = Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    if (end.same_as(op->end) && body.same_as(op->body)) {
+      return ffi::Unchanged();
     }
+    return For(op->var, op->begin, std::move(end), op->step, op->kind,
+               std::move(body), op->annotations, op->loc);
   }
-  // IfThenElse
-  Stmt VisitStmt_(const IfThenElseNode *op) final {
-    ICHECK(!op->condition.dtype().is_scalable_or_fixed_length_vector());
-    PrimExpr condition = this->VisitExpr(op->condition);
-    if (condition.dtype().is_scalable_or_fixed_length_vector()) {
-      return Scalarize(GetRef<Stmt>(op));
+
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    ICHECK(!IsVectorType(op->condition.ty()));
+    PrimExpr condition =
+        Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
+    if (need_scalarize_ || IsVectorType(condition.ty())) {
+      if (scalarize_whole_body_) {
+        need_scalarize_ = true;
+        return ffi::Unchanged();
+      }
+      need_scalarize_ = false;
+      return Scalarize(ffi::GetRef<Stmt>(op));
     }
-    Stmt then_case = this->VisitStmt(op->then_case);
-    Optional<Stmt> else_case = std::nullopt;
-    if (op->else_case) {
-      else_case = this->VisitStmt(op->else_case.value());
+    SeqStmt then_case =
+        Mutate(op->then_case, inplace_mode).ValueOrUnchanged(op->then_case);
+    ffi::Optional<SeqStmt> else_case = std::nullopt;
+    if (op->else_case.has_value()) {
+      else_case = Mutate(op->else_case.value(), inplace_mode)
+                      .ValueOrUnchanged(op->else_case.value());
     }
     if (condition.same_as(op->condition) && then_case.same_as(op->then_case) &&
         else_case.same_as(op->else_case)) {
-      return GetRef<Stmt>(op);
-    } else {
-      return IfThenElse(condition, then_case, else_case);
+      return ffi::Unchanged();
     }
+    return If(std::move(condition), std::move(then_case), std::move(else_case),
+              op->loc);
   }
-  // While
-  Stmt VisitStmt_(const WhileNode *op) final {
+
+  ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op, ffi::InplaceMode) final {
+    (void)op;
     LOG(FATAL) << "A while loop inside a vectorized loop not supported.";
+    return ffi::Unchanged();
   }
-  // LetStmt
-  Stmt VisitStmt_(const BindNode *op) final {
-    PrimExpr value = this->VisitExpr(op->value);
-    ICHECK(!let_binding_.count(op->var))
-        << "SSA violation, a single var is binded twice";
-    let_binding_[op->var] = value;
 
-    if (value.dtype().get_lanes_or_vscale_factor() !=
-        op->value.dtype().get_lanes_or_vscale_factor()) {
-      Var new_var(op->var->name_hint, value.dtype());
-      let_binding_[op->var] = new_var;
-      return Bind(new_var, value);
-    } else {
-      let_binding_[op->var] = op->var;
-      if (value.same_as(op->value)) {
-        return GetRef<Stmt>(op);
-      } else {
-        return Bind(op->var, value);
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    // Tensor allocation/declaration: Bind(tensor_var, ...)
+    if (auto tv = op->var.as<tirx::TensorVar>()) {
+      for (const PrimExpr &extent : tv.value().shape()) {
+        PrimExpr new_ext =
+            Mutate(extent, inplace_mode).ValueOrUnchanged(extent);
+        if (need_scalarize_ || IsVectorType(new_ext.ty())) {
+          LOG(WARNING) << "Cannot handle vector extent in alloc of "
+                       << tv.value()->name;
+          need_scalarize_ = true;
+          return ffi::Unchanged();
+        }
       }
-    }
-  }
-  // Allocate
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    // Mutate the extents
-    Array<PrimExpr> extents;
-    for (const auto &extent : op->buffer->shape) {
-      PrimExpr new_ext = this->VisitExpr(extent);
-      if (new_ext.dtype().is_scalable_or_fixed_length_vector()) {
-        LOG(WARNING) << "Cannot handle vector extent in alloc of "
-                     << op->buffer->data->name_hint;
-        return Scalarize(GetRef<Stmt>(op));
-      }
-      extents.push_back(new_ext);
+      return tirx::StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
-    // Extend the least significant dimension by a factor of
-    // var_lanes_.  Typically, this will be a 1-d index into a flat
-    // memory space.
-    extents.Set(extents.size() - 1, extents[extents.size() - 1] * var_lanes_);
+    // Scalar Bind: Bind(var, prim_expr)
+    auto orig_prim = op->value.as<PrimExpr>();
+    if (!orig_prim.has_value()) {
+      return tirx::StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+    PrimExpr value = Mutate(orig_prim.value(), inplace_mode)
+                         .ValueOrUnchanged(orig_prim.value());
+    if (need_scalarize_) {
+      return ffi::Unchanged();
+    }
+    ICHECK(!let_binding_.count(op->var.get()))
+        << "SSA violation, a single var is bound twice";
 
-    // Create new buffer with extended shape
-    Buffer new_buf(op->buffer->data, op->buffer->dtype, extents,
-                   op->buffer->strides, op->buffer->elem_offset,
-                   op->buffer->data->name_hint, 0, 0, kDefault);
-    return AllocBuffer(new_buf, op->annotations);
+    if (GetLanesOrVScaleFactor(value.ty()) !=
+        GetLanesOrVScaleFactor(orig_prim.value().ty())) {
+      Var new_var = op->var.CopyWithDType(value.ty());
+      let_binding_.insert_or_assign(op->var.get(),
+                                    new_var.as_or_throw<PrimExpr>());
+      return Bind(std::move(new_var), std::move(value), op->loc);
+    }
+    let_binding_.insert_or_assign(op->var.get(),
+                                  op->var.as_or_throw<PrimExpr>());
+    if (value.same_as(orig_prim.value())) {
+      return ffi::Unchanged();
+    }
+    return Bind(op->var, std::move(value), op->loc);
   }
 
-  // scalarize the statement
-  Stmt Scalarize(Stmt stmt) {
-    Var idx(var_->name_hint + ".s", var_->dtype);
-    stmt = Substitute(stmt, {{var_, idx}});
-    return For(idx, IntImm(var_->dtype, 0), var_lanes_, ForKind::kSerial, stmt);
+protected:
+  ffi::UnchangedOr<Expr> MutateIfThenElseExpr_(const CallObj *op,
+                                               ffi::InplaceMode inplace_mode) {
+    PrimExpr orig_cond = op->args[0].as_or_throw<PrimExpr>();
+    PrimExpr cond = Mutate(orig_cond, inplace_mode).ValueOrUnchanged(orig_cond);
+    if (IsVectorType(cond.ty())) {
+      need_scalarize_ = true;
+      return ffi::Unchanged();
+    }
+    PrimExpr orig_t = op->args[1].as_or_throw<PrimExpr>();
+    PrimExpr orig_f = op->args[2].as_or_throw<PrimExpr>();
+    PrimExpr t = Mutate(orig_t, inplace_mode).ValueOrUnchanged(orig_t);
+    PrimExpr f = Mutate(orig_f, inplace_mode).ValueOrUnchanged(orig_f);
+    if (cond.same_as(orig_cond) && t.same_as(orig_t) && f.same_as(orig_f)) {
+      return ffi::Unchanged();
+    }
+    int lanes = std::max(GetLanesOrVScaleFactor(t.ty()),
+                         GetLanesOrVScaleFactor(f.ty()));
+    bool is_scalable = t.ty().IsScalableVector() || f.ty().IsScalableVector();
+    t = BroadcastTo(std::move(t), lanes, is_scalable);
+    f = BroadcastTo(std::move(f), lanes, is_scalable);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    PrimType new_ty = WithLanesOrVScaleFactor(op_ty, lanes, is_scalable);
+    return Call(new_ty, op->op, {std::move(cond), std::move(t), std::move(f)},
+                op->attrs, op->ty_args, op->loc);
   }
 
-private:
-  // analyzer
-  arith::Analyzer analyzer_;
-  // deep equal
-  ExprDeepEqual deep_equal_;
-  // variable to be replaced
-  Var var_;
-  // the lanes.
-  PrimExpr var_lanes_;
-  // ramp representing the var.
-  PrimExpr ramp_;
-  // flag to mark requirement of scalarization.
-  bool need_scalarize_{false};
-  // Let binding
-  std::unordered_map<Var, PrimExpr, ObjectPtrHash, ObjectPtrEqual> let_binding_;
-  // vectorizable property
-  OpAttrMap<TVectorizable> op_vectorizable_ =
-      Op::GetAttrMap<TVectorizable>("TVectorizable");
+  ffi::UnchangedOr<Expr> MutateReinterpretExpr_(const CallObj *op,
+                                                ffi::InplaceMode inplace_mode) {
+    ICHECK(op->op.same_as(tirx::reinterpret_op()));
+    PrimExpr orig_val = op->args[0].as_or_throw<PrimExpr>();
+    PrimExpr value = Mutate(orig_val, inplace_mode).ValueOrUnchanged(orig_val);
+    if (value.same_as(orig_val)) {
+      return ffi::Unchanged();
+    }
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    PrimType new_ty =
+        WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                value.ty().IsScalableVector());
+    return Call(new_ty, op->op, {std::move(value)}, op->attrs, op->ty_args,
+                op->loc);
+  }
 
-  // mutate array, with given lane requirement
-  // when finished, p_lane updates the lane requirement.
-  Array<PrimExpr> MutateArray(Array<PrimExpr> arr, int *p_lanes) {
-    if (arr.empty())
+  ffi::UnchangedOr<Expr>
+  MutateAnnotatedCastExpr_(const CallObj *op, ffi::InplaceMode inplace_mode) {
+    // Vectorize value and optional rbits arg (args[1]) for stochastic-rounding
+    // casts.
+    PrimExpr orig_val = op->args[0].as_or_throw<PrimExpr>();
+    PrimExpr value = Mutate(orig_val, inplace_mode).ValueOrUnchanged(orig_val);
+
+    bool rbits_changed = false;
+    ffi::Optional<PrimExpr> new_rbits = std::nullopt;
+    if (op->args.size() >= 2U) {
+      if (auto orig_rbits = op->args[1].as<PrimExpr>()) {
+        PrimExpr mutated_rbits = Mutate(orig_rbits.value(), inplace_mode)
+                                     .ValueOrUnchanged(orig_rbits.value());
+        if (!mutated_rbits.same_as(orig_rbits.value())) {
+          rbits_changed = true;
+          new_rbits = std::move(mutated_rbits);
+        }
+      }
+    }
+
+    if (value.same_as(orig_val) && !rbits_changed) {
+      return ffi::Unchanged();
+    }
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    PrimType new_ty =
+        WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                value.ty().IsScalableVector());
+    ffi::Array<Expr> new_args = op->args;
+    new_args.Set(0, std::move(value));
+    if (rbits_changed) {
+      new_args.Set(1, std::move(new_rbits.value()));
+    }
+    return Call(new_ty, op->op, std::move(new_args), op->attrs, op->ty_args,
+                op->loc);
+  }
+
+  ffi::Array<PrimExpr> MutateArray(ffi::Array<PrimExpr> arr, int *p_lanes) {
+    if (arr.empty()) {
       return arr;
+    }
     int &lanes = *p_lanes;
     bool changed = false;
-    std::vector<PrimExpr> new_arr(arr.size());
-    for (size_t i = 0; i < arr.size(); i++) {
+    std::vector<PrimExpr> new_arr;
+    new_arr.reserve(arr.size());
+    for (size_t i = 0; i < arr.size(); ++i) {
       PrimExpr old_elem = arr[i];
-      PrimExpr new_elem = this->VisitExpr(old_elem);
-      if (!new_elem.same_as(old_elem))
+      PrimExpr new_elem = Mutate(old_elem, ffi::InplaceMode::kDisallow)
+                              .ValueOrUnchanged(old_elem);
+      if (!new_elem.same_as(old_elem)) {
         changed = true;
-      new_arr[i] = new_elem;
-      lanes = std::max(lanes, new_elem.dtype().lanes());
+      }
+      lanes = std::max(lanes, new_elem.ty().lanes());
+      new_arr.push_back(std::move(new_elem));
     }
 
     for (size_t i = 0; i < arr.size(); ++i) {
-      if (new_arr[i].dtype().lanes() != lanes) {
-        new_arr[i] = BroadcastTo(new_arr[i], lanes, false);
+      if (new_arr[i].ty().lanes() != lanes) {
+        new_arr[i] = BroadcastTo(std::move(new_arr[i]), lanes, false);
         changed = true;
       }
     }
-    if (!changed)
+    if (!changed) {
       return arr;
-    return Array<PrimExpr>(new_arr);
-  }
-  template <typename TOp, typename T> PrimExpr BinaryVec(const T *op) {
-    static_assert(std::is_same<typename TOp::ContainerType, T>::value,
-                  "constraint");
-    PrimExpr a = this->VisitExpr(op->a);
-    PrimExpr b = this->VisitExpr(op->b);
-    if (a.same_as(op->a) && b.same_as(op->b)) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      int a_lanes = a.dtype().get_lanes_or_vscale_factor();
-      int b_lanes = b.dtype().get_lanes_or_vscale_factor();
-      int lanes = std::max(a_lanes, b_lanes);
-      bool is_scalable =
-          a.dtype().is_scalable_vector() || b.dtype().is_scalable_vector();
-      return TOp(BroadcastTo(a, lanes, is_scalable),
-                 BroadcastTo(b, lanes, is_scalable));
     }
+    return ffi::Array<PrimExpr>(new_arr);
   }
+
+  template <typename TOp, typename T>
+  ffi::UnchangedOr<PrimExpr> BinaryVec(const T *op,
+                                       ffi::InplaceMode inplace_mode) {
+    static_assert(std::is_same_v<typename TOp::ContainerType, T>, "constraint");
+    auto a_res = Mutate(op->a, inplace_mode);
+    bool a_unchanged = a_res.UnchangedOrSameAs(op->a);
+    PrimExpr a = std::move(a_res).ValueOrUnchanged(op->a);
+
+    auto b_res = Mutate(op->b, inplace_mode);
+    bool b_unchanged = b_res.UnchangedOrSameAs(op->b);
+    PrimExpr b = std::move(b_res).ValueOrUnchanged(op->b);
+
+    if (a_unchanged && b_unchanged) {
+      return ffi::Unchanged();
+    }
+    int lanes = std::max(GetLanesOrVScaleFactor(a.ty()),
+                         GetLanesOrVScaleFactor(b.ty()));
+    bool is_scalable = a.ty().IsScalableVector() || b.ty().IsScalableVector();
+    return TOp(BroadcastTo(std::move(a), lanes, is_scalable),
+               BroadcastTo(std::move(b), lanes, is_scalable), op->loc);
+  }
+
   template <typename T, typename FCompute>
-  PrimExpr AddSubVec(const T *op, FCompute fcompute) {
-    PrimExpr a = this->VisitExpr(op->a);
-    PrimExpr b = this->VisitExpr(op->b);
-    if (a.same_as(op->a) && b.same_as(op->b)) {
-      return GetRef<PrimExpr>(op);
-    } else {
-      int a_lanes = a.dtype().get_lanes_or_vscale_factor();
-      int b_lanes = b.dtype().get_lanes_or_vscale_factor();
-      int lanes = std::max(a_lanes, b_lanes);
-      if (lanes != 1) {
-        const RampNode *b_ramp = b.as<RampNode>();
-        const RampNode *a_ramp = a.as<RampNode>();
-        if (a.dtype().is_scalar() && b_ramp) {
-          return Ramp(
-              fcompute(a, b_ramp->base),
-              fcompute(make_zero(b_ramp->stride.dtype()), b_ramp->stride),
-              b_ramp->lanes);
-        }
-        if (b.dtype().is_scalar() && a_ramp) {
-          return Ramp(fcompute(a_ramp->base, b), a_ramp->stride, a_ramp->lanes);
-        }
-      }
-      bool is_scalable =
-          a.dtype().is_scalable_vector() || b.dtype().is_scalable_vector();
-      return fcompute(BroadcastTo(a, lanes, is_scalable),
-                      BroadcastTo(b, lanes, is_scalable));
+  ffi::UnchangedOr<PrimExpr> AddSubVec(const T *op, FCompute fcompute,
+                                       ffi::InplaceMode inplace_mode) {
+    auto a_res = Mutate(op->a, inplace_mode);
+    bool a_unchanged = a_res.UnchangedOrSameAs(op->a);
+    PrimExpr a = std::move(a_res).ValueOrUnchanged(op->a);
+
+    auto b_res = Mutate(op->b, inplace_mode);
+    bool b_unchanged = b_res.UnchangedOrSameAs(op->b);
+    PrimExpr b = std::move(b_res).ValueOrUnchanged(op->b);
+
+    if (a_unchanged && b_unchanged) {
+      return ffi::Unchanged();
     }
+    int lanes = std::max(GetLanesOrVScaleFactor(a.ty()),
+                         GetLanesOrVScaleFactor(b.ty()));
+    if (lanes != 1) {
+      const prim::RampObj *b_ramp = b.as<prim::RampObj>();
+      const prim::RampObj *a_ramp = a.as<prim::RampObj>();
+      if (a.ty().IsScalar() && b_ramp) {
+        return prim::Ramp(
+            fcompute(a, b_ramp->base),
+            fcompute(MakeZero(b_ramp->stride.ty()), b_ramp->stride),
+            b_ramp->lanes, op->loc);
+      }
+      if (b.ty().IsScalar() && a_ramp) {
+        return prim::Ramp(fcompute(a_ramp->base, b), a_ramp->stride,
+                          a_ramp->lanes, op->loc);
+      }
+    }
+    bool is_scalable = a.ty().IsScalableVector() || b.ty().IsScalableVector();
+    return fcompute(BroadcastTo(std::move(a), lanes, is_scalable),
+                    BroadcastTo(std::move(b), lanes, is_scalable));
   }
+
+  sym::Analyzer analyzer_;
+  prim::ExprDeepEqual deep_equal_;
+  PrimVar var_;
+  PrimExpr var_lanes_;
+  PrimExpr ramp_;
+  bool scalarize_whole_body_{false};
+  bool need_scalarize_{false};
+  std::unordered_map<const VarObj *, PrimExpr> let_binding_;
+  OpAttrMap<bool> op_vectorizable_ =
+      Op::GetAttrMap<bool>(tirx::op_attr::kVectorizable);
+};
+
+/*!
+ * \brief Vectorize expressions and statements over a single loop variable.
+ *
+ * Stack-allocatable wrapper around a heap-allocated VectorizerBase.
+ */
+class Vectorizer {
+public:
+  Vectorizer(const Var &var, const PrimExpr &var_lanes)
+      : impl_(ffi::make_object<VectorizerBase>(var, var_lanes)) {}
+
+  Stmt operator()(const Stmt &stmt) { return VisitStmt(stmt); }
+
+  PrimExpr operator()(const PrimExpr &expr) { return VisitExpr(expr); }
+
+  Stmt VisitStmt(const Stmt &stmt) {
+    return impl_->Mutate(stmt, ffi::InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
+  }
+
+  PrimExpr VisitExpr(const PrimExpr &expr) {
+    return impl_->VisitExprEntry(expr);
+  }
+
+private:
+  ffi::ObjectPtr<VectorizerBase> impl_;
 };
 
 } // namespace tl
 } // namespace tvm
+
+#endif // TVM_TL_TRANSFORM_COMMON_LOOP_VECTORIZATION_UTILS_H_

@@ -4,8 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
-from tvm.tirx.stmt_functor import post_order_visit
+import tvm_tirx
 
 
 def _make_gemm_kernel(M, N, K, block_M, block_N, block_K, in_dtype, out_dtype, accum_dtype):
@@ -209,39 +208,52 @@ def test_sm75_ldmatrix_shared_reads_stay_in_bounds(in_dtype, accum_dtype, block_
         )
     (func,) = kernel.artifact.device_mod.functions.values()
 
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     buffer_sizes = {}
-    ldmatrix_calls = []
+    ldmatrix_calls = 0
 
-    def visit(node):
-        if isinstance(node, tvm.tirx.AttrStmt) and str(node.attr_key) == "thread_extent":
-            analyzer.update(node.node.var, tvm.arith.ConstIntBound(0, int(node.value) - 1))
-        elif isinstance(node, tvm.tirx.For):
-            analyzer.update(
-                node.loop_var,
-                tvm.arith.ConstIntBound(int(node.min), int(node.min) + int(node.extent) - 1),
-            )
-        elif isinstance(node, (tvm.tirx.AllocBuffer, tvm.tirx.DeclBuffer)):
+    def visit(node, constraints):
+        nonlocal ldmatrix_calls
+        if (
+            isinstance(node, tvm_tirx.ir.Bind)
+            and isinstance(node.value, tvm_tirx.ir.Call)
+            and str(getattr(node.value.op, "name", "")) in ("tirx.alloc_tensor", "tirx.decl_tensor")
+        ):
             size = 1
-            for extent in node.buffer.shape:
+            for extent in node.var.ty.shape:
                 size *= int(extent)
-            buffer_sizes[node.buffer.data] = size
-        elif isinstance(node, tvm.tirx.Call) and str(getattr(node.op, "name", "")) == "tl.ptx_ldmatrix":
-            ldmatrix_calls.append(node)
+            buffer_sizes[node.var] = size
+        elif isinstance(node, tvm_tirx.ir.Call) and str(getattr(node.op, "name", "")) == "tl.ptx_ldmatrix":
+            ldmatrix_calls += 1
+            src = node.args[2]
+            op_name = str(src.op.name)
+            assert op_name in ("tirx.address_of", "tirx.ptr_byte_offset", "tirx.tensor_data_ptr"), f"unexpected ldmatrix src: {src}"
+            if op_name == "tirx.address_of":
+                base_load = src.args[0]
+                assert isinstance(base_load, tvm_tirx.ir.TensorLoad) and len(base_load.indices) == 1
+                tensor_var, offset = base_load.source, base_load.indices[0]
+            elif op_name == "tirx.tensor_data_ptr":
+                tensor_var, offset = src.args[0], tvm_tirx.ir.IntImm("int32", 0)
+            else:
+                data, byte_off = src.args[0], src.args[1]
+                tensor_var = (
+                    data.args[0]
+                    if isinstance(data, tvm_tirx.ir.Call) and str(getattr(data.op, "name", "")) == "tirx.tensor_data_ptr"
+                    else data
+                )
+                bits = tensor_var.dtype.bits * tensor_var.dtype.lanes
+                offset = tvm_tirx.prim.floordiv(byte_off, bits // 8) if bits % 8 == 0 else byte_off * (8 // bits)
+            extent = 2 * int(node.args[1])
+            assert tensor_var in buffer_sizes, f"ldmatrix source {tensor_var.name} has no visible allocation"
+            analyzer.sync_constraint_context(constraints)
+            bound = analyzer.const_int_bound(offset)
+            assert bound.min_value >= 0
+            assert bound.max_value + extent <= buffer_sizes[tensor_var], (
+                f"ldmatrix reads past the shared tile: offset up to {bound.max_value} + extent {extent} exceeds {buffer_sizes[tensor_var]} elements"
+            )
 
-    post_order_visit(func.body, visit)
-    assert ldmatrix_calls, "expected ldmatrix lowering for sm_75"
-
-    for call in ldmatrix_calls:
-        src = call.args[2]
-        assert str(src.op.name) == "tirx.tvm_access_ptr"
-        data, offset, extent = src.args[1], src.args[2], int(src.args[3])
-        assert data in buffer_sizes, f"ldmatrix source {data.name} has no visible allocation"
-        bound = analyzer.const_int_bound(offset)
-        assert bound.min_value >= 0
-        assert bound.max_value + extent <= buffer_sizes[data], (
-            f"ldmatrix reads past the shared tile: offset up to {bound.max_value} + extent {extent} exceeds {buffer_sizes[data]} elements"
-        )
+    tvm_tirx.tirx.structural_walk_with_constraint_context(func.body, visit, order="pre")
+    assert ldmatrix_calls > 0, "expected ldmatrix lowering for sm_75"
 
 
 if __name__ == "__main__":

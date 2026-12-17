@@ -14,7 +14,8 @@ dispatch.
 
 from __future__ import annotations
 
-from tvm import tirx
+from tvm_tirx import ir
+from tvm_tirx.ir import Var
 
 from tilelang.language.common import evaluate
 from tilelang.language.reduce_op import (
@@ -22,6 +23,7 @@ from tilelang.language.reduce_op import (
     _legalize_dim,
     reduce as _common_reduce,
 )
+from tilelang.language.tir.op import call_intrin
 from tilelang.language.utils import _normalize_annotations
 from tilelang.utils.language import _get_buffer, is_shared, retrieve_shape, to_buffer_region, to_tile_region
 
@@ -41,8 +43,8 @@ __all__ = [
 
 
 def reduce(
-    buffer: tirx.Buffer,
-    out: tirx.Buffer,
+    buffer: Var,
+    out: Var,
     reduce_type: str,
     dim: int,
     clear: bool,
@@ -57,13 +59,14 @@ def reduce(
     # regions: no fragment exists inside SimdVF to round-trip through.
     if batch < 1:
         raise ValueError(f"batch must be >= 1, got {batch}")
-    out_buffer = to_buffer_region(out).buffer
+    out_buffer = to_buffer_region(out).source
     if reduce_type in ("bitand", "bitor", "bitxor"):
-        buf_dtype = _get_buffer(buffer).dtype
+        buf_dtype = str(_get_buffer(buffer).dtype)
+        out_dtype = str(out_buffer.dtype)
         if not (buf_dtype.startswith(("int", "uint")) or buf_dtype == "bool"):
             raise ValueError(f"reduce_{reduce_type} requires an integer/bool input buffer, got dtype {buf_dtype}")
-        if not (out_buffer.dtype.startswith(("int", "uint")) or out_buffer.dtype == "bool"):
-            raise ValueError(f"reduce_{reduce_type} requires an integer/bool buffer, got dtype {out_buffer.dtype}")
+        if not (out_dtype.startswith(("int", "uint")) or out_dtype == "bool"):
+            raise ValueError(f"reduce_{reduce_type} requires an integer/bool buffer, got dtype {out_dtype}")
     buf_shape = retrieve_shape(buffer)
     out_shape = retrieve_shape(out)
     expected_shapes = [buf_shape[:dim] + buf_shape[dim + 1 :], buf_shape[:dim] + [1] + buf_shape[dim + 1 :]]
@@ -79,9 +82,9 @@ def reduce(
         annotations["batch"] = batch
 
     return evaluate(
-        tirx.call_intrin(
-            "handle",
-            tirx.op.Op.get(_REDUCE_OP_KEY),
+        call_intrin(
+            "void",
+            ir.Op.get(_REDUCE_OP_KEY),
             to_tile_region(buffer, access_type="r"),
             to_tile_region(out, access_type="w"),
             reduce_type,
@@ -92,63 +95,49 @@ def reduce(
     )
 
 
-def reduce_max(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_max(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_max`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "max", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_min(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_min(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_min`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "min", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_sum(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_sum(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_sum`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "sum", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_abssum(buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, batch: int = 1, annotations: dict | None = None) -> None:
+def reduce_abssum(buffer: Var, out: Var, dim: int = -1, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_abssum`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "abssum", dim, True, batch=batch, annotations=annotations)
 
 
-def reduce_absmax(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_absmax(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_absmax`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "absmax", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitand(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitand(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_bitand`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitand", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitor(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitor(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_bitor`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitor", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitxor(
-    buffer: tirx.Buffer, out: tirx.Buffer, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitxor(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_bitxor`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitxor", dim, clear, batch=batch, annotations=annotations)

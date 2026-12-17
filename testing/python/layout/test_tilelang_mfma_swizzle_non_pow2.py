@@ -1,7 +1,7 @@
 import pytest
 
 import tilelang.testing
-from tvm import tirx
+from tvm_tirx import tirx
 
 from tilelang.rocm.intrinsics import make_mfma_swizzle_layout
 
@@ -21,7 +21,7 @@ tilelang.testing.set_random_seed()
     ],
 )
 def test_mfma_swizzle_layout_in_bounds_and_bijective(rows, cols, dtype, vec_size):
-    buf = tirx.decl_buffer((rows, cols), dtype, name="A", scope="shared")
+    buf = tirx.Var("A", tirx.TensorType((rows, cols), dtype, scope="shared"))
     layout = make_mfma_swizzle_layout(buf, vecSize=vec_size)
 
     seen = set()

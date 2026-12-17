@@ -8,7 +8,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx
 
 
 M = N = K = 128
@@ -44,22 +44,21 @@ def shared_alias_gemm():
 
 
 def lower_to_metal(enable_device_compile: bool) -> str:
-    target = tvm.target.Target("metal", tvm.target.Target("llvm"))
-    with target:
-        artifact = tilelang.lower(
-            shared_alias_gemm(),
-            target=target,
-            target_host="llvm",
-            enable_host_codegen=False,
-            enable_device_compile=enable_device_compile,
-        )
+    target = tvm_tirx.target.Target("metal", tvm_tirx.target.Target("llvm"))
+    artifact = tilelang.lower(
+        shared_alias_gemm(),
+        target=target,
+        target_host="llvm",
+        enable_host_codegen=False,
+        enable_device_compile=enable_device_compile,
+    )
     source = artifact.kernel_source
     assert source, f"empty Metal kernel source (enable_device_compile={enable_device_compile})"
     return source
 
 
 def test_both_metal_build_paths_use_type_driven_shared_aliases(monkeypatch):
-    monkeypatch.setenv("TVM_COMPILE_FORCE_FALLBACK", "1")
+    monkeypatch.setenv("TVM_TIRX_COMPILE_FORCE_FALLBACK", "1")
     compiled_source = lower_to_metal(enable_device_compile=True)
     source_only = lower_to_metal(enable_device_compile=False)
 

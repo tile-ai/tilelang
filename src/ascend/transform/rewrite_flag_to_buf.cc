@@ -32,11 +32,16 @@
  * MergeUBAllocations.
  */
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -48,6 +53,9 @@
 #include <vector>
 
 #include "ascend/op/builtin.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/constr_visitor.h"
 
 namespace tvm {
@@ -81,7 +89,7 @@ std::pair<std::string, std::string> SplitHardEvent(const std::string &he) {
   return {"PIPE_" + he.substr(0, pos), "PIPE_" + he.substr(pos + 1)};
 }
 
-std::optional<std::string> GetFlagHardEvent(const CallNode *call) {
+std::optional<std::string> GetFlagHardEvent(const CallObj *call) {
   if (call == nullptr)
     return std::nullopt;
   if (!call->op.same_as(ascend_set_flag()) &&
@@ -89,7 +97,7 @@ std::optional<std::string> GetFlagHardEvent(const CallNode *call) {
     return std::nullopt;
   ICHECK_EQ(call->args.size(), 2u)
       << "RewriteFlagToBuf: set_flag/wait_flag expects 2 args";
-  const auto *he = call->args[0].as<StringImmNode>();
+  const auto *he = call->args[0].as<StringImmObj>();
   ICHECK(he) << "RewriteFlagToBuf: hard_event arg must be a StringImm";
   return std::string(he->value);
 }
@@ -113,18 +121,18 @@ struct BlockAssign {
 
 using EventIdBounds = std::pair<int64_t, int64_t>;
 using FlagCallRanges =
-    std::unordered_map<const CallNode *, std::vector<EventIdBounds>>;
+    std::unordered_map<const CallObj *, std::vector<EventIdBounds>>;
 
 // Populate the complete lexical context so const_int_bound resolves dynamic
 // event_ids through enclosing loops, flat Bind declarations, branch guards,
 // and assumptions.
 EventIdBounds EventIdRange(const ConstrSet &constraints, const std::string &he,
                            const PrimExpr &event_id) {
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
   constraints.Populate(analyzer);
-  arith::ConstIntBound bound = analyzer.const_int_bound(event_id);
-  ICHECK(bound->min_value != arith::ConstIntBound::kNegInf &&
-         bound->max_value != arith::ConstIntBound::kPosInf)
+  sym::ConstIntBound bound = analyzer.ConstIntBound(event_id);
+  ICHECK(bound->min_value != sym::ConstIntBound::kNegInf &&
+         bound->max_value != sym::ConstIntBound::kPosInf)
       << "RewriteFlagToBuf: cannot bound event_id for hard_event '" << he
       << "'";
   ICHECK_GE(bound->min_value, 0)
@@ -139,15 +147,13 @@ class FlagUsageCollector : public ConstrVisitor {
 public:
   std::unordered_map<std::string, std::vector<EventIdBounds>> ranges;
   std::vector<std::string> order; // first-encounter order
-  // Preserve the exact range proven at each call site so Phase B does not
-  // repeat the analysis in a different traversal context.
   FlagCallRanges call_ranges;
-  // Highest buf_id reserved by gemm_l1 + 1 (0 if no gemm_l1 present).
   int64_t reserved_hwm = 0;
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (std::optional<std::string> he = GetFlagHardEvent(op)) {
-      EventIdBounds range = EventIdRange(GetConstrSet(), *he, op->args[1]);
+      EventIdBounds range = EventIdRange(GetConstrSet(), *he,
+                                         op->args[1].as_or_throw<PrimExpr>());
       call_ranges[op].push_back(range);
       auto it = ranges.find(*he);
       if (it == ranges.end()) {
@@ -159,12 +165,12 @@ public:
     } else {
       ReserveGemmL1Bufs(op);
     }
-    ConstrVisitor::VisitExpr_(op);
+    return ConstrVisitor::Visit_(op);
   }
 
 private:
   // gemm_l1 templates internally occupy buf_ids [buf_offset, buf_offset+1].
-  void ReserveGemmL1Bufs(const CallNode *op) {
+  void ReserveGemmL1Bufs(const CallObj *op) {
     int arg_idx;
     if (op->op.same_as(ascend_gemm_l1())) {
       arg_idx = kGemmL1BufOffsetArg;
@@ -175,15 +181,12 @@ private:
     }
     ICHECK_LT(static_cast<size_t>(arg_idx), op->args.size())
         << "RewriteFlagToBuf: gemm_l1 call missing buf_offset arg";
-    const auto *off = op->args[arg_idx].as<IntImmNode>();
+    const auto *off = op->args[arg_idx].as<IntImmObj>();
     ICHECK(off) << "RewriteFlagToBuf: gemm_l1 buf_offset must be a constant";
-    reserved_hwm = std::max(reserved_hwm, off->value + kGemmL1BufSlots);
+    reserved_hwm = std::max(reserved_hwm, IntImmVal(off) + kGemmL1BufSlots);
   }
 };
 
-// Coalesce raw ranges into sync-point blocks: merge only overlapping/contained
-// ranges (a block absorbs its point-priming ids); adjacent-disjoint ranges
-// (e.g. [0,3] and [4,7]) stay as separate sync points.
 std::vector<Block>
 CoalesceBlocks(std::vector<std::pair<int64_t, int64_t>> ranges) {
   std::sort(ranges.begin(), ranges.end());
@@ -198,20 +201,16 @@ CoalesceBlocks(std::vector<std::pair<int64_t, int64_t>> ranges) {
   return blocks;
 }
 
-// 0/1 knapsack (capacity kFlagSlotsPerPair): pick the subset of blocks whose
-// total size is maximal but <= capacity. Returns a keep-flag per block.
 std::vector<bool> KnapsackKeep(const std::vector<Block> &blocks) {
   const int cap = kFlagSlotsPerPair;
   int n = static_cast<int>(blocks.size());
-  // parent[w] = index of the block added to first reach subset-sum w (-1 = the
-  // empty base); prev_sum[w] = the sum before adding it.
   std::vector<int> parent(cap + 1, -2);
   std::vector<int> prev_sum(cap + 1, -1);
   parent[0] = -1;
   for (int i = 0; i < n; ++i) {
     int wi = static_cast<int>(blocks[i].size());
     if (wi > cap)
-      continue; // a block larger than the flag budget can never be kept.
+      continue;
     for (int w = cap; w >= wi; --w) {
       if (parent[w] == -2 && parent[w - wi] != -2) {
         parent[w] = i;
@@ -238,27 +237,31 @@ std::vector<bool> KnapsackKeep(const std::vector<Block> &blocks) {
 // Phase B: rewrite each flag call per its block assignment.
 class FlagToBufRewriter : public StmtExprMutator {
 public:
-  explicit FlagToBufRewriter(
+  FlagToBufRewriter(
       std::unordered_map<std::string, std::vector<BlockAssign>> assign,
       FlagCallRanges call_ranges)
       : assign_(std::move(assign)), call_ranges_(std::move(call_ranges)) {}
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    const auto *call = op->value.as<CallNode>();
+private:
+  using StmtExprMutator::Mutate_;
+
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 ffi::InplaceMode mode) final {
+    const auto *call = op->value.as<CallObj>();
     if (call == nullptr)
-      return StmtExprMutator::VisitStmt_(op);
+      return StmtExprMutator::Mutate_(op, mode);
     bool is_set = call->op.same_as(ascend_set_flag());
     bool is_wait = call->op.same_as(ascend_wait_flag());
     if (!is_set && !is_wait)
-      return StmtExprMutator::VisitStmt_(op);
+      return StmtExprMutator::Mutate_(op, mode);
 
-    const std::string &he = Downcast<StringImm>(call->args[0])->value;
+    const std::string &he = call->args[0].as_or_throw<StringImm>()->value;
     auto it = assign_.find(he);
     // hard_events that fit within 8 flag slots are untouched.
     if (it == assign_.end())
-      return StmtExprMutator::VisitStmt_(op);
+      return StmtExprMutator::Mutate_(op, mode);
 
-    PrimExpr event_id = call->args[1];
+    PrimExpr event_id = call->args[1].as_or_throw<PrimExpr>();
     auto range_it = call_ranges_.find(call);
     ICHECK(range_it != call_ranges_.end())
         << "RewriteFlagToBuf: missing collected range for flag call";
@@ -279,47 +282,51 @@ public:
 
     PrimExpr new_id = b->delta == 0
                           ? event_id
-                          : event_id + IntImm(event_id.dtype(), b->delta);
+                          : event_id + MakeConst(event_id.ty(), b->delta);
 
     if (b->kept) {
       // Stay as a flag, only renumbered into [0,8).
       Op op_id = is_set ? ascend_set_flag() : ascend_wait_flag();
-      return Evaluate(Call(DataType::Handle(), op_id, {StringImm(he), new_id}));
+      return Stmt(Evaluate(Call(call->ty, op_id, {StringImm(he), new_id},
+                                call->attrs, call->ty_args, call->loc),
+                           op->loc));
     }
     // Spill to the mutex pool as a back-to-back asc_lock/asc_unlock pair.
     auto pipes = SplitHardEvent(he);
     std::string pipe = is_set ? pipes.first : pipes.second;
-    int mode = is_set ? 1 : 0;
-    return SeqStmt({MakeBufOp(ascend_get_buf(), pipe, new_id, mode),
-                    MakeBufOp(ascend_rls_buf(), pipe, new_id, mode)});
+    int mode_val = is_set ? 1 : 0;
+    return Stmt(
+        SeqStmt({MakeBufOp(ascend_get_buf(), pipe, new_id, mode_val, op->loc),
+                 MakeBufOp(ascend_rls_buf(), pipe, new_id, mode_val, op->loc)},
+                op->loc));
   }
 
-private:
   static Stmt MakeBufOp(const Op &op, const std::string &pipe,
-                        const PrimExpr &buf_id, int mode) {
+                        const PrimExpr &buf_id, int mode, const Location &loc) {
     return Evaluate(
-        Call(DataType::Handle(), op,
-             {StringImm(pipe), buf_id, IntImm(DataType::Int(32), mode)}));
+        Call(PrimType::Void(), op,
+             {StringImm(pipe), buf_id, IntImm(PrimType::Int(32), mode)},
+             std::nullopt, {}, loc),
+        loc);
   }
 
   std::unordered_map<std::string, std::vector<BlockAssign>> assign_;
   FlagCallRanges call_ranges_;
-  std::unordered_map<const CallNode *, size_t> call_range_indices_;
+  std::unordered_map<const CallObj *, size_t> call_range_indices_;
 };
 
-PrimFunc RewriteFlagToBufFn(PrimFunc f) {
-  FlagUsageCollector collector;
-  collector(f->body);
-  if (collector.order.empty())
+tirx::Function RewriteFlagToBufFn(tirx::Function f) {
+  auto collector = ffi::make_object<FlagUsageCollector>();
+  collector->Visit(f->body);
+  if (collector->order.empty())
     return f;
 
   std::unordered_map<std::string, std::vector<BlockAssign>> assign;
-  // Start spilled buf_id allocation past the slots gemm_l1 already reserves.
-  int mutex_running = static_cast<int>(collector.reserved_hwm);
+  int mutex_running = static_cast<int>(collector->reserved_hwm);
   bool has_spill = false;
   std::ostringstream layout;
-  for (const std::string &he : collector.order) {
-    std::vector<Block> blocks = CoalesceBlocks(collector.ranges[he]);
+  for (const std::string &he : collector->order) {
+    std::vector<Block> blocks = CoalesceBlocks(collector->ranges[he]);
     int64_t total = 0;
     bool already_legal = true;
     for (const auto &b : blocks) {
@@ -327,10 +334,8 @@ PrimFunc RewriteFlagToBufFn(PrimFunc f) {
       already_legal &= b.hi < kFlagSlotsPerPair;
     }
     if (total <= kFlagSlotsPerPair && already_legal)
-      continue; // Already fits in the physical flag namespace.
+      continue;
 
-    // A sparse out-of-range layout that still fits in 8 slots only needs
-    // compaction. Use knapsack selection only when capacity is truly exceeded.
     std::vector<bool> kept = total <= kFlagSlotsPerPair
                                  ? std::vector<bool>(blocks.size(), true)
                                  : KnapsackKeep(blocks);
@@ -359,16 +364,19 @@ PrimFunc RewriteFlagToBufFn(PrimFunc f) {
   }
 
   if (assign.empty())
-    return f; // Nothing needs compaction or spilling.
+    return f;
   if (has_spill) {
     ICHECK_LE(mutex_running, kMaxBufId)
         << "RewriteFlagToBuf: total spilled mutex slots (" << mutex_running
         << ") exceed the shared pool of " << kMaxBufId << "." << layout.str();
   }
 
-  FlagToBufRewriter rewriter(std::move(assign),
-                             std::move(collector.call_ranges));
-  f.CopyOnWrite()->body = rewriter(f->body);
+  auto rewriter = ffi::make_object<FlagToBufRewriter>(
+      std::move(assign), std::move(collector->call_ranges));
+  auto res = rewriter->Mutate(f->body, ffi::InplaceMode::kDisallow);
+  if (!res.UnchangedOrSameAs(f->body)) {
+    f.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+  }
   return f;
 }
 
@@ -377,10 +385,13 @@ PrimFunc RewriteFlagToBufFn(PrimFunc f) {
 using namespace tirx::transform;
 
 tvm::transform::Pass RewriteFlagToBuf() {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    return RewriteFlagToBufFn(f);
+  auto pass_func = [=](tirx::Function f, const IRModule &m,
+                       const PassContext &ctx) {
+    (void)m;
+    (void)ctx;
+    return RewriteFlagToBufFn(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.RewriteFlagToBuf", {});
+  return CreateFunctionPass(pass_func, 0, "tl.RewriteFlagToBuf");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

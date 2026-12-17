@@ -23,11 +23,14 @@
  */
 
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/buffer.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -37,9 +40,13 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
 #include "ascend/op/utils.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/copy.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
@@ -47,51 +54,73 @@ namespace tl {
 using namespace tirx;
 using ffi::Array;
 using ffi::Map;
-using ffi::ObjectRef;
 using ffi::Optional;
 using ffi::String;
 
 namespace {
 
-Call RewriteRegion(const Call &region_call, int split_axis,
+Expr RewriteRegion(const Expr &region_expr, int split_axis,
                    const PrimExpr &offset, const PrimExpr &split_extent) {
-  AccessRegion access = NormalizeToAccessRegion(region_call, kAccessReadWrite);
-  BufferRegion buffer_region = access.region;
-  Array<Range> ranges = buffer_region->region;
+  AccessRegion access = NormalizeToAccessRegion(region_expr, kAccessReadWrite);
+  TensorRegion tensor_region = access.region;
+  TensorVar tensor = tensor_region->source.as_or_throw<TensorVar>();
+  Array<Range> ranges = tensor_region->region;
   ICHECK_GE(split_axis, 0);
   ICHECK_LT(split_axis, static_cast<int>(ranges.size()));
+
+  if (const auto *tr = region_expr.as<TensorRegionObj>()) {
+    Array<Range> new_ranges;
+    new_ranges.reserve(ranges.size());
+    for (size_t dimension = 0; dimension < ranges.size(); ++dimension) {
+      if (static_cast<int>(dimension) == split_axis) {
+        new_ranges.push_back(Range::FromMinExtent(
+            ranges[dimension]->begin + offset, split_extent));
+      } else {
+        new_ranges.push_back(ranges[dimension]);
+      }
+    }
+    return TensorRegion(tensor, std::move(new_ranges), tr->ty, tr->loc);
+  }
+
+  const auto *region_call = region_expr.as<CallObj>();
+  ICHECK(region_call != nullptr);
 
   Array<PrimExpr> indices;
   indices.reserve(ranges.size());
   for (size_t dimension = 0; dimension < ranges.size(); ++dimension) {
-    PrimExpr index = ranges[dimension]->min;
+    PrimExpr index = ranges[dimension]->begin;
     if (static_cast<int>(dimension) == split_axis)
       index = index + offset;
     indices.push_back(index);
   }
 
-  Array<PrimExpr> arguments = {BufferLoad(buffer_region->buffer, indices),
-                               Integer(access.access_mask)};
+  Array<Expr> arguments = {TensorLoad(tensor, indices, region_expr->loc),
+                           IntImm(PrimType::Int(32), access.access_mask)};
   for (size_t dimension = 0; dimension < ranges.size(); ++dimension) {
     arguments.push_back(static_cast<int>(dimension) == split_axis
                             ? split_extent
                             : ranges[dimension]->extent);
   }
-  return Call(DataType::Handle(), region(), arguments, region_call->annotations,
-              region_call->span);
+  return Call(region_call->ty, region(), std::move(arguments),
+              region_call->attrs, region_call->ty_args, region_call->loc);
 }
 
-Map<String, ObjectRef>
-StripDualCopyAnnotations(const Map<String, ObjectRef> &annotations,
-                         bool strip_double) {
-  Map<String, ObjectRef> result;
+Optional<Attrs> StripDualCopyAnnotations(const Optional<Attrs> &attrs,
+                                         bool strip_double) {
+  Map<String, ffi::Any> annotations = GetCallAnnotations(nullptr);
+  if (attrs.has_value()) {
+    if (const auto *dict = attrs.value().as<DictAttrsObj>()) {
+      annotations = dict->dict;
+    }
+  }
+  Map<String, ffi::Any> result;
   for (const auto &[key, value] : annotations) {
     if (key == "dual_dst_ctl" || key == "unit_flag_ctrl" ||
-        (strip_double && key == "double"))
+        key == "has_unit_flag_ctrl" || (strip_double && key == "double"))
       continue;
     result.Set(key, value);
   }
-  return result;
+  return MakeCallAttrs(result);
 }
 
 enum class DualCopyPath {
@@ -154,11 +183,10 @@ void ValidateStaticSplitConstraints(const AscendCopy &copy, DualCopyPath path,
   int dual_control = copy->dual_dst_ctl;
   int source_axis = SplitAxis(copy->src_range, dual_control, path);
   int destination_axis = SplitAxis(copy->dst_range, dual_control, path);
-  const int64_t *source_extent =
-      as_const_int(copy->src_range[source_axis]->extent);
-  const int64_t *destination_extent =
-      as_const_int(copy->dst_range[destination_axis]->extent);
-  if (source_extent == nullptr || destination_extent == nullptr)
+  auto source_extent = AsConstInt(copy->src_range[source_axis]->extent);
+  auto destination_extent =
+      AsConstInt(copy->dst_range[destination_axis]->extent);
+  if (!source_extent.has_value() || !destination_extent.has_value())
     return;
 
   bool source_is_full = path == DualCopyPath::kHardwareL0CToUB ||
@@ -180,124 +208,141 @@ void ValidateStaticSplitConstraints(const AscendCopy &copy, DualCopyPath path,
   }
 }
 
-bool CallNeedsSoftwareSid(const CallNode *op) {
-  if (!IsAscendCopyCall(op) || !op->annotations.Get("dual_dst_ctl").has_value())
+bool CallNeedsSoftwareSid(const CallObj *op) {
+  auto annos = GetCallAnnotations(op);
+  if (!IsAscendCopyCall(op) || !annos.Get("dual_dst_ctl").has_value())
     return false;
 
-  AscendCopy copy(op->args, op->annotations);
+  AscendCopy copy(op->args, annos);
   return IsSoftwareDualCopy(ClassifyDualCopy(copy));
+}
+
+bool IsCthreadLaunch(const RegionStmtObj *op) {
+  if (!op->op.same_as(tirx::launch_thread_op()) || op->args.empty()) {
+    return false;
+  }
+  const auto *tag = op->args[0].as<StringImmObj>();
+  return tag != nullptr && tag->value == "cthread";
+}
+
+bool IsVectorCodeBlock(const RegionStmtObj *op) {
+  return ascend::GetCodeBlockName(op) == "VECTOR";
 }
 
 class UnscopedDualCopyFinder : public StmtExprVisitor {
 public:
   static bool NeedsSid(const Stmt &stmt) {
-    UnscopedDualCopyFinder finder;
-    finder(stmt);
-    return finder.needs_sid_;
+    auto finder = ffi::make_object<UnscopedDualCopyFinder>();
+    finder->Visit(stmt);
+    return finder->needs_sid_;
   }
 
 private:
-  void VisitStmt_(const AttrStmtNode *op) final {
-    const auto *iter_var = op->node.as<IterVarNode>();
-    bool is_cthread = op->attr_key == tirx::attr::thread_extent &&
-                      iter_var != nullptr && iter_var->thread_tag == "cthread";
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    bool is_cthread = IsCthreadLaunch(op);
     if (is_cthread)
       ++cthread_depth_;
-    StmtExprVisitor::VisitStmt_(op);
+    auto res = StmtExprVisitor::Visit_(op);
     if (is_cthread)
       --cthread_depth_;
+    return res;
   }
 
-  void VisitExpr_(const CallNode *op) final {
-    if (cthread_depth_ == 0 && CallNeedsSoftwareSid(op))
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    if (cthread_depth_ == 0 && CallNeedsSoftwareSid(op)) {
       needs_sid_ = true;
-    if (!needs_sid_)
-      StmtExprVisitor::VisitExpr_(op);
+      return std::nullopt;
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
   int cthread_depth_{0};
   bool needs_sid_{false};
 };
 
-class DualCopyRewriter : public StmtMutator {
+class DualCopyRewriter : public StmtExprMutator {
 public:
   explicit DualCopyRewriter(bool allow_root_sid_synthesis)
       : allow_root_sid_synthesis_(allow_root_sid_synthesis) {}
 
 private:
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key != tirx::attr::thread_extent)
-      return StmtMutator::VisitStmt_(op);
-    const auto *iter_var = op->node.as<IterVarNode>();
-    if (iter_var == nullptr || iter_var->thread_tag != "cthread")
-      return StmtMutator::VisitStmt_(op);
+  using StmtExprMutator::Mutate_;
 
-    bool is_unscoped_cthread = vector_block_depth_ == 0;
-    if (is_unscoped_cthread)
-      ++unscoped_cthread_depth_;
-    Optional<Var> outer_sid = sid_;
-    Optional<PrimExpr> outer_sid_extent = sid_extent_;
-    sid_ = iter_var->var;
-    sid_extent_ = op->value;
-    Stmt body = VisitStmt(op->body);
-    sid_ = std::move(outer_sid);
-    sid_extent_ = std::move(outer_sid_extent);
-    if (is_unscoped_cthread)
-      --unscoped_cthread_depth_;
-    if (body.same_as(op->body))
-      return ffi::GetRef<Stmt>(op);
-    return AttrStmt(op->node, op->attr_key, op->value, std::move(body),
-                    op->span);
-  }
-
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    bool is_vector_block = op->name_hint == "VECTOR";
-    if (is_vector_block)
-      ++vector_block_depth_;
-    Stmt result = StmtMutator::VisitStmt_(op);
-    if (is_vector_block)
-      --vector_block_depth_;
-    return result;
-  }
-
-  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
-    Stmt result;
-    if (!allow_root_sid_synthesis_ || op->block->name_hint != "tilelang_root" ||
-        sid_.has_value() ||
-        !UnscopedDualCopyFinder::NeedsSid(ffi::GetRef<Stmt>(op))) {
-      result = StmtMutator::VisitStmt_(op);
-    } else {
-      Var sid("sid", DataType::Int(32));
-      PrimExpr extent = Integer(2);
-      IterVar sid_thread(Range(0, extent), sid, IterVarType::kThreadIndex,
-                         "cthread");
-      sid_ = sid;
-      sid_extent_ = extent;
-      Stmt body = StmtMutator::VisitStmt_(op);
-      sid_ = std::nullopt;
-      sid_extent_ = std::nullopt;
-      result = AttrStmt(sid_thread, tirx::attr::thread_extent, extent,
-                        std::move(body), op->span);
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (IsCthreadLaunch(op)) {
+      ICHECK_GE(op->args.size(), 2U);
+      ICHECK(!op->body_params.empty());
+      bool is_unscoped_cthread = vector_block_depth_ == 0;
+      if (is_unscoped_cthread)
+        ++unscoped_cthread_depth_;
+      Optional<Var> outer_sid = sid_;
+      Optional<PrimExpr> outer_sid_extent = sid_extent_;
+      sid_ = op->body_params[0];
+      sid_extent_ = op->args[1].as_or_throw<PrimExpr>();
+      auto res = StmtExprMutator::Mutate_(op, mode);
+      sid_ = std::move(outer_sid);
+      sid_extent_ = std::move(outer_sid_extent);
+      if (is_unscoped_cthread)
+        --unscoped_cthread_depth_;
+      return res;
     }
 
-    return result;
+    if (IsVectorCodeBlock(op)) {
+      ++vector_block_depth_;
+      auto res = StmtExprMutator::Mutate_(op, mode);
+      --vector_block_depth_;
+      return res;
+    }
+
+    if (allow_root_sid_synthesis_ && tl::IsDeviceMainBlock(op) &&
+        !sid_.has_value() &&
+        UnscopedDualCopyFinder::NeedsSid(ffi::GetRef<Stmt>(op))) {
+      PrimVar sid("sid", PrimType::Int(32));
+      PrimExpr extent = IntImm(PrimType::Int(32), 2);
+      sid_ = sid;
+      sid_extent_ = extent;
+      auto body_res = StmtExprMutator::Mutate_(op, mode);
+      sid_ = std::nullopt;
+      sid_extent_ = std::nullopt;
+      Stmt inner = std::move(body_res).ValueOrUnchanged(ffi::GetRef<Stmt>(op));
+      return Stmt(RegionStmt(tirx::launch_thread_op(),
+                             {StringImm("cthread"), extent}, {sid}, DictAttrs(),
+                             SeqStmt(std::move(inner)), {}, op->loc));
+    }
+
+    return StmtExprMutator::Mutate_(op, mode);
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    Stmt rewritten = StmtMutator::VisitStmt_(op);
-    const auto *evaluate = rewritten.as<EvaluateNode>();
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto rewritten_or = StmtExprMutator::Mutate_(op, mode);
+    Stmt rewritten =
+        std::move(rewritten_or).ValueOrUnchanged(ffi::GetRef<Stmt>(op));
+    const auto *evaluate = rewritten.as<EvaluateObj>();
     ICHECK(evaluate != nullptr);
-    const auto *call_node = evaluate->value.as<CallNode>();
-    if (call_node == nullptr)
-      return rewritten;
+    const auto *call_node = evaluate->value.as<CallObj>();
+    if (call_node == nullptr) {
+      return rewritten.same_as(ffi::GetRef<Stmt>(op))
+                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                 : ffi::UnchangedOr<Stmt>(std::move(rewritten));
+    }
     Call call = ffi::GetRef<Call>(call_node);
 
-    if (!IsAscendCopyCall(call_node))
-      return rewritten;
-    AscendCopy copy(call->args, call->annotations);
+    if (!IsAscendCopyCall(call_node)) {
+      return rewritten.same_as(ffi::GetRef<Stmt>(op))
+                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                 : ffi::UnchangedOr<Stmt>(std::move(rewritten));
+    }
+    auto annos = GetCallAnnotations(call_node);
+    AscendCopy copy(call->args, annos);
     DualCopyPath path = ClassifyDualCopy(copy);
     if (path == DualCopyPath::kNotDualCopy) {
-      return rewritten;
+      return rewritten.same_as(ffi::GetRef<Stmt>(op))
+                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                 : ffi::UnchangedOr<Stmt>(std::move(rewritten));
     }
     TVM_FFI_CHECK(path != DualCopyPath::kUnsupported, ValueError)
         << "RewriteDualCopy supports only L0C->UB and GM->UB dual_copy "
@@ -307,8 +352,11 @@ private:
         << ". Operation: " << call;
 
     ValidateStaticSplitConstraints(copy, path, call);
-    if (path == DualCopyPath::kHardwareL0CToUB)
-      return rewritten;
+    if (path == DualCopyPath::kHardwareL0CToUB) {
+      return rewritten.same_as(ffi::GetRef<Stmt>(op))
+                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                 : ffi::UnchangedOr<Stmt>(std::move(rewritten));
+    }
 
     Var sid = RequireSid(call);
     int dual_control = copy->dual_dst_ctl;
@@ -316,20 +364,29 @@ private:
     int destination_axis = SplitAxis(copy->dst_range, dual_control, path);
     if (path == DualCopyPath::kSoftwareGMToUB) {
       PrimExpr split_extent = copy->dst_range[destination_axis]->extent;
-      Call source = RewriteRegion(Downcast<Call>(call->args[0]), source_axis,
-                                  sid * split_extent, split_extent);
-      return Evaluate(Call(call->dtype, call->op,
-                           {source, Downcast<Call>(call->args[1])},
-                           StripDualCopyAnnotations(call->annotations, false)));
+      PrimExpr sid_expr = sid.as_or_throw<PrimExpr>();
+      if (sid_expr.ty() != split_extent.ty()) {
+        sid_expr = prim::cast(sid_expr, split_extent.ty());
+      }
+      Expr source = RewriteRegion(call->args[0], source_axis,
+                                  sid_expr * split_extent, split_extent);
+      return Stmt(Evaluate(Call(call->ty, call->op, {source, call->args[1]},
+                                StripDualCopyAnnotations(call->attrs, false),
+                                call->ty_args, call->loc),
+                           evaluate->loc));
     }
 
     PrimExpr split_extent = copy->src_range[source_axis]->extent;
-    Call destination =
-        RewriteRegion(Downcast<Call>(call->args[1]), destination_axis,
-                      sid * split_extent, split_extent);
-    return Evaluate(Call(call->dtype, call->op,
-                         {Downcast<Call>(call->args[0]), destination},
-                         StripDualCopyAnnotations(call->annotations, true)));
+    PrimExpr sid_expr = sid.as_or_throw<PrimExpr>();
+    if (sid_expr.ty() != split_extent.ty()) {
+      sid_expr = prim::cast(sid_expr, split_extent.ty());
+    }
+    Expr destination = RewriteRegion(call->args[1], destination_axis,
+                                     sid_expr * split_extent, split_extent);
+    return Stmt(Evaluate(Call(call->ty, call->op, {call->args[0], destination},
+                              StripDualCopyAnnotations(call->attrs, true),
+                              call->ty_args, call->loc),
+                         evaluate->loc));
   }
 
   Var RequireSid(const Call &call) const {
@@ -347,11 +404,11 @@ private:
            "scope and outside a tilelang_root where one can be created. "
            "Operation: "
         << call;
-    const int64_t *extent =
-        sid_extent_.has_value() ? as_const_int(sid_extent_.value()) : nullptr;
-    TVM_FFI_CHECK(extent != nullptr && *extent == 2, ValueError)
+    auto extent = sid_extent_.has_value() ? AsConstInt(sid_extent_.value())
+                                          : std::nullopt;
+    TVM_FFI_CHECK(extent.has_value() && *extent == 2, ValueError)
         << "RewriteDualCopy requires a cthread extent of 2, got "
-        << (sid_extent_.has_value() ? sid_extent_.value() : PrimExpr())
+        << (sid_extent_.has_value() ? sid_extent_.value() : PrimExpr(0))
         << ". Operation: " << call;
     return sid_.value();
   }
@@ -366,16 +423,19 @@ private:
 } // namespace
 
 tvm::transform::Pass RewriteDualCopy() {
-  auto pass_func = [](PrimFunc func, const IRModule &,
+  auto pass_func = [](tirx::Function func, const IRModule &,
                       const tvm::transform::PassContext &pass_context) {
     bool enable_auto_schedule =
-        pass_context->GetConfig<Bool>(kEnableAutoSchedule, Bool(true)).value();
-    func.CopyOnWrite()->body =
-        DualCopyRewriter(enable_auto_schedule)(func->body);
+        pass_context->GetConfig<bool>(kEnableAutoSchedule).value_or(true);
+    auto rewriter = ffi::make_object<DualCopyRewriter>(enable_auto_schedule);
+    auto res = rewriter->Mutate(func->body, ffi::InplaceMode::kDisallow);
+    if (!res.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+    }
     return func;
   };
-  return tirx::transform::CreatePrimFuncPass(pass_func, 0, "tl.RewriteDualCopy",
-                                             {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.RewriteDualCopy");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

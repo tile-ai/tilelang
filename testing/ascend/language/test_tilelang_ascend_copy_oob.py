@@ -4,11 +4,13 @@ import pytest
 import torch
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
-from tvm import tirx
+import tilelang.testing
+import tvm_tirx
+from tvm_tirx import ir
 from testing.ascend._ir import calls, nodes
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("rank", [1, 2], ids=["vector-tail", "matrix-column-tail"])
 def test_dma_tail_roundtrip(rank):
     shape = (80,) if rank == 1 else (4, 80)
@@ -30,6 +32,7 @@ def test_dma_tail_roundtrip(rank):
     torch.testing.assert_close(actual, src)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("mutable_offset", [False, True], ids=["scalar-parameter", "local-variable"])
 def test_opaque_store_tail_preserves_neighboring_storage(mutable_offset):
     @T.prim_func
@@ -52,6 +55,7 @@ def test_opaque_store_tail_preserves_neighboring_storage(mutable_offset):
     torch.testing.assert_close(pool, expected)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("transpose", [False, True], ids=["direct", "transposed-nonsquare-load"])
 def test_gemm_copy_tails_across_all_matrix_axes(transpose):
     m, n, k = 31, 19, 47
@@ -130,24 +134,27 @@ def test_mx_dynamic_k_tail_prepares_each_operand(transpose, k_alloc):
 
     snapshots = {}
 
-    @tvm.ir.instrument.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.AscendInsertOOBPadding", "tl.InsertSync"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(main, target="ascend", enable_device_compile=False)
-    tasks = [node for node in nodes(snapshots["tl.AscendInsertOOBPadding"], tirx.AttrStmt) if node.attr_key == "tl.ascend_task"]
+    tasks = [node for node in nodes(snapshots["tl.AscendInsertOOBPadding"], ir.RegionStmt) if "tl.ascend_task" in node.attrs]
     assert len(tasks) == 2
     for task in tasks:
         (copy,) = calls(task, "tl.tileop.ascend_copy")
         (fill,) = calls(task, "tl.tileop.fill")
-        assert copy.args[1].args[0].buffer.same_as(fill.args[0].args[0].buffer)
+        assert copy.args[1].args[0].source.same_as(fill.args[0].source)
     scheduled = snapshots["tl.InsertSync"]
     assert not [call for call in calls(scheduled, "tl.ascend_pipe_barrier") if call.args[0].value == "PIPE_MTE2"]
     for operation in ("set", "wait"):
         assert [call for call in calls(scheduled, "tl.ascend_" + operation + "_flag") if call.args[0].value == "MTE2_MTE1"]
+
+    if not tilelang.testing.requires_ascend.enabled():
+        pytest.skip("Ascend NPU required")
 
     gen = torch.Generator().manual_seed(3)
     a = (torch.randint(-4, 5, (mn, k_alloc), generator=gen).float() / 8).to(torch.float8_e4m3fn)

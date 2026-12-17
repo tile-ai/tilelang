@@ -6,9 +6,11 @@ from tilelang.cuda.intrinsics.macro.wgmma_macro_generator import (
 )
 from tilelang.cuda.intrinsics.macro.mma_sp_macro_generator import SparseTensorCoreIntrinEmitter
 import tilelang.cuda.language as T
-from tvm import DataType
-from tvm.tirx import PrimExpr, Buffer, Var, BufferRegion, IndexMap, handle_add_byte_offset
+from tvm_tirx.ir import Expr as PrimExpr, TensorRegion, Var
+from tvm_tirx.tirx import IndexMap, handle_add_byte_offset
+from tilelang.language.dtypes import get_tvm_dtype
 from tilelang.utils import is_fragment, is_shared, is_full_region
+from tilelang.utils.language import tensor_access_ptr
 from tilelang.cuda.intrinsics.layout.mma_layout import (
     shared_16x8_to_mma_32x4_layout_sr_a,
     shared_16x16_to_mma_32x8_layout_sr_a,
@@ -94,51 +96,41 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
             f"inst_n must be within [8, 256], got {inst_n} (block_col_warps={self.block_col_warps}, warp_col_tiles={self.warp_col_tiles})"
         )
         # 512 bits per instruction for sparse wgmma
-        inst_k = 512 // DataType(self.a_dtype).bits
+        inst_k = 512 // get_tvm_dtype(self.a_dtype).bits
         self.wgmma_inst_m = inst_m
         self.wgmma_inst_n = inst_n
         self.wgmma_prefix = f"m{inst_m}n{inst_n}k{inst_k}"
 
     # -- Descriptor parameter computation (pure Python, no TIR) --
 
-    def compute_wgmma_a_desc_params(self, A_region: BufferRegion) -> WGMMADescriptorParams:
-        """Compute A descriptor parameters from the A shared buffer region (SS variant).
-
-        A is sparse: its physical (compressed) K extent is ``micro_size_k //
-        SPARSE_FACTOR``, passed as ``micro_size_k`` for the K-atom accounting.
-        Pure-Python helper (no TIR emitted); the returned ``WGMMADescriptorParams``
-        is consumed by ``wgmma_ss()``.
-        """
+    def compute_wgmma_a_desc_params(self, A_region: TensorRegion) -> WGMMADescriptorParams:
+        """Compute A descriptor parameters from the A shared buffer region (SS variant)."""
         assert self.a_shared_layout is not None, "WGMMA sparse A operand has no shared layout to decode"
         return compute_gmma_descriptor(
             self.a_shared_layout,
-            A_region.buffer if isinstance(A_region, BufferRegion) else A_region,
+            A_region.source if isinstance(A_region, TensorRegion) else A_region,
             transposed=self.a_transposed,
             micro_size_k=self.micro_size_k // self.SPARSE_FACTOR,
-            region=list(A_region.region) if isinstance(A_region, BufferRegion) else None,
+            region=list(A_region.region) if isinstance(A_region, TensorRegion) else None,
         )
 
-    def compute_wgmma_b_desc_params(self, B_region: BufferRegion) -> WGMMADescriptorParams:
-        """Compute B descriptor parameters from the B shared buffer region.
-
-        Pure-Python helper (no TIR emitted); the returned ``WGMMADescriptorParams``
-        is consumed by ``wgmma_ss()`` and ``wgmma_rs()``.
-        """
+    def compute_wgmma_b_desc_params(self, B_region: TensorRegion) -> WGMMADescriptorParams:
+        """Compute B descriptor parameters from the B shared buffer region."""
         assert self.b_shared_layout is not None, "WGMMA sparse B operand has no shared layout to decode"
         return compute_gmma_descriptor(
             self.b_shared_layout,
-            B_region.buffer if isinstance(B_region, BufferRegion) else B_region,
+            B_region.source if isinstance(B_region, TensorRegion) else B_region,
             transposed=not self.b_transposed,
             micro_size_k=self.micro_size_k,
-            region=list(B_region.region) if isinstance(B_region, BufferRegion) else None,
+            region=list(B_region.region) if isinstance(B_region, TensorRegion) else None,
         )
 
     def wgmma_ss(
         self,
-        A_region: BufferRegion,
-        E_region: BufferRegion,
-        B_region: BufferRegion,
-        C_region: BufferRegion,
+        A_region: TensorRegion,
+        E_region: TensorRegion,
+        B_region: TensorRegion,
+        C_region: TensorRegion,
         clear_accum: PrimExpr = False,
         wg_wait: int = 0,
     ):
@@ -164,7 +156,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
         a_is_k_major = not self.a_transposed
         b_is_k_major = self.b_transposed
 
-        elems_in_bits = DataType(self.a_dtype).bits
+        elems_in_bits = get_tvm_dtype(self.a_dtype).bits
         elems_in_bytes = elems_in_bits // 8
 
         # Decode each operand's shared layout via the CuTe make_gmma_desc port.
@@ -177,7 +169,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
         a_slice_byte_offset = a_params.slice_byte_offset
         b_slice_byte_offset = b_params.slice_byte_offset
 
-        accum_bits = DataType(accum_dtype).bits
+        accum_bits = get_tvm_dtype(accum_dtype).bits
         accum_regs = ((m_dim // 64) * warp_cols * local_size_out * accum_bits + 31) // 32
 
         # for example, if [n, k] where k is 128, we should split it into 2 atoms
@@ -192,9 +184,9 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
         thread_binding = self.get_thread_binding()
 
-        A_buf = A_region.buffer if isinstance(A_region, BufferRegion) else A_region
-        B_buf = B_region.buffer if isinstance(B_region, BufferRegion) else B_region
-        A_base_ptr = A_buf.access_ptr("r")
+        A_buf = A_region.source if isinstance(A_region, TensorRegion) else A_region
+        B_buf = B_region.source if isinstance(B_region, TensorRegion) else B_region
+        A_base_ptr = tensor_access_ptr(A_buf, "r")
         if not isinstance(a_slice_byte_offset, int):
             a_is_sliced = True
         elif a_slice_byte_offset != 0:
@@ -202,7 +194,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
             A_base_ptr = handle_add_byte_offset(A_base_ptr, a_slice_byte_offset)
         else:
             a_is_sliced = False
-        B_base_ptr = B_buf.access_ptr("r")
+        B_base_ptr = tensor_access_ptr(B_buf, "r")
         if not isinstance(b_slice_byte_offset, int):
             b_is_sliced = True
         elif b_slice_byte_offset != 0:
@@ -211,7 +203,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
         else:
             b_is_sliced = False
         assert is_full_region(C_region), "Fragment output C must be a full region"
-        C_buf = C_region.buffer
+        C_buf = C_region.source
 
         @T.macro
         def _warp_mma(A_base_ptr, B_base_ptr, C_buf):
@@ -302,10 +294,10 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
     def wgmma_rs(
         self,
-        A_region: BufferRegion,
-        E_region: BufferRegion,
-        B_region: BufferRegion,
-        C_region: BufferRegion,
+        A_region: TensorRegion,
+        E_region: TensorRegion,
+        B_region: TensorRegion,
+        C_region: TensorRegion,
         clear_accum: PrimExpr = False,
         wg_wait: int = 0,
     ):
@@ -329,9 +321,9 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
         assert k_dim >= micro_size_k, f"k_dim must be greater than or equal to {micro_size_k}, got k_dim: {k_dim}"
 
-        elems_in_bytes = DataType(self.a_dtype).bits // 8
-        a_bits = DataType(self.a_dtype).bits
-        accum_bits = DataType(accum_dtype).bits
+        elems_in_bytes = get_tvm_dtype(self.a_dtype).bits // 8
+        a_bits = get_tvm_dtype(self.a_dtype).bits
+        accum_bits = get_tvm_dtype(accum_dtype).bits
         a_regs = ((warp_rows * local_size_a * (k_dim // micro_size_k)) * a_bits + 31) // 32
         accum_regs = ((m_dim // 64) * warp_cols * local_size_out * accum_bits + 31) // 32
         b_is_k_major = self.b_transposed
@@ -350,9 +342,9 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
         assert is_full_region(A_region), "Fragment input A must be a full region"
         assert is_full_region(C_region), "Fragment output C must be a full region"
-        A_buf = A_region.buffer
-        B_buf = B_region.buffer if isinstance(B_region, BufferRegion) else B_region
-        B_base_ptr = B_buf.access_ptr("r")
+        A_buf = A_region.source
+        B_buf = B_region.source if isinstance(B_region, TensorRegion) else B_region
+        B_base_ptr = tensor_access_ptr(B_buf, "r")
         if not isinstance(b_slice_byte_offset, int):
             # A dynamic slice. Use `increase_descriptor_offset` to represent the dynamic offset, to share a common base pointer.
             b_is_sliced = True
@@ -363,7 +355,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
         else:
             # Non-sliced.
             b_is_sliced = False
-        C_buf = C_region.buffer
+        C_buf = C_region.source
 
         k_blocks = k_dim // micro_size_k
         e_stage_elems = self.warp_rows * self.local_size_e
@@ -437,7 +429,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
         return _warp_mma(A_buf, B_base_ptr, C_buf)
 
-    def ldmatrix_e(self, E_local_buf: Buffer, E_shared_buf: Buffer, inst_i: PrimExpr, warp_m: PrimExpr, ki: PrimExpr, ki_slot: PrimExpr):
+    def ldmatrix_e(self, E_local_buf: Var, E_shared_buf: Var, inst_i: PrimExpr, warp_m: PrimExpr, ki: PrimExpr, ki_slot: PrimExpr):
         num_inst_m = 4 * self.warp_row_tiles // self.wgmma_inst_m
         micro_size_k = self.micro_size_k
         local_size_e = self.local_size_e
@@ -453,26 +445,26 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
             return i, j
 
         if not ldmatrix_available:
-            if DataType(e_dtype).bits == 8:
-                if DataType(a_dtype).bits == 8:
+            if get_tvm_dtype(e_dtype).bits == 8:
+                if get_tvm_dtype(a_dtype).bits == 8:
                     mma_load_layout = metadata_8bit_load_32x4_to_shared_16x8_layout_8bit
-                elif DataType(a_dtype).bits == 16:
+                elif get_tvm_dtype(a_dtype).bits == 16:
                     mma_load_layout = metadata_8bit_load_32x4_to_shared_16x4_layout_16bit
-                elif DataType(a_dtype).bits == 32:
+                elif get_tvm_dtype(a_dtype).bits == 32:
                     mma_load_layout = metadata_8bit_load_32x4_to_shared_16x4_layout_32bit
                 else:
                     raise ValueError(f"Unsupported a_dtype for e_dtype 8bit: {a_dtype}")
-            elif DataType(e_dtype).bits == 16:
-                if DataType(a_dtype).bits == 8:
+            elif get_tvm_dtype(e_dtype).bits == 16:
+                if get_tvm_dtype(a_dtype).bits == 8:
                     mma_load_layout = metadata_16bit_load_32x2_to_shared_16x4_layout_8bit
-                elif DataType(a_dtype).bits == 16:
+                elif get_tvm_dtype(a_dtype).bits == 16:
                     mma_load_layout = metadata_16bit_load_32x2_to_shared_16x2_layout_16bit
-                elif DataType(a_dtype).bits == 32:
+                elif get_tvm_dtype(a_dtype).bits == 32:
                     mma_load_layout = metadata_16bit_load_32x2_to_shared_16x2_layout_32bit
                 else:
                     raise ValueError(f"Unsupported a_dtype for e_dtype 16bit: {a_dtype}")
-            elif DataType(e_dtype).bits == 32:
-                if DataType(a_dtype).bits == 8:
+            elif get_tvm_dtype(e_dtype).bits == 32:
+                if get_tvm_dtype(a_dtype).bits == 8:
                     mma_load_layout = metadata_32bit_load_32x1_to_shared_16x2_layout_8bit
                 else:
                     raise ValueError(f"Unsupported a_dtype for e_dtype 32bit: {a_dtype}")
@@ -482,10 +474,10 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
         thread_binding = self.get_thread_binding()
 
         E_region = self._legalize_to_buffer_region(E_shared_buf)
-        E_buf = E_region.buffer
-        E_base0 = E_region.region[-2].min
-        E_base1 = E_region.region[-1].min
-        E_other = [r.min for r in E_region.region[:-2]]
+        E_buf = E_region.source
+        E_base0 = E_region.region[-2].begin
+        E_base1 = E_region.region[-1].begin
+        E_other = [r.begin for r in E_region.region[:-2]]
 
         @T.macro
         def _warp_ldmatrix_e(
@@ -509,12 +501,12 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
         return _warp_ldmatrix_e(E_local_buf, E_buf, inst_i, ki, thread_binding)
 
-    def make_mma_load_layout(self, local_buf: Buffer, matrix: str = "A") -> T.Fragment:
+    def make_mma_load_layout(self, local_buf: Var, matrix: str = "A") -> T.Fragment:
         assert matrix == "A", "WGMMA sparse only supports A matrix load layout"
         assert is_fragment(local_buf), f"local_buf must be a fragment, but got {local_buf.scope()}"
 
         dtype = self.a_dtype
-        dtype_bits = DataType(dtype).bits
+        dtype_bits = get_tvm_dtype(dtype).bits
         transposed = self.a_transposed
 
         if dtype_bits == 32:
@@ -565,7 +557,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
 
         return block_fragment
 
-    def make_mma_store_layout(self, local_buf: Buffer) -> T.Fragment:
+    def make_mma_store_layout(self, local_buf: Var) -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
         This layout is used in conjunction with `inverse_mma_store_layout` to

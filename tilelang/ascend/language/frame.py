@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
+
 from tilelang import _ffi_api
-from tvm.ffi import register_object
-from tvm.tirx.script.builder.frame import TIRFrame
+from tvm_ffi import register_object
+from tvm_tirx.script.ir_builder.frame import StmtFrame
 
 __all__ = [
     "Cube",
@@ -20,7 +22,7 @@ __all__ = [
 
 
 @register_object("tl.CubeFrame")
-class CubeFrame(TIRFrame):
+class CubeFrame(StmtFrame):
     """Frame for Cube (AIC) execution region."""
 
     pass
@@ -32,7 +34,7 @@ def Cube() -> CubeFrame:
 
 
 @register_object("tl.VectorFrame")
-class VectorFrame(TIRFrame):
+class VectorFrame(StmtFrame):
     """Frame for Vector (AIV) execution region.
 
     In Mix mode, provides a subblock ID variable via ``as`` binding::
@@ -79,7 +81,7 @@ def _next_vf_source_index(kind: str) -> int:
 
 
 @register_object("tl.SimtVFFrame")
-class SimtVFFrame(TIRFrame):
+class SimtVFFrame(StmtFrame):
     """Frame for SimtVF (SIMT Vector Fixed) region.
 
     The C++ frame generates the ``SIMT_VF`` block and its thread-extent
@@ -143,7 +145,7 @@ def SimtVF(threads: int | list[int] | tuple = 128, latency: int = 0) -> SimtVFFr
 
 
 @register_object("tl.SimdVFFrame")
-class SimdVFFrame(TIRFrame):
+class SimdVFFrame(StmtFrame):
     """Frame for SimdVF (SIMD Vector Fragment) region.
 
     This is a register-level SIMD region without thread dimensions. The C++
@@ -151,29 +153,39 @@ class SimdVFFrame(TIRFrame):
     """
 
     def __enter__(self):
-        if _inside_simdvf[0] == 0:
+        depth = _get_simdvf_depth()
+        if depth == 0:
             from .simd import _reset_default_mask_cache
 
             _reset_default_mask_cache()
-        _inside_simdvf[0] += 1
+        _set_simdvf_depth(depth + 1)
         super().__enter__()
         return self
 
     def __exit__(self, ptype, value, trace):
         super().__exit__(ptype, value, trace)
-        _inside_simdvf[0] -= 1
-        if _inside_simdvf[0] == 0:
+        depth = _get_simdvf_depth() - 1
+        _set_simdvf_depth(depth)
+        if depth == 0:
             from .simd import _reset_default_mask_cache
 
             _reset_default_mask_cache()
 
 
-_inside_simdvf = [0]
+_simdvf_state = threading.local()
+
+
+def _get_simdvf_depth() -> int:
+    return getattr(_simdvf_state, "depth", 0)
+
+
+def _set_simdvf_depth(depth: int) -> None:
+    _simdvf_state.depth = depth
 
 
 def inside_simdvf() -> bool:
-    """Return whether the current builder is inside a SimdVF region."""
-    return _inside_simdvf[0] > 0
+    """Return whether the current thread's builder is inside a SimdVF region."""
+    return _get_simdvf_depth() > 0
 
 
 _SIMDVF_VALID_LANES = (64, 128, 256)

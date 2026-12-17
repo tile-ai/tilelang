@@ -3,10 +3,16 @@
  * \brief Bind the If Stmt to each Stmt in SeqStmt
  */
 
-#include "support/check.h"
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/map.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -16,7 +22,10 @@
 #include "../op/builtin.h"
 #include "../op/operator.h"
 #include "../op/parallel.h"
+#include "../op/utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/bind_utils.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -24,183 +33,220 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
-class IfStmtBindingRewriter : public StmtExprMutator {
+namespace {
+
+SeqStmt AsSeqStmt(const Stmt &stmt, const Location &loc) {
+  if (auto seq = stmt.as<SeqStmt>()) {
+    return seq.value();
+  }
+  return SeqStmt({stmt}, loc);
+}
+
+ffi::Optional<TensorVar> ExtractTensorVarFromExpr(const Expr &expr) {
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return root.value().as<TensorVar>();
+  }
+  return std::nullopt;
+}
+
+class IfStmtAccessCollector : public StmtExprVisitor {
 public:
-  static PrimFunc Substitute(PrimFunc &f, bool inline_replayable_binds) {
-    auto rewriter = IfStmtBindingRewriter(inline_replayable_binds);
-    for (const auto &[_, buffer] : f->buffer_map) {
-      rewriter.buffer_data_to_buffer_.Set(buffer->data, buffer);
-    }
-    f.CopyOnWrite()->body = rewriter(f->body);
-    return f;
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static std::pair<Array<TensorRegion>, Array<TensorRegion>>
+  Collect(const Stmt &stmt) {
+    auto collector = ffi::make_object<IfStmtAccessCollector>();
+    collector->Visit(stmt);
+    return {std::move(collector->reads_), std::move(collector->writes_)};
   }
 
 private:
+  void AddRead(const TensorVar &buffer) {
+    reads_.push_back(FullTensorRegion(buffer));
+  }
+
+  void AddWrite(const TensorVar &buffer) {
+    writes_.push_back(FullTensorRegion(buffer));
+  }
+
+  void AddAccess(const TensorVar &buffer, int access_mask) {
+    if (access_mask & kAccessRead) {
+      AddRead(buffer);
+    }
+    if (access_mask & kAccessWrite) {
+      AddWrite(buffer);
+    }
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      AddWrite(tv.value());
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      AddRead(tv.value());
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    if (auto tile_op = ParseOperator(ffi::GetRef<Call>(op));
+        tile_op.defined()) {
+      if (const auto *parallel = tile_op.as<ParallelOpNode>()) {
+        this->Visit(parallel->GetRoot());
+      } else {
+        AccessRegions access = tile_op->GetAccessRegions();
+        for (const TensorRegion &r : access.reads)
+          reads_.push_back(r);
+        for (const TensorRegion &w : access.writes)
+          writes_.push_back(w);
+      }
+      return StmtExprVisitor::Visit_(op);
+    }
+    if (op->op.same_as(tirx::address_of_op()) && !op->args.empty()) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          AddRead(tv.value());
+        }
+      } else if (auto tv = ExtractTensorVarFromExpr(op->args[0])) {
+        AddRead(tv.value());
+      }
+    } else if (op->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(op->args.size(), 3U);
+      const int access_mask =
+          GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          AddAccess(tv.value(), access_mask);
+        }
+        for (const PrimExpr &index : load->indices) {
+          this->Visit(index);
+        }
+      } else {
+        if (auto tv = ExtractTensorVarFromExpr(op->args[0])) {
+          AddAccess(tv.value(), access_mask);
+        }
+        this->Visit(op->args[0]);
+      }
+      this->Visit(op->args[1]);
+      this->Visit(op->args[2]);
+      return std::nullopt;
+    } else if (op->op.same_as(tirx::masked_load_op()) && !op->args.empty()) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        AddRead(tv.value());
+      }
+    } else if (op->op.same_as(tirx::masked_store_op()) && !op->args.empty()) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        AddWrite(tv.value());
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Array<TensorRegion> reads_;
+  Array<TensorRegion> writes_;
+};
+
+class IfStmtBindingRewriter : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Substitute(tirx::Function f,
+                                   bool inline_replayable_binds) {
+    auto rewriter =
+        ffi::make_object<IfStmtBindingRewriter>(inline_replayable_binds);
+    auto body_res = rewriter->Mutate(f->body, ffi::InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
+    return f;
+  }
+
   explicit IfStmtBindingRewriter(bool inline_replayable_binds)
       : inline_replayable_binds_(inline_replayable_binds) {}
 
-  class IfStmtAccessCollector : public StmtExprVisitor {
-  public:
-    explicit IfStmtAccessCollector(Map<Var, Buffer> buffer_data_to_buffer)
-        : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)) {}
-
-    std::pair<Array<BufferRegion>, Array<BufferRegion>>
-    Collect(const Stmt &stmt) {
-      this->VisitStmt(stmt);
-      return {std::move(reads_), std::move(writes_)};
-    }
-
-  private:
-    void AddRead(const Buffer &buffer) {
-      reads_.push_back(BufferRegion::FullRegion(buffer));
-    }
-
-    void AddWrite(const Buffer &buffer) {
-      writes_.push_back(BufferRegion::FullRegion(buffer));
-    }
-
-    void AddAccess(const Buffer &buffer, int access_mask) {
-      if (access_mask & kAccessRead) {
-        AddRead(buffer);
-      }
-      if (access_mask & kAccessWrite) {
-        AddWrite(buffer);
-      }
-    }
-
-    void VisitStmt_(const BufferStoreNode *op) final {
-      AddWrite(op->buffer);
-      StmtExprVisitor::VisitStmt_(op);
-    }
-
-    void VisitExpr_(const BufferLoadNode *op) final {
-      AddRead(op->buffer);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    void VisitExpr_(const CallNode *op) final {
-      if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
-        if (const auto *parallel = tile_op.as<ParallelOpNode>()) {
-          this->VisitStmt(parallel->GetRoot());
-        } else {
-          AccessRegions access = tile_op->GetAccessRegions();
-          reads_.insert(reads_.end(), access.reads.begin(), access.reads.end());
-          writes_.insert(writes_.end(), access.writes.begin(),
-                         access.writes.end());
-        }
-        StmtExprVisitor::VisitExpr_(op);
-        return;
-      }
-      if (op->op.same_as(builtin::address_of())) {
-        if (const auto *load = op->args[0].as<BufferLoadNode>()) {
-          AddRead(load->buffer);
-        } else if (const auto *var_node = op->args[0].as<VarNode>()) {
-          auto it = buffer_data_to_buffer_.find(GetRef<Var>(var_node));
-          if (it != buffer_data_to_buffer_.end()) {
-            AddRead((*it).second);
-          }
-        }
-      } else if (op->op.same_as(tl::access_ptr())) {
-        ICHECK_EQ(op->args.size(), 3U);
-        const auto *load = op->args[0].as<BufferLoadNode>();
-        ICHECK(load) << "tl.access_ptr base must be a BufferLoad";
-        AddAccess(load->buffer, GetConservativeAccessMask(op->args[2]));
-        for (const PrimExpr &index : load->indices) {
-          this->VisitExpr(index);
-        }
-        if (load->predicate.defined()) {
-          this->VisitExpr(load->predicate.value());
-        }
-        this->VisitExpr(op->args[1]);
-        this->VisitExpr(op->args[2]);
-        return;
-      } else if (op->op.same_as(builtin::tvm_access_ptr())) {
-        if (op->args.size() > 1) {
-          if (const auto *var_node = op->args[1].as<VarNode>()) {
-            auto it = buffer_data_to_buffer_.find(GetRef<Var>(var_node));
-            if (it != buffer_data_to_buffer_.end()) {
-              const int access_mask =
-                  op->args.size() == 5U ? GetConservativeAccessMask(op->args[4])
-                                        : kAccessReadWrite;
-              AddAccess((*it).second, access_mask);
-            }
-          }
-        }
-      }
-      StmtExprVisitor::VisitExpr_(op);
-    }
-
-    Map<Var, Buffer> buffer_data_to_buffer_;
-    Array<BufferRegion> reads_;
-    Array<BufferRegion> writes_;
-  };
-
-  static Stmt MakeSeq(Array<Stmt> seq, Span span = Span()) {
+private:
+  static Stmt MakeSeq(Array<Stmt> seq, Location loc = UnknownLoc()) {
     ICHECK(!seq.empty());
-    return seq.size() == 1 ? seq[0] : SeqStmt(std::move(seq), span);
+    return seq.size() == 1 ? seq[0] : SeqStmt(std::move(seq), loc);
   }
 
-  std::pair<Array<BufferRegion>, Array<BufferRegion>>
-  CollectStmtAccessRegions(const Stmt &stmt) const {
-    IfStmtAccessCollector collector(buffer_data_to_buffer_);
-    return collector.Collect(stmt);
+  static std::pair<Array<TensorRegion>, Array<TensorRegion>>
+  CollectStmtAccessRegions(const Stmt &stmt) {
+    return IfStmtAccessCollector::Collect(stmt);
   }
 
-  BufferSet CollectWriteBuffers(const Array<Stmt> &stmts) const {
+  static BufferSet CollectWriteBuffers(const Array<Stmt> &stmts) {
     BufferSet write_buffers;
     for (const Stmt &stmt : stmts) {
       auto [_, writes] = CollectStmtAccessRegions(stmt);
-      for (const BufferRegion &write : writes) {
-        write_buffers.insert(write->buffer);
+      for (const TensorRegion &write : writes) {
+        if (auto tv = write->source.as<TensorVar>()) {
+          write_buffers.insert(tv.value());
+        }
       }
     }
     return write_buffers;
   }
 
-  bool IsReplayableBindStmt(const Stmt &stmt,
-                            const BufferSet &write_buffers) const {
+  static bool IsReplayableBindStmt(const Stmt &stmt,
+                                   const BufferSet &write_buffers) {
     auto [reads, _] = CollectStmtAccessRegions(stmt);
     return IsReplayableScalarBind(stmt, reads, write_buffers);
   }
 
-  PrimExpr
+  static PrimExpr
   RewriteWithReplayableBinds(const PrimExpr &expr,
-                             const Map<Var, PrimExpr> &replayable_binds) const {
+                             const Map<Var, PrimExpr> &replayable_binds) {
     return replayable_binds.empty() ? expr
-                                    : tirx::Substitute(expr, replayable_binds);
+                                    : SubstituteMap(expr, replayable_binds);
   }
 
-  Stmt
+  static Stmt
   RewriteWithReplayableBinds(const Stmt &stmt,
-                             const Map<Var, PrimExpr> &replayable_binds) const {
+                             const Map<Var, PrimExpr> &replayable_binds) {
     return replayable_binds.empty() ? stmt
-                                    : tirx::Substitute(stmt, replayable_binds);
+                                    : SubstituteMap(stmt, replayable_binds);
   }
 
-  Stmt RewriteBindWithReplayableBinds(
-      const BindNode *bind, const Map<Var, PrimExpr> &replayable_binds) const {
-    PrimExpr value = RewriteWithReplayableBinds(bind->value, replayable_binds);
-    if (value.same_as(bind->value)) {
-      return GetRef<Stmt>(bind);
+  static Stmt
+  RewriteBindWithReplayableBinds(const BindObj *bind,
+                                 const Map<Var, PrimExpr> &replayable_binds) {
+    if (replayable_binds.empty()) {
+      return ffi::GetRef<Stmt>(bind);
     }
-    return Bind(bind->var, value, bind->span);
+    if (auto prim_val = bind->value.as<PrimExpr>()) {
+      PrimExpr value =
+          RewriteWithReplayableBinds(prim_val.value(), replayable_binds);
+      if (value.same_as(prim_val.value())) {
+        return ffi::GetRef<Stmt>(bind);
+      }
+      return Bind(bind->var, std::move(value), bind->loc);
+    }
+    return SubstituteMap(ffi::GetRef<Stmt>(bind), replayable_binds);
   }
 
-  Stmt GuardStmt(const PrimExpr &condition, const Stmt &stmt, Span span) const {
-    return IfThenElse(condition, stmt, Stmt(), span);
+  static Stmt GuardStmt(const PrimExpr &condition, const Stmt &stmt,
+                        const Location &loc) {
+    return If(condition, AsSeqStmt(stmt, loc), std::nullopt, loc);
   }
 
-  Stmt GuardStmts(const Array<Stmt> &stmts, const PrimExpr &condition,
-                  Span span) const {
+  static Stmt GuardStmts(const Array<Stmt> &stmts, const PrimExpr &condition,
+                         const Location &loc) {
     ICHECK(!stmts.empty());
-    if (stmts.size() == 1) {
-      return GuardStmt(condition, stmts[0], span);
+    if (stmts.size() == 1U) {
+      return GuardStmt(condition, stmts[0], loc);
     }
 
     Array<Stmt> guarded_stmts;
     PrimExpr guard_condition = condition;
-    Var condition_snapshot("if_condition", condition.dtype(), span);
-    Stmt condition_bind = Bind(condition_snapshot, condition, span);
+    PrimVar condition_snapshot("if_condition", condition.ty(), loc);
+    Stmt condition_bind = Bind(condition_snapshot, condition, loc);
     auto [condition_reads, _] = CollectStmtAccessRegions(condition_bind);
     const BufferSet write_buffers = CollectWriteBuffers(stmts);
     // Replay a read-only condition when no guarded body can change its inputs.
@@ -211,59 +257,62 @@ private:
       guard_condition = condition_snapshot;
     }
     for (const Stmt &stmt : stmts) {
-      guarded_stmts.push_back(GuardStmt(guard_condition, stmt, span));
+      guarded_stmts.push_back(GuardStmt(guard_condition, stmt, loc));
     }
-    return MakeSeq(std::move(guarded_stmts), span);
+    return MakeSeq(std::move(guarded_stmts), loc);
   }
 
-  Stmt BindIfStmtLegacy(const Stmt &body, const PrimExpr &condition,
-                        Span span) const {
-    if (auto seq_stmt = body.as<SeqStmtNode>()) {
-      Array<Stmt> guarded_bodies;
-      const size_t n = seq_stmt->seq.size();
-      size_t i = 0;
-      for (; i < n && !seq_stmt->seq[i].as<BindNode>(); ++i) {
-        guarded_bodies.push_back(seq_stmt->seq[i]);
-      }
-
-      // A direct Bind is emitted as a C/CUDA declaration. Keep it and the
-      // following statements in one lexical block, matching old LetStmt scope
-      // semantics.
-      if (i < n) {
-        Array<Stmt> bind_scope;
-        for (; i < n; ++i) {
-          bind_scope.push_back(seq_stmt->seq[i]);
-        }
-        guarded_bodies.push_back(MakeSeq(std::move(bind_scope), span));
-      }
-      return GuardStmts(guarded_bodies, condition, span);
+  static Stmt BindIfStmtLegacy(const SeqStmt &body, const PrimExpr &condition,
+                               const Location &loc) {
+    if (body->seq.empty()) {
+      return Evaluate(0, loc);
     }
-    return GuardStmt(condition, body, span);
+    Array<Stmt> guarded_bodies;
+    const size_t n = body->seq.size();
+    size_t i = 0;
+    for (; i < n && body->seq[i].as<BindObj>() == nullptr; ++i) {
+      guarded_bodies.push_back(body->seq[i]);
+    }
+
+    // A direct Bind is emitted as a C/CUDA declaration. Keep it and the
+    // following statements in one lexical block, matching old LetStmt scope
+    // semantics.
+    if (i < n) {
+      Array<Stmt> bind_scope;
+      for (; i < n; ++i) {
+        bind_scope.push_back(body->seq[i]);
+      }
+      guarded_bodies.push_back(MakeSeq(std::move(bind_scope), loc));
+    }
+    return GuardStmts(guarded_bodies, condition, loc);
   }
 
-  Stmt BindIfStmtWithReplayableBindInlining(const Stmt &body,
+  Stmt BindIfStmtWithReplayableBindInlining(const SeqStmt &body,
                                             const PrimExpr &condition,
-                                            Span span) const {
+                                            const Location &loc) const {
     if (!inline_replayable_binds_) {
-      return BindIfStmtLegacy(body, condition, span);
+      return BindIfStmtLegacy(body, condition, loc);
     }
-    auto seq_stmt = body.as<SeqStmtNode>();
-    if (seq_stmt == nullptr) {
-      return GuardStmt(condition, body, span);
+    if (body->seq.empty()) {
+      return Evaluate(0, loc);
+    }
+    if (body->seq.size() == 1U) {
+      return GuardStmt(condition, body->seq[0], loc);
     }
 
-    const BufferSet write_buffers = CollectWriteBuffers(seq_stmt->seq);
+    const BufferSet write_buffers = CollectWriteBuffers(body->seq);
     Map<Var, PrimExpr> replayable_binds;
     Array<Stmt> guarded_bodies;
     Array<Stmt> bind_scope;
     bool in_bind_scope = false;
 
-    for (const Stmt &stmt : seq_stmt->seq) {
+    for (const Stmt &stmt : body->seq) {
       if (!in_bind_scope) {
-        if (const auto *bind = stmt.as<BindNode>()) {
+        if (const auto *bind = stmt.as<BindObj>()) {
           if (IsReplayableBindStmt(stmt, write_buffers)) {
-            replayable_binds.Set(bind->var, RewriteWithReplayableBinds(
-                                                bind->value, replayable_binds));
+            PrimExpr val = bind->value.as_or_throw<PrimExpr>();
+            replayable_binds.Set(
+                bind->var, RewriteWithReplayableBinds(val, replayable_binds));
             continue;
           }
           bind_scope.push_back(
@@ -279,91 +328,52 @@ private:
     }
 
     if (!bind_scope.empty()) {
-      guarded_bodies.push_back(MakeSeq(std::move(bind_scope), span));
+      guarded_bodies.push_back(MakeSeq(std::move(bind_scope), loc));
     }
     if (guarded_bodies.empty()) {
-      return Evaluate(0, span);
+      return Evaluate(0, loc);
     }
-    return GuardStmts(guarded_bodies, condition, span);
+    return GuardStmts(guarded_bodies, condition, loc);
   }
 
-  Stmt VisitStmt_(const IfThenElseNode *op) final {
-    auto condition = VisitExpr(op->condition);
-    auto then_case = VisitStmt(op->then_case);
-    Optional<Stmt> else_case = op->else_case;
-    if (else_case.defined()) {
-      Stmt new_else = VisitStmt(else_case.value());
-      return IfThenElse(condition, then_case, new_else, op->span);
-    }
-    ICHECK(then_case.defined()) << "then_case must be defined";
-    ICHECK(!else_case.defined()) << "else_case must be undefined";
-
-    return BindIfStmtWithReplayableBindInlining(then_case, condition, op->span);
-  }
-
-  Stmt VisitStmt_(const SeqStmtNode *op) final {
-    Array<Stmt> seq;
-    std::vector<std::pair<Var, Optional<Buffer>>> old_bindings;
-
-    auto register_buffer = [&](const Buffer &buffer) {
-      old_bindings.emplace_back(buffer->data,
-                                buffer_data_to_buffer_.Get(buffer->data));
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
-    };
-
-    for (auto stmt : op->seq) {
-      Stmt new_stmt = VisitStmt(stmt);
-      seq.push_back(new_stmt);
-      if (const auto *alloc = new_stmt.as<AllocBufferNode>()) {
-        register_buffer(alloc->buffer);
-      } else if (const auto *decl = new_stmt.as<DeclBufferNode>()) {
-        register_buffer(decl->buffer);
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    PrimExpr condition =
+        Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
+    SeqStmt then_case =
+        Mutate(op->then_case, inplace_mode).ValueOrUnchanged(op->then_case);
+    if (op->else_case.has_value()) {
+      SeqStmt new_else = Mutate(op->else_case.value(), inplace_mode)
+                             .ValueOrUnchanged(op->else_case.value());
+      if (condition.same_as(op->condition) &&
+          then_case.same_as(op->then_case) &&
+          new_else.same_as(op->else_case.value())) {
+        return ffi::Unchanged();
       }
+      return If(std::move(condition), std::move(then_case), std::move(new_else),
+                op->loc);
     }
 
-    for (auto it = old_bindings.rbegin(); it != old_bindings.rend(); ++it) {
-      if (it->second.defined()) {
-        buffer_data_to_buffer_.Set(it->first, it->second.value());
-      } else {
-        buffer_data_to_buffer_.erase(it->first);
-      }
-    }
-    return SeqStmt(std::move(seq), op->span);
+    return BindIfStmtWithReplayableBindInlining(then_case, condition, op->loc);
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    std::vector<std::pair<Var, Optional<Buffer>>> old_bindings;
-    for (const Buffer &buffer : op->alloc_buffers) {
-      old_bindings.emplace_back(buffer->data,
-                                buffer_data_to_buffer_.Get(buffer->data));
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
-    }
-
-    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
-
-    for (auto it = old_bindings.rbegin(); it != old_bindings.rend(); ++it) {
-      if (it->second.defined()) {
-        buffer_data_to_buffer_.Set(it->first, it->second.value());
-      } else {
-        buffer_data_to_buffer_.erase(it->first);
-      }
-    }
-    return block;
-  }
-
-  Map<Var, Buffer> buffer_data_to_buffer_;
   bool inline_replayable_binds_{true};
 };
 
+} // namespace
+
 using namespace tirx::transform;
 tvm::transform::Pass IfStmtBinding() {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
+    (void)m;
     bool inline_replayable_binds =
-        ctx->GetConfig<Bool>(kIfStmtBindingInlineReplayableBinds, Bool(true))
-            .value();
-    return IfStmtBindingRewriter::Substitute(f, inline_replayable_binds);
+        ctx->GetConfig<bool>(kIfStmtBindingInlineReplayableBinds)
+            .value_or(true);
+    return IfStmtBindingRewriter::Substitute(std::move(f),
+                                             inline_replayable_binds);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.IfStmtBinding", {});
+  return CreateFunctionPass(pass_func, 0, "tl.IfStmtBinding");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

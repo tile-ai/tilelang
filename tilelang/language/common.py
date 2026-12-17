@@ -12,12 +12,22 @@ from __future__ import annotations
 # Import the upstream TIR script surface through a target-aware adapter so
 # backend-only parser exports do not leak into the common language manifest.
 from .tir.common import *  # noqa: F401,F403
-from . import overrides as _overrides  # noqa: F401
 
 from .eager import *  # noqa: F401,F403
 from .tir.ir import *  # noqa: F401,F403
 from tilelang.layout import Layout, Fragment, PartialFragment  # noqa: F401
-from .proxy import ptr, make_tensor, make_tensor_from_addr, Buffer, Tensor, StridedTensor, FragmentBuffer, SharedBuffer, LocalBuffer  # noqa: F401
+from .proxy import (
+    ptr,  # noqa: F401
+    make_tensor,  # noqa: F401
+    make_tensor_from_addr,  # noqa: F401
+    match_buffer,  # noqa: F401
+    Buffer,  # noqa: F401
+    Tensor,  # noqa: F401
+    StridedTensor,  # noqa: F401
+    FragmentBuffer,  # noqa: F401
+    SharedBuffer,  # noqa: F401
+    LocalBuffer,  # noqa: F401
+)
 from .loop import (
     Parallel,  # noqa: F401
     Persistent,  # noqa: F401
@@ -58,6 +68,7 @@ from .kernel import (
     get_cluster_extents,  # noqa: F401
 )
 from .allocate import (
+    allocate,  # noqa: F401
     alloc_var,  # noqa: F401
     alloc_local,  # noqa: F401
     alloc_shared,  # noqa: F401
@@ -67,7 +78,6 @@ from .allocate import (
     alloc_reducer,  # noqa: F401
     empty,  # noqa: F401
 )
-from tvm.tirx.script.builder.ir import alloc_buffer as allocate  # noqa: F401
 from .copy_op import (  # noqa: F401
     copy,
     async_copy,
@@ -144,6 +154,7 @@ from .utils import index_to_coordinates  # noqa: F401
 from .symbolics import dynamic, symbolic  # noqa: F401
 from .annotations import (  # noqa: F401
     WSID,
+    annotate_region,
     use_swizzle,
     annotate_layout,
     annotate_safe_value,
@@ -183,9 +194,7 @@ def import_source(source: str | None = None):
     compiler flags for macros that configure those headers. Imports preserve
     visitation order; a trailing newline is optional.
     """
-    from tvm.tirx.script.builder.ir import sblock_attr
-
-    return sblock_attr({"pragma_import_c": source}) if source is not None else None
+    return annotate_region({"pragma_import_c": source}) if source is not None else None
 
 
 # ``__all__`` is the union of the star-imported submodule surfaces (each of
@@ -197,6 +206,7 @@ from .math_intrinsics import COMMON_MATH_INTRINSICS as _MATH_ALL  # noqa: E402
 
 _LOCAL_EXPORTS = (
     "BaseTileScheduler",
+    "Buffer",
     "Fragment",
     "FragmentBuffer",
     "PartialFragment",
@@ -237,6 +247,7 @@ _LOCAL_EXPORTS = (
     "alloc_var",
     "allocate",
     "annotate_layout",
+    "annotate_region",
     "annotate_restrict_buffers",
     "annotate_host_mapped_buffers",
     "annotate_safe_value",
@@ -262,6 +273,7 @@ _LOCAL_EXPORTS = (
     "copy",
     "cummax",
     "cumsum",
+    "dp4a",
     "dynamic",
     "symbolic",
     "empty",
@@ -295,6 +307,7 @@ _LOCAL_EXPORTS = (
     "loop_break",
     "make_tensor",
     "make_tensor_from_addr",
+    "match_buffer",
     "meta_class",
     "reduce",
     "reduce_absmax",

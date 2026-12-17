@@ -1,7 +1,6 @@
 import tilelang.language as T
 from typing import Literal, Callable
-from tvm import DataType
-from tvm.tirx import IndexMap
+from tvm_tirx.tirx import IndexMap
 from tilelang.cuda.intrinsics.layout.utils import get_mma_micro_size
 
 
@@ -36,7 +35,7 @@ def make_mma_load_base_layout(dtype: T.dtype = T.float16, matrix: Literal["A", "
     )
 
     assert matrix in ["A", "B"], "matrix should be either A or B"
-    dtype_bits = DataType(dtype).bits
+    dtype_bits = T.dtype(dtype).bits
     # s represents spatial axis
     # r represents reduction axis
     # sr represents the two dims are spatial + reduction

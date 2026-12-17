@@ -1,6 +1,5 @@
 import math
 import torch
-from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang as tl
 import tilelang.language as T
@@ -212,7 +211,7 @@ def test_matmul():
 
 def test_pointer_table_annotation_lowers_to_int64_buffer():
     program = pointer_table_multi_copy_test(4, 8)
-    src_ptrs = program.buffer_map[program.params[0]]
+    src_ptrs = program.params[0]
 
     assert src_ptrs.dtype == "int64"
     assert [int(dim) for dim in src_ptrs.shape] == [4]
@@ -229,6 +228,16 @@ def test_pointer_table_multi_copy():
 @tilelang.testing.requires_cuda
 def test_pointer_table_grouped_matmul():
     run_pointer_table_grouped_matmul([8, 12, 17], 32, 32, 16, 16, 16)
+
+
+def test_make_tensor_from_addr_reinterprets_mismatched_ptr_type():
+    @T.prim_func
+    def main(addr: T.ptr):
+        with T.Kernel(1, threads=1):
+            view = T.make_tensor_from_addr(addr, (16,), T.float16, storage_scope="shared.dyn")
+            view[0] = T.float16(1.0)
+
+    assert main is not None
 
 
 if __name__ == "__main__":

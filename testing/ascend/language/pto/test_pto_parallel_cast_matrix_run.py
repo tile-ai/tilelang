@@ -29,7 +29,7 @@ if REPO_ROOT not in sys.path:
 
 os.environ["TILELANG_DISABLE_DATA_RACE_CHECK"] = "1"
 
-import torch_npu  # noqa: E402,F401  (import before tilelang/ptodsl)
+torch_npu = pytest.importorskip("torch_npu")  # noqa: E402,F401  (import before tilelang/ptodsl)
 import tilelang  # noqa: E402
 import tilelang.ascend.language as T  # noqa: E402
 
@@ -132,7 +132,7 @@ def _cast_kernel(src, dst, lanes, extent=None):
     storage = _storage_len(src, lanes, n)
 
     @T.prim_func
-    def main(A: T.Buffer((storage,), src), C: T.Buffer((storage,), dst)):
+    def main(A: T.Tensor((storage,), src), C: T.Tensor((storage,), dst)):
         with T.Kernel(1):
             a = T.alloc_shared((storage,), src)
             c = T.alloc_shared((storage,), dst)
@@ -150,7 +150,7 @@ def _consumer_kernel(src, mid, out, lanes):
     storage = _storage_len(src, lanes, n)
 
     @T.prim_func
-    def main(A: T.Buffer((storage,), src), C: T.Buffer((storage,), out)):
+    def main(A: T.Tensor((storage,), src), C: T.Tensor((storage,), out)):
         with T.Kernel(1):
             a = T.alloc_shared((storage,), src)
             c = T.alloc_shared((storage,), out)
@@ -167,7 +167,7 @@ def _scalar_cast_kernel(src, dst, lanes):
     n = lanes
 
     @T.prim_func
-    def main(S: T.Buffer((32,), src), C: T.Buffer((n,), dst)):
+    def main(S: T.Tensor((32,), src), C: T.Tensor((n,), dst)):
         with T.Kernel(1):
             s = T.alloc_shared((32,), src)
             c = T.alloc_shared((n,), dst)
@@ -201,9 +201,9 @@ def _tail_kernel(src, dst, lanes, extent):
 
     @T.prim_func
     def main(
-        A: T.Buffer((storage,), src),
-        S: T.Buffer((storage,), dst),
-        C: T.Buffer((storage,), dst),
+        A: T.Tensor((storage,), src),
+        S: T.Tensor((storage,), dst),
+        C: T.Tensor((storage,), dst),
     ):
         with T.Kernel(1):
             a = T.alloc_shared((storage,), src)
@@ -367,7 +367,7 @@ def test_scalar_integer_runtime_cast(npu, src, dst):
 @pytest.mark.pto
 def test_scalar_integer_literal_cast(npu):
     @T.prim_func
-    def main(C: T.Buffer((128,), "int32")):
+    def main(C: T.Tensor((128,), "int32")):
         with T.Kernel(1):
             c = T.alloc_shared((128,), "int32")
             with T.SimdVF(lanes=128):

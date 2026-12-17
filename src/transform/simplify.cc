@@ -1,792 +1,1090 @@
 /*!
  * \file simplify.cc
- * \brief Statement simplifier based on analyzer and remove useless parameters
- * of TL PrimFunc.
+ * \brief Statement simplifier based on sym::Analyzer and unused parameter
+ *        pruning for TileLang tirx::Function.
  */
 
-#include "support/check.h"
-#include <tvm/ffi/reflection/accessor.h>
-#include <tvm/ir/cast.h>
-#include <tvm/s_tir/utils.h>
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/buffer.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/annotation.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
 
+#include <algorithm>
+#include <functional>
+#include <limits>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
-#include "arith/const_fold.h"
-#include "arith/ir_mutator_with_analyzer.h"
+#include "common/access_ptr_utils.h"
 #include "common/attr.h"
-#include "tir/analysis/control_flow_graph.h"
-#include "tir/analysis/var_use_def_analysis.h"
+#include "common/stmt_attr_utils.h"
+#include "op/tl_ops.h"
+#include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
-using namespace ffi;
-using namespace arith;
 
-struct SimplifyConfigNode : public AttrsNodeReflAdapter<SimplifyConfigNode> {
-  bool transitively_prove_inequalities{};
-  bool propagate_knowns_to_prove_conditional{};
-  bool propagate_knowns_to_simplify_expressions{};
-  bool convert_boolean_to_and_of_ors{};
-  bool apply_constraints_to_boolean_branches{};
+class SimplifyConfigObj : public AttrsObj {
+public:
+  bool transitively_prove_inequalities{false};
+  bool propagate_knowns_to_prove_conditional{false};
+  bool propagate_knowns_to_simplify_expressions{false};
+  bool convert_boolean_to_and_of_ors{false};
+  bool apply_constraints_to_boolean_branches{false};
   bool enable_simplify_let_inline{true};
 
   static void RegisterReflection() {
-    namespace refl = reflection;
-    refl::ObjectDef<SimplifyConfigNode>()
+    namespace refl = ffi::reflection;
+    refl::ObjectDef<SimplifyConfigObj>()
         .def_ro("transitively_prove_inequalities",
-                &SimplifyConfigNode::transitively_prove_inequalities,
+                &SimplifyConfigObj::transitively_prove_inequalities,
                 "If true, simplify conditionals with transitive combinations "
                 "of scoped constraints",
                 refl::DefaultValue(false))
         .def_ro("propagate_knowns_to_prove_conditional",
-                &SimplifyConfigNode::propagate_knowns_to_prove_conditional,
-                "If true, known buffer values are propagated and used to "
+                &SimplifyConfigObj::propagate_knowns_to_prove_conditional,
+                "If true, known tensor values are propagated and used to "
                 "statically prove conditionals",
                 refl::DefaultValue(false))
         .def_ro("propagate_knowns_to_simplify_expressions",
-                &SimplifyConfigNode::propagate_knowns_to_simplify_expressions,
-                "If true, known buffer values are propagated and used to "
-                "replace BufferLoad wherever "
-                "possible",
+                &SimplifyConfigObj::propagate_knowns_to_simplify_expressions,
+                "If true, known tensor values are propagated and used to "
+                "replace TensorLoad wherever possible",
                 refl::DefaultValue(false))
         .def_ro("convert_boolean_to_and_of_ors",
-                &SimplifyConfigNode::convert_boolean_to_and_of_ors,
+                &SimplifyConfigObj::convert_boolean_to_and_of_ors,
                 "If true, simplify conditionals into an AND of ORs",
                 refl::DefaultValue(false))
         .def_ro("apply_constraints_to_boolean_branches",
-                &SimplifyConfigNode::apply_constraints_to_boolean_branches,
-                "If true, simplify each branch of AND/OR under a constraints "
-                "provided by the other "
-                "branch",
+                &SimplifyConfigObj::apply_constraints_to_boolean_branches,
+                "If true, simplify each branch of AND/OR under constraints "
+                "provided by the other branch",
                 refl::DefaultValue(false))
         .def_ro("enable_simplify_let_inline",
-                &SimplifyConfigNode::enable_simplify_let_inline,
-                "If true, inline let statements when possible",
+                &SimplifyConfigObj::enable_simplify_let_inline,
+                "If true, inline bind statements when possible",
                 refl::DefaultValue(true));
   }
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.transform.SimplifyConfig",
-                                    SimplifyConfigNode, BaseAttrsNode);
 
-  RewriteSimplifier::Extension GetEnabledExtensions() const {
-    RewriteSimplifier::Extension flags = RewriteSimplifier::kNone;
-    if (transitively_prove_inequalities) {
-      flags = RewriteSimplifier::Extension(
-          flags | RewriteSimplifier::kTransitivelyProveInequalities);
-    }
-    if (convert_boolean_to_and_of_ors) {
-      flags = RewriteSimplifier::Extension(
-          flags | RewriteSimplifier::kConvertBooleanToAndOfOrs);
-    }
-    if (apply_constraints_to_boolean_branches) {
-      flags = RewriteSimplifier::Extension(
-          flags | RewriteSimplifier::kApplyConstraintsToBooleanBranches);
-    }
-    return flags;
-  }
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.transform.SimplifyConfig",
+                                    SimplifyConfigObj, AttrsObj);
 };
 
-std::unordered_set<const BufferNode *>
-CollectUsedBuffers(const PrimFunc &func) {
-  struct Visitor : StmtExprVisitor {
-    using StmtExprVisitor::VisitExpr_;
-    using StmtExprVisitor::VisitStmt_;
-
-    Visitor(PrimFunc func) : func(std::move(func)) {}
-
-    void VisitExpr_(const CallNode *op) override {
-      for (const auto &arg : op->args) {
-        for (const auto &it : func->buffer_map) {
-          if (Downcast<PrimExpr>(it.second.get()->data).same_as(arg)) {
-            used_in_buffer_def_.insert(it.second.get());
-          }
-        }
-      }
-      StmtExprVisitor::VisitExpr_(op);
-    }
-    void VisitExpr_(const BufferLoadNode *op) override {
-      VisitBuffer(op->buffer);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-    void VisitStmt_(const BufferStoreNode *op) override {
-      VisitBuffer(op->buffer);
-      StmtExprVisitor::VisitStmt_(op);
-    }
-    void VisitStmt_(const SBlockNode *op) override {
-      for (const auto &buffer : op->alloc_buffers) {
-        for (const auto &it : func->buffer_map) {
-          if (it.second.get()->data.same_as(buffer.get()->data)) {
-            used_in_buffer_def_.insert(it.second.get());
-          }
-        }
-      }
-      for (const auto &buffer : op->reads) {
-        for (const auto &it : func->buffer_map) {
-          if (it.second.get()->data.same_as(buffer->buffer.get()->data)) {
-            used_in_buffer_def_.insert(it.second.get());
-          }
-        }
-      }
-      for (const auto &buffer : op->writes) {
-        for (const auto &it : func->buffer_map) {
-          if (it.second.get()->data.same_as(buffer->buffer.get()->data)) {
-            used_in_buffer_def_.insert(it.second.get());
-          }
-        }
-      }
-      StmtExprVisitor::VisitStmt_(op);
-    }
-
-    void VisitBuffer(const Buffer &buf) {
-      // Collect buffers that should remain defined
-      VarUseDefAnalyzer usage(Array<Var>{});
-      usage(buf->data);
-      for (const auto &dim : buf->shape) {
-        usage(dim);
-      }
-      for (const auto &dim : buf->strides) {
-        usage(dim);
-      }
-      usage(buf->elem_offset);
-
-      for (const auto &buffer : usage.buffer_use_count_) {
-        if (buffer.second >= 1) {
-          used_in_buffer_def_.insert(buffer.first);
-        }
-      }
-      for (const auto &buffer : usage.undefined_buffers_) {
-        used_in_buffer_def_.insert(buffer.get());
-      }
-    }
-    PrimFunc func;
-    std::unordered_set<const BufferNode *> used_in_buffer_def_;
-  };
-
-  Visitor visitor(func);
-  visitor(func->body);
-  return visitor.used_in_buffer_def_;
-}
-
-/* \brief Collect variables referenced by buffer definitions. */
-std::unordered_set<const VarNode *>
-CollectVarsUsedInBufferDefinition(const Stmt &stmt) {
-  struct Visitor : StmtExprVisitor {
-    using StmtExprVisitor::VisitExpr_;
-    using StmtExprVisitor::VisitStmt_;
-
-    void VisitExpr_(const BufferLoadNode *op) override {
-      VisitBuffer(op->buffer);
-      StmtExprVisitor::VisitExpr_(op);
-    }
-    void VisitStmt_(const BufferStoreNode *op) override {
-      VisitBuffer(op->buffer);
-      StmtExprVisitor::VisitStmt_(op);
-    }
-
-    void VisitBuffer(const Buffer &buf) {
-      // Collect variables that should remain defined
-      VarUseDefAnalyzer usage(Array<Var>{});
-      usage(buf->data);
-      for (const auto &dim : buf->shape) {
-        usage(dim);
-      }
-      for (const auto &dim : buf->strides) {
-        usage(dim);
-      }
-      usage(buf->elem_offset);
-
-      // Track for use in BindNode mutator
-      for (const auto &var : usage.undefined_) {
-        used_in_buffer_def_.insert(var.get());
-      }
-    }
-    std::unordered_set<const VarNode *> used_in_buffer_def_;
-  };
-
-  Visitor visitor;
-  visitor(stmt);
-  return visitor.used_in_buffer_def_;
-}
+class SimplifyConfig : public Attrs {
+public:
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(SimplifyConfig, Attrs,
+                                                SimplifyConfigObj);
+};
 
 namespace {
 
 struct BindUseInfo {
-  using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
-  VarSet used_vars;
-  VarSet volatile_buffers;
+  std::unordered_set<const VarObj *> used_vars;
+  std::unordered_set<const VarObj *> volatile_vars;
+  std::unordered_map<const VarObj *, const VarObj *> alias_parent;
 };
 
-class BindUseCollector : public StmtExprVisitor {
+const VarObj *ExtractDeclTensorSourceVar(const Expr &expr) {
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return root.value().get();
+  }
+  return nullptr;
+}
+
+void WalkUsedVars(ffi::AnyView node,
+                  std::unordered_set<const VarObj *> *used_vars) {
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      node,
+      [&](const VarObj *var,
+          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+        if (kind != kTVMFFIDefRegionKindNone) {
+          return ffi::WalkResult::Advance();
+        }
+        used_vars->insert(var);
+        return ffi::WalkResult::Skip();
+      },
+      [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
+        VisitDictAttrsWith(
+            op->attrs, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
+            [&](const Var &v) { used_vars->insert(v.get()); });
+        return ffi::WalkResult::Advance();
+      });
+}
+
+bool TouchesVolatileVarInExpr(
+    const Expr &expr, const std::unordered_set<const VarObj *> &volatile_vars) {
+  bool touches = false;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      expr,
+      [&](const VarObj *var,
+          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+        if (kind == kTVMFFIDefRegionKindNone && volatile_vars.count(var)) {
+          touches = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return touches;
+}
+
+BindUseInfo CollectBindUseInfo(const tirx::Function &func) {
+  BindUseInfo info;
+  std::vector<std::pair<const VarObj *, const VarObj *>> decl_alias_edges;
+  VisitDictAttrsWith(
+      func->attrs, [&](const Expr &e) { WalkUsedVars(e, &info.used_vars); },
+      [&](const Var &v) { info.used_vars.insert(v.get()); });
+  WalkUsedVars(func, &info.used_vars);
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      func->body, [&](const BindObj *op) -> ffi::Expected<ffi::WalkResult> {
+        if (const auto *call = op->value.as<CallObj>()) {
+          if (call->op.same_as(tirx::alloc_tensor_op()) &&
+              call->attrs.has_value()) {
+            if (const auto *dict = call->attrs.value().as<DictAttrsObj>()) {
+              if (dict->dict.count(tirx::attr::kVolatile.name)) {
+                info.volatile_vars.insert(op->var.get());
+              }
+            }
+          } else if (call->op.same_as(tirx::decl_tensor_op()) &&
+                     !call->args.empty()) {
+            if (const VarObj *src = ExtractDeclTensorSourceVar(call->args[0])) {
+              decl_alias_edges.emplace_back(op->var.get(), src);
+              info.alias_parent[op->var.get()] = src;
+            }
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (const auto &[alias_var, src_var] : decl_alias_edges) {
+      if (info.volatile_vars.count(src_var) &&
+          info.volatile_vars.insert(alias_var).second) {
+        changed = true;
+      }
+    }
+  }
+  return info;
+}
+
+std::unordered_set<const VarObj *> CollectVarsUsedInBody(const SeqStmt &body) {
+  std::unordered_set<const VarObj *> used;
+  WalkUsedVars(body, &used);
+  return used;
+}
+
+class UnusedBindRemover : public StmtExprMutator {
 public:
-  static BindUseInfo Collect(const PrimFunc &func) {
-    BindUseCollector collector;
-    collector.VisitObject_(func);
-    return std::move(collector.info_);
-  }
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
-private:
-  // IR children and metadata share the same deduplication entry point.
-  void VisitStmt(const Stmt &stmt) final { VisitObject_(stmt); }
-  void VisitExpr(const PrimExpr &expr) final { VisitObject_(expr); }
+  explicit UnusedBindRemover(BindUseInfo uses) : uses_(std::move(uses)) {}
 
-  void VisitExpr_(const VarNode *op) final {
-    info_.used_vars.insert(GetRef<Var>(op));
-    VisitObject_(op->type_annotation);
-  }
+  bool removed() const { return removed_; }
 
-  void VisitStmt_(const BindNode *op) final {
-    // Skip the definition without marking its Var visited: metadata may use it
-    // later.
-    StmtExprVisitor::VisitStmt_(op);
-    VisitObject_(op->var->type_annotation);
-  }
-
-  void VisitStmt_(const AllocBufferNode *op) final {
-    if (op->annotations.count(tirx::attr::kVolatile)) {
-      info_.volatile_buffers.insert(op->buffer->data);
-    }
-    StmtExprVisitor::VisitStmt_(op);
-    VisitObject_(op->annotations);
-  }
-
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tl::attr::volatile_scope) {
-      if (auto var = op->node.as<Var>()) {
-        info_.volatile_buffers.insert(var.value());
-      } else if (auto buffer = op->node.as<Buffer>()) {
-        info_.volatile_buffers.insert(buffer.value()->data);
-      }
-    }
-    StmtExprVisitor::VisitStmt_(op);
-    VisitObject_(op->node);
-  }
-
-  void VisitBufferDef(const Buffer &buffer, bool alloc_data) final {
-    VisitObject_(buffer);
-  }
-
-  void VisitBufferUse(const Buffer &buffer) final {
-    // Liveness must retain references in buffer descriptors even when there is
-    // no explicit DeclBuffer in the body. It does not enforce lexical scope.
-    VisitObject_(buffer);
-  }
-
-  void VisitExpr_(const BufferLoadNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitObject_(op->predicate);
-  }
-
-  void VisitStmt_(const BufferStoreNode *op) final {
-    StmtExprVisitor::VisitStmt_(op);
-    VisitObject_(op->predicate);
-  }
-
-  void VisitStmt_(const ForNode *op) final {
-    StmtExprVisitor::VisitStmt_(op);
-    VisitObject_(op->loop_var);
-    VisitObject_(op->thread_binding);
-    VisitObject_(op->annotations);
-  }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    StmtExprVisitor::VisitStmt_(op);
-    VisitObject_(op->iter_vars);
-    VisitObject_(op->annotations);
-  }
-
-  void VisitExpr_(const CallNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitObject_(op->op);
-    VisitObject_(op->annotations);
-  }
-
-  void VisitExpr_(const CastNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitObject_(op->annotations);
-  }
-
-  void VisitExpr_(const LetNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitObject_(op->var);
-  }
-
-  void VisitExpr_(const ReduceNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitObject_(op->combiner);
-    VisitObject_(op->axis);
-  }
-
-  void VisitExpr_(const ProducerLoadNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitObject_(op->producer);
-  }
-
-  void VisitExpr_(const RampNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitExpr(op->lanes);
-  }
-
-  void VisitExpr_(const BroadcastNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    VisitExpr(op->lanes);
-  }
-
-  // Use ordinary IR visitors for statements and expressions. Reflection is
-  // only needed for containers and metadata objects such as Buffer and Layout.
-  void VisitObject_(const Any &value) {
-    auto obj = value.as<ObjectRef>();
-    if (!obj || !obj->defined() || !visited_.insert(*obj).second) {
-      return;
-    }
-    if (auto expr = obj->as<PrimExpr>()) {
-      StmtExprVisitor::VisitExpr(expr.value());
-    } else if (auto stmt = obj->as<Stmt>()) {
-      StmtExprVisitor::VisitStmt(stmt.value());
-    } else if (auto array = obj->as<ArrayObj>()) {
-      for (const Any &item : *array) {
-        VisitObject_(item);
-      }
-    } else if (auto map = obj->as<MapObj>()) {
-      for (const auto &item : *map) {
-        VisitObject_(item.first);
-        VisitObject_(item.second);
-      }
-    } else {
-      auto visit_field = [&](const TVMFFIFieldInfo *field) {
-        VisitObject_(reflection::FieldGetter(field)(*obj));
-      };
-      reflection::ForEachFieldInfo(TVMFFIGetTypeInfo((*obj)->type_index()),
-                                   visit_field);
-    }
-  }
-
-  BindUseInfo info_;
-  std::unordered_set<ObjectRef, ObjectPtrHash, ObjectPtrEqual> visited_;
-};
-
-class UnusedBindRemover : public StmtMutator {
-public:
-  static PrimFunc Apply(PrimFunc func) {
-    bool removed;
+  static tirx::Function Apply(tirx::Function func) {
+    bool removed = false;
     // Recompute after removing consumers to handle chains and shared nodes.
     do {
-      UnusedBindRemover remover;
-      remover.uses_ = BindUseCollector::Collect(func);
-      func.CopyOnWrite()->body = remover(func->body);
-      removed = remover.removed_;
+      BindUseInfo uses = CollectBindUseInfo(func);
+      auto remover = ffi::make_object<UnusedBindRemover>(std::move(uses));
+      auto body_res = remover->Mutate(func->body, ffi::InplaceMode::kDisallow);
+      if (!body_res.UnchangedOrSameAs(func->body)) {
+        func.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+      }
+      removed = remover->removed();
     } while (removed);
     return func;
   }
 
 private:
   bool CanDiscard_(const PrimExpr &value) const {
-    bool discard = SideEffect(value) <= CallEffectKind::kReadState &&
-                   !UsesVar(value, [&](const VarNode *var) {
-                     return uses_.volatile_buffers.count(GetRef<Var>(var));
-                   });
-    // SideEffect and UsesVar do not visit BufferLoad predicates.
-    PostOrderVisit(value, [&](const ObjectRef &node) {
-      if (const auto *load = node.as<BufferLoadNode>();
-          load && load->predicate) {
-        discard &= CanDiscard_(load->predicate.value());
-      }
-    });
-    return discard;
+    if (SideEffect(value) > CallEffectKind::kReadState) {
+      return false;
+    }
+    if (uses_.volatile_vars.empty()) {
+      return true;
+    }
+    return !TouchesVolatileVarInExpr(value, uses_.volatile_vars);
   }
 
-  Stmt VisitStmt_(const BindNode *op) final {
-    if (!uses_.used_vars.count(op->var) && CanDiscard_(op->value)) {
-      removed_ = true;
-      return Evaluate(Integer(0));
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    // Only discard unused scalar/primitive bindings; preserve tensor
+    // allocations, tensor declarations, and pointer/object bindings.
+    auto prim_val = op->value.as<PrimExpr>();
+    if (!prim_val.has_value()) {
+      return ffi::Unchanged();
     }
-    return GetRef<Stmt>(op);
+    if (!uses_.used_vars.count(op->var.get()) &&
+        CanDiscard_(prim_val.value())) {
+      removed_ = true;
+      return Evaluate(0);
+    }
+    return ffi::Unchanged();
   }
 
   BindUseInfo uses_;
   bool removed_{false};
 };
 
-} // namespace
-
-class SimplifyConfig : public Attrs {
+// TileLang-local post-simplification: sym::Analyzer can prove singleton bounds
+// for floor-div expressions, but does not always rewrite the expression to that
+// singleton constant. Keep this scoped to tl.Simplify so internal lowering
+// passes are not affected by a global arithmetic rewrite.
+class ContextSingletonFloorDivFolder : public StmtExprMutator {
 public:
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(SimplifyConfig, Attrs,
-                                                SimplifyConfigNode);
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit ContextSingletonFloorDivFolder(sym::AnalyzerObj *analyzer)
+      : analyzer_(analyzer) {}
+
+  PrimExpr Fold(const PrimExpr &expr) {
+    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
+  }
+
+private:
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj *op,
+                                     ffi::InplaceMode mode) final {
+    PrimExpr orig = ffi::GetRef<PrimExpr>(op);
+    PrimExpr expr = StmtExprMutator::Mutate_(op, mode).ValueOrUnchanged(orig);
+    expr = analyzer_->Simplify(expr);
+    if (const auto *div = expr.as<prim::FloorDivObj>()) {
+      PrimType dtype = div->ty.as_or_throw<PrimType>();
+      if (IsIntType(dtype) || IsUIntType(dtype)) {
+        // Example: under thread_extent tx in [0, 256) and else(tx < 128),
+        // const_int_bound(tx // 128) is [1, 1], so the div is constant.
+        sym::ConstIntBound bound = analyzer_->const_int_bound(expr);
+        if (bound.defined() && bound->min_value == bound->max_value &&
+            bound->min_value != sym::ConstIntBound::kNegInf &&
+            bound->min_value != sym::ConstIntBound::kPosInf) {
+          return MakeConst(dtype, bound->min_value);
+        }
+      }
+    }
+    return expr.same_as(orig) ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
+                              : ffi::UnchangedOr<PrimExpr>(expr);
+  }
+
+  sym::AnalyzerObj *analyzer_;
 };
-TVM_FFI_STATIC_INIT_BLOCK() { SimplifyConfigNode::RegisterReflection(); }
 
-TVM_REGISTER_PASS_CONFIG_OPTION("tl.Simplify", SimplifyConfig);
-
-class StmtSimplifier : public IRMutatorWithAnalyzer {
+class StmtSimplifier : public StmtExprMutatorWithConstraintContext {
 public:
-  static PrimFunc
-  Apply(PrimFunc func, Analyzer *analyzer,
-        const Optional<SimplifyConfig> &config_opt = std::nullopt,
-        bool simplify_arguments = false) {
-    auto config = config_opt.value_or(AttrsWithDefaultValues<SimplifyConfig>());
-    analyzer->rewrite_simplify.SetEnabledExtensions(
-        config->GetEnabledExtensions());
+  using Parent = StmtExprMutatorWithConstraintContext;
+  using Parent::Mutate;
+  using Parent::Mutate_;
 
-    std::optional<ControlFlowGraph> touch_pattern = std::nullopt;
-    if (config->propagate_knowns_to_prove_conditional ||
-        config->propagate_knowns_to_simplify_expressions) {
-      touch_pattern = ControlFlowGraph(func->body);
+  StmtSimplifier(const sym::ConstraintContext &context, SimplifyConfig config)
+      : Parent(context), config_(std::move(config)) {}
+
+  static tirx::Function
+  Apply(tirx::Function func, const sym::Analyzer &analyzer,
+        const ffi::Optional<SimplifyConfig> &config_opt = std::nullopt,
+        bool simplify_arguments = false) {
+    auto config = config_opt.value_or(
+        tvm::transform::PassConfigWithDefaults<SimplifyConfig>());
+    auto simplifier = ffi::make_object<StmtSimplifier>(
+        analyzer->GetConstraintContext(), std::move(config));
+    return simplifier->Run(std::move(func), simplify_arguments);
+  }
+
+private:
+  tirx::Function Run(tirx::Function func, bool simplify_arguments) {
+    BindUseInfo init_info = CollectBindUseInfo(func);
+    volatile_vars_ = std::move(init_info.volatile_vars);
+    alias_parent_ = std::move(init_info.alias_parent);
+
+    AddParamConstraints(func);
+    auto *n = func.CopyOnWrite();
+
+    // Shared string literals do not enter the primitive analyzer. Inline their
+    // SSA bindings so literal arguments remain constants during lowering.
+    ffi::Map<Var, StringImm> string_bindings;
+    n->body = ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(
+                  std::move(n->body),
+                  [&](const Bind &bind) -> ffi::UnchangedOr<ffi::Any> {
+                    if (!bind.defined())
+                      return ffi::Unchanged();
+                    if (auto value = bind->value.as<StringImm>()) {
+                      string_bindings.Set(bind->var, *value);
+                      return ffi::Any(Evaluate(0));
+                    }
+                    return ffi::Unchanged();
+                  },
+                  [&](const Var &var) -> ffi::UnchangedOr<ffi::Any> {
+                    if (auto value = string_bindings.Get(var))
+                      return ffi::Any(*value);
+                    return ffi::Unchanged();
+                  })
+                  .as_or_throw<SeqStmt>();
+
+    auto body_res = Mutate(n->body, ffi::InplaceMode::kAllow);
+    if (!body_res.UnchangedOrSameAs(n->body)) {
+      n->body = std::move(body_res).ValueUnchecked();
     }
 
-    std::unordered_set<const VarNode *> used_in_buffer_def =
-        CollectVarsUsedInBufferDefinition(func->body);
-    StmtSimplifier simplifier(analyzer, config, std::move(touch_pattern),
-                              std::move(used_in_buffer_def));
-    simplifier.MarkBufferMapShapes(func);
-    func.CopyOnWrite()->body = simplifier(func->body);
     func = UnusedBindRemover::Apply(std::move(func));
 
-    // Optionally remove unused buffer parameters
+    // Optionally prune unused TensorVar parameters while preserving scalar and
+    // non-tensor parameters.
     if (simplify_arguments) {
-      // First get used buffers
-      simplifier.used_buffers_ = CollectUsedBuffers(func);
-
+      std::unordered_set<const VarObj *> used_in_body =
+          CollectVarsUsedInBody(func->body);
       bool param_updated = false;
-      Array<Var> new_params;
-      Map<Var, Buffer> new_buffer_map;
-      // Check whether each buffer is used
-      for (const auto &var : func->params) {
-        if (func->buffer_map.find(var) != func->buffer_map.end()) {
-          if (simplifier.used_buffers_.find(func->buffer_map[var].get()) !=
-              simplifier.used_buffers_.end()) {
+      ffi::Array<Var> new_params;
+      std::unordered_set<const VarObj *> dropped_params;
+
+      for (const Var &var : func->params) {
+        if (var->ty.as<TensorTypeObj>() != nullptr) {
+          if (used_in_body.count(var.get())) {
             new_params.push_back(var);
-            new_buffer_map.Set(var, func->buffer_map[var]);
-          } else if (simplifier.used_in_buffer_def_.find(
-                         func->buffer_map[var]->data.get()) !=
-                     simplifier.used_in_buffer_def_.end()) {
-            new_params.push_back(var);
-            new_buffer_map.Set(var, func->buffer_map[var]);
           } else {
+            dropped_params.insert(var.get());
             param_updated = true;
           }
         } else {
-          // Non-buffer parameters (e.g., scalars) are always retained
+          // Non-tensor parameters (scalars, opaque pointers) are always
+          // retained.
           new_params.push_back(var);
         }
       }
 
       if (param_updated) {
-        return PrimFunc(new_params, func.CopyOnWrite()->body, func->ret_type,
-                        new_buffer_map, func->attrs, func->span);
+        DictAttrs new_attrs = func->attrs;
+        if (auto tags_opt =
+                new_attrs.GetAttr<ffi::Map<Var, ffi::String>>(kDtypeTagsAttr)) {
+          ffi::Map<Var, ffi::String> filtered_tags;
+          for (const auto &[v, tag] : tags_opt.value()) {
+            if (!dropped_params.count(v.get())) {
+              filtered_tags.Set(v, tag);
+            }
+          }
+          auto *dict_node = new_attrs.CopyOnWrite();
+          if (filtered_tags.empty()) {
+            dict_node->dict.erase(kDtypeTagsAttr);
+          } else {
+            dict_node->dict.Set(kDtypeTagsAttr, std::move(filtered_tags));
+          }
+        }
+        return tirx::Function(std::move(new_params), func->body, func->ret_type,
+                              std::move(new_attrs), func->loc);
       }
     }
-    // Either no change to params or argument simplification disabled
+
     return func;
   }
 
-private:
-  // TileLang-local post-simplification: TVM's rewrite simplifier can prove
-  // singleton bounds for floor-div expressions, but does not always rewrite the
-  // expression to that singleton constant.  Keep this scoped to tl.Simplify so
-  // internal lowering passes are not affected by a global arithmetic rewrite.
-  class ContextSingletonFloorDivFolder : public StmtExprMutator {
-  public:
-    explicit ContextSingletonFloorDivFolder(Analyzer *analyzer)
-        : analyzer_(analyzer) {}
-
-    PrimExpr Fold(const PrimExpr &expr) { return VisitExpr(expr); }
-
-  private:
-    using StmtExprMutator::VisitExpr_;
-
-    PrimExpr VisitExpr_(const FloorDivNode *op) final {
-      PrimExpr expr = StmtExprMutator::VisitExpr_(op);
-      expr = analyzer_->Simplify(expr);
-      if (const auto *div = expr.as<FloorDivNode>();
-          div && IsIndexType(div->dtype)) {
-        // Example: under thread_extent tx in [0, 256) and else(tx < 128),
-        // const_int_bound(tx // 128) is [1, 1], so the div is constant.
-        ConstIntBound bound = analyzer_->const_int_bound(expr);
-        if (bound.defined() && bound->min_value == bound->max_value) {
-          return make_const(div->dtype, bound->min_value);
-        }
-      }
-      return expr;
-    }
-
-    Analyzer *analyzer_;
-  };
-
-  explicit StmtSimplifier(
-      Analyzer *analyzer, SimplifyConfig config,
-      std::optional<ControlFlowGraph> touch_pattern,
-      std::unordered_set<const VarNode *> used_in_buffer_def)
-      : IRMutatorWithAnalyzer(analyzer), config_(std::move(config)),
-        touch_pattern_(std::move(touch_pattern)),
-        used_in_buffer_def_(std::move(used_in_buffer_def)) {}
-
-  using Parent = IRMutatorWithAnalyzer;
-  using Parent::VisitExpr_;
-  using Parent::VisitStmt;
-  using Parent::VisitStmt_;
-
-  PrimExpr VisitExpr(const PrimExpr &expr) final {
-    PrimExpr simplified;
-    if (config_->propagate_knowns_to_simplify_expressions) {
-      simplified = touch_pattern_->SimplifyInContext(
-          expr, current_stmt_.value(), analyzer_);
-    } else {
-      simplified = analyzer_->Simplify(expr);
-    }
-
-    ContextSingletonFloorDivFolder folder(analyzer_);
-    PrimExpr folded = folder.Fold(simplified);
-    if (!folded.same_as(simplified)) {
-      // Clean up arithmetic exposed by singleton folding, e.g.
-      // 1 * 64 + i - 64 -> i.
-      return analyzer_->Simplify(folded);
-    }
-    return simplified;
-  }
-
-  Stmt Simplify(Stmt stmt) { return operator()(std::move(stmt)); }
-
-  Stmt VisitStmt(const Stmt &stmt) override {
-    Optional<Stmt> cache = this->current_stmt_;
-    this->current_stmt_ = stmt;
-    Stmt output = Parent::VisitStmt(stmt);
-    this->current_stmt_ = std::move(cache);
-    return output;
-  }
-
-  Stmt VisitStmt_(const ForNode *op) final {
-    if (analyzer_->CanProve(op->extent <= 0)) {
-      // Remove loops with non-positive extent
-      return Evaluate(0);
-    }
-    With<ConstraintContext> ctx1(analyzer_, op->loop_var >= op->min);
-    With<ConstraintContext> ctx2(analyzer_,
-                                 op->loop_var < op->min + op->extent);
-    return Parent::VisitStmt_(op);
-  }
-
-  bool CanInlineBind(const BindNode *op) {
-    if (!config_->enable_simplify_let_inline)
-      return false;
-    if (is_const_number(op->value))
-      return true;
-    if (op->value.as<VarNode>())
-      return true;
-    // Won't face the deep expression explosion problem as in Let expression.
-    // attempt to inline as much as possible if the value integer type(can be
-    // index).
-    if (!op->value.dtype().is_int())
-      return false;
-    return SideEffect(op->value) <= CallEffectKind::kPure;
-  }
-
-  Stmt VisitStmt_(const BindNode *op) override {
-    PrimExpr value = this->VisitExpr(op->value);
-    bool remove_buffer_alias = false;
-    // TileLang emits aliases like `X_shared = buffer[0:128, 0:32]` to annotate
-    // fragment types. TVM currently reinterprets vectorized/shared accesses as
-    // Let-bound BufferLoad/BufferRegion nodes. If these bindings survive, later
-    // passes (Layout rewrite, FlattenBuffer) substitute them with vector lanes
-    // that our layout can't handle. Force-inline (by dropping the let) whenever
-    // the alias spans more than 2 dims or carries vector lanes.
-    auto get_ranges = [&](const PrimExpr &expr) -> Array<Range> {
-      Array<Range> ranges;
-      if (const auto *load = expr.as<BufferLoadNode>()) {
-        for (const PrimExpr &index : load->indices) {
-          if (const auto *ramp = index.as<RampNode>()) {
-            ranges.push_back(Range::FromMinExtent(ramp->base, ramp->lanes));
-          } else {
-            ranges.push_back(Range::FromMinExtent(index, Integer(1)));
-          }
-        }
-      } else if (const auto *region = expr.as<BufferRegionNode>()) {
-        for (const Range &range : region->region) {
-          ranges.push_back(range);
-        }
-      }
-      return ranges;
-    };
-    Array<Range> ranges = get_ranges(value);
-    if (!ranges.empty()) {
-      int non_unit_dims = 0;
-      for (const Range &range : ranges) {
-        PrimExpr extent = analyzer_->Simplify(range->extent);
-        if (is_const_int(extent, 1) || analyzer_->CanProveEqual(extent, 1)) {
-          continue;
-        }
-        ++non_unit_dims;
-        if (non_unit_dims > 1) {
-          remove_buffer_alias = true;
-          break;
-        }
-      }
-    }
-    if (remove_buffer_alias) {
-      return Evaluate(Integer(0));
-    }
-
-    bool can_inline = CanInlineBind(op);
-    if (can_inline) {
-      analyzer_->Bind(op->var, value);
-    } else if (SideEffect(op->value) <= CallEffectKind::kPure) {
-      non_inlined_bindings_.Set(op->var, value);
-    }
-
-    // Defer deletion to UnusedBindRemover: annotations and other metadata may
-    // still reference the variable after its ordinary uses have been inlined.
-    if (value.same_as(op->value)) {
-      return GetRef<Stmt>(op);
-    } else {
-      auto n = this->CopyOnWrite(op);
-      n->value = std::move(value);
-      return Stmt(n);
-    }
-  }
-
-  Stmt VisitStmt_(const IfThenElseNode *op) override {
-    if (Optional<Bool> cond = ProveCondition(op->condition)) {
-      if (cond.value()->value) {
-        return this->VisitStmt(op->then_case);
-      } else if (op->else_case) {
-        return this->VisitStmt(op->else_case.value());
-      } else {
-        return Evaluate(0);
-      }
-    } else {
-      return Parent::VisitStmt_(op);
-    }
-  }
-
-  PrimExpr VisitExpr_(const CallNode *op) override {
-    if (op->op.same_as(builtin::if_then_else())) {
-      if (Optional<Bool> cond = ProveCondition(op->args[0])) {
-        if (cond.value()->value) {
-          return this->VisitExpr(op->args[1]);
-        } else {
-          return this->VisitExpr(op->args[2]);
-        }
-      }
-    }
-    return Parent::VisitExpr_(op);
-  }
-
-  PrimExpr VisitExpr_(const VarNode *op) override {
-    used_vars_.insert(op);
-    return Parent::VisitExpr_(op);
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) override {
-    auto buffer = op->buffer.get();
-    if (used_buffers_.find(buffer) == used_buffers_.end()) {
-      used_buffers_.insert(buffer);
-    }
-    return Parent::VisitExpr_(op);
-  }
-
-  // eliminate useless stores
-  Stmt VisitStmt_(const BufferStoreNode *op) override {
-    BufferStore store = Downcast<BufferStore>(Parent::VisitStmt_(op));
-    if (const BufferLoadNode *load = store->value.as<BufferLoadNode>()) {
-      if (load->buffer->data.same_as(store->buffer->data) &&
-          ArrayDeepEqual(load->indices, store->indices) &&
-          tirx::ExprDeepEqual()(load->buffer->elem_offset,
-                                store->buffer->elem_offset) &&
-          ArrayDeepEqual(load->buffer->shape, store->buffer->shape) &&
-          ArrayDeepEqual(load->buffer->strides, store->buffer->strides)) {
-        return Evaluate(0);
-      }
-    }
-    auto buffer = op->buffer.get();
-    if (used_buffers_.find(buffer) == used_buffers_.end()) {
-      used_buffers_.insert(buffer);
-    }
-    return std::move(store);
-  }
-
-  Stmt VisitStmt_(const AttrStmtNode *op) override {
-    if (op->attr_key == "tl.assume") {
-      PrimExpr condition = this->VisitExpr(Downcast<PrimExpr>(op->node));
-      auto n = CopyOnWrite(op);
-      n->node = std::move(condition);
-      return Parent::VisitStmt_(n.get());
-    }
-    return Parent::VisitStmt_(op);
-  }
-
-private:
-  bool ArrayDeepEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs) {
-    if (lhs.size() != rhs.size()) {
+  static bool IsCacheableKnownValue(const PrimExpr &val) {
+    if (SideEffect(val) > CallEffectKind::kPure) {
       return false;
     }
-    for (size_t i = 0; i < lhs.size(); i++) {
-      if (!tirx::ExprDeepEqual()(lhs[i], rhs[i])) {
+    bool has_tensor_load = false;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        val, [&](const TensorLoadObj *) -> ffi::Expected<ffi::WalkResult> {
+          has_tensor_load = true;
+          return ffi::WalkResult::Interrupt();
+        });
+    return !has_tensor_load;
+  }
+
+  static bool AllConstIntIndices(const ffi::Array<PrimExpr> &indices) {
+    for (const PrimExpr &idx : indices) {
+      if (!AsConstInt(idx).has_value()) {
         return false;
       }
     }
     return true;
   }
 
-  /* \brief Internal utility for checking conditionals
-   *
-   * Uses more aggressive optimization, such as performing additional
-   * inlining and tracking known buffer values.
-   */
-  Optional<Bool> ProveCondition(PrimExpr condition) const {
-    condition = Substitute(condition, non_inlined_bindings_);
-    if (config_->propagate_knowns_to_prove_conditional) {
-      ICHECK(touch_pattern_.has_value());
-      condition = touch_pattern_->SimplifyInContext(
-          condition, current_stmt_.value(), analyzer_);
-    } else {
-      condition = analyzer_->Simplify(condition);
-    }
-    if (const int64_t *as_int = as_const_int(condition)) {
-      return Bool(*as_int);
-    } else {
-      // May have symbolic, need kSymbolicBound level prover.
-      if (analyzer_->CanProve(condition) ||
-          analyzer_->CanProve(condition,
-                              arith::ProofStrength::kSymbolicBound)) {
-        return Bool(true);
+  const VarObj *ResolveAliasRoot(const VarObj *v) const {
+    const VarObj *cur = v;
+    std::unordered_set<const VarObj *> seen;
+    while (cur != nullptr && seen.insert(cur).second) {
+      auto it = alias_parent_.find(cur);
+      if (it == alias_parent_.end()) {
+        break;
       }
+      cur = it->second;
+    }
+    return cur;
+  }
+
+  ffi::Optional<PrimExpr>
+  LookupKnownValue(const VarObj *tv,
+                   const ffi::Array<PrimExpr> &indices) const {
+    auto it = known_values_.find(tv);
+    if (it == known_values_.end()) {
       return std::nullopt;
+    }
+    for (const auto &[known_idx, known_val] : it->second) {
+      if (ArrayDeepEqual(known_idx, indices)) {
+        return known_val;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void InvalidateKnownValuesForRoot(const VarObj *root) {
+    for (auto it = known_values_.begin(); it != known_values_.end();) {
+      if (ResolveAliasRoot(it->first) == root) {
+        it = known_values_.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
 
-  SimplifyConfig config_;
-  std::optional<ControlFlowGraph> touch_pattern_;
+  void RecordKnownStore(const VarObj *dest, const ffi::Array<PrimExpr> &indices,
+                        const PrimExpr &value) {
+    if (!config_->propagate_knowns_to_prove_conditional &&
+        !config_->propagate_knowns_to_simplify_expressions) {
+      return;
+    }
+    const VarObj *root = ResolveAliasRoot(dest);
+    if (volatile_vars_.count(dest) || volatile_vars_.count(root)) {
+      InvalidateKnownValuesForRoot(root);
+      return;
+    }
+    if (!AllConstIntIndices(indices)) {
+      InvalidateKnownValuesForRoot(root);
+      return;
+    }
+    // Invalidate other aliases sharing the same root, and update exact index on
+    // dest.
+    for (auto it = known_values_.begin(); it != known_values_.end();) {
+      if (it->first != dest && ResolveAliasRoot(it->first) == root) {
+        it = known_values_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto &entries = known_values_[dest];
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [&](const auto &entry) {
+                                   return ArrayDeepEqual(entry.first, indices);
+                                 }),
+                  entries.end());
+    if (IsCacheableKnownValue(value)) {
+      entries.emplace_back(indices, value);
+    }
+  }
 
-  Map<Var, PrimExpr> non_inlined_bindings_;
-  Optional<Stmt> current_stmt_{std::nullopt};
-  std::unordered_set<const VarNode *> used_in_buffer_def_;
-  std::unordered_set<const VarNode *> used_vars_;
-  std::unordered_set<const BufferNode *> used_buffers_;
+  using KnownValueMap = std::unordered_map<
+      const VarObj *, std::vector<std::pair<ffi::Array<PrimExpr>, PrimExpr>>>;
+
+  static KnownValueMap IntersectKnownValues(const KnownValueMap &lhs,
+                                            const KnownValueMap &rhs) {
+    KnownValueMap out;
+    for (const auto &[var, lhs_entries] : lhs) {
+      auto rit = rhs.find(var);
+      if (rit == rhs.end())
+        continue;
+      std::vector<std::pair<ffi::Array<PrimExpr>, PrimExpr>> common;
+      for (const auto &[lidx, lval] : lhs_entries) {
+        for (const auto &[ridx, rval] : rit->second) {
+          if (ArrayDeepEqual(lidx, ridx) && prim::ExprDeepEqual()(lval, rval)) {
+            common.emplace_back(lidx, lval);
+            break;
+          }
+        }
+      }
+      if (!common.empty()) {
+        out.emplace(var, std::move(common));
+      }
+    }
+    return out;
+  }
+
+  PrimExpr SubstituteKnownTensorLoads(const PrimExpr &expr) const {
+    if (known_values_.empty()) {
+      return expr;
+    }
+    return ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(
+               expr,
+               [this](const TensorLoad &load) -> ffi::UnchangedOr<ffi::Any> {
+                 if (const auto *tv = load->source.as<VarObj>()) {
+                   if (auto repl = LookupKnownValue(tv, load->indices)) {
+                     return ffi::Any(*repl);
+                   }
+                 }
+                 return ffi::Unchanged();
+               })
+        .as_or_throw<PrimExpr>();
+  }
+
+  static PrimExpr NegateCondition(const PrimExpr &condition) {
+    if (condition.ty().MatchesCode(DLDataTypeCode::kDLBool)) {
+      return prim::Not(condition);
+    }
+    return condition == MakeZero(condition.ty());
+  }
+
+  PrimExpr DistributeOrOverAnd(const PrimExpr &lhs, const PrimExpr &rhs,
+                               const Location &loc) {
+    if (const auto *and_lhs = lhs.as<prim::AndObj>()) {
+      return prim::And(DistributeOrOverAnd(and_lhs->a, rhs, loc),
+                       DistributeOrOverAnd(and_lhs->b, rhs, loc), loc);
+    }
+    if (const auto *and_rhs = rhs.as<prim::AndObj>()) {
+      return prim::And(DistributeOrOverAnd(lhs, and_rhs->a, loc),
+                       DistributeOrOverAnd(lhs, and_rhs->b, loc), loc);
+    }
+    return prim::Or(lhs, rhs, loc);
+  }
+
+  bool CanInlineBind(const BindObj *op) const {
+    if (!config_->enable_simplify_let_inline) {
+      return false;
+    }
+    auto prim_val = op->value.as<PrimExpr>();
+    if (!prim_val.has_value()) {
+      return false;
+    }
+    const PrimExpr &val = prim_val.value();
+    if (val.as<IntImmObj>() != nullptr || val.as<FloatImmObj>() != nullptr) {
+      return true;
+    }
+    if (val.as<VarObj>() != nullptr) {
+      return true;
+    }
+    if (!IsIntType(val.ty())) {
+      return false;
+    }
+    return SideEffect(val) <= CallEffectKind::kPure;
+  }
+
+  PrimExpr SimplifyPrimExpr(const PrimExpr &expr) {
+    PrimExpr cur = expr;
+    if (config_->propagate_knowns_to_simplify_expressions &&
+        !known_values_.empty()) {
+      cur = SubstituteKnownTensorLoads(cur);
+    }
+    sym::AnalyzerObj *ana = GetSyncedAnalyzer();
+    PrimExpr simplified = ana->Simplify(cur);
+    if (simplified.as<IntImmObj>() || simplified.as<FloatImmObj>() ||
+        simplified.as<VarObj>()) {
+      return simplified;
+    }
+    if (tl::ContainsNode<prim::FloorDivObj>(simplified)) {
+      auto folder = ffi::make_object<ContextSingletonFloorDivFolder>(ana);
+      PrimExpr folded = folder->Fold(simplified);
+      if (!folded.same_as(simplified)) {
+        // Clean up arithmetic exposed by singleton folding, e.g.
+        // 1 * 64 + i - 64 -> i.
+        simplified = ana->Simplify(folded);
+      }
+    }
+    return simplified;
+  }
+
+  ffi::UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
+                                    ffi::InplaceMode inplace_mode) final {
+    if (input.as<TensorType>()) {
+      return ffi::Unchanged();
+    }
+    if (def_region_kind() != kTVMFFIDefRegionKindNone && input.as<Var>()) {
+      return Parent::Mutate(input, inplace_mode);
+    }
+    // Preserve structural hooks for assume_always (records scope-wide premise)
+    // and dispatch if_then_else through Mutate_(const CallObj*) for branch
+    // pruning and branch-scoped constraints.
+    if (auto call = input.as<Call>()) {
+      if (call.value()->op.same_as(tirx::assume_always_op()) ||
+          call.value()->op.same_as(prim::if_then_else_op())) {
+        return Parent::Mutate(input, inplace_mode);
+      }
+    }
+    if ((config_->apply_constraints_to_boolean_branches ||
+         config_->convert_boolean_to_and_of_ors) &&
+        (input.as<prim::AndObj>() || input.as<prim::OrObj>())) {
+      return Parent::Mutate(input, inplace_mode);
+    }
+    if (auto expr = input.as<PrimExpr>()) {
+      PrimExpr simplified = SimplifyPrimExpr(*expr);
+      if (simplified.same_as(*expr))
+        return ffi::Unchanged();
+      return simplified;
+    }
+    return Parent::Mutate(input, inplace_mode);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::AndObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr lhs = Mutate(op->a, inplace_mode).ValueOrUnchanged(op->a);
+    PrimExpr rhs = op->b;
+    if (config_->apply_constraints_to_boolean_branches) {
+      rhs = WithConstraintScope([&]() -> ffi::Expected<PrimExpr> {
+              if (lhs.ty().IsScalar() &&
+                  SideEffect(lhs) <= CallEffectKind::kPure) {
+                AppendConstraint(sym::PredicateConstraint(lhs));
+              }
+              return Mutate(op->b, inplace_mode).ValueOrUnchanged(op->b);
+            }).value();
+      lhs = WithConstraintScope([&]() -> ffi::Expected<PrimExpr> {
+              if (rhs.ty().IsScalar() &&
+                  SideEffect(rhs) <= CallEffectKind::kPure) {
+                AppendConstraint(sym::PredicateConstraint(rhs));
+              }
+              return Mutate(lhs, inplace_mode).ValueOrUnchanged(lhs);
+            }).value();
+    } else {
+      rhs = Mutate(op->b, inplace_mode).ValueOrUnchanged(op->b);
+    }
+    PrimExpr res = SimplifyPrimExpr(lhs && rhs);
+    if (res.same_as(ffi::GetRef<PrimExpr>(op))) {
+      return ffi::Unchanged();
+    }
+    return res;
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::OrObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
+    PrimExpr lhs = Mutate(op->a, inplace_mode).ValueOrUnchanged(op->a);
+    PrimExpr rhs = op->b;
+    if (config_->apply_constraints_to_boolean_branches) {
+      rhs =
+          WithConstraintScope([&]() -> ffi::Expected<PrimExpr> {
+            if (lhs.ty().IsScalar() &&
+                SideEffect(lhs) <= CallEffectKind::kPure) {
+              AppendConstraint(sym::PredicateConstraint(NegateCondition(lhs)));
+            }
+            return Mutate(op->b, inplace_mode).ValueOrUnchanged(op->b);
+          }).value();
+      lhs =
+          WithConstraintScope([&]() -> ffi::Expected<PrimExpr> {
+            if (rhs.ty().IsScalar() &&
+                SideEffect(rhs) <= CallEffectKind::kPure) {
+              AppendConstraint(sym::PredicateConstraint(NegateCondition(rhs)));
+            }
+            return Mutate(lhs, inplace_mode).ValueOrUnchanged(lhs);
+          }).value();
+    } else {
+      rhs = Mutate(op->b, inplace_mode).ValueOrUnchanged(op->b);
+    }
+    PrimExpr res = SimplifyPrimExpr(lhs || rhs);
+    if (config_->convert_boolean_to_and_of_ors) {
+      if (const auto *or_node = res.as<prim::OrObj>()) {
+        res = DistributeOrOverAnd(or_node->a, or_node->b, or_node->loc);
+      }
+    }
+    if (res.same_as(ffi::GetRef<PrimExpr>(op))) {
+      return ffi::Unchanged();
+    }
+    return res;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    auto is_noop = [](const Stmt &s) {
+      if (const auto *eval = s.as<EvaluateObj>()) {
+        if (const auto *imm = eval->value.as<IntImmObj>()) {
+          return imm->value == 0;
+        }
+      }
+      return false;
+    };
+    std::function<void(const Stmt &)> record_stmt = [&](const Stmt &stmt) {
+      if (const auto *bind = stmt.as<BindObj>()) {
+        if (CanInlineBind(bind)) {
+          if (auto rhs = bind->value.as<PrimExpr>()) {
+            AppendConstraint(sym::BindingConstraint(bind->var, rhs.value()));
+          }
+        }
+      } else if (const auto *assertion = stmt.as<AssertStmtObj>()) {
+        if (SideEffect(assertion->condition) <= CallEffectKind::kPure) {
+          AppendConstraint(sym::PredicateConstraint(assertion->condition));
+        }
+      } else if (const auto *seq = stmt.as<SeqStmtObj>()) {
+        for (const Stmt &child : seq->seq) {
+          record_stmt(child);
+        }
+      }
+    };
+    return WithConstraintScope([&]() -> ffi::Expected<ffi::UnchangedOr<Stmt>> {
+             ffi::Array<Stmt> results;
+             results.reserve(op->seq.size());
+             bool changed = false;
+             for (const Stmt &elem : op->seq) {
+               ffi::Optional<Var> old_var;
+               if (const auto *bind = elem.as<BindObj>()) {
+                 old_var = bind->var;
+               }
+               auto mapped = Mutate(elem, ffi::InplaceMode::kDisallow);
+               Stmt result = mapped.IsUnchanged()
+                                 ? elem
+                                 : std::move(mapped).ValueUnchecked();
+               if (!result.same_as(elem)) {
+                 changed = true;
+               }
+               if (const auto *bind = result.as<BindObj>();
+                   bind != nullptr && old_var.has_value() &&
+                   !old_var.value().same_as(bind->var)) {
+                 VarRemapSetImpl(old_var.value(), bind->var).value();
+               }
+               record_stmt(result);
+               if (is_noop(result)) {
+                 changed = true;
+                 continue;
+               }
+               if (const auto *nested = result.as<SeqStmtObj>()) {
+                 changed = true;
+                 for (const Stmt &child : nested->seq) {
+                   if (!is_noop(child)) {
+                     results.push_back(child);
+                   }
+                 }
+               } else {
+                 results.push_back(std::move(result));
+               }
+             }
+             if (!changed) {
+               return ffi::UnchangedOr<Stmt>(ffi::Unchanged());
+             }
+             return ffi::UnchangedOr<Stmt>(
+                 Stmt(SeqStmt(std::move(results), op->loc)));
+           })
+        .value();
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    sym::AnalyzerObj *ana = GetSyncedAnalyzer();
+    PrimExpr zero = MakeZero(op->step.ty());
+    if ((ana->CanProve(op->step > zero) &&
+         ana->CanProve(op->end <= op->begin)) ||
+        (ana->CanProve(op->step < zero) &&
+         ana->CanProve(op->end >= op->begin))) {
+      // Remove loops with provably empty iteration range.
+      return Evaluate(0);
+    }
+    known_values_.clear();
+    auto res = Parent::Mutate_(op, inplace_mode);
+    known_values_.clear();
+    return res;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    known_values_.clear();
+    auto res = Parent::Mutate_(op, inplace_mode);
+    known_values_.clear();
+    return res;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    bool is_isolated = op->op.same_as(tirx::launch_thread_op()) ||
+                       op->op.same_as(tl::region_op::grid_launch());
+    if (is_isolated) {
+      known_values_.clear();
+    }
+    auto res = Parent::Mutate_(op, inplace_mode);
+    if (is_isolated) {
+      known_values_.clear();
+    }
+    return res;
+  }
+
+  bool ShouldDropMultiDimTensorAlias(const Expr &value) {
+    // TileLang emits aliases like `X_shared = buffer[0:128, 0:32]` to annotate
+    // fragment types. Drop aliases spanning more than one non-unit dimension so
+    // downstream layout/flattening passes do not substitute vector lanes that
+    // cannot be lowered.
+    ffi::Array<Range> ranges;
+    if (const auto *region = value.as<TensorRegionObj>()) {
+      ranges = region->region;
+    } else if (const auto *load = value.as<TensorLoadObj>()) {
+      for (const PrimExpr &index : load->indices) {
+        if (const auto *ramp = index.as<prim::RampObj>()) {
+          ranges.push_back(Range::FromMinExtent(ramp->base, ramp->lanes));
+        } else {
+          ranges.push_back(Range::FromMinExtent(index, IntImm::Int32(1)));
+        }
+      }
+    } else {
+      return false;
+    }
+
+    sym::AnalyzerObj *ana = GetSyncedAnalyzer();
+    int non_unit_dims = 0;
+    for (const Range &range : ranges) {
+      PrimExpr extent = ana->Simplify(range->extent);
+      if (IsConstInt(extent, 1) ||
+          ana->CanProveEqual(extent, MakeOne(extent.ty()))) {
+        continue;
+      }
+      ++non_unit_dims;
+      if (non_unit_dims > 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      // Preserve tensor type metadata; only declaration data is simplified.
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return ffi::Unchanged();
+      }
+      if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
+        auto data = this->Mutate(call->args[0], ffi::InplaceMode::kDisallow);
+        if (data.UnchangedOrSameAs(call->args[0]))
+          return ffi::Unchanged();
+        auto value = ffi::make_object<CallObj>(*call);
+        value->args.Set(0, std::move(data).ValueUnchecked());
+        if (inplace_mode == ffi::InplaceMode::kAllow) {
+          const_cast<BindObj *>(op)->value = Expr(std::move(value));
+          return ffi::Unchanged();
+        }
+        auto copy = ffi::make_object<BindObj>(*op);
+        copy->value = Expr(std::move(value));
+        return Stmt(std::move(copy));
+      }
+    }
+
+    if (ShouldDropMultiDimTensorAlias(op->value)) {
+      return Evaluate(0);
+    }
+
+    auto prim_value = op->value.as<PrimExpr>();
+    if (!prim_value.has_value()) {
+      return Parent::Mutate_(op, inplace_mode);
+    }
+
+    PrimExpr value = this->Mutate(prim_value.value(), inplace_mode)
+                         .ValueOrUnchanged(prim_value.value());
+    if (ShouldDropMultiDimTensorAlias(value)) {
+      return Evaluate(0);
+    }
+
+    // Keep the statement: the shared sequence collector records its transformed
+    // binding for following siblings after this callback returns, and
+    // UnusedBindRemover eliminates dead scalar bindings afterward.
+    if (SideEffect(value) <= CallEffectKind::kPure) {
+      non_inlined_bindings_.Set(op->var, value);
+    } else if (SideEffect(value) > CallEffectKind::kReadState) {
+      known_values_.clear();
+    }
+
+    if (value.same_as(op->value)) {
+      return ffi::Unchanged();
+    }
+    if (inplace_mode == ffi::InplaceMode::kAllow) {
+      const_cast<BindObj *>(op)->value = std::move(value);
+      return ffi::Unchanged();
+    }
+    auto n = ffi::make_object<BindObj>(*op);
+    n->value = std::move(value);
+    return Stmt(std::move(n));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    if (ffi::Optional<bool> cond = ProveCondition(op->condition)) {
+      if (cond.value()) {
+        return this->Mutate(op->then_case, inplace_mode)
+            .ValueOrUnchanged(op->then_case);
+      } else if (op->else_case.has_value()) {
+        return this->Mutate(op->else_case.value(), inplace_mode)
+            .ValueOrUnchanged(op->else_case.value());
+      } else {
+        return Evaluate(0);
+      }
+    }
+    if (known_values_.empty()) {
+      return Parent::Mutate_(op, inplace_mode);
+    }
+    PrimExpr condition = Mutate(op->condition, ffi::InplaceMode::kDisallow)
+                             .ValueOrUnchanged(op->condition);
+    KnownValueMap saved = known_values_;
+    SeqStmt new_then =
+        WithConstraintScope([&]() -> ffi::Expected<SeqStmt> {
+          if (SideEffect(condition) <= CallEffectKind::kPure) {
+            AppendConstraint(sym::PredicateConstraint(condition));
+          }
+          return Mutate(op->then_case, ffi::InplaceMode::kDisallow)
+              .ValueOrUnchanged(op->then_case);
+        }).value();
+    KnownValueMap after_then = std::move(known_values_);
+    ffi::Optional<SeqStmt> new_else;
+    if (op->else_case.has_value()) {
+      known_values_ = std::move(saved);
+      new_else =
+          WithConstraintScope([&]() -> ffi::Expected<SeqStmt> {
+            if (SideEffect(condition) <= CallEffectKind::kPure) {
+              AppendConstraint(
+                  sym::PredicateConstraint(NegateCondition(condition)));
+            }
+            return Mutate(op->else_case.value(), ffi::InplaceMode::kDisallow)
+                .ValueOrUnchanged(op->else_case.value());
+          }).value();
+      known_values_ = IntersectKnownValues(after_then, known_values_);
+    } else {
+      known_values_ = IntersectKnownValues(after_then, saved);
+    }
+    if (condition.same_as(op->condition) && new_then.same_as(op->then_case) &&
+        ((!new_else.has_value() && !op->else_case.has_value()) ||
+         (new_else.has_value() && op->else_case.has_value() &&
+          new_else.value().same_as(op->else_case.value())))) {
+      return ffi::Unchanged();
+    }
+    return Stmt(If(std::move(condition), std::move(new_then),
+                   std::move(new_else), op->loc));
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3U) {
+      if (auto cond_expr = op->args[0].as<PrimExpr>()) {
+        if (ffi::Optional<bool> cond = ProveCondition(cond_expr.value())) {
+          const Expr &branch = op->args[cond.value() ? 1 : 2];
+          return this->Mutate(branch, inplace_mode).ValueOrUnchanged(branch);
+        }
+      }
+    }
+    auto res = Parent::Mutate_(op, inplace_mode);
+    if (SideEffect(ffi::GetRef<Call>(op)) > CallEffectKind::kReadState) {
+      known_values_.clear();
+    }
+    return res;
+  }
+
+  // Eliminate self-stores `A[idx] = A[idx]` and track constant/pure stores.
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    TensorStore store = Parent::Mutate_(op, inplace_mode)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<TensorStore>();
+    if (const auto *load = store->value.as<TensorLoadObj>()) {
+      if (load->source.same_as(store->dest) &&
+          ArrayDeepEqual(load->indices, store->indices)) {
+        return Evaluate(0);
+      }
+    }
+    if (const auto *dest_var = store->dest.as<VarObj>()) {
+      RecordKnownStore(dest_var, store->indices, store->value);
+    } else {
+      known_values_.clear();
+    }
+    return store;
+  }
+
+  static bool ArrayDeepEqual(const ffi::Array<PrimExpr> &lhs,
+                             const ffi::Array<PrimExpr> &rhs) {
+    if (lhs.size() != rhs.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      if (!prim::ExprDeepEqual()(lhs[i], rhs[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Internal utility for checking conditionals with binding substitution and
+  // symbolic-bound proving.
+  ffi::Optional<bool> ProveCondition(PrimExpr condition) {
+    if ((config_->propagate_knowns_to_prove_conditional ||
+         config_->propagate_knowns_to_simplify_expressions) &&
+        !known_values_.empty()) {
+      condition = SubstituteKnownTensorLoads(condition);
+    }
+    if (!non_inlined_bindings_.empty()) {
+      auto f_substitute =
+          [this](const Var &var) -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+        if (auto repl = non_inlined_bindings_.Get(var))
+          return ffi::Any(*std::move(repl));
+        return ffi::Unchanged();
+      };
+      condition = ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(condition,
+                                                                 f_substitute)
+                      .as_or_throw<PrimExpr>();
+      if ((config_->propagate_knowns_to_prove_conditional ||
+           config_->propagate_knowns_to_simplify_expressions) &&
+          !known_values_.empty()) {
+        condition = SubstituteKnownTensorLoads(condition);
+      }
+    }
+    if (SideEffect(condition) > CallEffectKind::kPure) {
+      return std::nullopt;
+    }
+    sym::AnalyzerObj *ana = GetSyncedAnalyzer();
+    condition = ana->Simplify(condition);
+    if (auto as_int = AsConstInt(condition)) {
+      return *as_int != 0;
+    }
+    if (ana->CanProve(condition) ||
+        ana->CanProve(condition, sym::ProofStrength::kSymbolicBound)) {
+      return true;
+    }
+    PrimExpr negated = prim::Not(condition);
+    if (ana->CanProve(negated) ||
+        ana->CanProve(negated, sym::ProofStrength::kSymbolicBound)) {
+      return false;
+    }
+    return std::nullopt;
+  }
+
+  SimplifyConfig config_;
+  ffi::Map<Var, PrimExpr> non_inlined_bindings_;
+  std::unordered_set<const VarObj *> volatile_vars_;
+  std::unordered_map<const VarObj *, const VarObj *> alias_parent_;
+  KnownValueMap known_values_;
 };
 
-using namespace tirx::transform;
+} // namespace
+
+namespace transform {
 
 tvm::transform::Pass Simplify(bool simplify_arguments = true) {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
-    arith::Analyzer analyzer;
+  auto pass_func = [simplify_arguments](tirx::Function f, IRModule m,
+                                        tvm::transform::PassContext ctx) {
+    (void)m;
+    sym::Analyzer analyzer;
     auto cfg = ctx->GetConfig<SimplifyConfig>("tl.Simplify");
-    return StmtSimplifier::Apply(std::move(f), &analyzer, cfg,
+    return StmtSimplifier::Apply(std::move(f), analyzer, cfg,
                                  simplify_arguments);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.Simplify", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.Simplify");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  namespace refl = reflection;
+  namespace refl = ffi::reflection;
+  SimplifyConfigObj::RegisterReflection();
+  tvm::transform::PassContext::RegisterConfigOption<SimplifyConfig>(
+      "tl.Simplify");
   refl::GlobalDef().def("tl.transform.Simplify", Simplify);
 }
 
+} // namespace transform
 } // namespace tl
 } // namespace tvm

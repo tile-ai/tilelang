@@ -1,8 +1,7 @@
 import torch
 import torch.backends
 import tilelang.testing
-from tilelang import tvm as tvm
-from tvm import DataType
+import tvm_tirx
 import tilelang.language as T
 
 tilelang.testing.set_random_seed(0)
@@ -40,7 +39,7 @@ def matmul(
     B_shared_shape = (block_N, block_K // num_elems_per_byte)
     B_dequantize_shared_shape = (block_N, block_K)
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    local_size = MAX_TRANSACTION_SIZE_IN_BITS // DataType(in_dtype).bits
+    local_size = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(in_dtype).bits
     local_size_compressed = local_size // num_elems_per_byte
 
     @T.prim_func
@@ -133,7 +132,7 @@ def run_gemm(
     profiler.assert_allclose(ref_program)
 
 
-@tvm.testing.requires_package("bitblas")
+@tilelang.testing.requires_package("bitblas")
 def tl_matmul_with_ladder_weight_only_transform_block_reduce_int4(
     M,
     N,
@@ -188,7 +187,7 @@ def tl_matmul_with_ladder_weight_only_transform_block_reduce_int4(
     chunk = block_K // reduce_k
 
     is_smooth_a = False
-    can_swizzle = block_K * DataType(in_dtype).bits == 512
+    can_swizzle = block_K * T.dtype(in_dtype).bits == 512
     apply_pad_a = not (is_smooth_a or can_swizzle)
     pad_factor = 8
 
@@ -321,19 +320,14 @@ def tl_matmul_with_ladder_weight_only_transform_block_reduce_int4(
 
             if reduce_k > 1:
                 for n in T.serial(warp_rows * warp_cols * local_size):
-                    T.attr(
-                        T.comm_reducer(lambda x, y: x + y, [T.float16(0)]),
-                        "reduce_scope",
-                        T.reinterpret(T.uint64(0), dtype="handle"),
-                    )
                     T.evaluate(
                         T.tvm_thread_allreduce(
-                            T.uint32(1),
-                            C_local[n],
+                            T.Lambda([T.float16, T.float16], lambda x, y: (x + y,)),
+                            (T.float16(0),),
+                            (C_local[n],),
                             True,
-                            reduced_accum_res[0],
-                            rk,
-                            dtype="handle",
+                            (reduced_accum_res[0],),
+                            (rk,),
                         )
                     )
                     if rk == 0:
@@ -401,7 +395,7 @@ def assert_tl_matmul_with_ladder_weight_only_transform_block_reduce_int4_correct
     )
     lop3_permutate = bitblas.ops.LOP3Permutate(
         config=lop3_permutate_config,
-        target=tvm.target.Target("llvm"),
+        target=tvm_tirx.target.Target("llvm"),
     )
     QLB = ladder_permutate(qB.cpu()).cuda()
     QLB = lop3_permutate(QLB.cpu()).cuda()

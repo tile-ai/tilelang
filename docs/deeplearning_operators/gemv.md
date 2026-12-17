@@ -257,7 +257,7 @@ With vectorized read, now the kernel finishes in **~0.0084 ms**, which is gettin
 
 ## `tvm_thread_allreduce` Instead of `atomicAdd`
 
-[`tvm_thread_allreduce`](https://tvm.apache.org/docs/reference/api/python/tir/tir.html#tvm.tir.tvm_thread_allreduce) has implemented optimization when making an all-reduce across a number of threads, which should outperfrom out plain smem + `atomidAdd`:
+`T.tvm_thread_allreduce` (backed by `tirx.gpu_thread_allreduce`) implements an optimized all-reduce across a group of threads, which outperforms plain shared memory + `atomicAdd`:
 
 ```python
 def splitk_gemv_vectorized_tvm(

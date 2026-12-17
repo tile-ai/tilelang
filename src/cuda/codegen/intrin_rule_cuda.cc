@@ -1,25 +1,29 @@
 /*!
  * \file intrin_rule_cuda.cc
- * \brief CUDA intrinsic rules.
+ * \brief TileLang CUDA intrinsic lowering rules on external apache/tvm-tirx.
  */
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
+#include <tvm/codegen/intrin_rule.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/gpu.h>
 
-#include "target/intrin_rule.h"
+#include <string>
+
+#include "support/check.h"
 
 namespace tvm {
 namespace codegen {
 namespace intrin {
-// Add float suffix to the intrinsics, CUDA fast math.
+
 using tirx::FLowerIntrinsic;
 using namespace ffi;
 
 struct CUDAMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float()) {
+  std::string operator()(const PrimType &t, std::string name) const {
+    if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
       switch (t.bits()) {
       case 64:
         return name;
@@ -37,7 +41,7 @@ struct CUDAMath {
       default:
         return "";
       }
-    } else if (t.is_bfloat16()) {
+    } else if (t.MatchesCode(DLDataTypeCode::kDLBfloat) && t.bits() == 16) {
       if (name == "fabs") {
         return "__habs";
       } else if (name == "round") {
@@ -45,7 +49,8 @@ struct CUDAMath {
       } else {
         return "h" + name;
       }
-    } else if (t.is_int() || t.is_uint()) {
+    } else if (t.MatchesCode(DLDataTypeCode::kDLInt) ||
+               t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       switch (t.bits()) {
       case 32:
         return "__" + name;
@@ -59,158 +64,48 @@ struct CUDAMath {
   }
 };
 
-struct CUDAFastMath : public CUDAMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float() && t.bits() == 32) {
-      return "__" + name + 'f';
-    } else {
-      return CUDAMath::operator()(t, name);
-    }
-    return "";
-  }
-};
-
-struct CUDAFastMathTan : public CUDAMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float()) {
-      switch (t.bits()) {
-      case 64:
-        return name;
-      // `__tanf` seems to produce some values too deviant from numpy tan
-      // version. So, let's use just `tanf` instead.
-      case 32:
-        return name + 'f';
-      case 16:
-        return 'h' + name;
-      default:
-        return "";
-      }
-    }
-    return "";
-  }
-};
-
-static PrimExpr DispatchCUDAPopcount(const PrimExpr &e) {
-  const auto *call = e.as<CallNode>();
+static PrimExpr DispatchCUDAPopcount(const PrimExpr &e, const Target &target) {
+  (void)target;
+  const auto *call = e.as<CallObj>();
   ICHECK(call != nullptr);
   ICHECK_EQ(call->args.size(), 1U);
-  DataType dtype = call->args[0].dtype();
+  PrimExpr orig_arg = call->args[0].as_or_throw<PrimExpr>();
+  PrimType dtype = orig_arg.ty();
   const int bits = dtype.bits();
-  if ((!dtype.is_int() && !dtype.is_uint()) ||
+  if ((!dtype.MatchesCode(DLDataTypeCode::kDLInt) &&
+       !dtype.MatchesCode(DLDataTypeCode::kDLUInt)) ||
       (bits != 8 && bits != 16 && bits != 32 && bits != 64)) {
     return e;
   }
 
   // Preserve the original bit width before widening: int8(-1) has 8 set bits.
-  PrimExpr arg = cast(DataType::UInt(bits, dtype.lanes()), call->args[0]);
+  PrimExpr arg = prim::cast(orig_arg, PrimType::UInt(bits, dtype.lanes()));
   if (bits < 32) {
-    arg = cast(DataType::UInt(32, dtype.lanes()), arg);
+    arg = prim::cast(arg, PrimType::UInt(32, dtype.lanes()));
   }
-  PrimExpr count = Call(
-      DataType::Int(32, dtype.lanes()), builtin::call_pure_extern(),
-      {StringImm(bits == 64 ? "__popcll" : "__popc"), arg}, call->annotations);
-  return cast(call->dtype, count);
+  PrimExpr count =
+      Call(PrimType::Int(32, dtype.lanes()), tirx::call_pure_extern_op(),
+           {StringImm(bits == 64 ? "__popcll" : "__popc"), arg}, call->attrs)
+          .as_or_throw<PrimExpr>();
+  return prim::cast(count, e.ty());
 }
 
-struct CUDAWarpIntrinsic {
-  const Op operator()(DataType t, const Op &orig_op) const {
-    if (orig_op.same_as(builtin::tvm_warp_shuffle())) {
-      return Op::Get("tirx.cuda.__shfl_sync");
-    } else if (orig_op.same_as(builtin::tvm_warp_shuffle_up())) {
-      return Op::Get("tirx.cuda.__shfl_up_sync");
-    } else {
-      ICHECK(orig_op.same_as(builtin::tvm_warp_shuffle_down()));
-      return Op::Get("tirx.cuda.__shfl_down_sync");
-    }
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("prim.popcount")
+      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAPopcount,
+                                 /*override=*/true);
+
+  const char *kMathOps[] = {
+      "prim.asin",     "prim.acos",  "prim.asinh",     "prim.acosh",
+      "prim.atanh",    "prim.log1p", "prim.atan2",     "prim.hypot",
+      "prim.copysign", "prim.ldexp", "prim.nextafter",
+  };
+  for (const char *op_name : kMathOps) {
+    OpDef(op_name).set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
+                                             DispatchPureExtern<CUDAMath>,
+                                             /*override=*/true);
   }
-};
-
-static PrimExpr DispatchCUDAWarpActiveMask(const PrimExpr &e) {
-  const CallNode *call = e.as<CallNode>();
-  return Call(call->dtype, Op::Get("tirx.cuda.__activemask"), call->args,
-              call->annotations);
 }
-
-static PrimExpr DispatchCUDAIsFinite(const PrimExpr &e) {
-  const CallNode *call = e.as<CallNode>();
-  ICHECK(call != nullptr);
-  ICHECK_EQ(call->args.size(), 1U);
-
-  DataType arg_dtype = call->args[0].dtype();
-  if (arg_dtype.is_float() &&
-      (arg_dtype.bits() == 32 || arg_dtype.bits() == 64)) {
-    Array<PrimExpr> new_args = {StringImm("isfinite"), call->args[0]};
-    return Call(call->dtype, builtin::call_pure_extern(), new_args,
-                call->annotations);
-  }
-
-  return e;
-}
-
-template <typename T> static PrimExpr DispatchCUDAShuffle(const PrimExpr &e) {
-  const CallNode *call = e.as<CallNode>();
-  ICHECK(call != nullptr);
-  ICHECK_EQ(call->args.size(), 5); // mask, value, warp_id, width, warp_size
-  Array<PrimExpr> cuda_args{
-      {call->args[0], call->args[1], call->args[2], call->args[3]}};
-  return Call(call->dtype, T()(call->dtype, Downcast<Op>(call->op)), cuda_args,
-              call->annotations);
-}
-
-TVM_REGISTER_OP("tirx.popcount")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAPopcount,
-                               11);
-
-TVM_REGISTER_OP("tirx.rsqrt")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.asin")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.acos")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.asinh")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.acosh")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.atanh")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.log1p")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.atan2")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.hypot")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.copysign")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.ldexp")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.nextafter")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               DispatchPureExtern<CUDAMath>);
-
-TVM_REGISTER_OP("tirx.isfinite")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAIsFinite);
 
 } // namespace intrin
 } // namespace codegen

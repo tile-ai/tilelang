@@ -13,12 +13,10 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
 
 
 def _compile_llvm(func, out_idx):
-    with tvm.target.Target("llvm"):
-        return tilelang.compile(func, out_idx=out_idx, target="llvm", execution_backend="tvm_ffi")
+    return tilelang.compile(func, out_idx=out_idx, target="llvm", execution_backend="tvm_ffi")
 
 
 @tilelang.testing.requires_llvm

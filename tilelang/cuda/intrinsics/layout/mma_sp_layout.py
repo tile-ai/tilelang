@@ -1,5 +1,6 @@
-from tvm import DataType
 from typing import Literal
+
+from tilelang.language.dtypes import get_tvm_dtype
 
 from tilelang.cuda.intrinsics.layout.mma_layout import (
     mma_load_a_32x4_to_shared_16x8_layout,
@@ -156,7 +157,7 @@ def get_ldmatrix_offset_b(
     transposed: bool = False,
 ):
     assert matrix == "B", "matrix should be B"
-    dtype_bits = DataType(dtype).bits
+    dtype_bits = get_tvm_dtype(dtype).bits
     if dtype_bits == 32:
         if transposed:
             transform_func = ldmatrix_trans_32x8_to_shared_16x16_layout

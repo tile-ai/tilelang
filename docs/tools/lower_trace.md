@@ -126,7 +126,7 @@ hook:
 
 ```python
 from tilelang.tools import lower_trace as lt
-from tilelang import tvm
+import tvm_tirx
 import tilelang.transform as transform
 
 # Diff a single pass
@@ -136,8 +136,8 @@ results = lt.lower_trace(func, transform.Simplify(), mode="terminal")
 results = lt.lower_trace(
     func,
     [
-        ("Annotate", tvm.tirx.transform.AnnotateDeviceRegions()),
-        ("Split", tvm.tirx.transform.SplitHostDevice()),
+        ("Annotate", tvm_tirx.tirx.transform.AnnotateDeviceRegions()),
+        ("Split", tvm_tirx.tirx.transform.SplitHostDevice()),
         ("ThreadSync", transform.ThreadSync("shared")),
     ],
     mode="both",

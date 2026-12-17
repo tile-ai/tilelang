@@ -5,7 +5,9 @@
 
 #include "./ws_analysis.h"
 
-#include <tvm/tirx/builtin.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include "cuda/op/builtin.h"
@@ -15,7 +17,9 @@
 #include "op/gemm.h"
 #include "op/gemm_sp.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
+#include "transform/common/warp_specialize.h"
 
 namespace tvm {
 namespace tl {
@@ -24,36 +28,37 @@ using namespace ffi;
 
 namespace {
 
-/// Detect if a statement is a SIMT global-to-shared memory copy.
-/// Matches any statement that writes to shared memory and reads from global
-/// memory, without reading shared or local buffers (which would indicate
-/// consumer-side compute).  This is intentionally broader than "pure direct
-/// copy" so that T.Parallel with complex indexing / if_then_else (later
-/// lowered to cp.async) is also captured.
 class SimtProducerDetector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static bool Detect(const Stmt &stmt) {
-    SimtProducerDetector d;
-    d(stmt);
-    return d.writes_shared_ && d.reads_global_ && !d.reads_shared_local_;
+    auto d = ffi::make_object<SimtProducerDetector>();
+    d->Visit(stmt);
+    return d->writes_shared_ && d->reads_global_ && !d->reads_shared_local_;
   }
 
 private:
-  void VisitStmt_(const BufferStoreNode *op) final {
-    if (IsSharedBuffer(op->buffer)) {
-      writes_shared_ = true;
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      if (IsSharedBuffer(tv.value())) {
+        writes_shared_ = true;
+      }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    if (IsGlobalBuffer(op->buffer)) {
-      reads_global_ = true;
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      if (IsGlobalBuffer(tv.value())) {
+        reads_global_ = true;
+      }
+      if (IsSharedBuffer(tv.value()) || IsLocalBuffer(tv.value(), true)) {
+        reads_shared_local_ = true;
+      }
     }
-    if (IsSharedBuffer(op->buffer) || IsLocalBuffer(op->buffer, true)) {
-      reads_shared_local_ = true;
-    }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   bool writes_shared_{false};
@@ -61,162 +66,132 @@ private:
   bool reads_shared_local_{false};
 };
 
-class EvaluateCallInSimpleWrapperExtractor
-    : public StmtFunctor<Optional<Call>(const Stmt &)> {
-public:
-  Optional<Call> VisitStmt_(const EvaluateNode *op) final {
-    return op->value.as<Call>();
+Optional<Call> ExtractEvaluateCallInSimpleWrapper(const Stmt &stmt) {
+  if (const auto *eval = stmt.as<EvaluateObj>()) {
+    return eval->value.as<Call>();
   }
-
-  Optional<Call> VisitStmt_(const IfThenElseNode *op) final {
-    if (op->else_case.defined()) {
-      return Optional<Call>();
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
+    if (seq->size() == 1U) {
+      return ExtractEvaluateCallInSimpleWrapper(seq->seq[0]);
     }
-    return VisitStmt(op->then_case);
+    return std::nullopt;
   }
-
-  Optional<Call> VisitStmt_(const AttrStmtNode *op) final {
-    return VisitStmt(op->body);
+  if (const auto *if_node = stmt.as<IfObj>()) {
+    if (if_node->else_case.has_value()) {
+      return std::nullopt;
+    }
+    return ExtractEvaluateCallInSimpleWrapper(if_node->then_case);
   }
-
-  Optional<Call> VisitStmt_(const SBlockNode *op) final {
-    return VisitStmt(op->body);
+  if (const auto *region = stmt.as<RegionStmtObj>()) {
+    return ExtractEvaluateCallInSimpleWrapper(region->body);
   }
-
-  Optional<Call> VisitStmt_(const SBlockRealizeNode *op) final {
-    return VisitStmt(op->block->body);
-  }
-
-  Optional<Call> VisitStmtDefault_(const Object *) final {
-    return Optional<Call>();
-  }
-};
+  return std::nullopt;
+}
 
 class BufferRemapper : public StmtExprMutator {
 public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit BufferRemapper(const BufferRemap &buffer_remap)
+      : buffer_remap_(buffer_remap) {}
+
   static Stmt Rewrite(Stmt stmt, const BufferRemap &buffer_remap) {
     if (buffer_remap.empty()) {
       return stmt;
     }
-    BufferRemapper remapper(buffer_remap);
-    return remapper.VisitStmt(stmt);
+    auto remapper = ffi::make_object<BufferRemapper>(buffer_remap);
+    return remapper->Mutate(stmt, InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
   }
 
 private:
-  explicit BufferRemapper(const BufferRemap &buffer_remap)
-      : buffer_remap_(buffer_remap) {
-    for (const auto &[old_buf, new_buf] : buffer_remap_) {
-      var_remap_.emplace(old_buf->data, new_buf->data);
+  Optional<Var> LookupVarRemap(const Var &v) const {
+    if (auto tv = v.as<TensorVar>()) {
+      auto it = buffer_remap_.find(tv.value());
+      if (it != buffer_remap_.end()) {
+        return it->second;
+      }
     }
+    return std::nullopt;
   }
 
-  Buffer RemapBuffer(const Buffer &buffer) const {
-    auto it = buffer_remap_.find(buffer);
-    if (it != buffer_remap_.end()) {
-      return it->second;
+  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    if (auto repl = LookupVarRemap(GetRef<Var>(op))) {
+      return repl.value();
     }
-    return buffer;
-  }
-
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    auto it = var_remap_.find(ffi::GetRef<Var>(op));
-    if (it != var_remap_.end()) {
-      return it->second;
-    }
-    return StmtExprMutator::VisitExpr_(op);
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    Buffer new_buffer = RemapBuffer(load->buffer);
-    if (!new_buffer.same_as(load->buffer)) {
-      return BufferLoad(new_buffer, load->indices, load->predicate, load->span);
-    }
-    return load;
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    Buffer new_buffer = RemapBuffer(store->buffer);
-    if (!new_buffer.same_as(store->buffer)) {
-      return BufferStore(new_buffer, store->value, store->indices,
-                         store->predicate, store->span);
-    }
-    return store;
+    return ffi::Unchanged();
   }
 
   const BufferRemap &buffer_remap_;
-  std::unordered_map<Var, PrimExpr, ObjectPtrHash, ObjectPtrEqual> var_remap_;
 };
 
 class ManualWSDetector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static bool HasManualWS(const Stmt &stmt) {
-    ManualWSDetector d;
-    d(stmt);
-    return d.found_;
+    auto d = ffi::make_object<ManualWSDetector>();
+    d->Visit(stmt);
+    return d->found_;
   }
 
 private:
-  void VisitStmt_(const AttrStmtNode *op) final {
-    // Detect both the T.ws() language-level attr ("warp_specialize") and
-    // the compiler-level attr (kWarpSpecializationScope).
-    if (op->attr_key == "warp_specialize" ||
-        op->attr_key == attr::kWarpSpecializationScope) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(region_op::warp_specialize()) &&
+        (!op->attrs.defined() || !op->attrs->dict.count(kWSOpIdKey))) {
       found_ = true;
-      return;
+      return std::nullopt;
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   bool found_{false};
 };
 
-} // namespace
-
-Optional<Call> GetEvaluateCallInSimpleWrapper(const Stmt &stmt) {
-  EvaluateCallInSimpleWrapperExtractor extractor;
-  return extractor(stmt);
-}
-
-static bool ContainsPtxCpAsync(const Stmt &stmt) {
+bool ContainsPtxCpAsync(const Stmt &stmt) {
   bool found = false;
-  PostOrderVisit(stmt, [&](const ObjectRef &node) {
-    if (found) {
-      return;
-    }
-    if (const auto *call = node.as<CallNode>()) {
-      if (call->op.same_as(builtin::ptx_cp_async()) ||
-          call->op.same_as(tl::ptx_cp_async())) {
-        found = true;
-      }
-    }
-  });
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (found) {
+          return ffi::WalkResult::Interrupt();
+        }
+        if (call->op.same_as(tl::ptx_cp_async())) {
+          found = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
   return found;
 }
 
-static bool IsPtxCommitGroup(const Stmt &stmt) {
+bool IsPtxCommitGroup(const Stmt &stmt) {
   Optional<Call> call = GetEvaluateCallInSimpleWrapper(stmt);
-  return call.defined() &&
-         call.value()->op.same_as(builtin::ptx_commit_group());
+  return call.has_value() && call.value()->op.same_as(tl::ptx_commit_group());
 }
 
-static bool IsPtxWaitGroup(const Stmt &stmt) {
+bool IsPtxWaitGroup(const Stmt &stmt) {
   Optional<Call> call = GetEvaluateCallInSimpleWrapper(stmt);
-  return call.defined() && call.value()->op.same_as(builtin::ptx_wait_group());
+  return call.has_value() && call.value()->op.same_as(tl::ptx_wait_group());
 }
 
-bool IsBarrierOrTmaControlCall(const CallNode *call) {
-  // TODO: support warp specialization for cluster kernels and for TMA
-  // gather4 / scatter4 (their raw intrinsics and hand protocols decline).
+} // namespace
+
+Optional<Call> GetEvaluateCallInSimpleWrapper(const Stmt &stmt) {
+  return ExtractEvaluateCallInSimpleWrapper(stmt);
+}
+
+bool IsBarrierOrTmaControlCall(const CallObj *call) {
   return call->op.same_as(mbarrier_wait_parity()) ||
          call->op.same_as(mbarrier_expect_tx()) ||
-         call->op.same_as(builtin::ptx_arrive_barrier()) ||
+         call->op.same_as(tl::ptx_arrive_barrier()) ||
          call->op.same_as(tl::ptx_arrive_cluster_barrier()) ||
-         call->op.same_as(builtin::ptx_arrive_barrier_expect_tx()) ||
+         call->op.same_as(tl::ptx_arrive_barrier_expect_tx()) ||
          call->op.same_as(tl::named_barrier_arrive()) ||
          call->op.same_as(tl::ptx_fence_barrier_init()) ||
-         call->op.same_as(builtin::ptx_cp_async_barrier()) ||
+         call->op.same_as(tl::ptx_cp_async_barrier()) ||
          call->op.same_as(tl::ptx_cp_async_barrier_noinc()) ||
          call->op.same_as(tma_load()) || call->op.same_as(tma_load_im2col()) ||
          call->op.same_as(tma_load_multicast()) ||
@@ -226,7 +201,8 @@ bool IsBarrierOrTmaControlCall(const CallNode *call) {
          call->op.same_as(tma_store_cluster()) ||
          call->op.same_as(tma_store_arrive()) ||
          call->op.same_as(tma_store_wait()) ||
-         call->op.same_as(builtin::tvm_storage_sync()) ||
+         call->op.same_as(tirx::gpu_storage_sync_op()) ||
+         call->op.same_as(tl::sync_thread_partial()) ||
          call->op.same_as(tl::sync_grid()) ||
          call->op.same_as(tl::syncthreads_count()) ||
          call->op.same_as(tl::syncthreads_and()) ||
@@ -234,10 +210,12 @@ bool IsBarrierOrTmaControlCall(const CallNode *call) {
 }
 
 std::optional<GemmInfo> GetGemmInfo(const TileOperator &op) {
-  if (const auto *gemm = op.as<GemmNode>())
-    return GemmInfo{gemm->cRegion_->buffer, gemm->wgWait_};
-  if (const auto *gemm = op.as<GemmSPNode>())
-    return GemmInfo{gemm->cRegion_->buffer, gemm->wg_wait};
+  if (const auto *gemm = op.as<GemmNode>()) {
+    return GemmInfo{gemm->c_, gemm->wgWait_};
+  }
+  if (const auto *gemm = op.as<GemmSPNode>()) {
+    return GemmInfo{gemm->C, gemm->wg_wait};
+  }
   return std::nullopt;
 }
 
@@ -263,16 +241,13 @@ TileStmtKind ClassifyCopy(const CopyNode *copy, Target target) {
 }
 
 TileStmtKind ClassifyStmt(const Stmt &stmt, Target target) {
-  // Tile-op Calls: classify directly via CopyNode checks.
-  if (auto *eval = stmt.as<EvaluateNode>()) {
-    if (auto *call = eval->value.as<CallNode>()) {
+  if (const auto *eval = stmt.as<EvaluateObj>()) {
+    if (const auto *call = eval->value.as<CallObj>()) {
       auto tile_op = ParseOperator(GetRef<Call>(call));
       if (tile_op.defined()) {
-        if (auto *copy = tile_op.as<CopyNode>()) {
+        if (const auto *copy = tile_op.as<CopyNode>()) {
           return ClassifyCopy(copy, target);
         }
-        // Im2Col lowers to tma_load_im2col on Hopper — treat as TMA
-        // producer so it goes to the producer warp group.
         if (tile_op.as<Im2ColOpNode>()) {
           if (TargetIsHopper(target)) {
             return TileStmtKind::kTmaProducer;
@@ -283,16 +258,14 @@ TileStmtKind ClassifyStmt(const Stmt &stmt, Target target) {
             return TileStmtKind::kTcgen05Mma;
           }
         }
-        return TileStmtKind::kConsumer; // non-copy tile-op
+        return TileStmtKind::kConsumer;
       }
     }
   }
-  // Explicit cp.async producer-side statements are already low-level builtins.
   if (ContainsPtxCpAsync(stmt) || IsPtxCommitGroup(stmt) ||
       IsPtxWaitGroup(stmt)) {
     return TileStmtKind::kCpAsyncRaw;
   }
-  // Non-tile-op: check for SIMT global-to-shared copy.
   if (SimtProducerDetector::Detect(stmt)) {
     return TileStmtKind::kSimtProducer;
   }
@@ -314,36 +287,53 @@ Stmt RemapBuffers(Stmt stmt, const BufferRemap &remap) {
   return BufferRemapper::Rewrite(std::move(stmt), remap);
 }
 
-bool IsTmaCompatibleLayout(const Layout &layout, const Buffer &buffer) {
+bool IsTmaCompatibleLayout(const Layout &layout, const TensorVar &buffer) {
   Optional<cute::ComposedLayout> composed =
       cute::ComposedLayoutFromTileLang(layout);
-  if (!composed.defined())
+  if (!composed.has_value()) {
     return false;
-  // Recast to byte space (the swizzle atom is defined on byte addresses).
+  }
   cute::ComposedLayout composed_bytes =
-      composed.value().Recast(buffer->dtype.bits(), /*new_bits=*/8);
+      composed.value().Recast(buffer.dtype().bits(), /*new_bits=*/8);
   return composed_bytes->swizzle->IsTMACompatible();
 }
 
-void CollectAnnotatedLayouts(const SBlock &block, BufferLayoutMap &layouts) {
-  auto anno = block->annotations.Get("layout_map");
-  if (!anno.has_value())
+void CollectAnnotatedLayouts(const RegionStmt &region,
+                             BufferLayoutMap &layouts) {
+  if (!region->attrs.defined()) {
     return;
-  auto gmap = anno->as<Map<ObjectRef, ObjectRef>>();
-  if (!gmap.has_value())
+  }
+  auto anno = region->attrs->dict.Get(attr::kLayoutMap);
+  if (!anno.has_value()) {
     return;
+  }
+  auto gmap = anno.value().try_cast<Map<Any, Any>>();
+  if (!gmap.has_value()) {
+    return;
+  }
+
+  // Collect tensor allocations inside this region for Var lookup.
+  std::unordered_map<const VarObj *, TensorVar> local_tensors;
+  for (const Stmt &s : region->body->seq) {
+    if (const auto *bind = s.as<BindObj>()) {
+      if (auto tv = bind->var.as<TensorVar>()) {
+        local_tensors.emplace(bind->var.get(), tv.value());
+      }
+    }
+  }
+
   for (const auto &[key, val] : gmap.value()) {
     Layout layout;
-    if (auto l = val.as<Layout>(); l.has_value())
+    if (auto l = val.try_cast<Layout>(); l.has_value()) {
       layout = l.value();
-    if (auto buf = key.as<Buffer>(); buf.has_value()) {
-      layouts[buf.value()->data] = {buf.value(), layout};
-    } else if (auto var = key.as<Var>(); var.has_value()) {
-      for (const auto &buf : block->alloc_buffers) {
-        if (buf->data.same_as(var.value())) {
-          layouts[buf->data] = {buf, layout};
-          break;
-        }
+    }
+    if (auto tv = key.try_cast<TensorVar>(); tv.has_value()) {
+      layouts.insert_or_assign(tv.value(), std::make_pair(tv.value(), layout));
+    } else if (auto var = key.try_cast<Var>(); var.has_value()) {
+      auto it = local_tensors.find(var.value().get());
+      if (it != local_tensors.end()) {
+        layouts.insert_or_assign(var.value(),
+                                 std::make_pair(it->second, layout));
       }
     }
   }

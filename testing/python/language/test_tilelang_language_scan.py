@@ -1,5 +1,4 @@
 import pytest
-from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang as tl
 import torch
@@ -62,10 +61,10 @@ def test_fragment_scan_annotations_preserved():
             T.cummax(max_frag, annotations={"test.scan": "cummax"})
 
     lines = scan.script().splitlines()
-    cumsum_line = next(line for line in lines if "T.cumsum(" in line)
-    cummax_line = next(line for line in lines if "T.cummax(" in line)
-    assert 'test.scan="cumsum"' in cumsum_line
-    assert 'test.scan="cummax"' in cummax_line
+    cumsum_line = next(line for line in lines if "tl.tileop.cumsum" in line)
+    cummax_line = next(line for line in lines if "tl.tileop.cummax" in line)
+    assert '"test.scan": T.StringImm("cumsum")' in cumsum_line
+    assert '"test.scan": T.StringImm("cummax")' in cummax_line
 
 
 def run_cumsum(M, N, block_M, block_N, dim=0, reverse=False, dtype=T.float32, scope="smem"):

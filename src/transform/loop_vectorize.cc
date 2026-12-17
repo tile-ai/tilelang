@@ -23,27 +23,47 @@
  */
 
 #include "loop_vectorize.h"
+
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/vector_expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/iter_affine_map.h>
+#include <tvm/tirx/analysis.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <numeric>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include "../config.h"
 #include "../op/builtin.h"
 #include "../op/reducer.h"
 #include "../op/utils.h"
-#include "arith/int_operator.h"
-#include "arith/ir_visitor_with_analyzer.h"
 #include "backend/common/target_utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/int64_promoter.h"
 #include "common/loop_vectorization_utils.h"
+#include "op/tl_ops.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
-#include "tir/transforms/ir_utils.h"
-#include <iostream>
-#include <optional>
-#include <tvm/arith/iter_affine_map.h>
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/stmt_functor.h>
-#include <tvm/tirx/var.h>
-#include <vector>
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -54,44 +74,35 @@ using namespace ffi;
 namespace {
 
 PrimExpr SimplifyExprForAnalyzer(const PrimExpr &expr, int scale,
-                                 arith::Analyzer *analyzer);
+                                 AnalyzerContext *analyzer);
+
+int GetDefaultMaxAtomicVectorSize(const PrimType &dtype) {
+  if (dtype.lanes() != 1) {
+    return 1;
+  }
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+      dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
+    return 2;
+  }
+  return 1;
+}
 
 } // namespace
 
 /*!
- * \brief Check if buffer strides represent a contiguous (row-major) layout.
- * \param buffer The buffer to check.
+ * \brief Check if tensor layout represents a contiguous (row-major) layout.
+ * \param buffer The tensor to check.
  * \param analyzer The analyzer for symbolic comparison.
- * \return True if strides are empty (implicitly contiguous) or match row-major
- * layout.
+ * \return True if the tensor has an implicit or provably row-major layout.
  */
-bool IsBufferContiguous(const Buffer &buffer, arith::Analyzer *analyzer) {
-  if (buffer->strides.empty()) {
-    return true;
-  }
-  if (buffer->strides.size() != buffer->shape.size()) {
-    return false;
-  }
-  // For row-major layout:
-  // strides[n-1] = 1
-  // strides[i] = strides[i+1] * shape[i+1]
-  int n = buffer->shape.size();
-  PrimExpr expected_stride = make_const(buffer->shape[0].dtype(), 1);
-  for (int i = n - 1; i >= 0; --i) {
-    if (!analyzer->CanProveEqual(buffer->strides[i], expected_stride)) {
-      return false;
-    }
-    if (i > 0) {
-      expected_stride = expected_stride * buffer->shape[i];
-    }
-  }
-  return true;
+bool IsBufferContiguous(const TensorVar &buffer, AnalyzerContext *analyzer) {
+  return buffer.ty()->HasDefaultLayout(analyzer->RawAnalyzer());
 }
 
 struct VectorizePlanResult {
   int vector_size;
   bool dynamic;
-  PrimExpr condition;
+  PrimExpr condition{UnsafeInit{}};
 };
 
 enum class VectorConstraintKind {
@@ -109,11 +120,11 @@ struct VectorSizeConstraint {
 };
 
 struct BufferVectorInfo {
-  Buffer buffer;
+  Optional<TensorVar> buffer;
   int vector_size;
   bool is_store;
   Array<PrimExpr> indices;
-  bool is_cast = false; // true for CastNode constraints (vs CallNode)
+  bool is_cast = false; // true for Cast constraints (vs Call)
   bool requires_scalarization = false;
 };
 
@@ -133,44 +144,56 @@ struct VectorConstraintSummary {
   std::vector<BufferVectorInfo> deferred_accesses;
 };
 
-Array<PrimExpr> GetBufferStrides(const Buffer &buffer) {
-  if (!buffer->strides.empty()) {
-    return buffer->strides;
+Array<PrimExpr> GetBufferStrides(const TensorVar &buffer) {
+  if (auto pattern = tirx::MatchShapeStridePattern(buffer.ty())) {
+    return pattern.value().get<1>();
+  }
+  const Array<PrimExpr> &shape = buffer.shape();
+  if (shape.empty()) {
+    return {};
   }
   Array<PrimExpr> strides;
-  PrimExpr stride = 1;
-  for (int i = buffer->shape.size() - 1; i >= 0; --i) {
+  strides.reserve(shape.size());
+  PrimExpr stride = MakeOne(buffer.ty()->DefaultIndexType());
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
     strides.push_back(stride);
-    stride = stride * buffer->shape[i];
+    stride = stride * shape[i];
   }
   return Array<PrimExpr>{strides.rbegin(), strides.rend()};
 }
 
-Optional<BufferLoad> ExtractBufferLoadForAtomic(const PrimExpr &expr) {
-  if (const auto *call = expr.as<CallNode>();
-      call != nullptr && (call->op.same_as(builtin::address_of()) ||
-                          call->op.same_as(tl::access_ptr()))) {
-    ICHECK_EQ(call->args.size(),
-              call->op.same_as(builtin::address_of()) ? 1U : 3U);
-    return Downcast<BufferLoad>(call->args[0]);
+PrimExpr GetBufferElemOffset(const TensorVar &buffer) {
+  if (auto pattern = tirx::MatchShapeStridePattern(buffer.ty())) {
+    return pattern.value().get<2>();
   }
-  return expr.as<BufferLoad>();
+  return MakeZero(buffer.ty()->DefaultIndexType());
 }
 
-int GetMaxAtomicVectorSize(DataType dtype, const String &storage_scope,
+Optional<TensorLoad> ExtractBufferLoadForAtomic(const Expr &expr) {
+  if (const auto *call = expr.as<CallObj>();
+      call != nullptr && (call->op.same_as(tirx::address_of_op()) ||
+                          call->op.same_as(tl::access_ptr()))) {
+    ICHECK_EQ(call->args.size(),
+              call->op.same_as(tirx::address_of_op()) ? 1U : 3U);
+    return call->args[0].as<TensorLoad>();
+  }
+  return expr.as<TensorLoad>();
+}
+
+int GetMaxAtomicVectorSize(const PrimType &dtype, const String &storage_scope,
                            const Target &target) {
   if (dtype.lanes() != 1) {
     return 1;
   }
-  if (dtype.is_float16() || dtype.is_bfloat16()) {
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+      dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     return 2;
   }
-  if (dtype.is_float() && dtype.bits() == 32 &&
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 32) &&
       TargetHasSMVersionGE(target, 90) &&
       (storage_scope.empty() || storage_scope == "global")) {
     // CUDA's float2/float4 atomicAdd overloads support global memory only.
-    // An empty pointer storage scope denotes global memory, as in
-    // Buffer::scope.
+    // An empty pointer storage scope denotes global memory.
     return 4;
   }
   return 1;
@@ -178,102 +201,121 @@ int GetMaxAtomicVectorSize(DataType dtype, const String &storage_scope,
 
 class VectorizeFindMemoryAccess : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   VectorizeFindMemoryAccess() = default;
 
   bool HasGlobalAccess(const Stmt &stmt) {
-    this->operator()(stmt);
+    this->Visit(stmt);
     return has_global_access_;
   }
 
   bool HasSharedAccess(const Stmt &stmt) {
-    this->operator()(stmt);
+    this->Visit(stmt);
     return has_shared_access_;
   }
 
   static bool MaySupportVectorize256(const Stmt &stmt) {
-    VectorizeFindMemoryAccess visitor;
-    visitor(stmt);
-    return visitor.has_global_access_ && !visitor.has_shared_access_;
+    auto visitor = ffi::make_object<VectorizeFindMemoryAccess>();
+    visitor->Visit(stmt);
+    return visitor->has_global_access_ && !visitor->has_shared_access_;
   }
 
 private:
   bool has_global_access_ = false;
   bool has_shared_access_ = false;
 
-  void VisitStmt_(const BufferStoreNode *node) final {
-    if (IsGlobalBuffer(node->buffer))
-      has_global_access_ = true;
-    if (IsSharedBuffer(node->buffer))
-      has_shared_access_ = true;
-    return StmtExprVisitor::VisitStmt_(node);
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *node) final {
+    if (auto tv = node->dest.as<TensorVar>()) {
+      if (IsGlobalBuffer(tv.value())) {
+        has_global_access_ = true;
+      }
+      if (IsSharedBuffer(tv.value())) {
+        has_shared_access_ = true;
+      }
+    }
+    return StmtExprVisitor::Visit_(node);
   }
 
-  void VisitExpr_(const BufferLoadNode *node) final {
-    if (IsGlobalBuffer(node->buffer))
-      has_global_access_ = true;
-    if (IsSharedBuffer(node->buffer))
-      has_shared_access_ = true;
-    return StmtExprVisitor::VisitExpr_(node);
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *node) final {
+    if (auto tv = node->source.as<TensorVar>()) {
+      if (IsGlobalBuffer(tv.value())) {
+        has_global_access_ = true;
+      }
+      if (IsSharedBuffer(tv.value())) {
+        has_shared_access_ = true;
+      }
+    }
+    return StmtExprVisitor::Visit_(node);
   }
 };
 
 /*!
- * \brief Check if a For loop body contains SeqStmt (multiple statements).
+ * \brief Check if a For loop body contains multiple executable statements.
  *
- * When the For body has SeqStmt, the vectorization analysis is more complex
- * and we should be conservative - treating local buffers the same as memory
- * buffers instead of ignoring their constraints.
- *
- * Currently we only handle simple single BufferStore cases specially for
- * local buffer optimization.
+ * When the For body has multiple statements, the vectorization analysis is
+ * more complex and we should be conservative - treating local buffers the same
+ * as memory buffers instead of ignoring their constraints.
  */
 bool ForBodyContainsSeqStmt(const For &loop) {
-  // Ignore flat Bind nodes (SSA value defs): a single store wrapped in leading
-  // Binds is not multi-stmt. Keeps this in sync with DecoupleTypeCast.
+  // Ignore flat scalar Bind nodes (SSA value defs): a single store wrapped in
+  // leading scalar Binds is not multi-stmt. Keeps this in sync with
+  // DecoupleTypeCast.
   bool has_seq_stmt = false;
-  PostOrderVisit(loop->body, [&](const ObjectRef &obj) {
-    if (auto seq = obj.as<SeqStmtNode>()) {
-      int num_real_stmts = 0;
-      for (const Stmt &s : seq->seq) {
-        if (!s.as<BindNode>()) {
+  ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+      loop->body, [&](const SeqStmtObj *seq) -> ffi::Expected<ffi::WalkResult> {
+        int num_real_stmts = 0;
+        for (const Stmt &s : seq->seq) {
+          if (const auto *bind = s.as<BindObj>()) {
+            const auto *call = bind->value.as<CallObj>();
+            bool is_tensor_decl =
+                call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
+                                    call->op.same_as(tirx::decl_tensor_op()));
+            if (!is_tensor_decl) {
+              continue;
+            }
+          }
           ++num_real_stmts;
         }
-      }
-      if (num_real_stmts >= 2) {
-        has_seq_stmt = true;
-      }
-    }
-  });
+        if (num_real_stmts >= 2) {
+          has_seq_stmt = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
   return has_seq_stmt;
 }
 
-class VectorizePlanner : public arith::IRMutatorWithAnalyzer {
+class VectorizePlanner : public StmtExprVisitor {
 public:
-  explicit VectorizePlanner(arith::Analyzer *analyzer,
-                            const LayoutMap &layout_map = {})
-      : arith::IRMutatorWithAnalyzer(analyzer), layout_map_(layout_map) {}
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  explicit VectorizePlanner(AnalyzerContext *analyzer,
+                            const LayoutMap &layout_map = {},
+                            Optional<Target> target = std::nullopt)
+      : analyzer_(analyzer), layout_map_(layout_map),
+        target_(std::move(target)) {}
 
   int Plan(const For &node, bool defer_cast_constraints) {
-    Target target = Target::Current(false);
     bool verbose = tl_config::VectorizePlannerVerboseEnabled();
 
+    bool global_only = VectorizeFindMemoryAccess::MaySupportVectorize256(node);
     vector_load_bits_max_ = initial_vector_size_ = loop_extent_vector_size_ =
-        MaxVectorLoadBits(
-            target, VectorizeFindMemoryAccess::MaySupportVectorize256(node));
+        target_.has_value() ? MaxVectorLoadBits(target_.value(), global_only)
+                            : 128;
 
-    // Check if For body contains SeqStmt (multiple statements).
-    // When there's SeqStmt, we use conservative strategy - treating local
-    // buffers the same as memory buffers. The special local buffer optimization
-    // (ignoring local buffer constraints) only applies to simple single
-    // BufferStore cases.
     bool has_seq_stmt = ForBodyContainsSeqStmt(node);
 
-    // Clear previous buffer info and collect new ones
+    // Clear previous buffer info and collect new ones.
     buffer_vector_infos_.clear();
-    bind_map_.clear();
+    bind_map_ = {};
     visited_binds_.clear();
     skip_cast_width_constraints_ = false;
-    this->operator()(node);
+    inner_for_ = std::nullopt;
+    inner_for_extent_ = std::nullopt;
+    this->Visit(node);
 
     if (verbose) {
       std::cerr << "=== VectorizePlanner: Collected buffer vector sizes ==="
@@ -284,30 +326,16 @@ public:
                 << "\n";
     }
 
-    // Compute the final vector size from the classified constraints.
-    // Strategy:
-    // - A must-scalarize constraint always selects vector_size=1.
-    // - If the body contains SeqStmt, combine all constraints conservatively.
-    // - If there is no vector memory access, combine local, broadcast-load,
-    //   and call constraints.
-    // - Otherwise, select from memory and non-cast call constraints, then
-    //   revalidate deferred local and broadcast-load accesses.
-    // Rationale: local/fragment accesses are register-level and impose no
-    // memory alignment constraints. Invariant non-local loads become scalar
-    // broadcasts, while invariant stores carry ordering semantics and must
-    // remain scalar. Explicit classification keeps these semantic properties
-    // separate from physical buffer scope.
     VectorConstraintSummary constraints = SummarizeConstraints(verbose);
     vector_size_ = SelectVectorSize(constraints, has_seq_stmt, verbose);
     if (!defer_cast_constraints) {
-      // DecoupleTypeCast can leave mixed-type stores intact, e.g. when their
-      // guard reads memory. Final legalization must honor the remaining casts
-      // rather than assuming their computation will be staged separately.
-      vector_size_ = arith::ZeroAwareGCD(vector_size_, constraints.call_min);
+      vector_size_ =
+          static_cast<int>(std::gcd(vector_size_, constraints.call_min));
     }
 
     // The vector width must divide the innermost loop's trip count.
-    vector_size_ = arith::ZeroAwareGCD(loop_extent_vector_size_, vector_size_);
+    vector_size_ =
+        static_cast<int>(std::gcd(loop_extent_vector_size_, vector_size_));
 
     if (verbose) {
       std::cerr << "=== Final vector_size: " << vector_size_ << " ===" << "\n";
@@ -336,34 +364,31 @@ private:
   }
 
   bool IsBroadcastLoad(const BufferVectorInfo &info) const {
-    // A loop-invariant non-local load becomes one scalar load broadcast to all
-    // lanes, not a vector memory access. DecoupleTypeCast also does not create
-    // a cast buffer for it, so classify it separately from memory accesses.
-    // Stores are never broadcasts: same-address lane stores carry ordering
-    // semantics and are either marked must-scalarize or kept as memory access.
-    if (info.is_store || info.indices.empty()) {
+    if (info.is_store || info.indices.empty() || !info.buffer.has_value() ||
+        !inner_for_.has_value() || !inner_for_extent_.has_value()) {
       return false;
     }
-    Array<PrimExpr> strides = GetBufferStrides(info.buffer);
-    PrimExpr elem_offset = 0;
+    const TensorVar &buffer = info.buffer.value();
+    Array<PrimExpr> strides = GetBufferStrides(buffer);
+    PrimExpr elem_offset = MakeZero(buffer.ty()->DefaultIndexType());
     for (size_t i = 0; i < info.indices.size(); ++i) {
-      elem_offset += info.indices[i] * strides[i];
+      elem_offset = elem_offset + info.indices[i] * strides[i];
     }
     return IsExprInvariantInVectorBoundary(
-        elem_offset, inner_for_->loop_var, inner_for_->extent,
-        initial_vector_size_, analyzer_, inner_for_->min);
+        elem_offset, Var(inner_for_.value()->var), inner_for_extent_.value(),
+        initial_vector_size_, analyzer_, inner_for_.value()->begin);
   }
 
   VectorConstraintKind ClassifyConstraint(const BufferVectorInfo &info) const {
     if (info.requires_scalarization) {
       return VectorConstraintKind::kMustScalarize;
     }
-    if (!info.buffer.defined()) {
+    if (!info.buffer.has_value()) {
       return info.is_cast ? VectorConstraintKind::kCast
                           : VectorConstraintKind::kCall;
     }
-    if (IsLocalBuffer(info.buffer, /*allow_var=*/true) ||
-        IsFragmentBuffer(info.buffer)) {
+    const TensorVar &buf = info.buffer.value();
+    if (IsLocalBuffer(buf, /*allow_var=*/true) || IsFragmentBuffer(buf)) {
       return VectorConstraintKind::kLocal;
     }
     if (IsBroadcastLoad(info)) {
@@ -374,9 +399,9 @@ private:
 
   void LogConstraint(const BufferVectorInfo &info,
                      VectorConstraintKind kind) const {
-    if (info.buffer.defined()) {
-      std::cerr << "  Buffer: " << info.buffer->name
-                << " (scope=" << info.buffer.scope() << ")"
+    if (info.buffer.has_value()) {
+      std::cerr << "  Buffer: " << info.buffer.value()->name
+                << " (scope=" << info.buffer.value().scope().name() << ")"
                 << " -> vector_size=" << info.vector_size
                 << (info.is_store ? " [store]" : " [load]");
     } else {
@@ -403,36 +428,34 @@ private:
         break;
       case VectorConstraintKind::kCall:
         summary.call_min =
-            arith::ZeroAwareGCD(summary.call_min, info.vector_size);
-        summary.non_cast_call_min =
-            arith::ZeroAwareGCD(summary.non_cast_call_min, info.vector_size);
+            static_cast<int>(std::gcd(summary.call_min, info.vector_size));
+        summary.non_cast_call_min = static_cast<int>(
+            std::gcd(summary.non_cast_call_min, info.vector_size));
         break;
       case VectorConstraintKind::kCast:
         summary.call_min =
-            arith::ZeroAwareGCD(summary.call_min, info.vector_size);
+            static_cast<int>(std::gcd(summary.call_min, info.vector_size));
         break;
       case VectorConstraintKind::kLocal:
         summary.local_min =
-            arith::ZeroAwareGCD(summary.local_min, info.vector_size);
+            static_cast<int>(std::gcd(summary.local_min, info.vector_size));
         summary.deferred_accesses.push_back(info);
         break;
       case VectorConstraintKind::kMemory:
         summary.memory_min =
-            arith::ZeroAwareGCD(summary.memory_min, info.vector_size);
+            static_cast<int>(std::gcd(summary.memory_min, info.vector_size));
         summary.has_memory_access = true;
         break;
       case VectorConstraintKind::kBroadcastLoad:
-        summary.broadcast_load_min =
-            arith::ZeroAwareGCD(summary.broadcast_load_min, info.vector_size);
+        summary.broadcast_load_min = static_cast<int>(
+            std::gcd(summary.broadcast_load_min, info.vector_size));
         summary.deferred_accesses.push_back(info);
         break;
       }
     }
     if (verbose) {
-      int legacy_local_fragment_min =
-          arith::ZeroAwareGCD(summary.local_min, summary.broadcast_load_min);
-      // Keep the established summary for log consumers. Historically,
-      // local_fragment_min also contained non-local broadcast loads.
+      int legacy_local_fragment_min = static_cast<int>(
+          std::gcd(summary.local_min, summary.broadcast_load_min));
       std::cerr << "  Computed mins: local_fragment_min="
                 << legacy_local_fragment_min
                 << ", memory_min=" << summary.memory_min
@@ -448,25 +471,28 @@ private:
   int RevalidateDeferredAccesses(int vector_size,
                                  const std::vector<BufferVectorInfo> &accesses,
                                  bool verbose) const {
-    // The simple memory strategy may select a width larger than a deferred
-    // local/fragment or broadcast-load constraint. Re-check its indices at the
-    // selected boundary and fold the original width back in when needed.
+    if (!inner_for_.has_value() || !inner_for_extent_.has_value()) {
+      return vector_size;
+    }
     for (const BufferVectorInfo &info : accesses) {
-      if (vector_size <= info.vector_size || info.indices.empty()) {
+      if (vector_size <= info.vector_size || info.indices.empty() ||
+          !info.buffer.has_value()) {
         continue;
       }
-      Array<PrimExpr> strides = GetBufferStrides(info.buffer);
-      PrimExpr elem_offset = 0;
+      const TensorVar &buffer = info.buffer.value();
+      Array<PrimExpr> strides = GetBufferStrides(buffer);
+      PrimExpr elem_offset = MakeZero(buffer.ty()->DefaultIndexType());
       for (size_t i = 0; i < info.indices.size(); ++i) {
-        elem_offset += info.indices[i] * strides[i];
+        elem_offset = elem_offset + info.indices[i] * strides[i];
       }
-      if (!IndicesCanVectorize(elem_offset, inner_for_->loop_var,
-                               inner_for_->extent, vector_size, analyzer_,
-                               /*allow_broadcast=*/true, inner_for_->min)) {
+      if (!IndicesCanVectorize(elem_offset, Var(inner_for_.value()->var),
+                               inner_for_extent_.value(), vector_size,
+                               analyzer_, /*allow_broadcast=*/true,
+                               inner_for_.value()->begin)) {
         int old_vector_size = vector_size;
-        vector_size = arith::ZeroAwareGCD(vector_size, info.vector_size);
+        vector_size = static_cast<int>(std::gcd(vector_size, info.vector_size));
         if (verbose) {
-          std::cerr << "  [Re-validate] Local buffer '" << info.buffer->name
+          std::cerr << "  [Re-validate] Local buffer '" << buffer->name
                     << "' not invariant at vector_size=" << old_vector_size
                     << ", GCD with " << info.vector_size
                     << " -> vector_size=" << vector_size << "\n";
@@ -485,26 +511,19 @@ private:
       }
       return 1;
     }
-    int deferred_min =
-        arith::ZeroAwareGCD(summary.local_min, summary.broadcast_load_min);
+    int deferred_min = static_cast<int>(
+        std::gcd(summary.local_min, summary.broadcast_load_min));
     int selected;
     if (has_seq_stmt) {
-      // Multiple statements may carry interactions not represented by the
-      // simple single-store optimization, so include every constraint.
-      selected = arith::ZeroAwareGCD(
-          arith::ZeroAwareGCD(deferred_min, summary.memory_min),
-          summary.call_min);
+      selected = static_cast<int>(std::gcd(
+          std::gcd(deferred_min, summary.memory_min), summary.call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Has SeqStmt, using conservative GCD of all"
                   << " -> vector_size=" << selected << "\n";
       }
     } else if (summary.has_memory_access) {
-      // For a simple memory loop, local/fragment accesses do not impose memory
-      // alignment constraints. Cast constraints are also deferred because
-      // DecoupleTypeCast later splits mixed-type operations into separate
-      // loops, allowing memory copies to retain their wider vector width.
-      selected =
-          arith::ZeroAwareGCD(summary.memory_min, summary.non_cast_call_min);
+      selected = static_cast<int>(
+          std::gcd(summary.memory_min, summary.non_cast_call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Has memory buffers (simple case), using "
                   << "memory_min=" << summary.memory_min
@@ -515,9 +534,7 @@ private:
       selected = RevalidateDeferredAccesses(selected, summary.deferred_accesses,
                                             verbose);
     } else {
-      // With no vector memory access, local/fragment, broadcast-load, and call
-      // constraints jointly determine the available vector width.
-      selected = arith::ZeroAwareGCD(deferred_min, summary.call_min);
+      selected = static_cast<int>(std::gcd(deferred_min, summary.call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Only local/fragment buffers, using "
                      "GCD(local_fragment_min, call_node_min)="
@@ -527,61 +544,97 @@ private:
     return selected;
   }
 
-  Stmt VisitStmt_(const ForNode *node) final {
+  Optional<VisitInterrupt> Visit_(const ForObj *node) final {
     inner_for_ = GetRef<For>(node);
-    bool contains_nested_for = false;
-    // Only the innermost domain determines lane grouping.
-    PostOrderVisit(Downcast<Stmt>(node->body), [&](const ObjectRef &obj) {
-      if (obj.as<ForNode>()) {
-        contains_nested_for = true;
-      }
-    });
+    PrimExpr extent = analyzer_->Simplify(node->end - node->begin);
+    inner_for_extent_ = extent;
 
+    bool contains_nested_for = tirx::ContainsNode<ForObj>(node->body);
     if (!contains_nested_for) {
-      PrimExpr extent = analyzer_->Simplify(node->extent);
-      const int64_t *extent_ptr = as_const_int(extent);
+      auto extent_opt = AsConstInt(extent);
       // Splitting currently requires a unit step and a static, positive extent.
-      if (!node->HasTrivialStep() || !extent_ptr || *extent_ptr <= 0) {
+      if (!node->HasTrivialStep() || !extent_opt.has_value() ||
+          *extent_opt <= 0) {
         loop_extent_vector_size_ = 1;
-        return GetRef<Stmt>(node);
+        return std::nullopt;
       }
       loop_extent_vector_size_ =
-          arith::ZeroAwareGCD(initial_vector_size_, *extent_ptr);
+          static_cast<int>(std::gcd(initial_vector_size_, *extent_opt));
     }
-    return arith::IRMutatorWithAnalyzer::VisitStmt_(node);
+
+    auto scope = analyzer_->WithScope();
+    analyzer_->Bind(node->var, Range(node->begin, node->end),
+                    /*allow_override=*/true);
+    return this->Visit(node->body);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *node) final {
-    if (IsSharedBuffer(node->buffer) || IsGlobalBuffer(node->buffer))
-      has_nonlocal_memory_access_ = true;
-    if (node->buffer->shape.size() == 1) {
-      // TODO(lei): This should be improved as
-      // constant buffer that tl hack to use as local register.
-      auto boundary_check = node->buffer->shape[0].as<IntImmNode>();
-      if (boundary_check && boundary_check->value == 1) {
-        VisitWithoutCastWidthConstraints_(node->indices);
-        return GetRef<PrimExpr>(node);
-      }
+  Optional<VisitInterrupt> Visit_(const SeqStmtObj *node) final {
+    auto scope = analyzer_->WithScope();
+    return StmtExprVisitor::Visit_(node);
+  }
+
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *node) final {
+    if (node->op.same_as(tirx::launch_thread_op()) && node->args.size() >= 2U &&
+        !node->body_params.empty()) {
+      auto scope = analyzer_->WithScope();
+      PrimExpr extent = node->args[1].as_or_throw<PrimExpr>();
+      analyzer_->Bind(node->body_params[0],
+                      Range::FromMinExtent(MakeZero(extent.ty()), extent),
+                      /*allow_override=*/true);
+      return this->Visit(node->body);
     }
-    UpdateVectorSize(node->indices, node->buffer, false);
-    VisitWithoutCastWidthConstraints_(node->indices);
-    return GetRef<PrimExpr>(node);
+    return StmtExprVisitor::Visit_(node);
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *node) final {
-    if (IsSharedBuffer(node->buffer) || IsGlobalBuffer(node->buffer))
+  Optional<VisitInterrupt> Visit_(const prim::LetObj *node) final {
+    auto scope = analyzer_->WithScope();
+    this->Visit(node->value);
+    if (SideEffect(node->value) <= CallEffectKind::kPure) {
+      analyzer_->Bind(node->var, ExpandBoundVars_(node->value),
+                      /*allow_override=*/true);
+    }
+    return this->Visit(node->body);
+  }
+
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *node) final {
+    auto tv_opt = node->source.as<TensorVar>();
+    if (!tv_opt.has_value()) {
+      return StmtExprVisitor::Visit_(node);
+    }
+    const TensorVar &buffer = tv_opt.value();
+    if (IsSharedBuffer(buffer) || IsGlobalBuffer(buffer)) {
       has_nonlocal_memory_access_ = true;
-    UpdateVectorSize(node->indices, node->buffer, true);
-    this->VisitExpr(node->value);
+    }
+    if (buffer.shape().size() == 1U && IsConstInt(buffer.shape()[0], 1)) {
+      VisitWithoutCastWidthConstraints_(node->indices);
+      return std::nullopt;
+    }
+    UpdateVectorSize(node->indices, buffer, false);
     VisitWithoutCastWidthConstraints_(node->indices);
-    return GetRef<Stmt>(node);
+    return std::nullopt;
   }
 
-  void VisitWithoutCastWidthConstraints_(const Array<PrimExpr> &exprs) {
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *node) final {
+    auto tv_opt = node->dest.as<TensorVar>();
+    if (!tv_opt.has_value()) {
+      return StmtExprVisitor::Visit_(node);
+    }
+    const TensorVar &buffer = tv_opt.value();
+    if (IsSharedBuffer(buffer) || IsGlobalBuffer(buffer)) {
+      has_nonlocal_memory_access_ = true;
+    }
+    UpdateVectorSize(node->indices, buffer, true);
+    this->Visit(node->value);
+    VisitWithoutCastWidthConstraints_(node->indices);
+    return std::nullopt;
+  }
+
+  template <typename TExpr>
+  void VisitWithoutCastWidthConstraints_(const Array<TExpr> &exprs) {
     bool was_skipping_cast_width_constraints = skip_cast_width_constraints_;
     skip_cast_width_constraints_ = true;
-    for (const PrimExpr &expr : exprs) {
-      this->VisitExpr(expr);
+    for (const TExpr &expr : exprs) {
+      this->Visit(expr);
     }
     skip_cast_width_constraints_ = was_skipping_cast_width_constraints;
   }
@@ -593,120 +646,128 @@ private:
     PrimExpr current = expr;
     for (int depth = 0; depth < 16; ++depth) {
       bool has_bound_var = false;
-      PostOrderVisit(current, [&](const ObjectRef &obj) {
-        if (const auto *v = obj.as<VarNode>()) {
-          if (bind_map_.count(GetRef<Var>(v))) {
-            has_bound_var = true;
-          }
-        }
-      });
+      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          current,
+          [&](const VarObj *v,
+              TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+            if (kind == kTVMFFIDefRegionKindNone) {
+              if (bind_map_.count(GetRef<Var>(v))) {
+                has_bound_var = true;
+                return ffi::WalkResult::Interrupt();
+              }
+              return ffi::WalkResult::Skip();
+            }
+            return ffi::WalkResult::Advance();
+          });
       if (!has_bound_var) {
         break;
       }
-      current = Substitute(current, bind_map_);
+      current = SubstituteMap(current, bind_map_);
     }
     return current;
   }
 
-  PrimExpr VisitExpr_(const VarNode *node) final {
+  Optional<VisitInterrupt> Visit_(const VarObj *node) final {
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      return std::nullopt;
+    }
     Var var = GetRef<Var>(node);
     auto it = bind_map_.find(var);
     if (it != bind_map_.end()) {
       uint8_t mask = skip_cast_width_constraints_ ? 2U : 1U;
-      if ((visited_binds_[var] & mask) == 0) {
+      if ((visited_binds_[var] & mask) == 0U) {
         visited_binds_[var] |= mask;
-        this->VisitExpr((*it).second);
+        this->Visit((*it).second);
       }
-      return (*it).second;
-    }
-    return var;
-  }
-
-  template <typename FVisit>
-  void WithBranchCondition_(const PrimExpr &condition, FVisit visit) {
-    // Preserve the base visitor's branch-local facts while visiting condition
-    // casts separately from the branch's data casts.
-    constraint_scope_.WithNewScope([&]() {
-      constraint_scope_.Current().Emplace(analyzer_, condition);
-      WithRecordIterPredicate(condition, visit);
-    });
-  }
-
-  Stmt VisitStmt_(const IfThenElseNode *node) final {
-    CheckConditionVectorized(node->condition);
-    VisitWithoutCastWidthConstraints_({node->condition});
-    PrimExpr condition = ExpandBoundVars_(node->condition);
-    if (const auto *call = condition.as<CallNode>();
-        call && call->op.same_as(builtin::likely())) {
-      condition = call->args[0];
-    }
-    WithBranchCondition_(condition,
-                         [&]() { this->VisitStmt(node->then_case); });
-    if (node->else_case.defined()) {
-      WithBranchCondition_(analyzer_->rewrite_simplify(Not(condition)),
-                           [&]() { this->VisitStmt(node->else_case.value()); });
-    }
-    return GetRef<Stmt>(node);
-  }
-
-  PrimExpr VisitExpr_(const SelectNode *node) final {
-    // Select stays an expression-level ternary. Constrain its vector width
-    // using the same condition-uniformity rule as IfThenElse, unless the
-    // target codegen supports lane-wise vector predicates and therefore
-    // does not need this control-flow restriction.
-    Target target = Target::Current(false);
-    bool vector_predicate =
-        target.defined() &&
-        target->GetAttr<Bool>("supports_vector_predicate", Bool(false)).value();
-    if (vector_predicate) {
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    }
-    CheckConditionVectorized(node->condition);
-    if (!node->condition.dtype().is_scalar()) {
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    }
-    VisitWithoutCastWidthConstraints_({node->condition});
-    PrimExpr condition = ExpandBoundVars_(node->condition);
-    WithBranchCondition_(condition,
-                         [&]() { this->VisitExpr(node->true_value); });
-    WithBranchCondition_(analyzer_->rewrite_simplify(Not(condition)),
-                         [&]() { this->VisitExpr(node->false_value); });
-    return GetRef<PrimExpr>(node);
-  }
-
-  static std::optional<int> GetAccessPtrElementBits(const PrimExpr &expr) {
-    const auto *ptr_call = expr.as<CallNode>();
-    if (ptr_call == nullptr) {
-      return std::nullopt;
-    }
-    if (ptr_call->op.same_as(builtin::tvm_access_ptr())) {
-      ICHECK(!ptr_call->args.empty());
-      DataType dtype = ptr_call->args[0].dtype();
-      return dtype.bits() * dtype.lanes();
-    }
-    if (ptr_call->op.same_as(tl::access_ptr())) {
-      ICHECK_EQ(ptr_call->args.size(), 3U)
-          << "tl.access_ptr expects 3 args: (BufferLoad, extent, rw_mask)";
-      const auto *buffer_load = ptr_call->args[0].as<BufferLoadNode>();
-      ICHECK(buffer_load) << "tl.access_ptr arg0 must be BufferLoad";
-      DataType dtype = buffer_load->buffer->dtype;
-      return dtype.bits() * dtype.lanes();
     }
     return std::nullopt;
   }
 
-  static std::optional<int> GetCPAsyncBitsPerCall(const CallNode *node) {
-    ICHECK_GE(node->args.size(), 3U)
-        << "cp.async expects at least 3 arguments, but got " << node->args;
-    const auto *count_imm = node->args[2].as<IntImmNode>();
-    ICHECK(count_imm) << "cp.async transfer count must be IntImm, but got "
-                      << node->args[2];
-    int count = static_cast<int>(count_imm->value);
-    if (count <= 0) {
+  template <typename FVisit>
+  void WithBranchCondition_(const PrimExpr &condition, FVisit &&visit) {
+    if (condition.ty().IsScalar() && IsBoolType(condition.ty()) &&
+        SideEffect(condition) <= CallEffectKind::kPure) {
+      auto guard = analyzer_->WithConstraint(condition);
+      visit();
+    } else {
+      auto guard = analyzer_->WithScope();
+      visit();
+    }
+  }
+
+  Optional<VisitInterrupt> Visit_(const IfObj *node) final {
+    CheckConditionVectorized(node->condition);
+    VisitWithoutCastWidthConstraints_(Array<PrimExpr>{node->condition});
+    PrimExpr condition = ExpandBoundVars_(node->condition);
+    if (const auto *call = condition.as<CallObj>();
+        call != nullptr && call->op.same_as(prim::likely_op()) &&
+        !call->args.empty()) {
+      condition = call->args[0].as_or_throw<PrimExpr>();
+    }
+    WithBranchCondition_(condition, [&]() { this->Visit(node->then_case); });
+    if (node->else_case.has_value()) {
+      WithBranchCondition_(analyzer_->RewriteSimplify(prim::Not(condition)),
+                           [&]() { this->Visit(node->else_case.value()); });
+    }
+    return std::nullopt;
+  }
+
+  Optional<VisitInterrupt> Visit_(const prim::SelectObj *node) final {
+    bool vector_predicate =
+        target_.has_value() &&
+        target_.value()
+            ->GetAttr<bool>("supports_vector_predicate", false)
+            .value();
+    if (vector_predicate) {
+      return StmtExprVisitor::Visit_(node);
+    }
+    CheckConditionVectorized(node->condition);
+    if (!node->condition.ty().IsScalar()) {
+      return StmtExprVisitor::Visit_(node);
+    }
+    VisitWithoutCastWidthConstraints_(Array<PrimExpr>{node->condition});
+    PrimExpr condition = ExpandBoundVars_(node->condition);
+    WithBranchCondition_(condition, [&]() { this->Visit(node->true_value); });
+    WithBranchCondition_(analyzer_->RewriteSimplify(prim::Not(condition)),
+                         [&]() { this->Visit(node->false_value); });
+    return std::nullopt;
+  }
+
+  static std::optional<int> GetAccessPtrElementBits(const Expr &expr) {
+    const auto *ptr_call = expr.as<CallObj>();
+    if (ptr_call == nullptr) {
       return std::nullopt;
     }
-    if (node->op.same_as(builtin::ptx_cp_async())) {
-      return count * 8;
+    if (ptr_call->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(ptr_call->args.size(), 3U)
+          << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
+      if (auto elem_ty = GetPtrElementPrimType(ptr_call->ty);
+          elem_ty.has_value() && !elem_ty.value().IsVoid()) {
+        return elem_ty.value().bits() * elem_ty.value().lanes();
+      }
+      if (const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>()) {
+        PrimType dtype = buffer_load->source.as_or_throw<TensorVar>().dtype();
+        return dtype.bits() * dtype.lanes();
+      }
+      if (auto root = ExtractPointerRootVar(ptr_call->args[0])) {
+        if (auto tv = root.value().as<TensorVar>()) {
+          PrimType dtype = tv.value().dtype();
+          return dtype.bits() * dtype.lanes();
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<int> GetCPAsyncBitsPerCall(const CallObj *node) {
+    ICHECK_GE(node->args.size(), 3U)
+        << "cp.async expects at least 3 arguments, but got " << node->args;
+    auto count_opt = AsConstInt(node->args[2].as_or_throw<PrimExpr>());
+    ICHECK(count_opt.has_value())
+        << "cp.async transfer count must be IntImm, but got " << node->args[2];
+    int count = static_cast<int>(*count_opt);
+    if (count <= 0) {
+      return std::nullopt;
     }
     ICHECK(node->op.same_as(tl::ptx_cp_async()));
     auto dst_elem_bits = GetAccessPtrElementBits(node->args[0]);
@@ -737,138 +798,187 @@ private:
     return vectorize_length;
   }
 
-  PrimExpr VisitExpr_(const CallNode *node) final {
-    if (node->op == builtin::if_then_else()) {
-      CheckConditionVectorized(node->args[0]);
-      VisitWithoutCastWidthConstraints_({node->args[0]});
-      PrimExpr condition = ExpandBoundVars_(node->args[0]);
-      WithBranchCondition_(condition,
-                           [&]() { this->VisitExpr(node->args[1]); });
-      WithBranchCondition_(Not(condition),
-                           [&]() { this->VisitExpr(node->args[2]); });
-      return GetRef<PrimExpr>(node);
-    } else if (node->op.same_as(builtin::tvm_access_ptr())) {
-      HandleTvmAccessPtr(node);
-      VisitWithoutCastWidthConstraints_(node->args);
-      return GetRef<PrimExpr>(node);
+  void RecordCastConstraint(const PrimType &target_ty,
+                            const PrimType &source_ty,
+                            const Optional<PrimExpr> &rbits_opt) {
+    if (skip_cast_width_constraints_ && !rbits_opt.has_value()) {
+      return;
+    }
+    int cast_vector_size = initial_vector_size_;
+    if (!skip_cast_width_constraints_) {
+      int target_lanes = vector_load_bits_max_ / target_ty.bits();
+      int source_bits = source_ty.bits();
+      int max_lanes = target_lanes;
+      if (source_bits > 0) {
+        int source_lanes = vector_load_bits_max_ / source_bits;
+        max_lanes = std::min(target_lanes, source_lanes);
+      }
+      cast_vector_size =
+          static_cast<int>(std::gcd(max_lanes, initial_vector_size_));
+    }
+    if (inner_for_.has_value() && inner_for_extent_.has_value() &&
+        rbits_opt.has_value()) {
+      PrimExpr rbits = ExpandBoundVars_(rbits_opt.value());
+      while (cast_vector_size > 1 &&
+             !IsExprInvariantInVectorBoundary(
+                 rbits, Var(inner_for_.value()->var), inner_for_extent_.value(),
+                 cast_vector_size, analyzer_, inner_for_.value()->begin)) {
+        cast_vector_size /= 2;
+      }
+    }
+    buffer_vector_infos_.push_back(
+        {std::nullopt, cast_vector_size, false, {}, /*is_cast=*/true});
+  }
+
+  Optional<VisitInterrupt> Visit_(const CallObj *node) final {
+    if (node->op.same_as(prim::if_then_else_op()) && node->args.size() == 3U) {
+      PrimExpr cond_arg = node->args[0].as_or_throw<PrimExpr>();
+      CheckConditionVectorized(cond_arg);
+      VisitWithoutCastWidthConstraints_(Array<PrimExpr>{cond_arg});
+      PrimExpr condition = ExpandBoundVars_(cond_arg);
+      WithBranchCondition_(condition, [&]() { this->Visit(node->args[1]); });
+      WithBranchCondition_(prim::Not(condition),
+                           [&]() { this->Visit(node->args[2]); });
+      return std::nullopt;
+    } else if (node->op.same_as(tl::tl_cast_op()) && !node->args.empty() &&
+               node->ty.as<PrimTypeObj>() != nullptr) {
+      PrimType target_ty = node->ty.as_or_throw<PrimType>();
+      PrimExpr src_val = node->args[0].as_or_throw<PrimExpr>();
+      Optional<PrimExpr> rbits_opt = std::nullopt;
+      if (node->args.size() >= 2U) {
+        rbits_opt = node->args[1].as_or_throw<PrimExpr>();
+      }
+      RecordCastConstraint(target_ty, src_val.ty(), rbits_opt);
+      return StmtExprVisitor::Visit_(node);
     } else if (node->op.same_as(tl::rng_rand_float())) {
-      // Stateful RNG calls produce scalar values before any destination cast.
-      // Keep that source width as a non-cast constraint: the simple-store
-      // strategy intentionally ignores cast constraints, while later passes
-      // handle the packed destination conversion independently.
-      int value_bits = node->dtype.bits() * node->dtype.lanes();
+      PrimType ty = node->ty.as_or_throw<PrimType>();
+      int value_bits = ty.bits() * ty.lanes();
       ICHECK_GT(value_bits, 0)
           << "tl.rng_rand_float requires a fixed-width result dtype, got "
-          << node->dtype;
+          << ty;
       int vectorize_length =
           std::max(1, std::min(4, vector_load_bits_max_ / value_bits));
       buffer_vector_infos_.push_back(
-          {Buffer(), vectorize_length, false, {}, /*is_cast=*/false});
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    } else if (node->op == tl::atomic_add_elem_op()) {
+          {std::nullopt, vectorize_length, false, {}, /*is_cast=*/false});
+      return StmtExprVisitor::Visit_(node);
+    } else if (node->op.same_as(tl::atomic_add_elem_op())) {
       ICHECK_GE(node->args.size(), 2U)
           << "atomic_add_elem_op requires at least 2 args (dst and src)";
-
-      // Keep this as a call constraint: simple-memory planning must not defer
-      // the atomic's legality together with local or broadcast-load accesses.
       buffer_vector_infos_.push_back(
-          {Buffer(), ComputeAtomicVectorSize(node->args[0]), false, {}});
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    } else if (node->op.same_as(builtin::ptx_cp_async()) ||
-               node->op.same_as(tl::ptx_cp_async())) {
-      // builtin::ptx_cp_async stores bytes, while tl::ptx_cp_async stores
-      // logical element counts. In both cases we pick the largest vector width
-      // whose eventual PTX payload is one of {4, 8, 16} bytes.
+          {std::nullopt, ComputeAtomicVectorSize(node->args[0]), false, {}});
+      return StmtExprVisitor::Visit_(node);
+    } else if (node->op.same_as(tl::ptx_cp_async())) {
       int vectorize_length =
           GetMaxCPAsyncVectorizeLength(GetCPAsyncBitsPerCall(node).value_or(0));
-      buffer_vector_infos_.push_back({Buffer(), vectorize_length, false, {}});
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    } else if (node->op == builtin::address_of() ||
-               node->op == tl::access_ptr()) {
-      // address_of and tl.access_ptr have buffer load value so we should
-      // analysis the buffer load node to update vector_size_.
+      buffer_vector_infos_.push_back(
+          {std::nullopt, vectorize_length, false, {}});
+      return StmtExprVisitor::Visit_(node);
+    } else if (node->op.same_as(tirx::address_of_op())) {
       VisitWithoutCastWidthConstraints_(node->args);
-      return GetRef<PrimExpr>(node);
-    } else if (node->op.same_as(tl::reducer_update())) {
-      // The accumulate itself never loop-vectorizes: by the time execution
-      // vectorization runs (post ReducerPlanAndMaterialize) this call has
-      // been rewritten into an ordinary read-modify-write store, which the
-      // reduction-axis scalarization guard below keeps correct. During
-      // layout inference the call therefore only influences the LAYOUT
-      // SHAPE this nest plans. Shape it by the contribution loads (visit
-      // the args as ordinary expressions; the accumulator access is
-      // loop-invariant and adds no constraint) instead of the generic
-      // opaque-call rule, whose all-lanes-invariant test degrades every
-      // update nest to a scalar-shaped (elementwise mod-threads) plan and
-      // forces that shape onto the fragments feeding it — scalarizing
-      // their shared-memory copies (observed as a 1.1-1.3x latency
-      // regression on production kernels when such a plan wins).
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    }
-
-    // vectorizable property
-    OpAttrMap<TVectorizable> op_vectorizable_ =
-        Op::GetAttrMap<TVectorizable>("TVectorizable");
-
-    auto optional_op = node->op.as<Op>();
-    bool vectorizable = op_vectorizable_.get(optional_op.value(), false) &&
-                        !node->dtype.is_scalable_vector();
-    if (vectorizable) {
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    }
-
-    // For other call nodes, use PostOrderVisit to check buffer accesses
-    // and determine if the given vector size is invariant
-    auto check_buffer_access_invariant = [&](int target_vec_size) -> bool {
-      if (!inner_for_.defined())
-        return true;
-      bool all_invariant = true;
-      PostOrderVisit(GetRef<PrimExpr>(node), [&](const ObjectRef &obj) {
-        if (!all_invariant)
-          return;
-        if (auto *load = obj.as<BufferLoadNode>()) {
-          auto transformed_indices =
-              TransformIndices(load->indices, load->buffer);
-          Array<PrimExpr> strides = GetBufferStrides(load->buffer);
-          PrimExpr elem_offset = 0;
-          for (size_t i = 0; i < transformed_indices.size(); ++i) {
-            elem_offset += transformed_indices[i] * strides[i];
-          }
-          if (!IsExprInvariantInVectorBoundary(
-                  elem_offset, inner_for_->loop_var, inner_for_->extent,
-                  target_vec_size, analyzer_, inner_for_->min)) {
-            all_invariant = false;
-          }
-        } else if (auto *store = obj.as<BufferStoreNode>()) {
-          auto transformed_indices =
-              TransformIndices(store->indices, store->buffer);
-          Array<PrimExpr> strides = GetBufferStrides(store->buffer);
-          PrimExpr elem_offset = 0;
-          for (size_t i = 0; i < transformed_indices.size(); ++i) {
-            elem_offset += transformed_indices[i] * strides[i];
-          }
-          if (!IsExprInvariantInVectorBoundary(
-                  elem_offset, inner_for_->loop_var, inner_for_->extent,
-                  target_vec_size, analyzer_, inner_for_->min)) {
-            all_invariant = false;
-          }
-        } else if (auto *call = obj.as<CallNode>()) {
-          // tvm_access_ptr(dtype_annotation, data, offset, extent, rw_mask)
-          // The offset (args[2]) is the element offset into the buffer.
-          if (call->op.same_as(builtin::tvm_access_ptr()) &&
-              call->args.size() >= 3) {
-            PrimExpr offset = call->args[2];
-            if (!IsExprInvariantInVectorBoundary(
-                    offset, inner_for_->loop_var, inner_for_->extent,
-                    target_vec_size, analyzer_, inner_for_->min)) {
-              all_invariant = false;
-            }
-          }
+      return std::nullopt;
+    } else if (node->op.same_as(tl::access_ptr())) {
+      if (!node->args.empty() && node->args[0].as<TensorLoadObj>() == nullptr) {
+        HandleForm2AccessPtr(node);
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(node->args[0]);
+        if (unpacked.has_byte_offset) {
+          VisitWithoutCastWidthConstraints_(Array<Expr>{unpacked.byte_offset});
         }
-      });
+        return std::nullopt;
+      }
+      VisitWithoutCastWidthConstraints_(node->args);
+      return std::nullopt;
+    } else if (node->op.same_as(tl::reducer_update())) {
+      return StmtExprVisitor::Visit_(node);
+    }
+
+    // Check TVectorizable attribute.
+    OpAttrMap<bool> op_vectorizable =
+        Op::GetAttrMap<bool>(tirx::op_attr::kVectorizable);
+    auto optional_op = node->op.as<Op>();
+    auto opt_prim_ty = node->ty.as<PrimType>();
+    bool vectorizable = optional_op.has_value() && opt_prim_ty.has_value() &&
+                        op_vectorizable.get(optional_op.value(), false) &&
+                        !opt_prim_ty.value().IsScalableVector();
+    if (vectorizable) {
+      return StmtExprVisitor::Visit_(node);
+    }
+
+    // For other call nodes, walk to check buffer accesses and determine the
+    // largest vector size where all accesses are invariant.
+    auto check_buffer_access_invariant = [&](int target_vec_size) -> bool {
+      if (!inner_for_.has_value() || !inner_for_extent_.has_value()) {
+        return true;
+      }
+      bool all_invariant = true;
+      ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+          GetRef<Expr>(node),
+          [&](const TensorLoadObj *load) -> ffi::Expected<ffi::WalkResult> {
+            if (!all_invariant) {
+              return ffi::WalkResult::Interrupt();
+            }
+            if (auto tv = load->source.as<TensorVar>()) {
+              auto transformed_indices =
+                  TransformIndices(load->indices, tv.value());
+              Array<PrimExpr> strides = GetBufferStrides(tv.value());
+              PrimExpr elem_offset =
+                  MakeZero(tv.value().ty()->DefaultIndexType());
+              for (size_t i = 0; i < transformed_indices.size(); ++i) {
+                elem_offset = elem_offset + transformed_indices[i] * strides[i];
+              }
+              if (!IsExprInvariantInVectorBoundary(
+                      elem_offset, Var(inner_for_.value()->var),
+                      inner_for_extent_.value(), target_vec_size, analyzer_,
+                      inner_for_.value()->begin)) {
+                all_invariant = false;
+                return ffi::WalkResult::Interrupt();
+              }
+            }
+            return ffi::WalkResult::Advance();
+          },
+          [&](const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
+            if (!all_invariant) {
+              return ffi::WalkResult::Interrupt();
+            }
+            if (auto tv = store->dest.as<TensorVar>()) {
+              auto transformed_indices =
+                  TransformIndices(store->indices, tv.value());
+              Array<PrimExpr> strides = GetBufferStrides(tv.value());
+              PrimExpr elem_offset =
+                  MakeZero(tv.value().ty()->DefaultIndexType());
+              for (size_t i = 0; i < transformed_indices.size(); ++i) {
+                elem_offset = elem_offset + transformed_indices[i] * strides[i];
+              }
+              if (!IsExprInvariantInVectorBoundary(
+                      elem_offset, Var(inner_for_.value()->var),
+                      inner_for_extent_.value(), target_vec_size, analyzer_,
+                      inner_for_.value()->begin)) {
+                all_invariant = false;
+                return ffi::WalkResult::Interrupt();
+              }
+            }
+            return ffi::WalkResult::Advance();
+          },
+          [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+            if (!all_invariant) {
+              return ffi::WalkResult::Interrupt();
+            }
+            if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
+                 call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+                call->args.size() >= 2U) {
+              PrimExpr offset = call->args[1].as_or_throw<PrimExpr>();
+              if (!IsExprInvariantInVectorBoundary(
+                      offset, Var(inner_for_.value()->var),
+                      inner_for_extent_.value(), target_vec_size, analyzer_,
+                      inner_for_.value()->begin)) {
+                all_invariant = false;
+                return ffi::WalkResult::Interrupt();
+              }
+            }
+            return ffi::WalkResult::Advance();
+          });
       return all_invariant;
     };
-    // Find the largest vector size where all buffer accesses are invariant
+
     int call_node_vector_size = loop_extent_vector_size_;
     while (call_node_vector_size > 1) {
       if (check_buffer_access_invariant(call_node_vector_size)) {
@@ -877,58 +987,81 @@ private:
       call_node_vector_size /= 2;
     }
     buffer_vector_infos_.push_back(
-        {Buffer(), call_node_vector_size, false, {}});
-    return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
+        {std::nullopt, call_node_vector_size, false, {}});
+    return StmtExprVisitor::Visit_(node);
   }
 
-  int ComputeAtomicVectorSize(const PrimExpr &destination) {
-    ICHECK(inner_for_.defined())
+  int ComputeAtomicVectorSize(const Expr &destination) {
+    ICHECK(inner_for_.has_value() && inner_for_extent_.has_value())
         << "Atomic vectorization analysis requires a loop context";
 
-    DataType dtype;
+    PrimType dtype = PrimType::Void();
     String storage_scope;
-    PrimExpr offset;
-    if (auto load = ExtractBufferLoadForAtomic(destination); load.defined()) {
-      const Buffer &buffer = load.value()->buffer;
-      dtype = buffer->dtype;
-      storage_scope = buffer.scope();
-      // Keep the original Buffer identity for layout lookup.
+    PrimExpr offset{UnsafeInit{}};
+    if (auto load = ExtractBufferLoadForAtomic(destination); load.has_value()) {
+      TensorVar buffer = load.value()->source.as_or_throw<TensorVar>();
+      dtype = buffer.dtype();
+      storage_scope = buffer.scope().name();
       Array<PrimExpr> indices = TransformIndices(load.value()->indices, buffer);
       Array<PrimExpr> strides = GetBufferStrides(buffer);
-      offset = buffer->elem_offset;
+      offset = GetBufferElemOffset(buffer);
       for (size_t i = 0; i < indices.size(); ++i) {
         offset = offset + indices[i] * strides[i];
       }
     } else {
-      Call ptr = Downcast<Call>(destination);
-      ICHECK(ptr->op.same_as(builtin::tvm_access_ptr()))
+      Call ptr = destination.as_or_throw<Call>();
+      ICHECK(ptr->op.same_as(tl::access_ptr()))
           << "Unsupported atomic destination: " << destination;
-      ICHECK_EQ(ptr->args.size(), 5U)
-          << "tvm_access_ptr expects (dtype, data, offset, extent, rw_mask)";
-      dtype = ptr->args[0].dtype();
-      storage_scope = GetPtrStorageScope(Downcast<Var>(ptr->args[1]));
-      // tvm_access_ptr already carries the physical element offset.
-      offset = ptr->args[2];
+      ICHECK_EQ(ptr->args.size(), 3U)
+          << "tl.access_ptr expects (base, extent, rw_mask)";
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(ptr->args[0]);
+      Optional<PrimType> elem_dtype = GetPtrElementPrimType(ptr->ty);
+      if (const auto *ptr_ty = ptr->ty.as<PtrTypeObj>()) {
+        storage_scope = ptr_ty->scope.name();
+      }
+      if (unpacked.var.has_value()) {
+        Var data_var = unpacked.var.value();
+        if (auto tv = data_var.as<TensorVar>()) {
+          if (!elem_dtype.has_value() || elem_dtype.value().IsVoid()) {
+            elem_dtype = tv.value().dtype();
+          }
+          if (storage_scope.empty()) {
+            storage_scope = tv.value().scope().name();
+          }
+        } else if (const auto *ptr_ty = data_var->ty.as<PtrTypeObj>();
+                   ptr_ty != nullptr && storage_scope.empty()) {
+          storage_scope = ptr_ty->scope.name();
+        }
+      }
+      ICHECK(elem_dtype.has_value() && !elem_dtype.value().IsVoid())
+          << "Cannot determine element dtype for atomic destination: "
+          << destination;
+      dtype = elem_dtype.value();
+      offset = unpacked.has_byte_offset
+                   ? analyzer_->Simplify(ByteOffsetToElemOffset(
+                         ExpandBoundVars_(unpacked.byte_offset), dtype))
+                   : MakeZero(inner_for_.value()->var.ty());
     }
 
     offset = ExpandBoundVars_(offset);
-    int vector_size = arith::ZeroAwareGCD(
-        loop_extent_vector_size_,
-        GetMaxAtomicVectorSize(dtype, storage_scope, Target::Current(false)));
-    // A wide atomic updates distinct consecutive elements. Unlike a load,
-    // its destination cannot broadcast. Search smaller widths here, before
-    // partitioning/layout choices and before rewriting the loop body.
+    int max_atomic =
+        target_.has_value()
+            ? GetMaxAtomicVectorSize(dtype, storage_scope, target_.value())
+            : GetDefaultMaxAtomicVectorSize(dtype);
+    int vector_size =
+        static_cast<int>(std::gcd(loop_extent_vector_size_, max_atomic));
     while (vector_size > 1 &&
-           !IndicesCanVectorize(offset, inner_for_->loop_var,
-                                inner_for_->extent, vector_size, analyzer_,
-                                /*allow_broadcast=*/false, inner_for_->min)) {
+           !IndicesCanVectorize(offset, Var(inner_for_.value()->var),
+                                inner_for_extent_.value(), vector_size,
+                                analyzer_, /*allow_broadcast=*/false,
+                                inner_for_.value()->begin)) {
       vector_size /= 2;
     }
     return vector_size;
   }
 
   void CheckConditionVectorized(const PrimExpr &cond) {
-    if (!inner_for_.defined()) {
+    if (!inner_for_.has_value() || !inner_for_extent_.has_value()) {
       return;
     }
     int condition_vector_size = loop_extent_vector_size_;
@@ -939,121 +1072,126 @@ private:
     }
     while (condition_vector_size > 1 &&
            !IsExprInvariantInVectorBoundary(
-               condition, inner_for_->loop_var, inner_for_->extent,
-               condition_vector_size, analyzer_, inner_for_->min)) {
+               condition, Var(inner_for_.value()->var),
+               inner_for_extent_.value(), condition_vector_size, analyzer_,
+               inner_for_.value()->begin)) {
       condition_vector_size /= 2;
     }
     buffer_vector_infos_.push_back(
-        {Buffer(), condition_vector_size, false, {}});
+        {std::nullopt, condition_vector_size, false, {}});
   }
 
-  void HandleTvmAccessPtr(const CallNode *node) {
-    // tvm_access_ptr format: (ptype, data, offset, extent, rw_mask)
-    if (!inner_for_.defined()) {
+  void HandleForm2AccessPtr(const CallObj *node) {
+    // Form 2 tl.access_ptr format: (native_ptr_expr, extent, rw_mask)
+    if (!inner_for_.has_value() || !inner_for_extent_.has_value()) {
       return;
     }
-    ICHECK(node->args.size() >= 3U)
-        << "tvm_access_ptr requires at least 3 args";
+    ICHECK_EQ(node->args.size(), 3U)
+        << "tl.access_ptr requires 3 args: (base, extent, rw_mask)";
 
-    // args[0] is TypeAnnotation(dtype[/lanes]); dtype() encodes the element
-    // type. See tvm::tirx::Buffer::access_ptr implementation.
-    DataType dtype = node->args[0].dtype();
-    Var data_var;
-    if (auto data_var_node = node->args[1].as<VarNode>()) {
-      data_var = Downcast<Var>(node->args[1]);
+    UnpackedPointerExpr unpacked = UnpackPointerExpr(node->args[0]);
+    if (!unpacked.var.has_value()) {
+      return;
     }
-    ICHECK(data_var.defined()) << "tvm_access_ptr second arg must be a var";
-    PrimExpr offset = ExpandBoundVars_(node->args[2]);
+    Var data_var = unpacked.var.value();
+    Optional<PrimType> dtype_opt = GetPtrElementPrimType(node->ty);
 
-    Optional<Buffer> buffer_opt;
+    Optional<TensorVar> buffer_opt;
     Optional<Layout> layout_opt;
 
-    // Find the Buffer whose data pointer matches data_var by searching
-    // layout_map_. The layout_map_ maps Buffer -> Layout, so we iterate
-    // to find the buffer whose ->data field is the same Var.
-    if (layout_map_.defined()) {
-      for (auto [buf, layout] : layout_map_) {
-        if (buf->data.same_as(data_var)) {
+    if (auto tv = data_var.as<TensorVar>()) {
+      buffer_opt = tv.value();
+      if (!dtype_opt.has_value() || dtype_opt.value().IsVoid()) {
+        dtype_opt = tv.value().dtype();
+      }
+      if (auto it = layout_map_.find(tv.value()); it != layout_map_.end()) {
+        layout_opt = (*it).second;
+      }
+    } else {
+      for (const auto &[buf, layout] : layout_map_) {
+        if (buf.same_as(data_var)) {
           buffer_opt = buf;
           layout_opt = layout;
+          if (!dtype_opt.has_value() || dtype_opt.value().IsVoid()) {
+            dtype_opt = buf.dtype();
+          }
           break;
         }
       }
     }
+    if (!dtype_opt.has_value() || dtype_opt.value().IsVoid()) {
+      return;
+    }
+    PrimType dtype = dtype_opt.value();
+    PrimExpr offset = unpacked.has_byte_offset
+                          ? analyzer_->Simplify(ByteOffsetToElemOffset(
+                                ExpandBoundVars_(unpacked.byte_offset), dtype))
+                          : MakeZero(inner_for_.value()->var.ty());
 
-    // Base vector size from loop extent.
     int access_vec_size = loop_extent_vector_size_;
-    // Constrain by dtype lane capacity (128/256-bit vector load/store width).
-    // This mirrors ComputeBufferVectorSize's dtype-based lower bound.
     int dtype_bits = dtype.bits() * dtype.lanes();
     if (dtype_bits > 0) {
       int dtype_lane_bound = vector_load_bits_max_ / dtype_bits;
       if (dtype_lane_bound <= 0) {
         dtype_lane_bound = 1;
       }
-      access_vec_size = arith::ZeroAwareGCD(access_vec_size, dtype_lane_bound);
+      access_vec_size =
+          static_cast<int>(std::gcd(access_vec_size, dtype_lane_bound));
     }
 
-    // If the buffer has a layout, use the last output dimension as a proxy for
-    // the maximum contiguous vector length implied by the layout.
-    if (layout_opt.defined()) {
+    if (layout_opt.has_value()) {
       Array<PrimExpr> out_shape = layout_opt.value()->OutputShape();
       if (!out_shape.empty()) {
         PrimExpr contig = analyzer_->Simplify(out_shape.back());
-        if (auto contig_int = as_const_int(contig);
-            contig_int && *contig_int > 1) {
-          access_vec_size = arith::ZeroAwareGCD(access_vec_size, *contig_int);
+        if (auto contig_int = AsConstInt(contig);
+            contig_int.has_value() && *contig_int > 1) {
+          access_vec_size =
+              static_cast<int>(std::gcd(access_vec_size, *contig_int));
         }
       }
     }
-    // tvm_access_ptr itself is not vectorizable in TLVectorizer. If its offset
-    // depends on the vectorized loop var, TLVectorizer will force scalarization
-    // of the whole loop body. To avoid planning a vector size that will be
-    // immediately scalarized (and to keep semantics sane for side-effectful
-    // calls), require the offset to be invariant within the vector boundary.
+
     PrimExpr offset_s = offset;
     if (access_vec_size > 1) {
       offset_s = SimplifyExprForAnalyzer(offset, access_vec_size, analyzer_);
     }
     while (access_vec_size > 1 &&
-           !IndicesCanVectorize(offset_s, inner_for_->loop_var,
-                                inner_for_->extent, access_vec_size, analyzer_,
-                                /*allow_broadcast=*/true, inner_for_->min)) {
+           !IndicesCanVectorize(offset_s, Var(inner_for_.value()->var),
+                                inner_for_extent_.value(), access_vec_size,
+                                analyzer_, /*allow_broadcast=*/true,
+                                inner_for_.value()->begin)) {
       access_vec_size /= 2;
     }
-    // Record as a memory-like constraint if we can resolve the buffer.
-    buffer_vector_infos_.push_back(
-        {buffer_opt.value_or(Buffer()), access_vec_size, false, {}});
+    buffer_vector_infos_.push_back({buffer_opt, access_vec_size, false, {}});
   }
 
   Array<PrimExpr> TransformIndices(const Array<PrimExpr> &indices,
-                                   const Buffer &buffer) {
-    auto transformed_indices = indices;
-    if (layout_map_.defined() && layout_map_.count(buffer)) {
+                                   const TensorVar &buffer) {
+    Array<PrimExpr> transformed_indices = indices;
+    if (auto it = layout_map_.find(buffer); it != layout_map_.end()) {
       ICHECK(IsBufferContiguous(buffer, analyzer_))
           << buffer
           << " has non-contiguous strides, but layout map is provided.";
-      // forward indices
-      auto layout = layout_map_[buffer];
+      Layout layout = (*it).second;
       transformed_indices = layout->Forward(indices);
-      // Reshape transformed_indices to match buffer->shape dimensions if needed
-      if (transformed_indices.size() != buffer->shape.size()) {
-        // Step 1: Compute linear offset using layout->OutputShape()
-        auto output_shape = layout->OutputShape();
+      if (transformed_indices.size() != buffer.shape().size()) {
+        Array<PrimExpr> output_shape = layout->OutputShape();
         ICHECK_EQ(transformed_indices.size(), output_shape.size())
             << "Forward indices size " << transformed_indices.size()
             << " != OutputShape size " << output_shape.size();
-        PrimExpr linear_offset = 0;
-        PrimExpr stride = 1;
-        for (int i = output_shape.size() - 1; i >= 0; --i) {
+        PrimType idx_ty = buffer.ty()->DefaultIndexType();
+        PrimExpr linear_offset = MakeZero(idx_ty);
+        PrimExpr stride = MakeOne(idx_ty);
+        for (int i = static_cast<int>(output_shape.size()) - 1; i >= 0; --i) {
           linear_offset = linear_offset + transformed_indices[i] * stride;
           stride = stride * output_shape[i];
         }
-        // Step 2: Decompose linear_offset into buffer->shape dimensions
         Array<PrimExpr> new_indices;
-        for (int i = buffer->shape.size() - 1; i >= 0; --i) {
-          new_indices.push_back(FloorMod(linear_offset, buffer->shape[i]));
-          linear_offset = FloorDiv(linear_offset, buffer->shape[i]);
+        new_indices.reserve(buffer.shape().size());
+        for (int i = static_cast<int>(buffer.shape().size()) - 1; i >= 0; --i) {
+          new_indices.push_back(
+              tvm::floormod(linear_offset, buffer.shape()[i]));
+          linear_offset = tvm::floordiv(linear_offset, buffer.shape()[i]);
         }
         transformed_indices =
             Array<PrimExpr>{new_indices.rbegin(), new_indices.rend()};
@@ -1062,126 +1200,72 @@ private:
     return transformed_indices;
   }
 
-  PrimExpr VisitExpr_(const CastNode *node) final {
-    // Address and uniform-condition casts do not constrain data vector types.
-    // Indices may still vectorize into Ramp expressions; this flag only skips
-    // dtype-based cast limits. Access alignment and condition uniformity are
-    // checked separately. Stochastic rounding still requires rbits to agree
-    // within each vector group.
-    if (skip_cast_width_constraints_ && !node->annotations.count("rbits")) {
-      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
-    }
-    // Consider both source and target types to ensure all intermediate
-    // vector types can be represented. For example, casting int32 to
-    // float8_e4m3fn: target allows 128/8=16 lanes but int32 only supports
-    // up to 128/32=4 lanes in CUDA vector types.
-    int cast_vector_size = initial_vector_size_;
-    if (!skip_cast_width_constraints_) {
-      int target_lanes = vector_load_bits_max_ / node->dtype.bits();
-      int source_bits = node->value.dtype().bits();
-      int max_lanes = target_lanes;
-      if (source_bits > 0) {
-        int source_lanes = vector_load_bits_max_ / source_bits;
-        max_lanes = std::min(target_lanes, source_lanes);
-      }
-      cast_vector_size = arith::ZeroAwareGCD(max_lanes, initial_vector_size_);
-    }
-    // For casts that carry a "rbits" annotation (stochastic rounding), the
-    // rbits operand must be invariant within the vectorized boundary so the
-    // same value can be shared across the lanes of each PTX cvt.rs.*
-    // instruction. Halve the vector size until invariance holds, mirroring
-    // the call-node fallback above.
-    if (inner_for_.defined()) {
-      auto it = node->annotations.find("rbits");
-      if (it != node->annotations.end()) {
-        PrimExpr rbits = ExpandBoundVars_(Downcast<PrimExpr>((*it).second));
-        while (cast_vector_size > 1 &&
-               !IsExprInvariantInVectorBoundary(
-                   rbits, inner_for_->loop_var, inner_for_->extent,
-                   cast_vector_size, analyzer_, inner_for_->min)) {
-          cast_vector_size /= 2;
-        }
-      }
-    }
-    // Record cast constraint (use empty buffer to indicate cast)
-    // Mark is_cast=true so Plan() can distinguish cast from other call nodes
-    buffer_vector_infos_.push_back(
-        {Buffer(), cast_vector_size, false, {}, /*is_cast=*/true});
-    return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
+  Optional<VisitInterrupt> Visit_(const prim::CastObj *node) final {
+    PrimType target_ty = node->ty.as_or_throw<PrimType>();
+    RecordCastConstraint(target_ty, node->value.ty(), std::nullopt);
+    return StmtExprVisitor::Visit_(node);
   }
 
   VectorSizeConstraint ComputeBufferVectorSize(const Array<PrimExpr> &indices,
-                                               const Buffer &buffer,
+                                               const TensorVar &buffer,
                                                bool is_store) {
-    if (!inner_for_.defined())
+    if (!inner_for_.has_value() || !inner_for_extent_.has_value()) {
       return {initial_vector_size_, /*requires_scalarization=*/false};
-
-    int buffer_vec_size = loop_extent_vector_size_;
-
-    // Transform indices using layout_map if present
-    auto transformed_indices = TransformIndices(indices, buffer);
-
-    // 1. Compute raw element offset
-    Array<PrimExpr> strides = GetBufferStrides(buffer);
-
-    PrimExpr elem_offset = 0;
-    for (size_t i = 0; i < transformed_indices.size(); ++i) {
-      elem_offset += transformed_indices[i] * strides[i];
     }
 
-    // 2. Check if current buffer_vec_size works with invariant boundary check
-    // In some cases, buffer_vec_size is max (e.g. 128), but
-    // IsExprInvariantInVectorBoundary may only be true at a smaller size (e.g.
-    // 64). Recursively halve buffer_vec_size until we find a size where
-    // is_invariant is true. Fallback: minimum vector size based on buffer dtype
-    int min_vec_size = arith::ZeroAwareGCD(
-        buffer_vec_size,
-        vector_load_bits_max_ / (buffer->dtype.bits() * buffer->dtype.lanes()));
+    int buffer_vec_size = loop_extent_vector_size_;
+    Array<PrimExpr> transformed_indices = TransformIndices(indices, buffer);
+    Array<PrimExpr> strides = GetBufferStrides(buffer);
+
+    PrimExpr elem_offset = MakeZero(buffer.ty()->DefaultIndexType());
+    for (size_t i = 0; i < transformed_indices.size(); ++i) {
+      elem_offset = elem_offset + transformed_indices[i] * strides[i];
+    }
+
+    int elem_bits = buffer.dtype().bits() * buffer.dtype().lanes();
+    int min_vec_size = static_cast<int>(
+        std::gcd(buffer_vec_size,
+                 elem_bits > 0 ? (vector_load_bits_max_ / elem_bits) : 1));
+    if (min_vec_size <= 0) {
+      min_vec_size = 1;
+    }
+
     bool is_invariant = false;
     int try_vec_size = buffer_vec_size;
     while (try_vec_size >= min_vec_size) {
       is_invariant = IsExprInvariantInVectorBoundary(
-          elem_offset, inner_for_->loop_var, inner_for_->extent, try_vec_size,
-          analyzer_, inner_for_->min);
+          elem_offset, Var(inner_for_.value()->var), inner_for_extent_.value(),
+          try_vec_size, analyzer_, inner_for_.value()->begin);
       if (is_invariant) {
         buffer_vec_size = try_vec_size;
         break;
       }
       try_vec_size /= 2;
     }
-    // If is_invariant is still false, use the fallback min_vec_size
     if (!is_invariant) {
       buffer_vec_size = min_vec_size;
     }
 
-    // 3. If element offset is independent with loop_var, ignore it.
-    bool is_independent =
-        CanProveIndependent(elem_offset, inner_for_->loop_var, analyzer_);
-    // For ordinary BufferStore, if indices are invariant or independent with
-    // loop_var, vectorization would turn scalar lane stores into a broadcast
-    // store. Keep those scalar. This is also the guard that keeps reducer
-    // combine stores (read-modify-write chains) correct: a store whose index
-    // does not advance with the loop var is a reduction along the vectorized
-    // axis, and vectorizing it would collapse the dependent chain into
-    // last-lane-wins. Output-axis combines, whose target does advance with
-    // the loop var, vectorize like any other store.
+    bool is_independent = CanProveIndependent(
+        elem_offset, Var(inner_for_.value()->var), analyzer_);
     if (is_store && (is_invariant || is_independent)) {
       return {1, /*requires_scalarization=*/true};
     }
     if (is_independent) {
       return {buffer_vec_size, /*requires_scalarization=*/false};
     }
-    // 4. Try to find max vectorize size for this buffer
+
     while (buffer_vec_size > 1 &&
-           !IndicesCanVectorize(elem_offset, inner_for_->loop_var,
-                                inner_for_->extent, buffer_vec_size, analyzer_,
-                                /*allow_broadcast=*/true, inner_for_->min)) {
+           !IndicesCanVectorize(elem_offset, Var(inner_for_.value()->var),
+                                inner_for_extent_.value(), buffer_vec_size,
+                                analyzer_, /*allow_broadcast=*/true,
+                                inner_for_.value()->begin)) {
       buffer_vec_size /= 2;
     }
     return {buffer_vec_size, /*requires_scalarization=*/false};
   }
 
-  void UpdateVectorSize(const Array<PrimExpr> &indices, const Buffer &buffer,
+  void UpdateVectorSize(const Array<PrimExpr> &indices, const TensorVar &buffer,
                         bool is_store) {
     Array<PrimExpr> expanded_indices;
     expanded_indices.reserve(indices.size());
@@ -1195,40 +1279,30 @@ private:
                                     constraint.requires_scalarization});
   }
 
-  // NOTE(wt): The base class IRMutatorWithAnalyzer::VisitStmt_(BindNode*)
-  // binds let variables, but this causes issues when the same variable name
-  // appears multiple times with different values (e.g., in pipelined loops
-  // where the body is duplicated). For this case, we allow the analyzer to
-  // override the binding. Check the impl of
-  // IRMutatorWithAnalyzer::VisitStmt_(BindNode*) in:
-  // tvm/src/arith/ir_mutator_with_analyzer.cc
-  Stmt VisitStmt_(const BindNode *op) final {
-    if (SideEffect(op->value) <= CallEffectKind::kPure) {
-      // Defer visiting pure SSA bindings to their use sites so index and
-      // condition casts are evaluated in the context where the bound variable
-      // is consumed. Allow override to handle duplicated loop bodies in
-      // pipelined loops.
-      bind_map_.Set(op->var, op->value);
-      visited_binds_.erase(op->var);
-      analyzer_->Bind(op->var, ExpandBoundVars_(op->value),
-                      /*allow_override=*/true);
-      return GetRef<Stmt>(op);
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto prim_val = op->value.as<PrimExpr>()) {
+      if (SideEffect(prim_val.value()) <= CallEffectKind::kPure) {
+        bind_map_.Set(op->var, prim_val.value());
+        visited_binds_.erase(op->var);
+        analyzer_->Bind(op->var, ExpandBoundVars_(prim_val.value()),
+                        /*allow_override=*/true);
+        return std::nullopt;
+      }
+      return this->Visit(prim_val.value());
     }
-    PrimExpr value = this->VisitExpr(op->value);
-    if (value.same_as(op->value)) {
-      return GetRef<Stmt>(op);
-    } else {
-      auto n = this->CopyOnWrite(op);
-      n->value = std::move(value);
-      return Stmt(n);
-    }
+    return StmtExprVisitor::Visit_(op);
   }
 
-  int vector_load_bits_max_;
+  AnalyzerContext *analyzer_;
+  LayoutMap layout_map_;
+  Optional<Target> target_;
+
+  int vector_load_bits_max_ = 128;
   int initial_vector_size_ = 128;
   int loop_extent_vector_size_ = 128;
 
-  For inner_for_;
+  Optional<For> inner_for_;
+  Optional<PrimExpr> inner_for_extent_;
   Map<Var, PrimExpr> bind_map_;
   std::unordered_map<Var, uint8_t, ObjectPtrHash, ObjectPtrEqual>
       visited_binds_;
@@ -1236,127 +1310,128 @@ private:
   bool has_nonlocal_memory_access_ = false;
   int vector_size_ = 128;
   std::vector<BufferVectorInfo> buffer_vector_infos_;
-  LayoutMap layout_map_;
 };
 
 class VectorizeRewriter : public StmtExprMutator {
 public:
-  VectorizeRewriter(int vector_size, arith::Analyzer *analyzer)
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  VectorizeRewriter(int vector_size, AnalyzerContext *analyzer)
       : vector_size_(vector_size), analyzer_(analyzer) {}
 
 private:
-  Stmt VisitStmt_(const ForNode *node) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *node,
+                            InplaceMode inplace_mode) final {
     inner_for_ = GetRef<For>(node);
-    auto ret = StmtExprMutator::VisitStmt_(node);
-    if (inner_for_.same_as(GetRef<For>(node))) { // rewrite the innermost loop
-      For fnode = ret.as<For>().value();
-      auto old_var = fnode->loop_var;
+    Stmt ret = StmtExprMutator::Mutate_(node, inplace_mode)
+                   .ValueOrUnchanged(GetRef<Stmt>(node));
+    if (inner_for_.has_value() && inner_for_.value().get() == node) {
+      For fnode = ret.as_or_throw<For>();
+      PrimVar old_var = fnode->var;
       ICHECK(fnode->HasTrivialStep())
           << "Vectorization currently requires a unit loop step";
-      PrimExpr simplified_extent = analyzer_->Simplify(fnode->extent);
-      auto extent_ptr = as_const_int(simplified_extent);
-      ICHECK(extent_ptr) << simplified_extent;
-      int64_t extent = *extent_ptr;
+      PrimExpr simplified_extent =
+          analyzer_->Simplify(fnode->end - fnode->begin);
+      auto extent_opt = AsConstInt(simplified_extent);
+      ICHECK(extent_opt.has_value()) << simplified_extent;
+      int64_t extent = *extent_opt;
       ICHECK(extent % vector_size_ == 0)
           << "extent: " << extent << " vector_size_: " << vector_size_
           << " for loop: " << fnode;
-      DataType dtype = old_var.dtype();
-      PrimExpr zero = make_zero(dtype);
-      PrimExpr width = make_const(dtype, vector_size_);
-      Var inner_var("vec", dtype);
+      PrimType dtype = old_var.ty();
+      PrimExpr zero = MakeZero(dtype);
+      PrimExpr one = MakeOne(dtype);
+      PrimExpr width = MakeConst(dtype, vector_size_);
+      PrimVar inner_var("vec", dtype);
       if (extent == vector_size_) {
-        Stmt body =
-            Substitute(fnode->body, {{old_var, fnode->min + inner_var}});
-        return For(inner_var, zero, width, ForKind::kVectorized, body,
-                   fnode->thread_binding, fnode->annotations, std::nullopt,
-                   fnode->span);
+        Stmt body = SubstituteMap(fnode->body,
+                                  {{Var(old_var), fnode->begin + inner_var}});
+        return For(inner_var, zero, width, one, ForKind::kVectorized,
+                   SeqStmt(std::move(body)), fnode->annotations, fnode->loc);
       } else {
-        Var outer_var(old_var->name_hint, dtype);
+        PrimVar outer_var(old_var->name, dtype);
         Map<Var, PrimExpr> vmap;
-        vmap.Set(old_var, fnode->min + (outer_var * width + inner_var));
-        Stmt body = Substitute(fnode->body, vmap);
-        body = For(inner_var, zero, width, ForKind::kVectorized, body,
-                   std::nullopt, {}, std::nullopt, fnode->span);
+        vmap.Set(Var(old_var), fnode->begin + (outer_var * width + inner_var));
+        Stmt body = SubstituteMap(fnode->body, vmap);
+        Stmt inner_loop = For(inner_var, zero, width, one, ForKind::kVectorized,
+                              SeqStmt(std::move(body)), {}, fnode->loc);
         // TileLang uses ForKind::kParallel in frontend SIMT loops. After
-        // vectorization, keep semantics equivalent but downgrade to serial so
-        // subsequent passes (e.g. pragma-unroll) can run.
+        // vectorization, downgrade to kDefault (serial) so subsequent passes
+        // (e.g. pragma-unroll) can run.
         ForKind outer_kind = fnode->kind;
         if (outer_kind == ForKind::kParallel) {
-          outer_kind = ForKind::kSerial;
+          outer_kind = ForKind::kDefault;
         }
-        body = For(outer_var, zero, make_const(dtype, extent / vector_size_),
-                   outer_kind, body, fnode->thread_binding, fnode->annotations,
-                   std::nullopt, fnode->span);
-        return body;
+        return For(outer_var, zero, MakeConst(dtype, extent / vector_size_),
+                   one, outer_kind, SeqStmt(std::move(inner_loop)),
+                   fnode->annotations, fnode->loc);
       }
     } else {
-      // Keep other loops intact, except for TileLang frontend "parallel" loops
-      // which should behave as serial loops after lowering.
-      For loop = ret.as<For>().value();
+      For loop = ret.as_or_throw<For>();
       if (loop->kind == ForKind::kParallel) {
-        loop.CopyOnWrite()->kind = ForKind::kSerial;
+        loop.CopyOnWrite()->kind = ForKind::kDefault;
       }
       return loop;
     }
   }
 
-  For inner_for_;
+  Optional<For> inner_for_;
   const int vector_size_;
-  arith::Analyzer *analyzer_;
+  AnalyzerContext *analyzer_;
 };
 
 int GetVectorizeSize(const For &loop, const LayoutMap &layout_map,
-                     bool defer_cast_constraints) {
-  arith::Analyzer analyzer;
-  return VectorizePlanner(&analyzer, layout_map)
-      .Plan(loop, defer_cast_constraints);
+                     bool defer_cast_constraints, Optional<Target> target) {
+  AnalyzerContext analyzer;
+  auto planner = ffi::make_object<VectorizePlanner>(&analyzer, layout_map,
+                                                    std::move(target));
+  return planner->Plan(loop, defer_cast_constraints);
 }
 
-int GetVectorizeSize(const For &loop, const arith::Analyzer *analyzer,
-                     const LayoutMap &layout_map, bool defer_cast_constraints) {
+int GetVectorizeSize(const For &loop, const AnalyzerContext *analyzer,
+                     const LayoutMap &layout_map, bool defer_cast_constraints,
+                     Optional<Target> target) {
   // Planning is a query: visiting the loop must not install its local
   // definitions in the caller's context, which may later analyze a rewrite.
-  auto local_analyzer = analyzer->Clone();
-  return VectorizePlanner(local_analyzer.get(), layout_map)
-      .Plan(loop, defer_cast_constraints);
+  AnalyzerContext local_analyzer =
+      analyzer != nullptr ? *analyzer : AnalyzerContext();
+  auto planner = ffi::make_object<VectorizePlanner>(&local_analyzer, layout_map,
+                                                    std::move(target));
+  return planner->Plan(loop, defer_cast_constraints);
 }
 
 namespace {
 
-// Canonical simplification may multiply an integer subexpression's coefficient
-// by the candidate vector width before it constructs an IntImm. Widen the
-// analysis copy if any such scaled bound can exceed the source dtype. Inspect
-// subexpressions as well as the root so boolean conditions and cancelling
-// affine terms cannot hide a risky integer coefficient.
 bool ScaledIntSubexprMayOverflow(const PrimExpr &expr, int scale,
-                                 arith::Analyzer *analyzer) {
+                                 AnalyzerContext *analyzer) {
   ICHECK_GE(scale, 1);
   bool may_overflow = false;
-  PostOrderVisit(expr, [&](const ObjectRef &obj) {
-    if (may_overflow) {
-      return;
-    }
-    Optional<PrimExpr> opt_subexpr = obj.as<PrimExpr>();
-    if (!opt_subexpr.defined()) {
-      return;
-    }
-    PrimExpr subexpr = opt_subexpr.value();
-    DataType dtype = subexpr.dtype();
-    if (!dtype.is_int() || dtype.bits() >= 64 || dtype.lanes() != 1) {
-      return;
-    }
+  ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+      expr, [&](const PrimExpr &subexpr) -> ffi::Expected<ffi::WalkResult> {
+        if (may_overflow) {
+          return ffi::WalkResult::Interrupt();
+        }
+        PrimType dtype = subexpr.ty();
+        if (!IsIntType(dtype) || dtype.bits() >= 64 || dtype.lanes() != 1) {
+          return ffi::WalkResult::Advance();
+        }
 
-    arith::ConstIntBound bound = analyzer->const_int_bound(subexpr);
-    const int64_t type_max = (1LL << (dtype.bits() - 1)) - 1;
-    const int64_t type_min = -(1LL << (dtype.bits() - 1));
-    may_overflow = bound->max_value > type_max / scale ||
-                   bound->min_value < type_min / scale;
-  });
+        sym::ConstIntBound bound = analyzer->ConstIntBound(subexpr);
+        const int64_t type_max = (1LL << (dtype.bits() - 1)) - 1;
+        const int64_t type_min = -(1LL << (dtype.bits() - 1));
+        may_overflow = bound->max_value > type_max / scale ||
+                       bound->min_value < type_min / scale;
+        if (may_overflow) {
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
   return may_overflow;
 }
 
 PrimExpr PrepareExprForAnalyzer(const PrimExpr &expr, int scale,
-                                arith::Analyzer *analyzer) {
+                                AnalyzerContext *analyzer) {
   if (!ScaledIntSubexprMayOverflow(expr, scale, analyzer)) {
     return expr;
   }
@@ -1365,66 +1440,65 @@ PrimExpr PrepareExprForAnalyzer(const PrimExpr &expr, int scale,
 }
 
 PrimExpr SimplifyExprForAnalyzer(const PrimExpr &expr, int scale,
-                                 arith::Analyzer *analyzer) {
+                                 AnalyzerContext *analyzer) {
   return analyzer->Simplify(PrepareExprForAnalyzer(expr, scale, analyzer));
 }
 
 } // namespace
 
 bool CanProveIndependent(const PrimExpr &expr, Var var,
-                         arith::Analyzer *analyzer) {
-  // 1. if var doesn't exist, it is independent
-  bool used_var = UsesVar(
-      expr, [&](const VarNode *v) { return GetRef<Var>(v).same_as(var); });
+                         AnalyzerContext *analyzer) {
+  // 1. If var doesn't exist, it is independent.
+  bool used_var =
+      UsesVar(expr, [&](const VarObj *v) { return v == var.get(); });
   if (!used_var) {
     return true;
   }
-  // 2. if \forall v_1, v_2, f(v_1) == f(v_2), f is independent with v
-  Var var_1("_t", var.dtype());
-  PrimExpr expr_1 = Substitute(expr, {{var, var_1}});
+  // 2. If \forall v_1, v_2, f(v_1) == f(v_2), f is independent of v.
+  PrimVar var_1("_t", var->ty.as_or_throw<PrimType>());
+  PrimExpr expr_1 = SubstituteMap(expr, {{var, PrimExpr(var_1)}});
   PrimExpr equality = PrepareExprForAnalyzer(expr == expr_1, 1, analyzer);
-  const auto *equality_node = equality.as<EQNode>();
-  ICHECK(equality_node);
-  if (analyzer->CanProveEqual(equality_node->a, equality_node->b)) {
-    return true;
+  if (const auto *equality_node = equality.as<prim::EQObj>()) {
+    return analyzer->CanProveEqual(equality_node->a, equality_node->b);
   }
-  return false;
+  return analyzer->CanProve(equality);
 }
 
 bool IsExprInvariantInVectorBoundary(const PrimExpr &expr, const Var &var,
                                      const PrimExpr &extent,
                                      int target_vectorized_size,
-                                     arith::Analyzer *analyzer,
+                                     AnalyzerContext *analyzer,
                                      const PrimExpr &min) {
-  // Groups begin at iteration ordinals 0, width, ... rather than logical
-  // indices divisible by width. For i in [2, 6), i // 4 is not a broadcast
-  // at width 4: its lane values are [0, 0, 1, 1].
-  Var ordinal("ordinal", var.dtype());
+  PrimType var_ty = var->ty.as_or_throw<PrimType>();
+  PrimVar ordinal("ordinal", var_ty);
   PrimExpr analysis_expr =
       PrepareExprForAnalyzer(expr, target_vectorized_size, analyzer);
   analysis_expr =
-      Substitute(analysis_expr, {{var, cast(var.dtype(), min) + ordinal}});
-  analyzer->Bind(ordinal,
-                 Range::FromMinExtent(make_zero(ordinal.dtype()), extent));
-  PrimExpr aligned =
-      floordiv(ordinal, target_vectorized_size) * target_vectorized_size;
-  PrimExpr expr_aligned = Substitute(analysis_expr, {{ordinal, aligned}});
+      SubstituteMap(analysis_expr, {{var, prim::cast(min, var_ty) + ordinal}});
+  auto scope = analyzer->WithScope();
+  analyzer->Bind(ordinal, Range::FromMinExtent(MakeZero(var_ty), extent));
+  PrimExpr width = MakeConst(var_ty, target_vectorized_size);
+  PrimExpr aligned = tvm::floordiv(ordinal, width) * width;
+  PrimExpr expr_aligned =
+      SubstituteMap(analysis_expr, {{Var(ordinal), aligned}});
   return analyzer->CanProveEqual(analysis_expr, expr_aligned);
 }
 
 bool IndicesCanVectorize(const PrimExpr &expr, const Var &var,
                          const PrimExpr &extent, int target_vectorized_size,
-                         arith::Analyzer *analyzer, bool allow_broadcast,
+                         AnalyzerContext *analyzer, bool allow_broadcast,
                          const PrimExpr &min) {
-  ICHECK(target_vectorized_size >= 1);
+  ICHECK_GE(target_vectorized_size, 1);
   if (target_vectorized_size == 1) {
     return true;
   }
   // The extent must be divisible by the selected vector width.
   PrimExpr target_size_for_iter =
-      make_const(extent.dtype(), target_vectorized_size);
-  if (!analyzer->CanProveEqual(FloorMod(extent, target_size_for_iter), 0))
+      MakeConst(extent.ty(), target_vectorized_size);
+  if (!analyzer->CanProveEqual(tvm::floormod(extent, target_size_for_iter),
+                               MakeZero(extent.ty()))) {
     return false;
+  }
 
   if (allow_broadcast &&
       IsExprInvariantInVectorBoundary(expr, var, extent, target_vectorized_size,
@@ -1432,58 +1506,66 @@ bool IndicesCanVectorize(const PrimExpr &expr, const Var &var,
     return true;
   }
 
-  Var ordinal("ordinal", var.dtype());
+  PrimType var_ty = var->ty.as_or_throw<PrimType>();
+  PrimVar ordinal("ordinal", var_ty);
   PrimExpr analysis_expr =
       PrepareExprForAnalyzer(expr, target_vectorized_size, analyzer);
   analysis_expr =
-      Substitute(analysis_expr, {{var, cast(var.dtype(), min) + ordinal}});
+      SubstituteMap(analysis_expr, {{var, prim::cast(min, var_ty) + ordinal}});
   PrimExpr target_size_for_expr =
-      make_const(analysis_expr.dtype(), target_vectorized_size);
+      MakeConst(analysis_expr.ty(), target_vectorized_size);
   PrimExpr target_size_for_ordinal =
-      make_const(ordinal.dtype(), target_vectorized_size);
-  PrimExpr zero_ordinal = make_const(ordinal.dtype(), 0);
-  PrimExpr zero_expr = make_const(analysis_expr.dtype(), 0);
+      MakeConst(ordinal.ty(), target_vectorized_size);
+  PrimExpr zero_ordinal = MakeZero(ordinal.ty());
+  PrimExpr zero_expr = MakeZero(analysis_expr.ty());
 
-  PrimExpr simplified_expr =
-      analyzer->Simplify(Substitute(analysis_expr, {{ordinal, zero_ordinal}}));
-  // The base offset must be divisible
-  if (!analyzer->CanProveEqual(FloorMod(simplified_expr, target_size_for_expr),
-                               zero_expr)) {
+  PrimExpr simplified_expr = analyzer->Simplify(
+      SubstituteMap(analysis_expr, {{Var(ordinal), zero_ordinal}}));
+  // The base offset must be divisible.
+  if (!analyzer->CanProveEqual(
+          tvm::floormod(simplified_expr, target_size_for_expr), zero_expr)) {
     return false;
   }
 
-  // Bind thread range
-  Var v0("v0", ordinal.dtype()), v1("v1", ordinal.dtype());
+  // Bind split loop ranges.
+  auto scope = analyzer->WithScope();
+  PrimVar v0("v0", ordinal.ty()), v1("v1", ordinal.ty());
   analyzer->Bind(v0, Range(zero_ordinal, target_size_for_ordinal));
-  analyzer->Bind(v1, Range(zero_ordinal, analyzer->Simplify(FloorDiv(
-                                             extent, target_size_for_iter))));
-  PrimExpr expr_transformed = analyzer->Simplify(Substitute(
-      analysis_expr, {{ordinal, v1 * target_size_for_ordinal + v0}}));
-  Vectorizer vectorizer(v0, target_size_for_ordinal);
+  PrimExpr v1_end =
+      analyzer->Simplify(tvm::floordiv(extent, target_size_for_iter));
+  if (v1_end.ty() != ordinal.ty()) {
+    v1_end = prim::cast(v1_end, ordinal.ty());
+  }
+  analyzer->Bind(v1, Range(zero_ordinal, v1_end));
+  PrimExpr expr_transformed = analyzer->Simplify(SubstituteMap(
+      analysis_expr, {{Var(ordinal), v1 * target_size_for_ordinal + v0}}));
+  Vectorizer vectorizer(Var(v0), target_size_for_ordinal);
   PrimExpr expr_vectorized = vectorizer.VisitExpr(expr_transformed);
 
-  // This simplify is necessary for thread region specified
-  // optimizations.
+  // This simplify is necessary for thread region specified optimizations.
   expr_vectorized = analyzer->Simplify(expr_vectorized);
-  auto ramp_node = expr_vectorized.as<RampNode>();
-  if (!ramp_node) {
-    return allow_broadcast && expr_vectorized.dtype().lanes() == 1;
+  const auto *ramp_node = expr_vectorized.as<prim::RampObj>();
+  if (ramp_node == nullptr) {
+    return allow_broadcast && expr_vectorized.ty().lanes() == 1;
   }
-  if (!is_one(ramp_node->stride)) {
+  if (!prim::IsOne(ramp_node->stride)) {
     return false;
   }
-  // The first-iteration check above only covers the first group. For example,
-  // (ordinal // 4) * 6 + ordinal % 4 has group bases 0, 6, ... at width 4: the
-  // first group is aligned, but the second is not. Atomic destinations must
-  // align every group's base; the planner can retry this example at width 2.
   return allow_broadcast ||
          analyzer->CanProveEqual(
-             FloorMod(ramp_node->base, target_size_for_expr), zero_expr);
+             tvm::floormod(ramp_node->base, target_size_for_expr), zero_expr);
 }
 
 int MaxVectorLoadBits(const Target &target, bool global_only_access) {
-  if (auto max_bits = target->GetAttr<Integer>("max_vector_bits")) {
-    return static_cast<int>(max_bits.value()->value);
+  if (auto it = target->attrs.find("max_vector_bits");
+      it != target->attrs.end()) {
+    const Any &val = (*it).second;
+    if (const auto *imm = val.as<IntImmObj>()) {
+      return static_cast<int>(IntImmVal(imm));
+    }
+    if (auto v = val.try_cast<int64_t>()) {
+      return static_cast<int>(*v);
+    }
   }
   if (TargetSupportVectorize256(target) && !tl_config::Vectorize256Disabled() &&
       global_only_access) {
@@ -1495,51 +1577,60 @@ int MaxVectorLoadBits(const Target &target, bool global_only_access) {
 namespace {
 
 /*!
- * \brief Convert TIR parallel loops into serial loops.
- *
- * TileLang uses ForKind::kParallel in a few places as a frontend "SIMT loop"
- * marker. When vectorize size resolves to 1 (i.e. no vectorization is applied),
- * keeping these loops as kParallel can block later loop transforms that only
- * apply to serial loops (e.g. pragma-unroll rewriting).
- *
- * This rewriter is intentionally conservative: it only downgrades kParallel to
- * kSerial and leaves all other loop kinds untouched.
+ * \brief Convert TIR parallel loops into serial (kDefault) loops.
  */
 class ParallelToSerialRewriter : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
 private:
-  Stmt VisitStmt_(const ForNode *node) final {
-    Stmt visited = StmtExprMutator::VisitStmt_(node);
-    For loop = Downcast<For>(visited);
+  UnchangedOr<Stmt> Mutate_(const ForObj *node,
+                            InplaceMode inplace_mode) final {
+    Stmt visited = StmtExprMutator::Mutate_(node, inplace_mode)
+                       .ValueOrUnchanged(GetRef<Stmt>(node));
+    For loop = visited.as_or_throw<For>();
     if (loop->kind == ForKind::kParallel) {
-      loop.CopyOnWrite()->kind = ForKind::kSerial;
+      loop.CopyOnWrite()->kind = ForKind::kDefault;
     }
     return loop;
   }
 };
 
 For ParallelToSerial(const For &loop) {
-  ParallelToSerialRewriter rewriter;
-  return Downcast<For>(rewriter(loop));
+  auto rewriter = ffi::make_object<ParallelToSerialRewriter>();
+  return rewriter->Mutate(Stmt(loop), InplaceMode::kDisallow)
+      .ValueOrUnchanged(Stmt(loop))
+      .as_or_throw<For>();
 }
 
 } // namespace
 
 For VectorizeLoop(const For &loop, const LayoutMap &layout_map,
-                  int vectorize_hint) {
-  arith::Analyzer analyzer;
-  return VectorizeLoop(loop, &analyzer, layout_map, vectorize_hint);
+                  int vectorize_hint, Optional<Target> target) {
+  AnalyzerContext analyzer;
+  return VectorizeLoop(loop, &analyzer, layout_map, vectorize_hint,
+                       std::move(target));
 }
 
-For VectorizeLoop(const For &loop, const arith::Analyzer *analyzer,
-                  const LayoutMap &layout_map, int vectorize_hint) {
+For VectorizeLoop(const For &loop, const AnalyzerContext *analyzer,
+                  const LayoutMap &layout_map, int vectorize_hint,
+                  Optional<Target> target) {
   if (vectorize_hint <= 0) {
-    vectorize_hint = GetVectorizeSize(loop, analyzer, layout_map);
+    vectorize_hint =
+        GetVectorizeSize(loop, analyzer, layout_map,
+                         /*defer_cast_constraints=*/true, std::move(target));
   }
-  if (vectorize_hint == 1)
+  if (vectorize_hint == 1) {
     return ParallelToSerial(loop);
-  auto local_analyzer = analyzer->Clone();
-  auto rewriter = VectorizeRewriter(vectorize_hint, local_analyzer.get());
-  return Downcast<For>(rewriter(loop));
+  }
+  AnalyzerContext local_analyzer =
+      analyzer != nullptr ? *analyzer : AnalyzerContext();
+  auto rewriter =
+      ffi::make_object<VectorizeRewriter>(vectorize_hint, &local_analyzer);
+  return rewriter->Mutate(Stmt(loop), InplaceMode::kDisallow)
+      .ValueOrUnchanged(Stmt(loop))
+      .as_or_throw<For>();
 }
 
 } // namespace tl

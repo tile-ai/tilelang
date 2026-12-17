@@ -5,6 +5,7 @@
 #include "op/gemm_sp.h"
 #include "op/gemm.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
@@ -12,9 +13,7 @@
 #include "op/utils.h"
 #include "span_utils.h"
 
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/transform.h>
+#include <tvm/ir/transform.h>
 
 #include <algorithm>
 #include <cmath>
@@ -37,28 +36,25 @@ constexpr const char *kCudaWGMMASP = "cuda.wgmma.sp";
 constexpr const char *kCudaTCGEN05SP = "cuda.tcgen05.sp";
 
 bool CheckWGMMA(const GemmSPNode &op) {
-  if (op.B.scope() != "shared.dyn" && op.B.scope() != "shared") {
+  if (!IsSharedBuffer(op.B)) {
     return false;
   }
 
-  if (op.C->dtype == DataType::Float(16) ||
-      op.C->dtype == DataType::Float(32)) {
-    if (op.A->dtype == DataType::Float(16) &&
-        op.B->dtype == DataType::Float(16))
+  PrimType a = op.A.dtype(), b = op.B.dtype(), c = op.C.dtype();
+  if (c == PrimType::Float(16) || c == PrimType::Float(32)) {
+    if (a == PrimType::Float(16) && b == PrimType::Float(16))
       return op.K % 32 == 0;
-    else if (op.A->dtype == DataType::BFloat(16) &&
-             op.B->dtype == DataType::BFloat(16))
+    else if (a == PrimType::BFloat(16) && b == PrimType::BFloat(16))
       return op.K % 32 == 0;
-    else if (op.A->dtype == DataType::Float(32) &&
-             op.B->dtype == DataType::Float(32))
+    else if (a == PrimType::Float(32) && b == PrimType::Float(32))
       return (!op.trans_A) && op.trans_B && op.K % 16 == 0;
-    else if (op.A->dtype.is_float8() && op.B->dtype.is_float8())
+    else if (IsFloat8Type(a) && IsFloat8Type(b))
       return (!op.trans_A) && op.trans_B && op.K % 64 == 0;
     else
       return false;
-  } else if (op.C->dtype == DataType::Int(32)) {
-    if ((op.A->dtype == DataType::Int(8) || op.A->dtype == DataType::UInt(8)) &&
-        (op.B->dtype == DataType::Int(8) || op.B->dtype == DataType::UInt(8)))
+  } else if (c == PrimType::Int(32)) {
+    if ((a == PrimType::Int(8) || a == PrimType::UInt(8)) &&
+        (b == PrimType::Int(8) || b == PrimType::UInt(8)))
       return (!op.trans_A) && op.trans_B && op.K % 64 == 0;
     else
       return false;
@@ -73,8 +69,11 @@ bool AllowTcgen5Mma(const GemmSPNode &op, Target target) {
                   IsSharedBuffer(op.B) && IsTmemBuffer(op.C);
   if (!TargetIsSm100(target) || !scope_ok)
     return false;
-  DataType ab_dtype = IsTmemBuffer(op.A) ? op.B->dtype : op.A->dtype;
-  return GetTCGEN5MMAMeta(op.M, op.N, op.K, ab_dtype, op.C->dtype).first;
+  const TensorVar &ab_buf = IsTmemBuffer(op.A) ? op.B : op.A;
+  return GetTCGEN5MMAMeta(op.M, op.N, op.K, ab_buf.dtype(), op.C.dtype(),
+                          /*disable_2cta=*/false, /*disable_ws=*/false,
+                          op.GetDtypeTag(ab_buf))
+      .first;
 }
 
 bool AllowWgmma(const GemmSPNode &op, int block_size, Target target) {
@@ -82,7 +81,7 @@ bool AllowWgmma(const GemmSPNode &op, int block_size, Target target) {
 
   int warp_size = TargetCudaGetWarpSize(target);
   int num_warps = block_size / warp_size;
-  return !ctxt->GetConfig(kDisableWGMMA, Optional<Bool>()).value_or(false) &&
+  return !ctxt->GetConfig<bool>(kDisableWGMMA).value_or(false) &&
          TargetIsHopper(target) && op.M >= 64 && num_warps % 4 == 0 &&
          CheckWGMMA(op);
 }
@@ -90,26 +89,25 @@ bool AllowWgmma(const GemmSPNode &op, int block_size, Target target) {
 void FatalWgmmaUnavailable(const GemmSPNode &op, Target target) {
   LOG(FATAL) << "T.wgmma_gemm() requires Hopper WGMMA lowering, but "
                 "constraints were not satisfied. Got target="
-             << target << ", A(scope=" << op.A.scope()
-             << ", dtype=" << op.A->dtype << "), B(scope=" << op.B.scope()
-             << ", dtype=" << op.B->dtype << "), C(scope=" << op.C.scope()
-             << ", dtype=" << op.C->dtype << "), M=" << op.M << ", N=" << op.N
+             << target->str() << ", A(scope=" << op.A.scope()
+             << ", dtype=" << op.A.dtype() << "), B(scope=" << op.B.scope()
+             << ", dtype=" << op.B.dtype() << "), C(scope=" << op.C.scope()
+             << ", dtype=" << op.C.dtype() << "), M=" << op.M << ", N=" << op.N
              << ", K=" << op.K << "."
-             << SpanHintSuffix({op.A->span, op.B->span, op.C->span});
+             << SpanHintSuffix({op.A->loc, op.B->loc, op.C->loc});
 }
 
 void FatalTcgen5Unavailable(const GemmSPNode &op, Target target) {
   LOG(FATAL) << "T.tcgen05_gemm_sp() requires Blackwell TCGEN5MMA sparse "
                 "lowering, but sparse TCGEN5MMA lowering is not yet available. "
                 "Got target="
-             << target << ", A(scope=" << op.A.scope()
-             << ", dtype=" << op.A->dtype << "), E(scope=" << op.E.scope()
-             << ", dtype=" << op.E->dtype << "), B(scope=" << op.B.scope()
-             << ", dtype=" << op.B->dtype << "), C(scope=" << op.C.scope()
-             << ", dtype=" << op.C->dtype << "), M=" << op.M << ", N=" << op.N
+             << target->str() << ", A(scope=" << op.A.scope()
+             << ", dtype=" << op.A.dtype() << "), E(scope=" << op.E.scope()
+             << ", dtype=" << op.E.dtype() << "), B(scope=" << op.B.scope()
+             << ", dtype=" << op.B.dtype() << "), C(scope=" << op.C.scope()
+             << ", dtype=" << op.C.dtype() << "), M=" << op.M << ", N=" << op.N
              << ", K=" << op.K << "."
-             << SpanHintSuffix(
-                    {op.A->span, op.E->span, op.B->span, op.C->span});
+             << SpanHintSuffix({op.A->loc, op.E->loc, op.B->loc, op.C->loc});
 }
 
 std::pair<int, int>

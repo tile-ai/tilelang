@@ -1,7 +1,9 @@
 """Runtime regression for 32-byte alignment between physical UB versions."""
 
+import pytest
 import torch
-import torch_npu  # noqa: F401
+
+pytest.importorskip("torch_npu")
 
 import tilelang
 import tilelang.ascend.language as T
@@ -27,6 +29,7 @@ def kernel_builder():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 def test_multibuffer_copy_uses_32byte_aligned_version_stride():
     kernel = kernel_builder()
 
@@ -59,6 +62,7 @@ def dtype_view_kernel_builder():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 def test_multibuffer_dtype_changing_view_shares_aligned_storage():
     kernel = dtype_view_kernel_builder()
     # 8-byte slot padded to a 32-byte version stride, shared by both dtypes.
@@ -89,6 +93,7 @@ def layout_remap_kernel_builder():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 def test_layout_remap_preserves_multibuffer_version_owner():
     kernel = tilelang.compile(layout_remap_kernel_builder(), target="ascend", out_idx=-1)
     source = torch.arange(512, dtype=torch.float32, device="npu").reshape(2, 16, 16).to(torch.bfloat16)

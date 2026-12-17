@@ -5,8 +5,12 @@
 
 #include "cuda/op/tma_layout.h"
 
+#include <tvm/ir/prim/op.h>
+
 #include <sstream>
 #include <utility>
+
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -15,10 +19,10 @@ namespace cuda {
 using namespace tirx;
 
 TMASharedLayoutAnalysis AnalyzeTMASharedLayout(const Layout &layout,
-                                               DataType dtype) {
+                                               const PrimType &dtype) {
   ffi::Optional<cute::ComposedLayout> composed =
       cute::ComposedLayoutFromTileLang(layout);
-  if (!composed.defined()) {
+  if (!composed.has_value()) {
     return {std::nullopt,
             "layout is not a recoverable XOR swizzle over an affine layout"};
   }
@@ -40,12 +44,12 @@ TMASharedLayoutAnalysis AnalyzeTMASharedLayout(const Layout &layout,
 }
 
 void RequireTMASmemAlignment(const LowerArgs &lower_args,
-                             const tirx::Buffer &shared_tensor,
+                             const tirx::TensorVar &shared_tensor,
                              const SwizzleMode &swizzle_mode) {
   if (!lower_args.require_smem_alignment) {
     return;
   }
-  lower_args.require_smem_alignment(shared_tensor->data,
+  lower_args.require_smem_alignment(shared_tensor,
                                     swizzle_mode.SmemAlignment());
 }
 
@@ -55,18 +59,18 @@ Layout MakeTmaLinearLayout(const ffi::Array<PrimExpr> &shape,
 
   // Physical order is [fixed slice, repeated boxes, box contents]. A fixed
   // pipeline version therefore owns one contiguous run of complete TMA boxes.
-  ffi::Array<Var> vars = MakeLayoutVars(shape.size());
+  ffi::Array<PrimVar> vars = MakeLayoutVars(shape.size());
   ffi::Array<PrimExpr> fixed, outer, inner;
   for (size_t i = 0; i < shape.size(); i++) {
-    Var v = vars[i];
-    if (!region.empty() && is_one(region[i]->extent)) {
+    PrimVar v = vars[i];
+    if (!region.empty() && prim::IsOne(region[i]->extent)) {
       fixed.push_back(v);
       continue;
     }
-    const int64_t *s = as_const_int(shape[i]);
-    if (s != nullptr && *s > kTmaMaxBoxDim && *s % kTmaMaxBoxDim == 0) {
-      outer.push_back(FloorDiv(v, Integer(kTmaMaxBoxDim)));
-      inner.push_back(FloorMod(v, Integer(kTmaMaxBoxDim)));
+    auto s = AsConstInt(shape[i]);
+    if (s.has_value() && *s > kTmaMaxBoxDim && *s % kTmaMaxBoxDim == 0) {
+      outer.push_back(prim::FloorDiv(v, MakeConst(v.ty(), kTmaMaxBoxDim)));
+      inner.push_back(prim::FloorMod(v, MakeConst(v.ty(), kTmaMaxBoxDim)));
     } else {
       inner.push_back(v);
     }

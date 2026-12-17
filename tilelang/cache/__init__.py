@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Literal
-from tvm.target import Target as TVMTarget
-from tvm.tirx import PrimFunc
+from tvm_tirx.target import Target as TVMTarget
+from tvm_tirx.tirx import Function
 from tilelang.jit import JITKernel
 from tilelang import env
 from tilelang.jit.adapter.cutedsl.kernel_cache import CuTeDSLKernelCache
@@ -85,7 +85,7 @@ def _resolve_cache_dispatch(
 
 
 def cached(
-    func: PrimFunc = None,
+    func: Function = None,
     out_idx: list[int] = None,
     *args,
     target: TargetLike | None = None,

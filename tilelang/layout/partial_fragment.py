@@ -2,8 +2,7 @@
 
 # pylint: disable=invalid-name, unsupported-binary-operation
 import tvm_ffi
-from tvm.ir import Range
-from tvm.tirx import IterVar, Var
+from tvm_tirx.ir import Expr, Var
 from tilelang import _ffi_api
 from tilelang.layout.fragment import Fragment
 
@@ -43,40 +42,41 @@ class PartialFragment(Fragment):
                 f"divide replicate ({replicate}); `_rep % combine` are addend "
                 f"lanes, `_rep // combine` are equal-value copy groups."
             )
-        forward_vars = []
-        for idx, size in enumerate(shape):
-            iv = IterVar(Range(0, size), Var(f"i{idx}", "int32"), 0)
-            forward_vars.append(iv)
-        vars = [iv.var for iv in forward_vars]
+        input_size = list(shape)
+        forward_vars = [Var(f"i{idx}", "int32") for idx in range(len(input_size))]
 
         forward_thread = None
         forward_index = None
-        thread_replicate = None
+        replicate_var = Var("rep", "int32") if replicate > 1 else None
         if forward_fn is not None:
-            if replicate > 1:
-                thread_replicate = IterVar(Range(0, replicate), Var("rep", "int32"), 0)
-                forward_thread, forward_index = forward_fn(*vars, thread_replicate)
+            if replicate_var is not None:
+                forward_thread, forward_index = forward_fn(*forward_vars, replicate_var)
             else:
-                forward_thread, forward_index = forward_fn(*vars)
+                forward_thread, forward_index = forward_fn(*forward_vars)
         else:
-            forward_index = forward_index_fn(*vars) if forward_index_fn else None
-            if replicate > 1:
-                thread_replicate = IterVar(Range(0, replicate), Var("rep", "int32"), 0)
-                forward_thread = forward_thread_fn(*vars, thread_replicate.var)
+            forward_index = forward_index_fn(*forward_vars) if forward_index_fn else None
+            if replicate_var is not None:
+                forward_thread = forward_thread_fn(*forward_vars, replicate_var)
             else:
-                forward_thread = forward_thread_fn(*vars)
+                forward_thread = forward_thread_fn(*forward_vars)
 
         if forward_index is None:
             forward_index = []
-        elif not isinstance(forward_index, tvm_ffi.Array):
+        elif isinstance(forward_index, Expr):
+            forward_index = [forward_index]
+        elif isinstance(forward_index, tuple):
+            forward_index = list(forward_index)
+        elif not isinstance(forward_index, (list, tvm_ffi.Array)):
             forward_index = [forward_index]
 
         self.__init_handle_by_constructor__(
             _ffi_api.PartialFragment,
+            input_size,
             forward_vars,
             forward_index,
             forward_thread,
-            thread_replicate,
+            replicate,
+            replicate_var,
             combine,
         )
 

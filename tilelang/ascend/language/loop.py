@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from tvm import tirx
-from tvm.tirx.script.builder import frame
+from tvm_tirx.ir import Expr
+from tvm_tirx.script.ir_builder import frame
 
 from tilelang.language.loop import unroll as _common_unroll
 
@@ -13,9 +13,9 @@ __all__ = ["unroll"]
 
 
 def unroll(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
+    step: Expr | None = None,
     *,
     explicit: bool = False,
     unroll_factor: int | None = None,

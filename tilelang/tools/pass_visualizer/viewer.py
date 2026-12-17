@@ -1,4 +1,4 @@
-"""Interactive pass browser: render the SBlock structure tree after every CUDA
+"""Interactive pass browser: render the RegionStmt structure tree after every CUDA
 lowering pass as a single self-contained HTML file.
 
 Left pane is the ordered pass list (click to select). Right pane shows the
@@ -27,7 +27,7 @@ import json
 import os
 import re
 
-from tilelang import tvm
+import tvm_tirx
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 from tilelang.engine.semantic_check import PreLowerSemanticCheck
 from tilelang.jit import JITImpl
@@ -38,19 +38,16 @@ from . import core as M
 
 # Field names that inspect_structure prints to the LEFT of the "→" arrow.
 _FIELDS = {
-    "iter_vars",
-    "reads",
-    "writes",
-    "alloc_buffers",
-    "match_buffers",
-    "init?",
+    "body_params",
+    "args",
+    "result_vars",
     "annotations",
     "params",
     "ret_type",
-    "buffer_map",
+    "tensors",
     "attrs",
 }
-_NODES = ("SBlock", "PrimFunc", "AttrStmt", "SeqStmt", "For", "IfThenElse", "Evaluate", "BufferStore", "SBlockRealize")
+_NODES = ("RegionStmt", "Function", "Bind", "SeqStmt", "For", "If", "Evaluate", "TensorStore")
 
 # Inline styles so highlighting survives even where external CSS classes don't
 # (some IDE HTML previews strip <style> or sanitize class names).
@@ -91,7 +88,7 @@ _TILE_OPS = (
 #    and pipelining passes (NOT tile ops).
 _SYNC_OPS = ("mbarrier_wait_parity", "ptx_arrive_barrier", "mbarrier_expect_tx", "tl_shuffle_elect", "barrier_wait", "fence_barrier_init")
 # 3) Lowered hardware intrinsics — the PTX/TMA-level result of LowerTileOp.
-_HW_OPS = ("ptx_mma", "ptx_ldmatrix", "tma_load", "create_tma_descriptor", "tvm_access_ptr", "access_ptr")
+_HW_OPS = ("ptx_mma", "ptx_ldmatrix", "tma_load", "create_tma_descriptor", "access_ptr")
 
 _TILEOP_RE = re.compile(r"\bT\.(" + "|".join(_TILE_OPS) + r")(?=\(|\s|$)")
 _SYNC_RE = re.compile(r"\bT\.(" + "|".join(_SYNC_OPS) + r")(?=\(|\s|$)")
@@ -174,7 +171,7 @@ def build_pass_data(path: str, factory: str | None, target: str, kwargs: dict[st
     if resolved_target.kind.name != "cuda":
         raise ValueError(f"Pass Visualizer currently supports only CUDA targets, got {resolved_target.kind.name!r}.")
 
-    # Match JIT compilation's pass-config precedence: PrimFunc-level configs
+    # Match JIT compilation's pass-config precedence: Function-level configs
     # first, then explicit @tilelang.jit configs. Normalize enum keys before
     # handing them to TVM's PassContext.
     pass_configs = {}
@@ -194,15 +191,12 @@ def build_pass_data(path: str, factory: str | None, target: str, kwargs: dict[st
         include_default_tools=False,
         reuse_existing=False,
     ):
-        with tvm.transform.PassContext(opt_level=3, config=pass_configs), resolved_target:
+        with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs):
             PreLowerSemanticCheck(mod)
-        with (
-            tvm.transform.PassContext(
-                opt_level=3,
-                config=pass_configs,
-                instruments=create_pass_instruments(),
-            ),
-            resolved_target,
+        with tvm_tirx.transform.PassContext(
+            opt_level=3,
+            config=pass_configs,
+            instruments=create_pass_instruments(),
         ):
             mod = CUDAPassPipelineBodyPrologue(mod, resolved_target)
 
@@ -320,7 +314,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     color: #1e1e1e; font-weight: 700; background: #ff9d3c;
     padding: 0 4px; border-radius: 3px;
   }
-  .field  { color: #9cdcfe; }                          /* SBlock/PrimFunc field names */
+  .field  { color: #9cdcfe; }                          /* RegionStmt/Function field names */
   .node   { color: #4ec9b0; }                          /* Stmt node-type labels */
   .ty     { color: #c586c0; }                          /* Python type annotations (:IntImm, :Map, ...) */
   kbd { background:#333;border-radius:3px;padding:1px 5px;border:1px solid #555;font-size:11px; }

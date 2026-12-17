@@ -12,10 +12,8 @@ from tilelang.cuda.intrinsics.macro.wgmma_macro_generator import (
     TensorCoreIntrinEmitter,
 )
 from tilelang.utils.language import is_shared, is_fragment
-from tilelang import tvm as tvm
-from tvm.target import Target
-from tvm.ir import Range
-from tvm import tirx
+from tvm_tirx.target import Target
+from tvm_tirx.ir import Expr, Range, Var
 from tilelang import language as T
 from tilelang.transform.simplify import _Simplify
 from collections.abc import Callable
@@ -25,7 +23,7 @@ GEMM_INST_WGMMA = "cuda.wgmma"
 
 
 class GemmWGMMA(GemmBase):
-    def infer_shared_layout(self, continuity: int) -> Callable[[tirx.Buffer], Layout]:
+    def infer_shared_layout(self, continuity: int) -> Callable[[Var], Layout]:
         """Infer the swizzle layout for shared memory based on continuity.
 
         WGMMA can directly use shared memory as input, so the swizzle layout must
@@ -89,12 +87,12 @@ class GemmWGMMA(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         thread_nums = thread_bounds.extent
         # Emitter lane/warp math uses zero-based ids within the current thread bounds.
-        local_thread_var = thread_index - thread_bounds.min
+        local_thread_var = thread_index - thread_bounds.begin
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_WGMMA)
         warp_row_tiles = int(self.M // m_warp)
         warp_col_tiles = int(self.N // n_warp)

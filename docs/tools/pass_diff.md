@@ -62,7 +62,7 @@ sections, expandable unchanged context, copy controls, light and dark themes,
 and aggregate insertion and deletion counts.
 
 :::{note}
-The pipeline hook wraps `tvm.ir.transform.Pass.__call__` for the entire process,
+The pipeline hook wraps `tvm_tirx.transform.Pass.__call__` for the entire process,
 so it observes TVM passes outside the immediate `tilelang.compile()` call as
 well. Capturing IR and, in HTML mode, rewriting the report after every pass adds
 debugging overhead. Leave the feature disabled for normal builds and benchmarks.
@@ -75,14 +75,14 @@ provided passes in order:
 
 ```python
 import tilelang
-from tilelang import tvm
+import tvm_tirx
 from tilelang.utils.pass_diff import pass_diff
 
 steps = pass_diff(
     func,
     [
-        ("AnnotateDeviceRegions", tvm.tirx.transform.AnnotateDeviceRegions()),
-        ("SplitHostDevice", tvm.tirx.transform.SplitHostDevice()),
+        ("AnnotateDeviceRegions", tvm_tirx.tirx.transform.AnnotateDeviceRegions()),
+        ("SplitHostDevice", tvm_tirx.tirx.transform.SplitHostDevice()),
         ("ThreadSync", tilelang.transform.ThreadSync("shared")),
     ],
     mode="both",
@@ -123,7 +123,7 @@ intrinsic:
 ```python
 steps = pass_diff(func, tilelang.transform.ThreadSync("shared"))
 assert steps[0]["changed"]
-assert "tvm_storage_sync" in steps[0]["after_script"]
+assert "gpu_storage_sync" in steps[0]["after_script"]
 ```
 
 Do not enable the process-wide `TILELANG_PASS_DIFF` hook when using the
