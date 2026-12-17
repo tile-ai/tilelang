@@ -125,20 +125,8 @@ void WalkUsedVars(ffi::AnyView node,
         used_vars->insert(var);
         return ffi::WalkResult::Skip();
       },
-      [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
-            [&](const Var &v) { used_vars->insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      },
-      [&](const ForObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitAnnotationsMapWith(
-            op->annotations, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
-            [&](const Var &v) { used_vars->insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      },
       [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitCallAttrsWith(
+        VisitDictAttrsWith(
             op->attrs, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
             [&](const Var &v) { used_vars->insert(v.get()); });
         return ffi::WalkResult::Advance();
@@ -157,46 +145,6 @@ bool TouchesVolatileVarInExpr(
           return ffi::WalkResult::Interrupt();
         }
         return ffi::WalkResult::Advance();
-      },
-      [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
-        if (op->attrs.has_value()) {
-          VisitCallAttrsWith(
-              op->attrs,
-              [&](const Expr &e) {
-                if (!touches && TouchesVolatileVarInExpr(e, volatile_vars)) {
-                  touches = true;
-                }
-              },
-              [&](const Var &v) {
-                if (volatile_vars.count(v.get())) {
-                  touches = true;
-                }
-              });
-          if (touches) {
-            return ffi::WalkResult::Interrupt();
-          }
-        }
-        return ffi::WalkResult::Advance();
-      },
-      [&](const ForObj *op) -> ffi::Expected<ffi::WalkResult> {
-        if (!op->annotations.empty()) {
-          VisitAnnotationsMapWith(
-              op->annotations,
-              [&](const Expr &e) {
-                if (!touches && TouchesVolatileVarInExpr(e, volatile_vars)) {
-                  touches = true;
-                }
-              },
-              [&](const Var &v) {
-                if (volatile_vars.count(v.get())) {
-                  touches = true;
-                }
-              });
-          if (touches) {
-            return ffi::WalkResult::Interrupt();
-          }
-        }
-        return ffi::WalkResult::Advance();
       });
   return touches;
 }
@@ -204,7 +152,7 @@ bool TouchesVolatileVarInExpr(
 BindUseInfo CollectBindUseInfo(const tirx::Function &func) {
   BindUseInfo info;
   std::vector<std::pair<const VarObj *, const VarObj *>> decl_alias_edges;
-  VisitCallAttrsWith(
+  VisitDictAttrsWith(
       func->attrs, [&](const Expr &e) { WalkUsedVars(e, &info.used_vars); },
       [&](const Var &v) { info.used_vars.insert(v.get()); });
   WalkUsedVars(func, &info.used_vars);
@@ -343,29 +291,6 @@ private:
   }
 
   sym::AnalyzerObj *analyzer_;
-};
-
-template <typename FMutate> class CallAttrExprMutator : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  explicit CallAttrExprMutator(FMutate mutate_expr)
-      : mutate_expr_(std::move(mutate_expr)) {}
-
-  PrimExpr Apply(const PrimExpr &expr) {
-    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
-  }
-
-private:
-  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
-                                 ffi::InplaceMode inplace_mode) final {
-    return MutateCallWithAttrs(StmtExprMutator::Mutate_(op, inplace_mode), op,
-                               mutate_expr_,
-                               [](const Var &) { return std::nullopt; });
-  }
-
-  FMutate mutate_expr_;
 };
 
 class StmtSimplifier : public StmtExprMutatorWithConstraintContext {
@@ -674,16 +599,7 @@ private:
         simplified = ana->Simplify(folded);
       }
     }
-    if (!tl::ContainsNode<CallObj>(simplified)) {
-      return simplified;
-    }
-    auto mutate_attr = [this](const Expr &e) -> Expr {
-      return this->Mutate(e, ffi::InplaceMode::kDisallow).ValueOrUnchanged(e);
-    };
-    auto attr_mutator =
-        ffi::make_object<CallAttrExprMutator<decltype(mutate_attr)>>(
-            mutate_attr);
-    return attr_mutator->Apply(simplified);
+    return simplified;
   }
 
   ffi::UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
@@ -699,8 +615,7 @@ private:
     // pruning and branch-scoped constraints.
     if (auto call = input.as<Call>()) {
       if (call.value()->op.same_as(tirx::assume_always_op()) ||
-          call.value()->op.same_as(prim::if_then_else_op()) ||
-          call.value()->attrs.has_value()) {
+          call.value()->op.same_as(prim::if_then_else_op())) {
         return Parent::Mutate(input, inplace_mode);
       }
     }
@@ -869,18 +784,7 @@ private:
       return Evaluate(0);
     }
     known_values_.clear();
-    auto res = MutateForWithAnnotations(
-        Parent::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) -> Expr {
-          // Preserve bare Var references inside loop metadata annotations so
-          // constant Bind inlining keeps annotation-referenced bindings live.
-          if (e.as<VarObj>() != nullptr) {
-            return e;
-          }
-          return this->Mutate(e, ffi::InplaceMode::kDisallow)
-              .ValueOrUnchanged(e);
-        },
-        [](const Var &) { return std::nullopt; });
+    auto res = Parent::Mutate_(op, inplace_mode);
     known_values_.clear();
     return res;
   }
@@ -1066,13 +970,7 @@ private:
         }
       }
     }
-    auto res = MutateCallWithAttrs(
-        Parent::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return this->Mutate(e, ffi::InplaceMode::kDisallow)
-              .ValueOrUnchanged(e);
-        },
-        [](const Var &) { return std::nullopt; });
+    auto res = Parent::Mutate_(op, inplace_mode);
     if (SideEffect(ffi::GetRef<Call>(op)) > CallEffectKind::kReadState) {
       known_values_.clear();
     }

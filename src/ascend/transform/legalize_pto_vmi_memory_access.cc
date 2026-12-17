@@ -82,7 +82,6 @@
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -506,10 +505,32 @@ struct VmiModes {
 };
 
 VmiModes ParseModes(const CallObj *call, const std::string &op_name,
-                    const Location &loc) {
+                    const Location &loc, size_t *out_trailing_stride_args) {
   VmiModes modes;
-  modes.stride = AnnotationExpr(call, "stride", op_name, loc);
-  modes.block_stride = AnnotationExpr(call, "block_stride", op_name, loc);
+  *out_trailing_stride_args = 0;
+  auto ann = tl::GetCallAnnotations(call);
+  bool has_stride_flag =
+      tl::TryGetBoolAnnotation(ann, "has_stride").value_or(false);
+  bool has_block_stride_flag =
+      tl::TryGetBoolAnnotation(ann, "has_block_stride").value_or(false);
+  if (has_stride_flag && has_block_stride_flag) {
+    Fail(op_name + " does not allow stride together with block_stride", loc);
+  }
+  if (has_stride_flag || has_block_stride_flag) {
+    if (call->args.empty()) {
+      Fail(op_name + " is missing trailing stride operand", loc);
+    }
+    auto expr_opt = call->args.back().as<PrimExpr>();
+    if (!expr_opt.has_value()) {
+      Fail(op_name + " stride operand must be a PrimExpr", loc);
+    }
+    if (has_stride_flag) {
+      modes.stride = expr_opt.value();
+    } else {
+      modes.block_stride = expr_opt.value();
+    }
+    *out_trailing_stride_args = 1;
+  }
   modes.group = AnnotationExpr(call, "group", op_name, loc);
 
   if (modes.group.has_value()) {
@@ -2089,20 +2110,7 @@ private:
       }
     }
 
-    auto mutate_expr = [this, mode](const Expr &e) {
-      return this->Mutate(e, mode).ValueOrUnchanged(e);
-    };
-    auto mutate_var = [this, mode](const Var &v) -> Optional<Var> {
-      Expr mutated = this->Mutate(Expr(v), mode).ValueOrUnchanged(Expr(v));
-      if (auto mv = mutated.as<Var>()) {
-        return mv.value();
-      }
-      return std::nullopt;
-    };
-    UnchangedOr<Expr> visited_res =
-        MutateCallWithAttrs(std::move(base_res), op, mutate_expr, mutate_var);
-
-    Expr visited = std::move(visited_res).ValueOrUnchanged(GetRef<Expr>(op));
+    Expr visited = std::move(base_res).ValueOrUnchanged(GetRef<Expr>(op));
     const auto *call = visited.as<CallObj>();
     if (call == nullptr || !IsVmiMemoryAccess(call)) {
       if (visited.same_as(GetRef<Expr>(op))) {
@@ -2129,7 +2137,9 @@ private:
     const std::string op_name = is_load ? "T.vmi.vload" : "T.vmi.vstore";
     const Location loc = call->loc;
     RejectDistModeAnnotation(call, op_name, loc);
-    VmiModes modes = ParseModes(call, op_name, loc);
+    size_t trailing_stride_args = 0;
+    VmiModes modes = ParseModes(call, op_name, loc, &trailing_stride_args);
+    const size_t base_arg_count = call->args.size() - trailing_stride_args;
     AnalyzerContext analyzer = SnapshotAnalyzer();
 
     PrimExpr value0{ffi::UnsafeInit{}};
@@ -2139,7 +2149,7 @@ private:
     int64_t lanes = 0;
 
     if (is_load) {
-      if (call->args.size() != 2) {
+      if (base_arg_count != 2) {
         Fail(op_name + " requires a pointer address and an instruction offset",
              loc);
       }
@@ -2154,7 +2164,7 @@ private:
       }
       lanes = size.value();
     } else {
-      if (call->args.size() != 3 && call->args.size() != 4) {
+      if (base_arg_count != 3 && base_arg_count != 4) {
         Fail(op_name +
                  " requires a value, a pointer address and an instruction "
                  "offset",
@@ -2162,7 +2172,7 @@ private:
       }
       value0 = call->args[0].as_or_throw<PrimExpr>();
       address_index = 1;
-      has_mask = call->args.size() == 4;
+      has_mask = base_arg_count == 4;
       if (has_mask) {
         mask = call->args[3];
       }
@@ -2263,6 +2273,9 @@ private:
       if (has_mask) {
         args.push_back(mask);
       }
+    }
+    if (trailing_stride_args == 1U) {
+      args.push_back(call->args[base_arg_count]);
     }
     return Call(call->ty, call->op, std::move(args), call->attrs, call->ty_args,
                 call->loc);

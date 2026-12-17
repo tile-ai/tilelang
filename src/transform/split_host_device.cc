@@ -66,7 +66,6 @@
 #include "common/access_ptr_utils.h"
 #include "common/assume.h"
 #include "common/attr.h"
-#include "common/stmt_attr_utils.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
@@ -397,32 +396,6 @@ public:
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Optional<Var> LookupVarRemap(const Var &v) const {
-    auto it = var_remap_.find(v.get());
-    if (it != var_remap_.end()) {
-      return it->second;
-    }
-    return std::nullopt;
-  }
-
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return LookupVarRemap(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
-    return MutateForWithAnnotations(
-        StmtExprMutator::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return LookupVarRemap(v); });
-  }
-
 private:
   std::unordered_map<const VarObj *, Var> var_remap_;
 };
@@ -457,10 +430,6 @@ public:
 
   void SetClusterDims(Array<Any> cluster_dims) {
     cluster_dims_ = std::move(cluster_dims);
-  }
-
-  void SetSmemAlignmentMap(Map<String, Any> smem_alignment_map) {
-    smem_alignment_map_ = std::move(smem_alignment_map);
   }
 
   void SetDtypeTags(Map<Var, String> dtype_tags) {
@@ -850,9 +819,6 @@ private:
     if (cluster_dims_.has_value()) {
       device_attrs.Set("cluster_dims", cluster_dims_.value());
     }
-    if (!smem_alignment_map_.empty()) {
-      device_attrs.Set(tl::kSmemAlignmentMap, smem_alignment_map_);
-    }
     if (!dtype_tags_.empty()) {
       Map<Var, String> remapped_tags;
       for (const auto &[var, tag] : dtype_tags_) {
@@ -985,7 +951,6 @@ private:
   bool found_device_region_{false};
   Array<Var> non_restrict_params_;
   Optional<Array<Any>> cluster_dims_{std::nullopt};
-  Map<String, Any> smem_alignment_map_;
   Map<Var, String> dtype_tags_;
   Map<Var, PrimExpr> local_var_init_;
   Map<Var, IntImm> ascend_buffer_addresses_;
@@ -1014,11 +979,6 @@ SplitHostDevice(tirx::Function func, IRModule *device_mod,
     if (auto arr = opt.value().try_cast<Array<Any>>()) {
       splitter->SetClusterDims(arr.value());
     }
-  }
-  // Propagate per-buffer shared-memory alignment requirements onto the device
-  // kernel, where MergeSharedMemoryAllocations consumes them.
-  if (auto opt = func->GetAttr<Map<String, Any>>(tl::kSmemAlignmentMap)) {
-    splitter->SetSmemAlignmentMap(opt.value());
   }
   // Propagate logical dtype tags onto the device kernel.
   if (auto opt = func->GetAttr<Map<Var, String>>(tl::kDtypeTagsAttr)) {
@@ -1080,7 +1040,7 @@ SplitHostDevice(tirx::Function func, IRModule *device_mod,
   }
   if (did_split && func->attrs.defined()) {
     for (const char *key :
-         {tl::attr::kNonRestrictParams, "cluster_dims", tl::kSmemAlignmentMap,
+         {tl::attr::kNonRestrictParams, "cluster_dims",
           tl::attr::kAscendBufferAddresses, tl::attr::kAivStorageMap,
           tl::attr::kBufferAliasMap}) {
       if (func->attrs->dict.count(key) > 0) {

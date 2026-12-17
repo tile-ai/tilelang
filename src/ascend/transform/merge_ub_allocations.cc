@@ -28,7 +28,6 @@
 #include "merge_ub_common.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/expr.h>

@@ -54,6 +54,7 @@
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
 #include "ascend/transform/storage_attr_remap.h"
+#include "auto_schedule/for_attr_utils.h"
 #include "layout/layout.h"
 #include "op/builtin.h"
 #include "op/tl_ops.h"
@@ -62,7 +63,6 @@
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -574,7 +574,7 @@ private:
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
                                  ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
-    return tl::MutateForWithAnnotations(
+    return ascend::MutateForWithAnnotations(
         std::move(base), op,
         [this, mode](const Expr &e) {
           return Mutate(e, mode).ValueOrUnchanged(e);
@@ -606,27 +606,13 @@ private:
               args.push_back(
                   Mutate(op->args[i], mode).ValueOrUnchanged(op->args[i]));
             }
-            bool ann_changed = false;
-            ffi::Optional<Attrs> new_attrs = tl::MutateCallAttrsWith(
-                op->attrs,
-                [this, mode](const Expr &e) {
-                  return Mutate(e, mode).ValueOrUnchanged(e);
-                },
-                [](const Var &) -> ffi::Optional<Var> { return std::nullopt; },
-                &ann_changed);
-            return Expr(Call(op->ty, op->op, std::move(args),
-                             std::move(new_attrs), op->ty_args, op->loc));
+            return Expr(Call(op->ty, op->op, std::move(args), op->attrs,
+                             op->ty_args, op->loc));
           }
         }
       }
     }
-    auto base = StmtExprMutator::Mutate_(op, mode);
-    return tl::MutateCallWithAttrs(
-        std::move(base), op,
-        [this, mode](const Expr &e) {
-          return Mutate(e, mode).ValueOrUnchanged(e);
-        },
-        [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
+    return StmtExprMutator::Mutate_(op, mode);
   }
 
   const MultiBufferPlan &plan_;

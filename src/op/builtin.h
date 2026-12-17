@@ -25,10 +25,6 @@ static constexpr const char *kParallelAsyncWithoutAsyncCommitWait =
 static constexpr const char *kAsyncCopyNoImplicitCommitWait =
     "no_implicit_async_commit_wait";
 
-// Pipeline annotation carrying an explicit mbarrier parity expression.
-static constexpr const char *kPipelineMbarPhaseExpr =
-    "tl.pipeline_mbar_phase_expr";
-
 static constexpr const char *kLocalVarInit = "tl.local_var_init";
 static constexpr const char *kNonRestrictParams = "tl.non_restrict_params";
 static constexpr const char *kLexicalAllocScope = "lexical_alloc_scope";
@@ -42,23 +38,9 @@ static constexpr const char *kLaunchThreads = "tl.launch_threads";
 
 } // namespace attr
 
-inline ffi::Optional<PrimExpr>
-GetAnnotatedMbarPhaseExpr(const ffi::Map<ffi::String, ffi::Any> &annotations) {
-  if (auto val = annotations.Get(attr::kPipelineMbarPhaseExpr)) {
-    if (auto expr = val.value().try_cast<PrimExpr>()) {
-      return expr.value();
-    }
-    LOG(FATAL) << "Annotation `" << attr::kPipelineMbarPhaseExpr
-               << "` expects a PrimExpr value, but got "
-               << val.value().GetTypeKey();
-  }
-  return std::nullopt;
-}
-
 // Backend-neutral pass configuration and Function attribute keys.
 static constexpr const char *kDebugMergeSharedMemoryAllocations =
     "tl.debug_merge_shared_memory_allocations";
-static constexpr const char *kSmemAlignmentMap = "tl.smem_alignment_map";
 static constexpr const char *kDisableSafeMemoryLegalize =
     "tl.disable_safe_memory_legalize";
 static constexpr const char *kConfigIndexBitwidth = "tl.config_index_bitwidth";

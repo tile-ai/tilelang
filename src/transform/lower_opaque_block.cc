@@ -51,6 +51,7 @@
 #include "common/attr.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -474,8 +475,7 @@ private:
   static Optional<TensorVar>
   ResolveLocalVarTensor(const Array<TensorVar> &allocs) {
     for (const TensorVar &tv : allocs) {
-      std::string scope(tv.scope().name());
-      if (scope.find("local.var") != std::string::npos) {
+      if (tv.scope() == memory_scope::LocalVar()) {
         return tv;
       }
     }

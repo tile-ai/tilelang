@@ -141,14 +141,18 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<Expr> &args,
 }
 
 Gemm::Gemm(Array<Expr> args, OpAnnotations annotations) {
-  ICHECK_EQ(args.size(), 13)
-      << "tl.tileop.gemm expects exactly 13 positional slots, but got "
+  ICHECK(args.size() == 13U || args.size() == 14U)
+      << "tl.tileop.gemm expects 13 positional slots (or 14 with explicit "
+         "mbar_phase), but got "
       << args.size()
       << "; a block-scaled GEMM (SFA, SFB, k_start) must be built as "
          "tl.tileop.gemm_blockscaled so the scale factors are not silently "
          "ignored.";
   ObjectPtr<GemmNode> node = make_object<GemmNode>();
   GemmNode::InitFromDenseArgs(node.get(), args, annotations);
+  if (args.size() == 14U) {
+    node->mbarPhase_ = args[13].as_or_throw<PrimExpr>();
+  }
   data_ = std::move(node);
 }
 
@@ -196,10 +200,7 @@ std::pair<int, int> GemmWarpPolicyNode::ComputeWarpPartition(
 Stmt GemmNode::Lower(const LowerArgs &lower_args,
                      AnalyzerContext *analyzer) const {
   if (const auto f = ffi::Function::GetGlobal("tl.gemm.lower")) {
-    PrimExpr mbar_phase = lower_args.mbar_phase_expr;
-    if (auto explicit_phase = GetAnnotatedMbarPhaseExpr(annotations_)) {
-      mbar_phase = explicit_phase.value();
-    }
+    PrimExpr mbar_phase = mbarPhase_.value_or(lower_args.mbar_phase_expr);
     Gemm op = GetRef<Gemm>(this);
     if (!lower_args.dtype_tags.empty() && dtype_tags_.empty()) {
       TileOperator cloned = Clone();

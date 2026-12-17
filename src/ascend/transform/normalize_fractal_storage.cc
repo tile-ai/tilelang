@@ -43,7 +43,6 @@
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -477,6 +476,7 @@ private:
     Array<Expr> args = call->args;
     OpAnnotations annos = GetCallAnnotations(call.get());
     args.Set(0, MakeRegion_(source, args[0]));
+    bool set_l0_pitch = false;
     if (destination.has_value()) {
       args.Set(1, MakeRegion_(destination.value(), args[1]));
       // Preserve the original compact pitch if the destination was larger
@@ -487,11 +487,15 @@ private:
           layouts_[copy->dst], destination.value()->region, &normalized));
       if (!analyzer_ctx.CanProveEqual(normalized.outer1->extent,
                                       pitch.value())) {
-        annos.Set("l0_pitch", pitch.value());
+        set_l0_pitch = true;
       }
     }
-    return Call(call->ty, call->op, std::move(args), MakeCallAttrs(annos),
-                call->ty_args, call->loc);
+    Call updated(call->ty, call->op, std::move(args), MakeCallAttrs(annos),
+                 call->ty_args, call->loc);
+    if (set_l0_pitch) {
+      updated = WithAscendCopyL0Pitch(updated, pitch.value());
+    }
+    return updated;
   }
 
   Call NormalizeFixpipeCopy_(Call call) {

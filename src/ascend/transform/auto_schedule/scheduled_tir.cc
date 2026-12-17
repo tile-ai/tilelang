@@ -36,7 +36,6 @@
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/bind_utils.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {

@@ -448,7 +448,6 @@ Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
   // inside annotation payloads, so explicit removal here prevents stale state
   // from leaking into subsequent transforms.
   result_loop.CopyOnWrite()->annotations.erase(attr::kParallelLoopLayout);
-  result_loop.CopyOnWrite()->annotations.erase(attr::kParallelLoopPredicate);
   result_loop.CopyOnWrite()->annotations.erase(
       attr::kParallelLoopRequiresPaddingGuard);
 

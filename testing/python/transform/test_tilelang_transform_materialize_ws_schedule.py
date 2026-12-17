@@ -153,9 +153,9 @@ def _assert_versioned_access(root, buffer, version):
 
 
 def _copy_region_loads(call):
-    assert len(call.args) == 2
+    assert len(call.args) >= 2
     loads = []
-    for region in call.args:
+    for region in call.args[:2]:
         assert isinstance(region, ir.Call) and region.op.same_as(ir.Op.get("tl.region"))
         assert isinstance(region.args[0], ir.TensorLoad)
         loads.append(region.args[0])
@@ -352,7 +352,7 @@ def test_tma_copy_conversion_carries_barrier():
     (loop,) = collect_nodes(producer, ir.For)
     (copy,) = collect_calls(producer, op="tl.tileop.tma_copy")
     full = _barrier(func, "buf_full")
-    tvm_tirx.ir.assert_structural_equal(copy.attrs["barrier"], ir.TensorLoad(full, [loop.var % 2]))
+    tvm_tirx.ir.assert_structural_equal(copy.args[2], ir.TensorLoad(full, [loop.var % 2]))
     assert isinstance(copy.attrs["emit_arrive"], ir.IntImm) and int(copy.attrs["emit_arrive"]) == 1
     assert not _barrier_calls(func, "tl.ptx_arrive_barrier", full)
 

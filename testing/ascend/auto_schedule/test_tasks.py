@@ -203,7 +203,7 @@ def test_per_core_fixpipe_candidates_keep_separate_routes(routing, bound_guard, 
         assert int(group.attrs["tl.ascend_per_core_task"]["core_mask"]) == 2
         copies = calls(group, "tl.tileop.ascend_copy")
         assert len(copies) == (1 if routing == "constant" else 2)
-        assert {int(call.attrs["sub_blockid"]) for call in copies} == {projected_sid}
+        assert {int(call.args[2]) for call in copies} == {projected_sid}
         for statement, ancestors in statements(group.body):
             if isinstance(statement, (ir.Evaluate, ir.Bind, ir.TensorStore)):
                 assert any(isinstance(parent, ir.RegionStmt) and "tl.ascend_task" in parent.attrs for parent in ancestors)

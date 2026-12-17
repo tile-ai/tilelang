@@ -871,7 +871,7 @@ private:
       for (const Expr &arg : op->args) {
         Visit(arg);
       }
-      tl::VisitCallAttrsWith(
+      tl::VisitDictAttrsWith(
           op->attrs, [&](const Expr &e) { Visit(e); },
           [&](const Var &v) { Visit(v); });
       if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2 &&
@@ -1106,9 +1106,6 @@ private:
         else
           Visit(op->args[i]);
       }
-      tl::VisitCallAttrsWith(
-          op->attrs, [&](const Expr &e) { Visit(e); },
-          [&](const Var &v) { Visit(v); });
     }
 
     std::vector<sym::IntSet> PointerRegion(const TensorLoad &load,
@@ -1260,9 +1257,6 @@ private:
               TensorRegion(buf, std::move(ranges), TensorRegionType()),
               arg == (scatter ? 0U : 1U));
         }
-        tl::VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { Visit(e); },
-            [&](const Var &v) { Visit(v); });
         return std::nullopt;
       }
 
@@ -1282,9 +1276,6 @@ private:
           bool previous_context = opaque_pointer_context_;
           opaque_pointer_context_ = true;
           auto intr = StmtExprVisitor::Visit_(op);
-          tl::VisitCallAttrsWith(
-              op->attrs, [&](const Expr &e) { Visit(e); },
-              [&](const Var &v) { Visit(v); });
           opaque_pointer_context_ = previous_context;
           return intr;
         }
@@ -1305,9 +1296,6 @@ private:
             RecordBufferRegion(w, /*is_read=*/false);
           for (const Expr &arg : op->args)
             VisitOperandExprs(arg);
-          tl::VisitCallAttrsWith(
-              op->attrs, [&](const Expr &e) { Visit(e); },
-              [&](const Var &v) { Visit(v); });
         } else {
           StmtExprVisitor::Visit_(op);
         }
@@ -1327,9 +1315,6 @@ private:
             RecordBufferRegion(w, /*is_read=*/false);
           for (const Expr &arg : op->args)
             VisitOperandExprs(arg);
-          tl::VisitCallAttrsWith(
-              op->attrs, [&](const Expr &e) { Visit(e); },
-              [&](const Var &v) { Visit(v); });
           auto record = [&](const TensorRegion &region, bool is_read) {
             tirx::TensorVar tv = region->source.as_or_throw<tirx::TensorVar>();
             bool l0 = IsL0ABuffer(tv) || IsL0BBuffer(tv) || IsL0CBuffer(tv);
@@ -1378,9 +1363,6 @@ private:
                              /*is_read=*/false);
         for (const Expr &arg : op->args)
           VisitOperandExprs(arg);
-        tl::VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { Visit(e); },
-            [&](const Var &v) { Visit(v); });
         if (!exact)
           unconditional_write_regions_.erase(
               unconditional_write_regions_.begin() + must_begin,
@@ -1400,9 +1382,6 @@ private:
             RecordBufferRegion(w, /*is_read=*/false);
           for (const Expr &arg : op->args)
             VisitOperandExprs(arg);
-          tl::VisitCallAttrsWith(
-              op->attrs, [&](const Expr &e) { Visit(e); },
-              [&](const Var &v) { Visit(v); });
           auto record = [&](const TensorRegion &region, bool is_read,
                             size_t mn_axis) {
             tirx::TensorVar tv = region->source.as_or_throw<tirx::TensorVar>();
@@ -1507,9 +1486,6 @@ private:
             RecordBufferRegion(NormalizeToBufferRegion(op->args[1]), true);
           for (const Expr &arg : op->args)
             VisitOperandExprs(arg);
-          tl::VisitCallAttrsWith(
-              op->attrs, [&](const Expr &e) { Visit(e); },
-              [&](const Var &v) { Visit(v); });
         }
         return std::nullopt;
       }
@@ -1523,9 +1499,6 @@ private:
           RecordBufferRegion(w, /*is_read=*/false);
         for (const Expr &arg : op->args)
           VisitOperandExprs(arg);
-        tl::VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { Visit(e); },
-            [&](const Var &v) { Visit(v); });
         return std::nullopt;
       }
 
@@ -1591,9 +1564,6 @@ private:
           (op->op.same_as(tirx::reinterpret_op()) && !op->args.empty() &&
            IsHandleLikeType(op->args[0]->ty));
       auto intr = StmtExprVisitor::Visit_(op);
-      tl::VisitCallAttrsWith(
-          op->attrs, [&](const Expr &e) { Visit(e); },
-          [&](const Var &v) { Visit(v); });
       opaque_pointer_context_ = previous_context;
       return intr;
     }

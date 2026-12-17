@@ -21,6 +21,7 @@
 #include "cuda/op/builtin.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -159,7 +160,7 @@ private:
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
     if (auto tv = op->dest.as<TensorVar>()) {
-      if (tv.value().scope().name() != "global") {
+      if (tv.value().scope() != memory_scope::Global()) {
         has_simt_copy_ = true;
       }
     }

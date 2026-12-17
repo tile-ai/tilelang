@@ -34,6 +34,7 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 
@@ -373,7 +374,7 @@ private:
     for (const TmemArena &arena : arenas) {
       const TensorVar &base_buffer = tmem_buffers[arena.members.front()];
       TensorType arena_ty({IntImm::Int32(1)}, tmem_dtype_,
-                          runtime::MemoryScope::Get("shared"),
+                          memory_scope::Shared(),
                           base_buffer.ty()->data_alignment);
       TensorVar arena_buffer(base_buffer->name, std::move(arena_ty),
                              base_buffer->loc);

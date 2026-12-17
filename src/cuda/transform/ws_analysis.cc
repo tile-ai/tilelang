@@ -19,7 +19,6 @@
 #include "op/operator.h"
 #include "op/tl_ops.h"
 #include "op/utils.h"
-#include "transform/common/stmt_attr_utils.h"
 #include "transform/common/warp_specialize.h"
 
 namespace tvm {
@@ -123,24 +122,6 @@ private:
       return repl.value();
     }
     return ffi::Unchanged();
-  }
-
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return LookupVarRemap(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
-    return MutateForWithAnnotations(
-        StmtExprMutator::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return LookupVarRemap(v); });
   }
 
   const BufferRemap &buffer_remap_;

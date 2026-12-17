@@ -35,6 +35,7 @@
 
 #include "op/builtin.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -58,8 +59,7 @@ inline Optional<Var> GetBufferDataVar(const Any &data) {
 }
 
 inline bool IsSharedMemoryScope(const runtime::MemoryScope &scope) {
-  const String &name = scope.name();
-  return name == "shared" || name == "shared.dyn";
+  return scope == memory_scope::Shared() || scope == memory_scope::SharedDyn();
 }
 
 /*!
@@ -75,11 +75,11 @@ public:
     if (const auto *call = op->value.as<CallObj>();
         call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
       if (auto tv = op->var.as<TensorVar>()) {
-        const String &scope = tv.value().scope().name();
-        if (scope == "metal.cooperative_tensor") {
+        const runtime::MemoryScope &scope = tv.value().scope();
+        if (scope == memory_scope::MetalCooperativeTensor()) {
           return StmtExprVisitor::Visit_(op);
         }
-        if (scope == "shared.dyn") {
+        if (scope == memory_scope::SharedDyn()) {
           dyn_shmem_allocs_[tv.value().get()] = op;
         }
       }
@@ -106,7 +106,7 @@ public:
         max_num_threads_(static_cast<int>(
             target->GetAttr<int64_t>("max_num_threads", -1).value())) {
     shared_scope_ =
-        runtime::MemoryScope::Get(is_dynamic ? "shared.dyn" : "shared");
+        is_dynamic ? memory_scope::SharedDyn() : memory_scope::Shared();
     shared_scope_name_ = shared_scope_.name();
     for (const Var &param : params) {
       if (param->ty.as<TensorTypeObj>() != nullptr) {

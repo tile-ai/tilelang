@@ -26,11 +26,21 @@ def region(buffer, mask, indices=None, shape=None):
 
 
 def copy(src, dst, *, src_indices=None, dst_indices=None, src_shape=None, dst_shape=None, annotations=None):
+    args = [region(src, 1, src_indices, src_shape), region(dst, 2, dst_indices, dst_shape)]
+    attrs = dict(annotations) if annotations else {}
+    if "sub_blockid" in attrs:
+        sub_blockid = attrs.pop("sub_blockid")
+        args.append(ir.IntImm("int32", sub_blockid) if isinstance(sub_blockid, int) else sub_blockid)
+        attrs["has_sub_blockid"] = ir.IntImm("int32", 1)
+    if "l0_pitch" in attrs:
+        l0_pitch = attrs.pop("l0_pitch")
+        args.append(ir.IntImm("int32", l0_pitch) if isinstance(l0_pitch, int) else l0_pitch)
+        attrs["has_l0_pitch"] = ir.IntImm("int32", 1)
     return ir.Evaluate(
         ir.Call(
             ir.Op.get("tl.tileop.ascend_copy"),
-            [region(src, 1, src_indices, src_shape), region(dst, 2, dst_indices, dst_shape)],
-            attrs=annotations,
+            args,
+            attrs=attrs or None,
             ty="handle",
         )
     )

@@ -224,9 +224,6 @@ private:
   std::optional<std::tuple<int64_t, int64_t, int64_t>> cluster_dims;
   // logical dtype tags (tfloat32 / float4_e2m1_unpacked) per Var.
   ffi::Map<Var, ffi::String> dtype_tags_;
-  // Per-buffer explicit shared memory byte alignment (from
-  // tl.smem_alignment_map).
-  std::unordered_map<std::string, int> smem_alignment_map_;
   // Function-level local.var initializer fallback (from tl.local_var_init).
   ffi::Map<Var, PrimExpr> local_var_init_map_;
   // Physical backing variable name for each packed local FP4 buffer.

@@ -72,7 +72,6 @@
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {

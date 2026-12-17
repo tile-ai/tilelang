@@ -80,6 +80,7 @@
 #include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -215,11 +216,11 @@ bool IsGlobalScope(const MemoryScope &scope) {
 }
 
 bool IsStaticSharedScope(const MemoryScope &scope) {
-  return scope.name() == "shared";
+  return scope == memory_scope::Shared();
 }
 
 bool IsDynamicSharedScope(const MemoryScope &scope) {
-  return scope.name() == "shared.dyn";
+  return scope == memory_scope::SharedDyn();
 }
 
 ffi::Optional<Var> GetBufferDataVar(const Expr &data) {

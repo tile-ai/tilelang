@@ -743,13 +743,18 @@ def vload(
     ptr, extra_offset = _normalize_vmi_address_operand(address.source, context=context, offset=offset)
     attrs = {
         "size": size,
-        "stride": stride,
-        "block_stride": block_stride,
         "group": group,
         "loc": loc,
         "ip": ip,
     }
-    return _call_vmi("vload", result_dtype, ptr, extra_offset, **attrs)
+    extra_args = []
+    if stride is not None:
+        attrs["has_stride"] = True
+        extra_args.append(stride)
+    elif block_stride is not None:
+        attrs["has_block_stride"] = True
+        extra_args.append(block_stride)
+    return _call_vmi("vload", result_dtype, ptr, extra_offset, *extra_args, **attrs)
 
 
 @_scope_guarded
@@ -813,6 +818,18 @@ def vstore(
                 f"half as many lanes as its {store_lanes}-lane logical FP4 value "
                 f"(expected {physical_lanes}, got {_lanes_of(mask)})"
             )
+    attrs = {
+        "group": group,
+        "loc": loc,
+        "ip": ip,
+    }
+    extra_args = []
+    if stride is not None:
+        attrs["has_stride"] = True
+        extra_args.append(stride)
+    elif block_stride is not None:
+        attrs["has_block_stride"] = True
+        extra_args.append(block_stride)
     return _call_vmi(
         "vstore",
         "void",
@@ -820,11 +837,8 @@ def vstore(
         ptr,
         extra_offset,
         mask,
-        stride=stride,
-        block_stride=block_stride,
-        group=group,
-        loc=loc,
-        ip=ip,
+        *extra_args,
+        **attrs,
     )
 
 

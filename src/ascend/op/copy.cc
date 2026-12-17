@@ -713,11 +713,6 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     PrimExpr dst_stride = regions.pitch;
     bool needs_transpose =
         (op.transpose != 0) ^ (src_info.c0_axis != dst_info.c0_axis);
-    Call ptr = dst_ptr.as_or_throw<Call>();
-    OpAnnotations ptr_annos = GetCallAnnotations(ptr.get());
-    ptr_annos.Set(attr::kL0AccessPitch, dst_stride);
-    ptr.CopyOnWrite()->attrs = MakeCallAttrs(ptr_annos);
-    dst_ptr = ptr;
     auto intrinsic = dma_path == DMAPath::kL1ToL0A ? ascend_load_cbuf_to_ca()
                                                    : ascend_load_cbuf_to_cb();
     call = Call(PrimType::Void(), intrinsic,
@@ -1327,9 +1322,12 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
   node->unit_flag_ctl =
       TryGetPrimExprAnnotation(node->annotations, "unit_flag_ctrl")
           .value_or(IntImm::Int32(0));
-  node->sub_blockid = TryGetPrimExprAnnotation(node->annotations, "sub_blockid")
-                          .value_or(IntImm::Int32(0));
-  node->l0_pitch = TryGetPrimExprAnnotation(node->annotations, "l0_pitch");
+  node->sub_blockid = IntImm::Int32(0);
+  node->l0_pitch = std::nullopt;
+  node->pad_value = TryGetPrimExprAnnotation(node->annotations, "pad_value");
+}
+
+void ValidateAscendCopyL0Pitch(const AscendCopyNode *node) {
   if (node->l0_pitch.has_value()) {
     PrimType ty = node->l0_pitch.value().ty();
     TVM_FFI_CHECK(ty.IsScalar() && (IsIntType(ty) || IsUIntType(ty)),
@@ -1344,7 +1342,6 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
         << "Ascend copy l0_pitch is supported only for L1->L0A/L0B and "
            "L0C->UB/GM";
   }
-  node->pad_value = TryGetPrimExprAnnotation(node->annotations, "pad_value");
 }
 
 // Mirrors ApplyCopyBlockAnnotations in src/op/copy.cc: resolve the annotated
@@ -1435,15 +1432,26 @@ AscendCopy::AscendCopy(Array<Expr> args, OpAnnotations annotations) {
   node->dst_range = dst_access.region->region;
   node->SetAccessRegions({src_access, dst_access});
   node->annotations = std::move(annotations);
-  if (auto dst_block_int =
-          TryGetIntAnnotation(node->annotations, "dst_block")) {
-    if (*dst_block_int != -1) {
-      node->dst_block = IntImm::Int32(*dst_block_int);
-    }
-  } else if (auto dst_block = node->annotations.Get("dst_block")) {
-    node->dst_block = dst_block.value().cast<PrimExpr>();
-  }
   DecodeAscendCopyAnnotations(node.get());
+  // Positional ABI: (src, dst[, sub_blockid][, l0_pitch]), gated by static
+  // integer flags "has_sub_blockid" / "has_l0_pitch" in annotations.
+  bool has_sub_blockid =
+      TryGetIntAnnotation(node->annotations, "has_sub_blockid").value_or(0) !=
+      0;
+  bool has_l0_pitch =
+      TryGetIntAnnotation(node->annotations, "has_l0_pitch").value_or(0) != 0;
+  size_t next_arg = 2U;
+  if (has_sub_blockid) {
+    ICHECK_LT(next_arg, args.size())
+        << "tl.tileop.ascend_copy has_sub_blockid set but missing argument";
+    node->sub_blockid = args[next_arg++].as_or_throw<PrimExpr>();
+  }
+  if (has_l0_pitch) {
+    ICHECK_LT(next_arg, args.size())
+        << "tl.tileop.ascend_copy has_l0_pitch set but missing argument";
+    node->l0_pitch = args[next_arg++].as_or_throw<PrimExpr>();
+  }
+  ValidateAscendCopyL0Pitch(node.get());
   data_ = std::move(node);
 }
 
@@ -1510,6 +1518,57 @@ bool IsAscendCopyCall(const CallObj *call) {
     return false;
   }
   return call->op.same_as(AscendCopy::Get()) || call->op.same_as(Copy::Get());
+}
+
+ffi::Optional<PrimExpr> GetAscendCopySubBlockId(const CallObj *call) {
+  if (call == nullptr || !IsAscendCopyCall(call)) {
+    return std::nullopt;
+  }
+  OpAnnotations annos = GetCallAnnotations(call);
+  bool has_sub_blockid =
+      TryGetIntAnnotation(annos, "has_sub_blockid").value_or(0) != 0;
+  if (!has_sub_blockid) {
+    return std::nullopt;
+  }
+  ICHECK_GE(call->args.size(), 3U);
+  return call->args[2].as_or_throw<PrimExpr>();
+}
+
+Call WithAscendCopySubBlockId(const Call &call, PrimExpr sub_blockid) {
+  OpAnnotations annos = GetCallAnnotations(call.get());
+  bool has_sub_blockid =
+      TryGetIntAnnotation(annos, "has_sub_blockid").value_or(0) != 0;
+  bool has_l0_pitch =
+      TryGetIntAnnotation(annos, "has_l0_pitch").value_or(0) != 0;
+  Array<Expr> args;
+  args.push_back(call->args[0]);
+  args.push_back(call->args[1]);
+  args.push_back(std::move(sub_blockid));
+  if (has_l0_pitch) {
+    size_t pitch_idx = has_sub_blockid ? 3U : 2U;
+    ICHECK_LT(pitch_idx, call->args.size());
+    args.push_back(call->args[pitch_idx]);
+  }
+  annos.Set("has_sub_blockid", IntImm::Int32(1));
+  return Call(call->ty, call->op, std::move(args), MakeCallAttrs(annos),
+              call->ty_args, call->loc);
+}
+
+Call WithAscendCopyL0Pitch(const Call &call, PrimExpr l0_pitch) {
+  OpAnnotations annos = GetCallAnnotations(call.get());
+  bool has_sub_blockid =
+      TryGetIntAnnotation(annos, "has_sub_blockid").value_or(0) != 0;
+  Array<Expr> args;
+  args.push_back(call->args[0]);
+  args.push_back(call->args[1]);
+  if (has_sub_blockid) {
+    ICHECK_GE(call->args.size(), 3U);
+    args.push_back(call->args[2]);
+  }
+  args.push_back(std::move(l0_pitch));
+  annos.Set("has_l0_pitch", IntImm::Int32(1));
+  return Call(call->ty, call->op, std::move(args), MakeCallAttrs(annos),
+              call->ty_args, call->loc);
 }
 
 // Register the Ascend dialect copy operation. Same contract as

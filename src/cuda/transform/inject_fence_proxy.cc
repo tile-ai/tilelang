@@ -17,6 +17,8 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include "support/memory_scope.h"
+
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -78,8 +80,12 @@ enum class ProxyEvent : uint8_t {
 };
 
 inline bool IsSharedMemoryScope(const runtime::MemoryScope &scope) {
-  const std::string name(scope.name());
-  return name == "shared" || name.rfind("shared.", 0) == 0;
+  if (scope == memory_scope::Shared()) {
+    return true;
+  }
+  const ffi::String &name = scope.name();
+  std::string_view sv(name.data(), name.size());
+  return sv.rfind("shared.", 0) == 0;
 }
 
 inline bool IsSharedVar(const VarObj *var) {

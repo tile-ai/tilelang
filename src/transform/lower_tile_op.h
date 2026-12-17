@@ -73,12 +73,16 @@ struct LowerTileOpHooks {
                              const BufferMap &)>
       prepare_tile_op;
 
-  // Optional custom pitched access_ptr rewrite (e.g., Ascend kL0AccessPitch).
-  std::function<ffi::Optional<Expr>(
-      const Call &, const tirx::TensorVar &, const ffi::Array<PrimExpr> &,
-      const Expr &, const Expr &, const Type &, AnalyzerContext *,
-      const std::function<PrimExpr(const PrimExpr &)> &)>
-      try_rewrite_pitched_access_ptr;
+  // Optional hook identifying calls whose args[0] access_ptr uses args[7] as
+  // an L0 pitch (e.g., Ascend ascend_load_cbuf_to_ca / ascend_load_cbuf_to_cb).
+  std::function<bool(const Expr &)> is_pitched_l0_load;
+
+  // Optional custom pitched access_ptr rewrite given the mutated pitch
+  // PrimExpr.
+  std::function<Expr(const tirx::TensorVar &, const ffi::Array<PrimExpr> &,
+                     const PrimExpr &, const Expr &, const Expr &, const Type &,
+                     const Location &, AnalyzerContext *)>
+      rewrite_pitched_access_ptr;
 };
 
 tirx::Function RunLowerTileOp(tirx::Function f,

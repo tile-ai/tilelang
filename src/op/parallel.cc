@@ -261,15 +261,11 @@ Optional<VisitInterrupt> ParallelLoopNestVisitor::Visit_(const CallObj *op) {
 ParallelOpNode::ParallelOpNode(For root) : root_(std::move(root)) {
   auto visitor = ffi::make_object<ParallelLoopNestVisitor>(this);
   visitor->Visit(root_);
-  // Cache any annotated layout/predicate on the outermost loop.
+  // Cache any annotated layout on the outermost loop.
   using namespace attr;
   if (root_->annotations.count(kParallelLoopLayout)) {
     annotated_layout_unbound_ =
         root_->annotations.Get(kParallelLoopLayout).value().cast<Fragment>();
-  }
-  if (root_->annotations.count(kParallelLoopPredicate)) {
-    annotated_predicate_ =
-        root_->annotations.Get(kParallelLoopPredicate).value().cast<PrimExpr>();
   }
   if (auto padding_guard_anno =
           root_->annotations.Get(kParallelLoopRequiresPaddingGuard)) {
@@ -521,9 +517,6 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
     loop_layout_ = annotated_layout_unbound_.value()->BindThreadRange(
         layout_args.thread_bounds);
     loop_layout_requires_padding_guard_ = annotated_requires_padding_guard_;
-    if (annotated_predicate_.has_value()) {
-      predicate_ = annotated_predicate_.value();
-    }
   } else if (!loop_layout_.defined() && pinned_reducer_candidate.defined()) {
     loop_layout_ = pinned_reducer_candidate;
   } else if (!loop_layout_.defined() && source_buffer.has_value() &&

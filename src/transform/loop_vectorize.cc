@@ -847,11 +847,6 @@ private:
       Optional<PrimExpr> rbits_opt = std::nullopt;
       if (node->args.size() >= 2U) {
         rbits_opt = node->args[1].as_or_throw<PrimExpr>();
-      } else {
-        Map<String, Any> annos = GetCallAnnotations(node);
-        if (auto it = annos.find("rbits"); it != annos.end()) {
-          rbits_opt = (*it).second.as_or_throw<PrimExpr>();
-        }
       }
       RecordCastConstraint(target_ty, src_val.ty(), rbits_opt);
       return StmtExprVisitor::Visit_(node);

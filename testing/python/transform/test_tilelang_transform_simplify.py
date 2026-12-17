@@ -891,7 +891,7 @@ def test_simplify_keeps_binds_used_in_buffer_metadata():
 
 
 def test_simplify_keeps_bind_used_in_nested_annotation():
-    """A variable referenced only through annotation maps/arrays is still live."""
+    """A variable referenced only through RegionStmt metadata maps/arrays is still live."""
     source = tirx.Var("source", tirx.TensorType((1,), "int32"))
     output = tirx.Var("output", tirx.TensorType((2,), "float32"))
     tag = tirx.Var("tag", "int32")
@@ -903,32 +903,50 @@ def test_simplify_keeps_bind_used_in_nested_annotation():
         1,
         ir.ForKind.DEFAULT,
         ir.SeqStmt([ir.TensorStore(output, [i], 1.0)]),
-        annotations={"test.metadata": {"nested": [tag]}},
     )
-    body = bind_then(tag, ir.TensorLoad(source, [0]), loop)
+    block = ir.RegionStmt(
+        ir.Op.get("tl.code_block"),
+        [],
+        [],
+        ir.DictAttrs({"test.metadata": {"nested": [tag]}}),
+        ir.SeqStmt([loop]),
+    )
+    body = bind_then(tag, ir.TensorLoad(source, [0]), block)
     mod_before = tvm_tirx.IRModule.from_expr(tirx.Function([source, output], body))
     simplify_and_compare(mod_before, mod_before)
 
 
 def test_simplify_inlines_constant_but_keeps_annotation_binding():
-    """Inline ordinary uses, but keep the definition still used by an annotation."""
+    """Inline ordinary uses, but keep a definition still referenced as a Var key in RegionStmt metadata."""
     output = tirx.Var("output", tirx.TensorType((2,), "int32"))
     tag = tirx.Var("tag", "int32")
     i = tirx.Var("i", "int32")
-    annotations = {"test.metadata": {"nested": [tag]}}
+    metadata = ir.DictAttrs({"test.metadata": {tag: 1}})
 
-    # tag = 4; for (..., annotation=[tag]): output[i] = tag + 1
-    before_loop = ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.TensorStore(output, [i], tag + 1)]), annotations=annotations)
-    # The store simplifies to 5, while the annotation still requires tag = 4.
-    expected_loop = ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.TensorStore(output, [i], 5)]), annotations=annotations)
-    mod_before = tvm_tirx.IRModule.from_expr(tirx.Function([output], bind_then(tag, 4, before_loop)))
-    mod_expected = tvm_tirx.IRModule.from_expr(tirx.Function([output], bind_then(tag, 4, expected_loop)))
+    # tag = 4; with block(attrs={tag: 1}): for i: output[i] = tag + 1
+    before_block = ir.RegionStmt(
+        ir.Op.get("tl.code_block"),
+        [],
+        [],
+        metadata,
+        ir.SeqStmt([ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.TensorStore(output, [i], tag + 1)]))]),
+    )
+    # The store simplifies to 5, while the Var-keyed block metadata still requires tag = 4.
+    expected_block = ir.RegionStmt(
+        ir.Op.get("tl.code_block"),
+        [],
+        [],
+        metadata,
+        ir.SeqStmt([ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.TensorStore(output, [i], 5)]))]),
+    )
+    mod_before = tvm_tirx.IRModule.from_expr(tirx.Function([output], bind_then(tag, 4, before_block)))
+    mod_expected = tvm_tirx.IRModule.from_expr(tirx.Function([output], bind_then(tag, 4, expected_block)))
     simplify_and_compare(mod_before, mod_expected)
 
 
-@pytest.mark.parametrize("site", ["function", "block", "allocation", "call", "cast"])
+@pytest.mark.parametrize("site", ["function", "block"])
 def test_simplify_keeps_bind_used_in_metadata_objects(site):
-    """References outside ordinary expression children must keep bindings live."""
+    """Var-keyed Function/RegionStmt metadata maps must keep bindings live."""
     source = tirx.Var("source", tirx.TensorType((2,), "int32"))
     output = tirx.Var("output", tirx.TensorType((1,), "float32"))
     tag = tirx.Var("tag", "int32")
@@ -937,18 +955,6 @@ def test_simplify_keeps_bind_used_in_metadata_objects(site):
 
     if site == "block":
         body = ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs(metadata), ir.SeqStmt([body]))
-    elif site == "allocation":
-        scratch_ty = tirx.TensorType((1,), "float32", "local")
-        scratch = tirx.Var("scratch", scratch_ty)
-        body = ir.SeqStmt(
-            [ir.Bind(scratch, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs(metadata), ty_args=[scratch_ty])), body]
-        )
-    elif site == "call":
-        call = ir.Call(ir.Op.get("tirx.call_extern"), [ir.StringImm("observe")], ir.DictAttrs(metadata), ty=ir.PrimType("float32"))
-        body = ir.TensorStore(output, [0], call)
-    elif site == "cast":
-        value = ir.Call(ir.Op.get("tl.cast"), [ir.TensorLoad(source, [1])], ir.DictAttrs(metadata), ty=ir.PrimType("float32"))
-        body = ir.TensorStore(output, [0], value)
 
     func = tirx.Function([source, output], bind_then(tag, ir.TensorLoad(source, [0]), body))
     if site == "function":
@@ -996,47 +1002,6 @@ def test_simplify_dead_bind_with_shared_nodes(store_uses_shared_value):
     mod_before = tvm_tirx.IRModule.from_expr(tirx.Function([A, C, cond], before_body))
     mod_expected = tvm_tirx.IRModule.from_expr(tirx.Function([A, C, cond], expected_body))
     simplify_and_compare(mod_before, mod_expected)
-
-
-def test_simplify_inlines_bind_inside_nested_call_attrs():
-    """tl.Simplify simplifies CallObj::attrs even when Call is nested inside compound PrimExprs."""
-    out_buf = ir.Var("out", tirx.TensorType([ir.IntImm("int32", 4)], ir.PrimType("int32"), tvm_tirx.runtime.MemoryScope("global")))
-    dummy_op = ir.Op.get("tirx.call_extern")
-    xb = ir.Var("xb", "int32")
-
-    inner_call = ir.Call(
-        dummy_op,
-        [ir.StringImm("inner")],
-        ir.DictAttrs({"k": tirx.Select(xb == ir.IntImm("int32", 3), ir.IntImm("int32", 5), ir.IntImm("int32", 9))}),
-        ty=ir.PrimType("int32"),
-    )
-    outer_call = ir.Call(
-        dummy_op,
-        [ir.StringImm("outer")],
-        ir.DictAttrs({"nested_expr": inner_call + ir.IntImm("int32", 2)}),
-        ty=ir.PrimType("int32"),
-    )
-    loop_var = ir.Var("i", "int32")
-    loop = ir.For(
-        loop_var,
-        ir.IntImm("int32", 0),
-        ir.IntImm("int32", 2),
-        ir.IntImm("int32", 1),
-        ir.ForKind.DEFAULT,
-        ir.Evaluate(outer_call + ir.IntImm("int32", 3)),
-        {"loop_attr": inner_call + ir.IntImm("int32", 4)},
-    )
-    func = tirx.Function(
-        [out_buf],
-        ir.SeqStmt(
-            [ir.Bind(xb, ir.IntImm("int32", 3)), ir.TensorStore(out_buf, [ir.IntImm("int32", 0)], inner_call + ir.IntImm("int32", 1)), loop]
-        ),
-        ir.PrimType("void"),
-        ir.DictAttrs({"global_symbol": "f_nest"}),
-    )
-    simplified = str(tl.transform.Simplify(True)(tvm_tirx.IRModule({"f_nest": func})))
-    assert "xb" not in simplified
-    assert "T.int32(5)" in simplified
 
 
 if __name__ == "__main__":

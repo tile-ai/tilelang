@@ -208,7 +208,7 @@ private:
       PrimExpr iteration =
           op->begin + MakeConst(op->var.ty(), i * step, op->loc);
       substitutions.Set(op->var, std::move(iteration));
-      Stmt body = SubstituteStmtWithCallAttrs(op->body, substitutions);
+      Stmt body = SubstituteMap(op->body, substitutions);
       size_t mark = var_remaps_.size();
       body = RenewStmtDefs(body, &var_remaps_);
       if (var_remaps_.size() > mark && out_var_remaps_ != nullptr) {

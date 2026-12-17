@@ -86,11 +86,19 @@ def _annotation_text(annotations, key):
 
 def _vload(source, offset=0, *, elem="float32", size=64, **annotations):
     attrs = {"size": size}
+    args = [source, offset if isinstance(offset, ir.Expr) else _int(offset)]
+    stride = annotations.pop("stride", None)
+    block_stride = annotations.pop("block_stride", None)
+    if stride is not None:
+        attrs["has_stride"] = True
+        args.append(stride if isinstance(stride, ir.Expr) else _int(stride))
+    if block_stride is not None:
+        attrs["has_block_stride"] = True
+        args.append(block_stride if isinstance(block_stride, ir.Expr) else _int(block_stride))
     attrs.update({key: _annotation(value) for key, value in annotations.items() if value is not None})
     return tirx.call_intrin(
         ir.Op.get("tl.vmi.vload"),
-        source,
-        offset if isinstance(offset, ir.Expr) else _int(offset),
+        *args,
         attrs=attrs,
         ty=f"{elem}x{size}",
     )
@@ -100,7 +108,16 @@ def _vstore(value, destination, offset=0, mask=None, **annotations):
     args = [value, destination, offset if isinstance(offset, ir.Expr) else _int(offset)]
     if mask is not None:
         args.append(mask)
-    attrs = {key: _annotation(val) for key, val in annotations.items() if val is not None}
+    attrs = {}
+    stride = annotations.pop("stride", None)
+    block_stride = annotations.pop("block_stride", None)
+    if stride is not None:
+        attrs["has_stride"] = True
+        args.append(stride if isinstance(stride, ir.Expr) else _int(stride))
+    if block_stride is not None:
+        attrs["has_block_stride"] = True
+        args.append(block_stride if isinstance(block_stride, ir.Expr) else _int(block_stride))
+    attrs.update({key: _annotation(val) for key, val in annotations.items() if val is not None})
     return tirx.call_intrin(ir.Op.get("tl.vmi.vstore"), *args, attrs=attrs or None, ty="void")
 
 
@@ -359,7 +376,7 @@ def test_group_and_block_envelopes():
     body = _run(_evaluate(call))
     (out,) = _vmi_calls(body)
     _assert_plan(out, address_index=0, b=0, e=64, d=0, rw=1)
-    assert _annotation_text(out.attrs, "stride") == "k"
+    assert str(out.args[2]) == "k"
 
     with pytest.raises(RuntimeError, match="stride"):
         _run(_evaluate(_vload(_load(work, [_int(0)]), size=64, group=2, stride=k)))

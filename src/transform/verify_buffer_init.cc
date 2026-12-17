@@ -45,6 +45,7 @@
 #include "../op/operator.h"
 #include "common/access_ptr_utils.h"
 #include "span_utils.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm::tl {
@@ -61,9 +62,10 @@ namespace {
  * state established by intrinsics the pass does not model, and reading them
  * before any visible write is normal (cf. inject_pipeline.cc).
  */
-bool IsExemptScope(const String &scope) {
-  return scope == "global" || scope == "shared.barrier" ||
-         scope == "shared.cluster_barrier";
+bool IsExemptScope(const runtime::MemoryScope &scope) {
+  return scope == memory_scope::Global() ||
+         scope == memory_scope::SharedBarrier() ||
+         scope == memory_scope::SharedClusterBarrier();
 }
 
 /*!
@@ -76,9 +78,14 @@ bool IsExemptScope(const String &scope) {
  * about what has run. Per-thread storage has no such excuse: source order is
  * that thread's execution order.
  */
-bool IsCrossThreadScope(const String &scope) {
-  std::string_view s(scope.data(), scope.size());
-  return s.rfind("shared", 0) == 0 || s == "tmem";
+bool IsCrossThreadScope(const runtime::MemoryScope &scope) {
+  if (scope == memory_scope::Shared() || scope == memory_scope::SharedDyn() ||
+      scope == memory_scope::Tmem()) {
+    return true;
+  }
+  const String &name = scope.name();
+  std::string_view s(name.data(), name.size());
+  return s.rfind("shared", 0) == 0;
 }
 
 /*! \brief Parse a call as a tile op, or return null if it cannot be. */
@@ -301,7 +308,7 @@ struct BufferInitVerifier : public StmtExprVisitor {
    */
   void CheckRead(const TensorVar &buffer, Kind kind = Kind::kGeneric,
                  const Object *reader = nullptr) {
-    const String scope = buffer.scope().name();
+    const runtime::MemoryScope scope = buffer.scope();
     if (IsExemptScope(scope)) {
       return;
     }

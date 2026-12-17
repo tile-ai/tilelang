@@ -120,5 +120,44 @@ def test_tma_swizzled_copy_correctness(pad_elems):
     assert int(dummy.item()) == pad_elems - 1
 
 
+def test_smem_alignment_uses_tensor_type_data_alignment():
+    """Swizzle alignment lives on TensorType.data_alignment instead of tl.smem_alignment_map."""
+    import tvm_tirx
+
+    @T.prim_func
+    def static_smem_kernel(
+        A: T.Tensor((TILE_M, 64), "float16"),
+        out: T.Tensor((TILE_M, 64), "float16"),
+    ):
+        with T.Kernel(1, threads=THREADS):
+            smem = T.alloc_shared((TILE_M, 64), "float16", scope="shared")
+            T.annotate_layout({smem: make_swizzled_layout(smem)})
+            bar = T.alloc_barrier(THREADS)
+            T.tma_copy(A[0, 0], smem, barrier=bar)
+            T.barrier_arrive(bar)
+            T.mbarrier_wait_parity(bar, 0)
+            T.copy(smem, out)
+
+    artifact = tilelang.lower(
+        static_smem_kernel,
+        target={"kind": "cuda", "arch": "sm_90"},
+        enable_device_compile=False,
+    )
+    for func in artifact.device_mod.functions.values():
+        assert "tl.smem_alignment_map" not in func.attrs
+    assert "data_alignment=1024" in str(artifact.device_mod)
+    assert "__shared__ __align__(1024)" in artifact.kernel_source
+
+    merged_artifact = tilelang.lower(
+        _make_swizzled_tma_copy_kernel.get_tir(MISALIGNING_PAD_ELEMS, "float16", 64),
+        target={"kind": "cuda", "arch": "sm_90"},
+        enable_device_compile=False,
+    )
+    for func in merged_artifact.device_mod.functions.values():
+        assert "tl.smem_alignment_map" not in func.attrs
+    assert "data_alignment=1024" in str(merged_artifact.device_mod)
+    assert isinstance(merged_artifact.device_mod, tvm_tirx.IRModule)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

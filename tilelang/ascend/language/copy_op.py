@@ -403,10 +403,26 @@ def copy(  # noqa: A001
     # parses it into the typed AscendCopyNode. Scalar copies come back as a
     # plain TensorStore and stay untouched.
     if isinstance(ret, Call) and isinstance(ret.op, ir.Op) and ret.op.same_as(ir.Op.get("tl.tileop.copy")):
+        call_args = list(ret.args)
+        call_ann = dict(ret.attrs) if ret.attrs else {}
+        if "sub_blockid" in call_ann:
+            sub_blockid_arg = call_ann.pop("sub_blockid")
+            call_args.append(
+                IntImm("int32", sub_blockid_arg)
+                if isinstance(sub_blockid_arg, int) and not isinstance(sub_blockid_arg, bool)
+                else sub_blockid_arg
+            )
+            call_ann["has_sub_blockid"] = IntImm("int32", 1)
+        if "l0_pitch" in call_ann:
+            l0_pitch_arg = call_ann.pop("l0_pitch")
+            call_args.append(
+                IntImm("int32", l0_pitch_arg) if isinstance(l0_pitch_arg, int) and not isinstance(l0_pitch_arg, bool) else l0_pitch_arg
+            )
+            call_ann["has_l0_pitch"] = IntImm("int32", 1)
         return call_intrin(
             "handle",
             ir.Op.get("tl.tileop.ascend_copy"),
-            *ret.args,
-            annotations=dict(ret.attrs) if ret.attrs else None,
+            *call_args,
+            annotations=call_ann or None,
         )
     return ret

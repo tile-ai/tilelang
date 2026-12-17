@@ -2076,7 +2076,8 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
     if (const auto *ptr_ty = op->ty.as<PtrTypeObj>()) {
       const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>();
       if (elem_prim != nullptr && ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
-          ptr_ty->scope.name() == "global" && op->args.size() == 1U) {
+          ptr_ty->scope == tl::memory_scope::Global() &&
+          op->args.size() == 1U) {
         if (const auto *load = op->args[0].as<TensorLoadObj>()) {
           if (const auto *buf_var = load->source.as<VarObj>();
               IsHandleTaggedVar(dtype_tags_, buf_var)) {
@@ -3079,7 +3080,7 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
   const VarObj *buf_var = buf.get();
   runtime::MemoryScope mem_scope =
       GetStorageScope(buf_var).value_or(buf.scope());
-  if (mem_scope.name() == "local.var" &&
+  if (mem_scope == tl::memory_scope::LocalVar() &&
       IsHandleTaggedVar(dtype_tags_, buf_var)) {
     ICHECK_EQ(op->indices.size(), 1U);
     Expr unwrapped = UnwrapHandleCarrierReinterpret(dtype_tags_, op->value);
@@ -3104,8 +3105,8 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
 
   if (value_dtype.lanes() > 1 && op->indices.size() == 1) {
     const auto *broadcast_index = index_expr.as<prim::BroadcastObj>();
-    bool is_local_scope =
-        mem_scope.name() == "local" || mem_scope.name() == "local.var";
+    bool is_local_scope = mem_scope == tl::memory_scope::Local() ||
+                          mem_scope == tl::memory_scope::LocalVar();
     if (broadcast_index && is_local_scope) {
       auto lanes_opt = tl::AsConstInt(broadcast_index->lanes);
       if (lanes_opt.has_value() && value_dtype.lanes() == *lanes_opt) {
@@ -3130,7 +3131,8 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
   // .data byte, because tl::float_e4m3_t::operator= does not accept a local
   // struct on a __ubuf__ lvalue target.
   if (value_dtype.IsScalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
-    if (mem_scope.name() == "shared" || mem_scope.name() == "shared.dyn") {
+    if (mem_scope == tl::memory_scope::Shared() ||
+        mem_scope == tl::memory_scope::SharedDyn()) {
       // __ubuf__ does not support custom struct pointer
       ICHECK_EQ(op->indices.size(), 1);
       std::string buf_name = GetVarID(buf_var);
@@ -3535,7 +3537,7 @@ void CodeGenTileLangAscend::Dispatch_(const BindObj *op) {
     std::string vid = AllocVarID(op->var.get());
     if (const auto *ptr = op->var->ty.as<PtrTypeObj>()) {
       runtime::MemoryScope mem_scope = ptr->scope;
-      if (mem_scope.name() == "local.fragment") {
+      if (mem_scope == tl::memory_scope::LocalFragment()) {
         const auto *prim = ptr->element_type.as<PrimTypeObj>();
         ICHECK(prim)
             << "SimdVF local.fragment bind expects primitive element type";

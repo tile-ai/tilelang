@@ -68,6 +68,7 @@
 #include "./auto_schedule/task_annotations.h"
 #include "ascend/op/builtin.h"
 #include "ascend/transform/attr.h"
+#include "auto_schedule/for_attr_utils.h"
 #include "buffer_alias.h"
 #include "buffer_version.h"
 #include "op/tl_ops.h"
@@ -77,7 +78,6 @@
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -3365,21 +3365,10 @@ private:
         return res;
       }
 
-      ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
-                                     ffi::InplaceMode mode) final {
-        auto base = StmtExprMutator::Mutate_(op, mode);
-        return tl::MutateCallWithAttrs(
-            std::move(base), op,
-            [this, mode](const Expr &e) {
-              return Mutate(e, mode).ValueOrUnchanged(e);
-            },
-            [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
-      }
-
       ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
                                      ffi::InplaceMode mode) final {
         auto base = StmtExprMutator::Mutate_(op, mode);
-        return tl::MutateForWithAnnotations(
+        return ascend::MutateForWithAnnotations(
             std::move(base), op,
             [this, mode](const Expr &e) {
               return Mutate(e, mode).ValueOrUnchanged(e);
@@ -3389,26 +3378,12 @@ private:
 
       ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                      ffi::InplaceMode mode) final {
-        auto base = StmtExprMutator::Mutate_(op, mode);
-        const bool base_unchanged = base.IsUnchanged();
-        RegionStmt reg = std::move(base)
-                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
-                             .as_or_throw<RegionStmt>();
-        bool ann_changed = false;
-        ffi::Optional<Attrs> new_attrs = tl::MutateCallAttrsWith(
-            reg->attrs,
+        return tl::MutateRegionStmtWithAttrs(
+            StmtExprMutator::Mutate_(op, mode), op,
             [this, mode](const Expr &e) {
               return Mutate(e, mode).ValueOrUnchanged(e);
             },
-            [](const Var &) -> ffi::Optional<Var> { return std::nullopt; },
-            &ann_changed);
-        if (!ann_changed) {
-          return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(std::move(reg));
-        }
-        return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
-                               new_attrs.value().as_or_throw<DictAttrs>(),
-                               reg->body, reg->result_vars, reg->loc));
+            [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
       }
 
       AnalyzerContext analyzer_;

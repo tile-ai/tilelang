@@ -11,6 +11,7 @@
 #include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 #include "support/tl_export.h"
 
@@ -143,7 +144,7 @@ inline ffi::Optional<For> UnwrapSingleFor(const SeqStmt &body) {
 }
 
 inline bool IsFragmentBuffer(const tirx::TensorVar &buffer) {
-  return buffer.defined() && buffer.scope().name() == "local.fragment";
+  return buffer.defined() && buffer.scope() == memory_scope::LocalFragment();
 }
 
 inline bool IsFragmentBuffer(const ffi::Optional<tirx::TensorVar> &buffer) {
@@ -176,11 +177,12 @@ inline bool IsSharedBuffer(const tirx::TensorVar &buffer,
   if (!buffer.defined()) {
     return false;
   }
-  ffi::String scope = buffer.scope().name();
+  const runtime::MemoryScope &scope = buffer.scope();
   if (allow_dynamic) {
-    return scope == "shared" || scope == "shared.dyn";
+    return scope == memory_scope::Shared() ||
+           scope == memory_scope::SharedDyn();
   }
-  return scope == "shared";
+  return scope == memory_scope::Shared();
 }
 
 inline bool IsSharedBuffer(const ffi::Optional<tirx::TensorVar> &buffer,
@@ -189,12 +191,11 @@ inline bool IsSharedBuffer(const ffi::Optional<tirx::TensorVar> &buffer,
 }
 
 inline bool IsTmemBuffer(const tirx::TensorVar &buffer) {
-  static const auto kTmemScope = runtime::MemoryScope::Get("tmem");
-  return buffer.defined() && buffer.scope() == kTmemScope;
+  return buffer.defined() && buffer.scope() == memory_scope::Tmem();
 }
 
 inline bool IsGlobalBuffer(const tirx::TensorVar &buffer) {
-  return buffer.defined() && buffer.scope().name() == "global";
+  return buffer.defined() && buffer.scope() == memory_scope::Global();
 }
 
 inline bool IsValidCPAsyncTransferBytes(int bytes) {
@@ -206,15 +207,15 @@ inline bool IsLocalBuffer(const tirx::TensorVar &buffer,
   if (!buffer.defined()) {
     return false;
   }
-  ffi::String scope = buffer.scope().name();
+  const runtime::MemoryScope &scope = buffer.scope();
   if (allow_var) {
-    return scope == "local" || scope == "local.var";
+    return scope == memory_scope::Local() || scope == memory_scope::LocalVar();
   }
-  return scope == "local";
+  return scope == memory_scope::Local();
 }
 
 inline bool IsLocalVarBuffer(const tirx::TensorVar &buffer) {
-  return buffer.defined() && buffer.scope().name() == "local.var";
+  return buffer.defined() && buffer.scope() == memory_scope::LocalVar();
 }
 
 // True when global packed FP4 is copied into f8f6f4/mxf8f6f4 unpacked FP4 SMEM.

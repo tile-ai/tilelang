@@ -25,7 +25,6 @@
 #include "../op/utils.h"
 #include "common/access_ptr_utils.h"
 #include "common/bind_utils.h"
-#include "common/stmt_attr_utils.h"
 #include "support/check.h"
 
 namespace tvm {
@@ -211,9 +210,8 @@ private:
   static Stmt
   RewriteWithReplayableBinds(const Stmt &stmt,
                              const Map<Var, PrimExpr> &replayable_binds) {
-    return replayable_binds.empty()
-               ? stmt
-               : SubstituteStmtWithCallAttrs(stmt, replayable_binds);
+    return replayable_binds.empty() ? stmt
+                                    : SubstituteMap(stmt, replayable_binds);
   }
 
   static Stmt
@@ -230,8 +228,7 @@ private:
       }
       return Bind(bind->var, std::move(value), bind->loc);
     }
-    return SubstituteStmtWithCallAttrs(ffi::GetRef<Stmt>(bind),
-                                       replayable_binds);
+    return SubstituteMap(ffi::GetRef<Stmt>(bind), replayable_binds);
   }
 
   static Stmt GuardStmt(const PrimExpr &condition, const Stmt &stmt,

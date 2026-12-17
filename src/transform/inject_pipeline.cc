@@ -1068,32 +1068,29 @@ private:
       return call.same_as(GetRef<Expr>(op)) ? UnchangedOr<Expr>(Unchanged())
                                             : UnchangedOr<Expr>(call);
     }
-    auto annotations = GetCallAnnotations(call.get());
-    if (annotations.count(attr::kPipelineMbarPhaseExpr)) {
-      return call.same_as(GetRef<Expr>(op)) ? UnchangedOr<Expr>(Unchanged())
-                                            : UnchangedOr<Expr>(call);
+    if (auto updated = WithTileOpMbarPhase(call, phase_expr_)) {
+      return updated.value();
     }
-    annotations.Set(attr::kPipelineMbarPhaseExpr, phase_expr_);
-    return Call(call->ty, call->op, call->args, MakeCallAttrs(annotations),
-                call->ty_args, call->loc);
+    return call.same_as(GetRef<Expr>(op)) ? UnchangedOr<Expr>(Unchanged())
+                                          : UnchangedOr<Expr>(call);
   }
 
   // Ops that auto-emit a paired arrive+wait on an explicit (user-allocated)
   // mbarrier: sync gemm with an mbar (isTcgen05_ marks the explicit-async
   // T.tcgen05_gemm op, which never waits) and copies with an explicit
-  // "barrier". The paired wait assumes the slot flips once per op invocation,
-  // so the parity is the op's logical iteration parity. Pipeline-managed TMA
-  // copies (is_tma_copy) carry their ring parity in explicit waits, and
-  // compiler-generated copy/im2col barriers are allocated per emitted site,
-  // so LowerTileOp derives their phase from that site's enclosing loop.
+  // barrier operand. The paired wait assumes the slot flips once per op
+  // invocation, so the parity is the op's logical iteration parity.
+  // Pipeline-managed TMA copies (is_tma_copy) carry their ring parity in
+  // explicit waits, and compiler-generated copy/im2col barriers are allocated
+  // per emitted site, so LowerTileOp derives their phase from that site's
+  // enclosing loop.
   bool IsMbarPhaseConsumer(const Call &call) const {
     auto tile_op = ParseOperator(call);
     if (const auto *gemm = tile_op.as<GemmNode>()) {
       return gemm->mbar_.has_value() && !gemm->isTcgen05_;
     }
     if (const auto *copy = tile_op.as<CopyNode>()) {
-      return !GetIsTmaCopy(*copy) &&
-             copy->annotations.Get("barrier").has_value();
+      return !GetIsTmaCopy(*copy) && copy->barrier.has_value();
     }
     return false;
   }
@@ -1329,21 +1326,19 @@ private:
                     .as_or_throw<Call>();
     if (call->op.same_as(copy_op)) {
       auto new_annotations = GetCallAnnotations(call.get());
-      new_annotations.Set("barrier", MakeBarrierRef(barrier_buf_, barrier_id_));
       new_annotations.Set("is_tma_copy", IntImm::Int32(1));
       new_annotations.Set("emit_arrive", IntImm::Int32(emit_arrive_ ? 1 : 0));
-      return Call(call->ty, tma_copy_op, call->args,
-                  MakeCallAttrs(new_annotations), call->ty_args, call->loc);
+      return WithTileOpBarrier(call, MakeBarrierRef(barrier_buf_, barrier_id_),
+                               tma_copy_op, MakeCallAttrs(new_annotations));
     }
     // Annotate im2col with pipeline barrier so its Lower() uses it
     // instead of allocating a separate internal barrier.
     if (call->op.same_as(im2col_op) ||
         call->op.same_as(deprecated_c2d_im2col_op)) {
       auto new_annotations = GetCallAnnotations(call.get());
-      new_annotations.Set("barrier", MakeBarrierRef(barrier_buf_, barrier_id_));
       new_annotations.Set("emit_arrive", IntImm::Int32(emit_arrive_ ? 1 : 0));
-      return Call(call->ty, call->op, call->args,
-                  MakeCallAttrs(new_annotations), call->ty_args, call->loc);
+      return WithTileOpBarrier(call, MakeBarrierRef(barrier_buf_, barrier_id_),
+                               std::nullopt, MakeCallAttrs(new_annotations));
     }
     return call.same_as(GetRef<Expr>(op)) ? UnchangedOr<Expr>(Unchanged())
                                           : UnchangedOr<Expr>(call);
@@ -1394,20 +1389,6 @@ private:
 
   Optional<VisitInterrupt> Visit_(const TensorRegionObj *op) final {
     RecordIfBarrier(op->source);
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  // Also check barrier refs inside Call annotations (e.g., tma_copy barrier).
-  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    auto annos = GetCallAnnotations(op);
-    for (const auto &[key, val] : annos) {
-      (void)key;
-      if (const auto *load = val.as<TensorLoadObj>()) {
-        RecordIfBarrier(load->source);
-      } else if (auto tv = val.as<TensorVar>()) {
-        RecordIfBarrier(tv.value());
-      }
-    }
     return StmtExprVisitor::Visit_(op);
   }
 
@@ -1517,31 +1498,6 @@ private:
     Call call = StmtExprMutator::Mutate_(op, mode)
                     .ValueOrUnchanged(GetRef<Expr>(op))
                     .as_or_throw<Call>();
-
-    // Rewrite barrier refs inside annotations (e.g., tma_copy "barrier").
-    // Idempotent even if default Call traversal already mutated DictAttrs.
-    bool anno_changed = false;
-    Map<String, Any> annos = GetCallAnnotations(call.get());
-    Map<String, Any> new_annos = annos;
-    for (const auto &[key, val] : annos) {
-      if (const auto *load = val.as<TensorLoadObj>()) {
-        if (auto tv = load->source.as<TensorVar>()) {
-          auto it = old_to_new_.find(tv.value());
-          if (it != old_to_new_.end()) {
-            PrimExpr old_size = old_shapes_.at(tv.value());
-            auto new_load = TensorLoad(
-                it->second, {ExpandSlotIndex(old_size, load->indices[0])},
-                load->loc);
-            new_annos.Set(key, std::move(new_load));
-            anno_changed = true;
-          }
-        }
-      }
-    }
-    if (anno_changed) {
-      call = Call(call->ty, call->op, call->args, MakeCallAttrs(new_annos),
-                  call->ty_args, call->loc);
-    }
 
     // Rewrite mbarrier_wait_parity parity argument.
     if (call->op.same_as(tl::mbarrier_wait_parity()) &&
@@ -2295,15 +2251,15 @@ private:
       Stmt bind_stmt = Bind(binding.var, val, binding.loc);
       bind_stmt = PipelineBodyRewriter::Rewrite(bind_stmt, buffer_remap_,
                                                 pipeline_loop_);
-      bind_stmt = SubstituteStmtWithCallAttrs(
-          bind_stmt, {{pipeline_loop_->var, access_index}});
+      bind_stmt =
+          SubstituteMap(bind_stmt, {{pipeline_loop_->var, access_index}});
       Bind rewritten = bind_stmt.as_or_throw<Bind>();
       Var fresh_var = binding.var.CopyWithSuffix("");
       replay_remap.Set(binding.var, fresh_var.as_or_throw<PrimExpr>());
       seq.push_back(Bind(fresh_var, rewritten->value, rewritten->loc));
     }
 
-    Stmt updated_body = SubstituteStmtWithCallAttrs(*body, replay_remap);
+    Stmt updated_body = SubstituteMap(*body, replay_remap);
     for (const Stmt &s : FlattenTopLevelSeq(updated_body)) {
       seq.push_back(s);
     }
@@ -3679,7 +3635,7 @@ private:
 
       Map<Var, PrimExpr> loop_var_sub{
           {pipeline_loop_->var, normalized_access_index}};
-      new_body = SubstituteStmtWithCallAttrs(new_body, loop_var_sub);
+      new_body = SubstituteMap(new_body, loop_var_sub);
       for (size_t ri = 0; ri < new_reads.size(); ++ri) {
         new_reads.Set(ri, SubstituteTensorRegion(new_reads[ri], loop_var_sub));
       }
@@ -4008,39 +3964,6 @@ private:
     Call call = StmtExprMutator::Mutate_(op, mode)
                     .ValueOrUnchanged(GetRef<Expr>(op))
                     .as_or_throw<Call>();
-
-    // Reconcile barrier/tensor refs inside Call DictAttrs (idempotent).
-    if (call->attrs.has_value()) {
-      Map<String, Any> annos = GetCallAnnotations(call.get());
-      bool anno_changed = false;
-      Map<String, Any> new_annos = annos;
-      for (const auto &[k, v] : annos) {
-        if (const auto *load = v.as<TensorLoadObj>()) {
-          if (auto tv_opt = load->source.as<TensorVar>()) {
-            if (auto new_buf = replacements_.Get(tv_opt.value())) {
-              const TensorVar &dst = new_buf.value();
-              Array<PrimExpr> new_indices = load->indices;
-              if (new_indices.size() < dst.shape().size()) {
-                ICHECK_EQ(new_indices.size() + 1, dst.shape().size());
-                new_indices.insert(new_indices.begin(), IntImm::Int32(0));
-              }
-              new_annos.Set(k,
-                            TensorLoad(dst, std::move(new_indices), load->loc));
-              anno_changed = true;
-            }
-          }
-        } else if (auto tv_opt = v.as<TensorVar>()) {
-          if (auto new_buf = replacements_.Get(tv_opt.value())) {
-            new_annos.Set(k, new_buf.value());
-            anno_changed = true;
-          }
-        }
-      }
-      if (anno_changed) {
-        call = Call(call->ty, call->op, call->args, MakeCallAttrs(new_annos),
-                    call->ty_args, call->loc);
-      }
-    }
 
     if (call->op.same_as(tl::region()) && call->args.size() >= 2) {
       if (const auto *load = call->args[0].as<TensorLoadObj>()) {

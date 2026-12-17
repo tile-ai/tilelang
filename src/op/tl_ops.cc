@@ -16,59 +16,26 @@
 
 #include <utility>
 
+#include "support/memory_scope.h"
+
 namespace tvm {
 namespace tl {
 
 namespace {
 
-void RegisterScopeIfMissing(const char *name,
-                            runtime::MemoryAllocProperty prop) {
-  if (!runtime::MemoryScope::IsDefined(name)) {
-    ffi::reflection::EnumDef<runtime::MemoryScopeObj>(name).set_attr(
-        runtime::attr::kMemoryAllocProperty, static_cast<int>(prop));
-  }
-}
-
 void RegisterTileLangMemoryScopes() {
   using Prop = runtime::MemoryAllocProperty;
-  // Register TileLang-specific scopes; built-ins (global, shared, shared.dyn,
-  // warp, local) are already registered by tvm_runtime.
+  // Register backend-neutral TileLang scopes; built-ins (global, shared,
+  // shared.dyn, warp, local, tmem, wmma.*, metal.*) are registered by
+  // tvm-tirx, and backend-specific scopes live in cuda/op/builtin.cc and
+  // ascend/op/builtin.cc.
   const std::pair<const char *, Prop> kScopes[] = {
-      // Local / register scopes
       {"local.fragment", Prop::kSeparateAllocations},
       {"local.var", Prop::kSeparateAllocations},
       {"local.reducer", Prop::kSeparateAllocations},
-      {"local.descriptor", Prop::kSeparateAllocations},
-      {"local.descriptor.wgmma", Prop::kSeparateAllocations},
-      {"local.descriptor.tcgen05_smem", Prop::kSeparateAllocations},
-      {"local.descriptor.tcgen05_instr", Prop::kSeparateAllocations},
-      // Shared / barrier scopes
-      {"shared.barrier", Prop::kNormal},
-      {"shared.cluster_barrier", Prop::kNormal},
-      // WMMA legacy scopes
-      {"wmma.matrix_a", Prop::kSeparateAllocations},
-      {"wmma.matrix_b", Prop::kSeparateAllocations},
-      {"wmma.accumulator", Prop::kSeparateAllocations},
-      // Ascend NPU memory hierarchy scopes
-      {"shared.l1", Prop::kNormal},
-      {"shared.l1.dyn", Prop::kSingleAllocation},
-      {"shared.l0a", Prop::kNormal},
-      {"shared.l0a.dyn", Prop::kSingleAllocation},
-      {"shared.l0a.sf", Prop::kNormal},
-      {"shared.l0b", Prop::kNormal},
-      {"shared.l0b.dyn", Prop::kSingleAllocation},
-      {"shared.l0b.sf", Prop::kNormal},
-      {"shared.l0c", Prop::kNormal},
-      {"shared.l0c.dyn", Prop::kSingleAllocation},
-      {"shared.ss", Prop::kNormal},
-      {"shared.ss.dyn", Prop::kSingleAllocation},
-      {"shared.bt", Prop::kNormal},
-      {"shared.fp", Prop::kNormal},
-      {"shared.aiv0", Prop::kNormal},
-      {"shared.aiv1", Prop::kNormal},
   };
   for (const auto &[name, prop] : kScopes) {
-    RegisterScopeIfMissing(name, prop);
+    memory_scope::RegisterIfMissing(name, prop);
   }
 }
 

@@ -17,6 +17,7 @@
 #include "operator.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/tl_export.h"
 
 namespace tvm {
@@ -61,7 +62,7 @@ TL_DLL PrimExpr ReducerV2Combine(ReducerV2OpType op, const PrimExpr &lhs,
 
 /*! \brief True if `buffer` lives in the virtual `local.reducer` scope. */
 inline bool IsReducerV2Buffer(const tirx::TensorVar &buffer) {
-  return buffer.scope().name() == "local.reducer";
+  return buffer.scope() == memory_scope::LocalReducer();
 }
 
 /*! \brief A contribution is replica-safe when every physical execution of

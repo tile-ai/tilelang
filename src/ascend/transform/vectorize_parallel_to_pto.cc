@@ -117,12 +117,6 @@ private:
         live_->insert(v);
         return std::nullopt;
       }
-      Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-        VisitCallAttrsWith(
-            op->attrs, [this](const Expr &e) { Visit(e); },
-            [this](const Var &v) { live_->insert(v.get()); });
-        return StmtExprVisitor::Visit_(op);
-      }
       std::set<const VarObj *> *live_;
     };
     auto collector = ffi::make_object<VarCollector>(live);
@@ -212,7 +206,7 @@ private:
         CollectExprVars(arg, live);
       }
       if (region->attrs.defined()) {
-        VisitCallAttrsWith(
+        VisitDictAttrsWith(
             region->attrs, [live](const Expr &e) { CollectExprVars(e, live); },
             [live](const Var &v) { live->insert(v.get()); });
       }
@@ -459,20 +453,6 @@ private:
         }
         return ffi::Unchanged();
       }
-      UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-        return MutateCallWithAttrs(
-            StmtExprMutator::Mutate_(op, mode), op,
-            [this](const Expr &e) {
-              return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-            },
-            [this](const Var &v) -> Optional<Var> {
-              auto it = vmap_.find(v);
-              if (it != vmap_.end()) {
-                return (*it).second;
-              }
-              return std::nullopt;
-            });
-      }
 
     private:
       const Map<Var, Var> &vmap_;
@@ -564,7 +544,7 @@ private:
       Optional<Attrs> new_attrs = region->attrs;
       if (region->attrs.defined()) {
         bool changed = false;
-        new_attrs = MutateCallAttrsWith(
+        new_attrs = MutateDictAttrsWith(
             region->attrs,
             [this](const Expr &e) -> Expr {
               if (auto pe = e.as<PrimExpr>()) {

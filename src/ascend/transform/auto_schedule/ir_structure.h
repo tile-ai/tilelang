@@ -14,6 +14,7 @@
 #include <tvm/tirx/stmt_functor.h>
 
 #include "ascend/op/utils.h"
+#include "for_attr_utils.h"
 #include "op/gemm.h"
 #include "op/tl_ops.h"
 #include "op/utils.h"
@@ -226,8 +227,8 @@ inline int64_t GetSerialTripCount(const For &loop,
 namespace ir_structure_detail {
 
 // Unified Var -> Var substitution helper supporting both PrimVar (with dtype
-// legalization via SubstituteMap / SubstituteStmtWithCallAttrs) and non-PrimVar
-// (e.g. TensorVar / handle Var via SubstituteStmtExprMapWithAttrs).
+// legalization via SubstituteMap / SubstituteStmtWithForAttrs) and non-PrimVar
+// (e.g. TensorVar / handle Var via SubstituteStmtExprMapWithForAttrs).
 struct SingleVarSubstitutor {
   Var old_var;
   Var new_var;
@@ -252,7 +253,7 @@ struct SingleVarSubstitutor {
     }
     return !prim_map.empty()
                ? tl::SubstituteMap(expr, prim_map)
-               : tl::SubstitutePrimExprMapWithAttrs(expr, expr_map);
+               : ascend::SubstitutePrimExprMapWithForAttrs(expr, expr_map);
   }
 
   Expr SubstituteExpr(const Expr &expr) const {
@@ -264,7 +265,7 @@ struct SingleVarSubstitutor {
         return tl::SubstituteMap(pe.value(), prim_map);
       }
     }
-    return tl::SubstituteExprMapWithAttrs(expr, expr_map);
+    return ascend::SubstituteExprMapWithForAttrs(expr, expr_map);
   }
 
   Stmt SubstituteStmt(const Stmt &stmt) const {
@@ -272,8 +273,8 @@ struct SingleVarSubstitutor {
       return stmt;
     }
     return !prim_map.empty()
-               ? tl::SubstituteStmtWithCallAttrs(stmt, prim_map)
-               : tl::SubstituteStmtExprMapWithAttrs(stmt, expr_map);
+               ? ascend::SubstituteStmtWithForAttrs(stmt, prim_map)
+               : ascend::SubstituteStmtExprMapWithForAttrs(stmt, expr_map);
   }
 
   ffi::Optional<Var> LookupVar(const Var &v) const {

@@ -18,11 +18,11 @@ namespace tl {
 namespace metal {
 
 inline bool IsSIMDGroupBuffer(const tirx::TensorVar &buffer) {
-  return buffer.scope().name() == "metal.simdgroup";
+  return buffer.scope() == memory_scope::MetalSimdgroup();
 }
 
 inline bool IsCooperativeTensorBuffer(const tirx::TensorVar &buffer) {
-  return buffer.scope().name() == "metal.cooperative_tensor";
+  return buffer.scope() == memory_scope::MetalCooperativeTensor();
 }
 
 inline std::pair<int, int> ComputeSquareWarpPartition(int num_warps, int M,

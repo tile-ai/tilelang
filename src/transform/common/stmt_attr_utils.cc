@@ -1,7 +1,7 @@
 /*!
  * \file stmt_attr_utils.cc
  * \brief Implementation of RenewStmtDefs, MakeStmtUnique,
- *        PropagateRenewedVarAnnotations, and SubstituteStmtWithCallAttrs.
+ *        PropagateRenewedVarAnnotations, and SubstituteTensorRegion.
  */
 #include "stmt_attr_utils.h"
 
@@ -199,15 +199,12 @@ private:
     PushScopeFrame();
     PrimVar new_var = op->var.CopyWithSuffix("");
     RecordBinding(op->var, new_var);
-    bool ann_changed = false;
-    Map<String, Any> new_annos =
-        MutateAnnotationsMap(op->annotations, &ann_changed);
     SeqStmt new_body =
         Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
     PopScopeFrame();
     return For(std::move(new_var), std::move(new_begin), std::move(new_end),
                std::move(new_step), op->kind, std::move(new_body),
-               std::move(new_annos), op->loc);
+               op->annotations, op->loc);
   }
 
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
@@ -281,213 +278,9 @@ private:
                      std::move(new_body), op->loc);
   }
 
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return LookupVar(v); });
-  }
-
   std::unordered_map<const VarObj *, Var> var_remap_;
   std::vector<std::vector<SavedBinding>> scope_frames_;
   std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
-};
-
-// Substitute variables across a Stmt AND any Expr/Array/Map values embedded in
-// CallObj DictAttrs (e.g. "barrier", kPipelineMbarPhaseExpr, "gather4_rows"),
-// ForObj annotations (e.g. kParallelLoopPredicate), and RegionStmtObj attrs.
-class CallAttrSubstitutor : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  explicit CallAttrSubstitutor(const Map<Var, PrimExpr> &vmap) : vmap_(vmap) {}
-
-  static Stmt Apply(const Stmt &stmt, const Map<Var, PrimExpr> &vmap) {
-    if (vmap.empty()) {
-      return stmt;
-    }
-    Stmt sub = SubstituteMap(stmt, vmap);
-    auto mut = make_object<CallAttrSubstitutor>(vmap);
-    return mut->Mutate(sub, InplaceMode::kDisallow).ValueOrUnchanged(sub);
-  }
-
-private:
-  Expr MutateAttrExpr(const Expr &e) const {
-    if (auto pe = e.as<PrimExpr>()) {
-      return SubstituteMap(pe.value(), vmap_);
-    }
-    if (auto reg = e.as<TensorRegion>()) {
-      return SubstituteTensorRegion(reg.value(), vmap_);
-    }
-    return e;
-  }
-
-  Optional<Var> LookupAttrVar(const Var &v) const {
-    if (auto rep = vmap_.Get(v)) {
-      if (auto var_rep = rep.value().as<Var>()) {
-        return var_rep;
-      }
-    }
-    return std::nullopt;
-  }
-
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
-    return MutateForWithAnnotations(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
-    return MutateRegionStmtWithAttrs(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  const Map<Var, PrimExpr> &vmap_;
-};
-
-class StmtVarUseFinder : public StmtExprVisitor {
-public:
-  explicit StmtVarUseFinder(const Var &target_var) : target_(target_var) {}
-
-  bool found{false};
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
-    if (op == target_.get()) {
-      found = true;
-      return ffi::VisitInterrupt{};
-    }
-    return std::nullopt;
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-    VisitCallAttrsWith(
-        op->attrs,
-        [this](const Expr &e) {
-          if (!found) {
-            Visit(e);
-          }
-        },
-        [this](const Var &v) {
-          if (!found && v.get() == target_.get()) {
-            found = true;
-          }
-        });
-    if (found) {
-      return ffi::VisitInterrupt{};
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
-    VisitAnnotationsMapWith(
-        op->annotations,
-        [this](const Expr &e) {
-          if (!found) {
-            Visit(e);
-          }
-        },
-        [this](const Var &v) {
-          if (!found && v.get() == target_.get()) {
-            found = true;
-          }
-        });
-    if (found) {
-      return ffi::VisitInterrupt{};
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->attrs.defined()) {
-      VisitAnnotationsMapWith(
-          op->attrs->dict,
-          [this](const Expr &e) {
-            if (!found) {
-              Visit(e);
-            }
-          },
-          [this](const Var &v) {
-            if (!found && v.get() == target_.get()) {
-              found = true;
-            }
-          });
-    }
-    if (found) {
-      return ffi::VisitInterrupt{};
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-private:
-  Var target_;
-};
-
-class ExprMapSubstitutor : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  explicit ExprMapSubstitutor(const Map<Var, Expr> &vmap) : vmap_(vmap) {}
-
-private:
-  Optional<Var> LookupAttrVar(const Var &v) const {
-    if (auto rep = vmap_.Get(v)) {
-      if (auto var_rep = rep.value().as<Var>()) {
-        return var_rep;
-      }
-    }
-    return std::nullopt;
-  }
-
-  Expr MutateAttrExpr(const Expr &e) {
-    return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-  }
-
-  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode mode) final {
-    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
-      return StmtExprMutator::Mutate_(op, mode);
-    }
-    if (auto rep = vmap_.Get(GetRef<Var>(op))) {
-      return rep.value();
-    }
-    return StmtExprMutator::Mutate_(op, mode);
-  }
-
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
-    return MutateForWithAnnotations(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
-    return MutateRegionStmtWithAttrs(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  const Map<Var, Expr> &vmap_;
 };
 
 } // namespace
@@ -578,43 +371,6 @@ TensorRegion SubstituteTensorRegion(const TensorRegion &reg,
     return reg;
   }
   return TensorRegion(reg->source, std::move(new_ranges), reg->ty, reg->loc);
-}
-
-Stmt SubstituteStmtWithCallAttrs(const Stmt &stmt,
-                                 const Map<Var, PrimExpr> &vmap) {
-  return CallAttrSubstitutor::Apply(stmt, vmap);
-}
-
-bool StmtUsesVar(const Stmt &stmt, const Var &target) {
-  auto finder = make_object<StmtVarUseFinder>(target);
-  finder->Visit(stmt);
-  return finder->found;
-}
-
-Stmt SubstituteStmtExprMapWithAttrs(const Stmt &stmt,
-                                    const Map<Var, Expr> &vmap) {
-  if (!stmt.defined() || vmap.empty()) {
-    return stmt;
-  }
-  auto sub = make_object<ExprMapSubstitutor>(vmap);
-  return sub->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-}
-
-Expr SubstituteExprMapWithAttrs(const Expr &expr, const Map<Var, Expr> &vmap) {
-  if (!expr.defined() || vmap.empty()) {
-    return expr;
-  }
-  auto sub = make_object<ExprMapSubstitutor>(vmap);
-  return sub->Mutate(expr, InplaceMode::kDisallow).ValueOrUnchanged(expr);
-}
-
-PrimExpr SubstitutePrimExprMapWithAttrs(const PrimExpr &expr,
-                                        const Map<Var, Expr> &vmap) {
-  if (!expr.defined() || vmap.empty()) {
-    return expr;
-  }
-  auto sub = make_object<ExprMapSubstitutor>(vmap);
-  return sub->Mutate(expr, InplaceMode::kDisallow).ValueOrUnchanged(expr);
 }
 
 } // namespace tl

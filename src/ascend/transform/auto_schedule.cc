@@ -78,7 +78,6 @@
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -444,15 +443,6 @@ bool HasUnknownConfigurationEffects(const IRStructure *node) {
         found = true;
         return ffi::VisitInterrupt{};
       }
-      tl::VisitCallAttrsWith(
-          call->attrs,
-          [this](const Expr &e) {
-            if (!found)
-              Visit(e);
-          },
-          [](const Var &) {});
-      if (found)
-        return ffi::VisitInterrupt{};
       return tirx::StmtExprVisitor::Visit_(call);
     }
   };

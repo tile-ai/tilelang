@@ -1073,8 +1073,6 @@ bool ReadCastAttributes(const ffi::Map<ffi::String, ffi::Any> &annotations,
         *why = "annotation `sat` must be a boolean";
         return false;
       }
-    } else if (key == "rbits") {
-      attrs->has_rbits = true;
     } else {
       *why = "unknown cast annotation `" + key + "`";
       return false;

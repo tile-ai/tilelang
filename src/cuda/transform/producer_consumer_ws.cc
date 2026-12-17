@@ -42,6 +42,7 @@
 #include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
@@ -71,8 +72,7 @@ struct PhaseCounter {
   TensorVar buf{UnsafeInit{}};
 
   static PhaseCounter Create(const std::string &name) {
-    TensorType ty({IntImm::Int32(1)}, PrimType::Int(32),
-                  runtime::MemoryScope::Get("local"));
+    TensorType ty({IntImm::Int32(1)}, PrimType::Int(32), memory_scope::Local());
     return {TensorVar(name, std::move(ty))};
   }
 
@@ -196,9 +196,8 @@ void MergeLocalAccessSummary(LocalAccessSummary *dst,
 TensorVar CloneBranchPrivateBuffer(const TensorVar &buffer,
                                    const std::string &suffix) {
   TensorType old_ty = buffer.ty();
-  runtime::MemoryScope new_scope = IsFragmentBuffer(buffer)
-                                       ? runtime::MemoryScope::Get("local")
-                                       : old_ty->scope;
+  runtime::MemoryScope new_scope =
+      IsFragmentBuffer(buffer) ? memory_scope::Local() : old_ty->scope;
   TensorType new_ty(old_ty->shape, old_ty->dtype, new_scope,
                     old_ty->data_alignment, old_ty->layout, old_ty->loc);
   return TensorVar(String(std::string(buffer->name) + suffix),
@@ -252,11 +251,6 @@ private:
       return intr;
     }
     bound_vars_.insert(op->var);
-    if (!op->annotations.empty()) {
-      VisitAnnotationsMapWith(
-          op->annotations, [this](const Expr &e) { this->Visit(e); },
-          [this](const Var &v) { this->Visit(v); });
-    }
     auto intr = this->Visit(op->body);
     bound_vars_.erase(op->var);
     return intr;
@@ -289,15 +283,6 @@ private:
     return std::nullopt;
   }
 
-  void VisitCallAttrs(const CallObj *op) {
-    if (!op->attrs.has_value()) {
-      return;
-    }
-    VisitCallAttrsWith(
-        op->attrs, [this](const Expr &e) { this->Visit(e); },
-        [this](const Var &v) { this->Visit(v); });
-  }
-
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
       if (const auto *copy = tile_op.as<CopyNode>()) {
@@ -315,7 +300,9 @@ private:
           this->Visit(range->begin);
           this->Visit(range->extent);
         }
-        VisitCallAttrs(op);
+        for (size_t i = 2; i < op->args.size(); ++i) {
+          this->Visit(op->args[i]);
+        }
         return std::nullopt;
       }
       if (const auto *fill = tile_op.as<FillNode>()) {
@@ -327,7 +314,6 @@ private:
           this->Visit(range->begin);
           this->Visit(range->extent);
         }
-        VisitCallAttrs(op);
         return std::nullopt;
       }
       if (const auto *gemm = tile_op.as<GemmNode>()) {
@@ -380,7 +366,9 @@ private:
         if (gemm->mbar_.has_value()) {
           this->Visit(gemm->mbar_.value());
         }
-        VisitCallAttrs(op);
+        if (gemm->mbarPhase_.has_value()) {
+          this->Visit(gemm->mbarPhase_.value());
+        }
         return std::nullopt;
       }
     }
@@ -419,11 +407,9 @@ private:
         this->Visit(op->args[0]);
       }
       this->Visit(op->args[1]);
-      VisitCallAttrs(op);
       return std::nullopt;
     }
 
-    VisitCallAttrs(op);
     return StmtExprVisitor::Visit_(op);
   }
 
@@ -603,11 +589,10 @@ Call RewriteCopyToTmaCopy(const Call &copy_call, const TensorVar &barrier_buf,
                           PrimExpr barrier_id) {
   static const Op tma_copy_op = Op::Get("tl.tileop.tma_copy");
   Map<String, Any> new_annotations = GetCallAnnotations(copy_call.get());
-  new_annotations.Set("barrier", MakeBarrierRef(barrier_buf, barrier_id));
   new_annotations.Set("is_tma_copy", IntImm::Int32(1));
-  return Call(copy_call->ty, tma_copy_op, copy_call->args,
-              MakeCallAttrs(new_annotations), copy_call->ty_args,
-              copy_call->loc);
+  return WithTileOpBarrier(copy_call,
+                           MakeBarrierRef(barrier_buf, std::move(barrier_id)),
+                           tma_copy_op, MakeCallAttrs(new_annotations));
 }
 
 class SimtProducerAnnotator : public StmtExprMutator {
@@ -685,14 +670,11 @@ private:
       return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
                           : UnchangedOr<Expr>(std::move(call));
     }
-    Map<String, Any> annotations = GetCallAnnotations(call.get());
-    if (annotations.count(attr::kPipelineMbarPhaseExpr)) {
-      return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
-                          : UnchangedOr<Expr>(std::move(call));
+    if (auto updated = WithTileOpMbarPhase(call, phase_expr_)) {
+      return updated.value();
     }
-    annotations.Set(attr::kPipelineMbarPhaseExpr, phase_expr_);
-    return Call(call->ty, call->op, call->args, MakeCallAttrs(annotations),
-                call->ty_args, call->loc);
+    return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                        : UnchangedOr<Expr>(std::move(call));
   }
 
   static bool IsMbarPhaseConsumer(const Call &call) {
@@ -707,11 +689,8 @@ private:
 
 Call AnnotateTileOpBarrier(const Call &tile_call, const TensorVar &barrier_buf,
                            PrimExpr barrier_id) {
-  Map<String, Any> new_annotations = GetCallAnnotations(tile_call.get());
-  new_annotations.Set("barrier", MakeBarrierRef(barrier_buf, barrier_id));
-  return Call(tile_call->ty, tile_call->op, tile_call->args,
-              MakeCallAttrs(new_annotations), tile_call->ty_args,
-              tile_call->loc);
+  return WithTileOpBarrier(tile_call,
+                           MakeBarrierRef(barrier_buf, std::move(barrier_id)));
 }
 
 struct BufferDataAccessInfo {
@@ -1786,8 +1765,8 @@ private:
       rewritten_producer =
           If(tx < MakeConst(tx.ty(), 32), SeqStmt(rewritten_producer));
     }
-    Stmt rewritten_consumer = SubstituteStmtWithCallAttrs(
-        final_consumer_loop, {{Var(tx), tx - typed_prod_ext}});
+    Stmt rewritten_consumer =
+        SubstituteMap(final_consumer_loop, {{Var(tx), tx - typed_prod_ext}});
 
     shared_prelude_live_seed_ = {};
     producer_prelude_live_seed_ = {};
@@ -1892,8 +1871,8 @@ private:
         !extracted_consumer_init_.empty() ||
         !producer_prelude_var_remap_.empty()) {
       if (!producer_prelude_var_remap_.empty()) {
-        rewritten_producer = SubstituteStmtWithCallAttrs(
-            rewritten_producer, producer_prelude_var_remap_);
+        rewritten_producer =
+            SubstituteMap(rewritten_producer, producer_prelude_var_remap_);
       }
       Array<Stmt> producer_parts;
       for (const auto &s : extracted_producer_init_) {
@@ -1905,7 +1884,7 @@ private:
       Array<Stmt> consumer_parts;
       for (const auto &s : extracted_consumer_init_) {
         consumer_parts.push_back(
-            SubstituteStmtWithCallAttrs(s, {{Var(tx), tx - typed_prod_ext}}));
+            SubstituteMap(s, {{Var(tx), tx - typed_prod_ext}}));
       }
       consumer_parts.push_back(rewritten_consumer);
       SeqStmt enriched_consumer(std::move(consumer_parts));
@@ -2316,8 +2295,7 @@ private:
 
     Stmt GuardConsumerOnly(const Stmt &stmt) const {
       PrimVar tx = rewriter_->thread_var_.value();
-      Stmt rewritten =
-          SubstituteStmtWithCallAttrs(stmt, {{Var(tx), tx - producer_extent_}});
+      Stmt rewritten = SubstituteMap(stmt, {{Var(tx), tx - producer_extent_}});
       return If(tx >= producer_extent_, SeqStmt(std::move(rewritten)));
     }
 
@@ -2402,10 +2380,10 @@ private:
           continue;
         }
         auto build_producer_stmt = [&](const Stmt &s) -> Stmt {
-          Stmt prod_stmt = rewriter_->producer_prelude_var_remap_.empty()
-                               ? s
-                               : SubstituteStmtWithCallAttrs(
-                                     s, rewriter_->producer_prelude_var_remap_);
+          Stmt prod_stmt =
+              rewriter_->producer_prelude_var_remap_.empty()
+                  ? s
+                  : SubstituteMap(s, rewriter_->producer_prelude_var_remap_);
           if (duplicated) {
             Stmt renewed = RenewStmtDefs(prod_stmt);
             if (const auto *orig_bind = prod_stmt.as<BindObj>()) {

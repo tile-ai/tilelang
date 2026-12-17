@@ -33,6 +33,7 @@
 #include "common/storage_size.h"
 #include "op/builtin.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -325,7 +326,7 @@ private:
         call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) &&
         !call->ty_args.empty()) {
       TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
-      if (tensor_ty->scope.name() != "metal.cooperative_tensor") {
+      if (tensor_ty->scope != memory_scope::MetalCooperativeTensor()) {
         static const auto scope_shared_dyn =
             runtime::MemoryScope::Get("shared.dyn");
         if (tensor_ty->scope == scope_shared_dyn) {

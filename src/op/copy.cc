@@ -316,13 +316,17 @@ Copy::Copy(Array<Expr> args, OpAnnotations annotations) {
   node->dst_range = dst_access.region->region;
   node->SetAccessRegions({src_access, dst_access});
   node->annotations = std::move(annotations);
-  if (auto dst_block_int =
-          TryGetIntAnnotation(node->annotations, "dst_block")) {
-    if (*dst_block_int != -1) {
-      node->dst_block = IntImm::Int32(*dst_block_int);
+  // Positional ABI: (src, dst[, barrier[, mbar_phase]]).
+  // `barrier` is always a TensorLoad when present; IntImm(0) is an explicit
+  // absent sentinel used when `mbar_phase` is provided without a barrier.
+  if (args.size() >= 3U) {
+    PrimExpr barrier = args[2].as_or_throw<PrimExpr>();
+    if (!IsConstInt(barrier, 0)) {
+      node->barrier = std::move(barrier);
     }
-  } else if (auto dst_block = node->annotations.Get("dst_block")) {
-    node->dst_block = dst_block.value().cast<PrimExpr>();
+  }
+  if (args.size() >= 4U) {
+    node->mbar_phase = args[3].as_or_throw<PrimExpr>();
   }
   data_ = std::move(node);
 }
@@ -337,10 +341,11 @@ TileOperator CopyNode::Clone() const {
 
 LoopVarRanges CopyNode::MakeIterVars() const {
   auto scope_level = [](const tirx::TensorVar &b) -> int {
-    const String &s = b.scope().name();
-    if (s == "local.fragment" || s == "local")
+    const runtime::MemoryScope &s = b.scope();
+    if (s == memory_scope::LocalFragment() || s == memory_scope::Local())
       return 2;
-    if (s == "shared" || s == "shared.dyn" || s == "tmem")
+    if (s == memory_scope::Shared() || s == memory_scope::SharedDyn() ||
+        s == memory_scope::Tmem())
       return 1;
     return 0;
   };
@@ -583,6 +588,15 @@ Im2ColOp::Im2ColOp(Array<Expr> args, OpAnnotations annotations) {
   node->stride_ = static_cast<int>(IntImmVal(args[5].as_or_throw<IntImm>()));
   node->dilation_ = static_cast<int>(IntImmVal(args[6].as_or_throw<IntImm>()));
   node->padding_ = static_cast<int>(IntImmVal(args[7].as_or_throw<IntImm>()));
+  if (args.size() >= 9U) {
+    PrimExpr barrier = args[8].as_or_throw<PrimExpr>();
+    if (!IsConstInt(barrier, 0)) {
+      node->barrier_ = std::move(barrier);
+    }
+  }
+  if (args.size() >= 10U) {
+    node->mbar_phase_ = args[9].as_or_throw<PrimExpr>();
+  }
   if (auto val = TryGetIntAnnotation(annotations, "eviction_policy")) {
     node->eviction_policy_ = static_cast<int>(*val);
   } else {
@@ -608,6 +622,101 @@ LayoutMap Im2ColOpNode::InferLayout(const LayoutInferArgs &layout_args,
   return {};
 }
 
+Call WithTileOpBarrier(const Call &call, PrimExpr barrier,
+                       Optional<Op> override_op,
+                       Optional<Attrs> override_attrs) {
+  static const Op &copy_op = Op::Get("tl.tileop.copy");
+  static const Op &async_copy_op = Op::Get("tl.tileop.async_copy");
+  static const Op &tma_copy_op = Op::Get("tl.tileop.tma_copy");
+  static const Op &copy_cluster_op = Op::Get("tl.tileop.copy_cluster");
+  static const Op &im2col_op = Op::Get("tl.tileop.im2col");
+  static const Op &c2d_im2col_op = Op::Get("tl.tileop.c2d_im2col");
+
+  size_t barrier_slot = 0;
+  if (call->op.same_as(copy_op) || call->op.same_as(async_copy_op) ||
+      call->op.same_as(tma_copy_op)) {
+    barrier_slot = 2;
+  } else if (call->op.same_as(copy_cluster_op)) {
+    barrier_slot = 3;
+  } else if (call->op.same_as(im2col_op) || call->op.same_as(c2d_im2col_op)) {
+    barrier_slot = 8;
+  } else {
+    LOG(FATAL) << "WithTileOpBarrier called on unsupported op: " << call->op;
+  }
+  Array<Expr> new_args = call->args;
+  ICHECK_GE(new_args.size(), barrier_slot);
+  if (new_args.size() == barrier_slot) {
+    new_args.push_back(std::move(barrier));
+  } else {
+    new_args.Set(barrier_slot, std::move(barrier));
+  }
+  return Call(call->ty, override_op.value_or(call->op.as_or_throw<Op>()),
+              std::move(new_args),
+              override_attrs.has_value() ? override_attrs : call->attrs,
+              call->ty_args, call->loc);
+}
+
+Optional<Call> WithTileOpMbarPhase(const Call &call, PrimExpr phase_expr) {
+  static const Op &copy_op = Op::Get("tl.tileop.copy");
+  static const Op &async_copy_op = Op::Get("tl.tileop.async_copy");
+  static const Op &tma_copy_op = Op::Get("tl.tileop.tma_copy");
+  static const Op &copy_cluster_op = Op::Get("tl.tileop.copy_cluster");
+  static const Op &im2col_op = Op::Get("tl.tileop.im2col");
+  static const Op &c2d_im2col_op = Op::Get("tl.tileop.c2d_im2col");
+  static const Op &gemm_op = Op::Get("tl.tileop.gemm");
+  static const Op &wgmma_gemm_op = Op::Get("tl.tileop.wgmma_gemm");
+  static const Op &tcgen05_gemm_op = Op::Get("tl.tileop.tcgen05_gemm");
+  static const Op &gemm_bs_op = Op::Get("tl.tileop.gemm_blockscaled");
+  static const Op &tcgen05_gemm_bs_op =
+      Op::Get("tl.tileop.tcgen05_gemm_blockscaled");
+
+  Array<Expr> new_args = call->args;
+  if (call->op.same_as(copy_op) || call->op.same_as(async_copy_op) ||
+      call->op.same_as(tma_copy_op)) {
+    if (new_args.size() >= 4U) {
+      return std::nullopt;
+    }
+    if (new_args.size() == 2U) {
+      new_args.push_back(IntImm::Int32(0));
+    }
+    new_args.push_back(std::move(phase_expr));
+  } else if (call->op.same_as(copy_cluster_op)) {
+    if (new_args.size() >= 5U) {
+      return std::nullopt;
+    }
+    if (new_args.size() == 3U) {
+      new_args.push_back(IntImm::Int32(0));
+    }
+    new_args.push_back(std::move(phase_expr));
+  } else if (call->op.same_as(im2col_op) || call->op.same_as(c2d_im2col_op)) {
+    if (new_args.size() >= 10U) {
+      return std::nullopt;
+    }
+    if (new_args.size() == 8U) {
+      new_args.push_back(IntImm::Int32(0));
+    }
+    new_args.push_back(std::move(phase_expr));
+  } else if (call->op.same_as(gemm_op) || call->op.same_as(wgmma_gemm_op) ||
+             call->op.same_as(tcgen05_gemm_op)) {
+    if (new_args.size() >= 14U) {
+      return std::nullopt;
+    }
+    ICHECK_EQ(new_args.size(), 13U);
+    new_args.push_back(std::move(phase_expr));
+  } else if (call->op.same_as(gemm_bs_op) ||
+             call->op.same_as(tcgen05_gemm_bs_op)) {
+    if (new_args.size() >= 17U) {
+      return std::nullopt;
+    }
+    ICHECK_EQ(new_args.size(), 16U);
+    new_args.push_back(std::move(phase_expr));
+  } else {
+    return std::nullopt;
+  }
+  return Call(call->ty, call->op, std::move(new_args), call->attrs,
+              call->ty_args, call->loc);
+}
+
 TIR_REGISTER_TL_TILE_OP(Copy, copy)
 
 TIR_REGISTER_TL_TILE_OP(Im2ColOp, im2col)
@@ -617,6 +726,88 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
                                               ApplyCopyBlockAnnotations,
                                               /*override=*/true);
+
+  OpDef("tl.tileop.copy_cluster")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            ICHECK_GE(args.size(), 3U)
+                << "tl.tileop.copy_cluster expects (src, dst, dst_block[, "
+                   "barrier[, mbar_phase]])";
+            Copy copy({args[0], args[1]}, std::move(annotations));
+            auto *node = const_cast<CopyNode *>(copy.get());
+            node->dst_block = args[2].as_or_throw<PrimExpr>();
+            if (args.size() >= 4U) {
+              PrimExpr barrier = args[3].as_or_throw<PrimExpr>();
+              if (!IsConstInt(barrier, 0)) {
+                node->barrier = std::move(barrier);
+              }
+            }
+            if (args.size() >= 5U) {
+              node->mbar_phase = args[4].as_or_throw<PrimExpr>();
+            }
+            return copy;
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyCopyBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
+  OpDef("tl.tileop.tma_gather4")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            ICHECK_EQ(args.size(), 8U)
+                << "tl.tileop.tma_gather4 expects (src, dst, barrier, col, "
+                   "row0, row1, row2, row3)";
+            OpAnnotations ann = std::move(annotations);
+            ann.Set("is_gather4", IntImm::Int32(1));
+            Copy copy({args[0], args[1]}, std::move(ann));
+            auto *node = const_cast<CopyNode *>(copy.get());
+            node->barrier = args[2].as_or_throw<PrimExpr>();
+            node->gather4_col = args[3].as_or_throw<PrimExpr>();
+            node->gather4_rows = {args[4].as_or_throw<PrimExpr>(),
+                                  args[5].as_or_throw<PrimExpr>(),
+                                  args[6].as_or_throw<PrimExpr>(),
+                                  args[7].as_or_throw<PrimExpr>()};
+            return copy;
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyCopyBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
+  OpDef("tl.tileop.tma_scatter4")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            ICHECK_EQ(args.size(), 7U)
+                << "tl.tileop.tma_scatter4 expects (src, dst, col, "
+                   "row0, row1, row2, row3)";
+            OpAnnotations ann = std::move(annotations);
+            ann.Set("is_scatter4", IntImm::Int32(1));
+            Copy copy({args[0], args[1]}, std::move(ann));
+            auto *node = const_cast<CopyNode *>(copy.get());
+            node->gather4_col = args[2].as_or_throw<PrimExpr>();
+            node->gather4_rows = {args[3].as_or_throw<PrimExpr>(),
+                                  args[4].as_or_throw<PrimExpr>(),
+                                  args[5].as_or_throw<PrimExpr>(),
+                                  args[6].as_or_throw<PrimExpr>()};
+            return copy;
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyCopyBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
 
   OpDef("tl.tileop.async_copy")
       .set_attr<OpBuilderFunc>(

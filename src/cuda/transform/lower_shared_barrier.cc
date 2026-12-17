@@ -21,6 +21,7 @@
 
 #include "cuda/op/builtin.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -65,12 +66,12 @@ private:
     if (!tv.has_value()) {
       return std::nullopt;
     }
-    const String &scope = tv.value().scope().name();
-    if (scope == "shared.barrier") {
+    const runtime::MemoryScope &scope = tv.value().scope();
+    if (scope == memory_scope::SharedBarrier()) {
       *is_cluster = false;
       return tv.value();
     }
-    if (scope == "shared.cluster_barrier") {
+    if (scope == memory_scope::SharedClusterBarrier()) {
       *is_cluster = true;
       return tv.value();
     }

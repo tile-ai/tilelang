@@ -41,7 +41,6 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/prim_expr_utils.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -86,28 +85,6 @@ private:
     return res;
   }
 
-  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
-                                 ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
-    return tl::MutateCallWithAttrs(
-        std::move(base), op,
-        [this, mode](const Expr &e) {
-          return Mutate(e, mode).ValueOrUnchanged(e);
-        },
-        [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                                 ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
-    return tl::MutateForWithAnnotations(
-        std::move(base), op,
-        [this, mode](const Expr &e) {
-          return Mutate(e, mode).ValueOrUnchanged(e);
-        },
-        [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
-  }
-
   AnalyzerContext analyzer_;
 };
 
@@ -143,11 +120,11 @@ private:
     }
     Var loop_var = for_node->var;
     SeqStmt body = for_node->body;
-    if (!StmtUsesVar(body, loop_var)) {
+    if (!tl::UsesVar(body, loop_var)) {
       return Stmt(While(IntImm::Bool(true), body, for_node->loc));
     }
     Stmt simplified_body = ExpressionSimplifier::Simplify(body);
-    if (!StmtUsesVar(simplified_body, loop_var)) {
+    if (!tl::UsesVar(simplified_body, loop_var)) {
       return Stmt(
           While(IntImm::Bool(true), SeqStmt({simplified_body}), for_node->loc));
     }
@@ -158,7 +135,7 @@ private:
                           runtime::MemoryScope("local.var"));
     TensorVar counter(loop_var->name + "_counter", std::move(counter_ty));
     PrimExpr counter_value = TensorLoad(counter, {zero_index});
-    Stmt subst_body = tl::SubstituteStmtWithCallAttrs(
+    Stmt subst_body = tl::SubstituteMap(
         simplified_body, ffi::Map<Var, PrimExpr>{{loop_var, counter_value}});
     PrimExpr next_value = counter_value + tl::MakeConst(loop_ty, 1);
     Stmt increment = TensorStore(counter, {zero_index}, next_value);

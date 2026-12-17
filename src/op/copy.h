@@ -23,7 +23,11 @@ public:
   tirx::TensorVar src{ffi::UnsafeInit{}},
       dst{ffi::UnsafeInit{}};        // Source and destination tensors
   Array<Range> src_range, dst_range; // Ranges for each dimension in src and dst
+  Optional<PrimExpr> barrier;        // Optional explicit mbarrier TensorLoad
   Optional<PrimExpr> dst_block;      // Destination block index for cluster copy
+  Optional<PrimExpr> gather4_col;    // Column coordinate for gather4/scatter4
+  Array<PrimExpr> gather4_rows;      // 4 row coordinates for gather4/scatter4
+  Optional<PrimExpr> mbar_phase;     // Optional explicit pipeline parity expr
   // Annotated source OOB fallback value resolved from the enclosing block.
   Optional<PrimExpr> src_oob_safe_value;
   // Logical dtype tags for src and dst (populated from kDtypeTagsAttr on the
@@ -33,7 +37,6 @@ public:
   OpAnnotations annotations; // Backend/pass-specific annotations.
   // Common SIMT annotation keys:
   //   - "coalesced_width": IntImm, width for coalesced memory access.
-  //   - "dst_block": PrimExpr, destination CTA rank for cluster copy.
   //   - attr::kParallelLoopLayout ("parallel_loop_layout"): Fragment, loop
   //     layout hint applied to the outermost generated parallel loop of this
   //     copy's SIMT loop nest.
@@ -51,7 +54,11 @@ public:
         .def_ro("dst", &CopyNode::dst)
         .def_ro("src_range", &CopyNode::src_range)
         .def_ro("dst_range", &CopyNode::dst_range)
+        .def_ro("barrier", &CopyNode::barrier)
         .def_ro("dst_block", &CopyNode::dst_block)
+        .def_ro("gather4_col", &CopyNode::gather4_col)
+        .def_ro("gather4_rows", &CopyNode::gather4_rows)
+        .def_ro("mbar_phase", &CopyNode::mbar_phase)
         .def_ro("src_oob_safe_value", &CopyNode::src_oob_safe_value)
         .def_ro("src_dtype_tag", &CopyNode::src_dtype_tag)
         .def_ro("dst_dtype_tag", &CopyNode::dst_dtype_tag)
@@ -142,6 +149,21 @@ public:
 };
 
 /*!
+ * \brief Attach or replace the positional mbarrier argument on a tileop call
+ *        (copy/async_copy/tma_copy/copy_cluster/im2col/c2d_im2col).
+ */
+TL_DLL Call WithTileOpBarrier(const Call &call, PrimExpr barrier,
+                              Optional<Op> override_op = std::nullopt,
+                              Optional<Attrs> override_attrs = std::nullopt);
+
+/*!
+ * \brief Attach an explicit pipeline mbarrier parity expression in the
+ *        trailing positional slot of a tileop call if not already present.
+ */
+TL_DLL Optional<Call> WithTileOpMbarPhase(const Call &call,
+                                          PrimExpr phase_expr);
+
+/*!
  * \brief Special operator for Im2Col transformation.
  */
 class Im2ColOpNode : public TileOperatorNode {
@@ -156,6 +178,8 @@ public:
   int eviction_policy_ = 0;    // Cache eviction policy (annotation)
   PrimExpr nhw_step_{ffi::UnsafeInit{}}; // Step size in NHW dimensions
   PrimExpr c_step_{ffi::UnsafeInit{}};   // Step size in channel dimension
+  Optional<PrimExpr> barrier_;           // Optional explicit mbarrier load
+  Optional<PrimExpr> mbar_phase_;        // Optional explicit pipeline parity
   OpAnnotations annotations_;            // Annotations from Call node
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.Im2Col", Im2ColOpNode,

@@ -222,8 +222,8 @@ struct LowerArgs {
   // Optional callback to record a minimum shared-memory base alignment for a
   // tensor Var. Lowerings that bind a tensor to a swizzle-sensitive
   // instruction (TMA bulk copy, wgmma/tcgen05 descriptors) report the
-  // alignment implied by the chosen swizzle mode here; LowerTileOp collects
-  // the results into the kSmemAlignmentMap Function attribute.
+  // alignment implied by the chosen swizzle mode here; LowerTileOp stamps it
+  // onto the backing TensorType::data_alignment.
   RequireSmemAlignmentCallback require_smem_alignment = nullptr;
 
   // Logical dtype tags (e.g., "tfloat32", "float4_e2m1_unpacked") keyed by

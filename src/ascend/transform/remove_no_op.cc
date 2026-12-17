@@ -53,7 +53,6 @@
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -158,16 +157,6 @@ private:
   ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
     used_.insert(ffi::GetRef<Var>(op));
     return std::nullopt;
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-    auto res = StmtExprVisitor::Visit_(op);
-    if (op->attrs.has_value()) {
-      tl::VisitCallAttrsWith(
-          op->attrs, [this](const Expr &e) { this->Visit(e); },
-          [this](const Var &v) { used_.insert(v); });
-    }
-    return res;
   }
 
   VarSet allocated_;

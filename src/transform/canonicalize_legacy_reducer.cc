@@ -53,6 +53,7 @@
 #include "../op/utils.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -325,10 +326,9 @@ private:
         if (it != legacy_op_.end()) {
           // v1 allocation: retype the handle into the local.reducer scope.
           entry.op = it->second;
-          TensorType acc_ty(old_ty->shape, old_ty->dtype,
-                            runtime::MemoryScope::Get("local.reducer"),
-                            old_ty->data_alignment, old_ty->layout,
-                            old_ty->loc);
+          TensorType acc_ty(
+              old_ty->shape, old_ty->dtype, memory_scope::LocalReducer(),
+              old_ty->data_alignment, old_ty->layout, old_ty->loc);
           entry.acc = TensorVar(buffer->name, acc_ty, buffer->loc);
           matched = true;
         } else {
@@ -344,10 +344,9 @@ private:
 
         if (matched) {
           entry.old_buffer = buffer;
-          TensorType dst_ty(old_ty->shape, old_ty->dtype,
-                            runtime::MemoryScope::Get("local.fragment"),
-                            old_ty->data_alignment, old_ty->layout,
-                            old_ty->loc);
+          TensorType dst_ty(
+              old_ty->shape, old_ty->dtype, memory_scope::LocalFragment(),
+              old_ty->data_alignment, old_ty->layout, old_ty->loc);
           entry.dst = TensorVar(buffer->name + "_result", dst_ty, buffer->loc);
           Map<String, Any> orig_annos = GetCallAnnotations(call);
 

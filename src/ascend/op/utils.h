@@ -24,10 +24,6 @@
 namespace tvm {
 namespace tl {
 
-namespace attr {
-constexpr const char *kL0AccessPitch = "tl.ascend_l0_access_pitch";
-} // namespace attr
-
 constexpr const char *kL0SFBindings = "tl.l0_sf_bindings";
 using L0SFBindings = ffi::Map<Var, Var>;
 
@@ -37,32 +33,55 @@ class GemmBlockScaled;
 void ValidateL0SFGemm(const GemmBlockScaled &gemm, const L0SFBindings &bindings,
                       AnalyzerContext *analyzer);
 
+namespace memory_scope {
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL1, "shared.l1")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL1Dyn, "shared.l1.dyn")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0A, "shared.l0a")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0ADyn, "shared.l0a.dyn")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0ASF, "shared.l0a.sf")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0B, "shared.l0b")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0BDyn, "shared.l0b.dyn")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0BSF, "shared.l0b.sf")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0C, "shared.l0c")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedL0CDyn, "shared.l0c.dyn")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedSS, "shared.ss")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedSSDyn, "shared.ss.dyn")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedBT, "shared.bt")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedFP, "shared.fp")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedAiv0, "shared.aiv0")
+TL_DEFINE_MEMORY_SCOPE_ACCESSOR(SharedAiv1, "shared.aiv1")
+} // namespace memory_scope
+
 inline bool IsSSBuffer(const tirx::TensorVar &buffer) {
   if (!buffer.defined())
     return false;
-  ffi::String scope = buffer.scope().name();
-  return scope == "shared.ss" || scope == "shared.ss.dyn";
+  const runtime::MemoryScope &scope = buffer.scope();
+  return scope == memory_scope::SharedSS() ||
+         scope == memory_scope::SharedSSDyn();
 }
 
 inline bool IsL1Buffer(const tirx::TensorVar &buffer) {
   if (!buffer.defined())
     return false;
-  ffi::String scope = buffer.scope().name();
-  return scope == "shared.l1" || scope == "shared.l1.dyn";
+  const runtime::MemoryScope &scope = buffer.scope();
+  return scope == memory_scope::SharedL1() ||
+         scope == memory_scope::SharedL1Dyn();
 }
 
 inline bool IsL0ABuffer(const tirx::TensorVar &buffer) {
   if (!buffer.defined())
     return false;
-  ffi::String scope = buffer.scope().name();
-  return scope == "shared.l0a" || scope == "shared.l0a.dyn";
+  const runtime::MemoryScope &scope = buffer.scope();
+  return scope == memory_scope::SharedL0A() ||
+         scope == memory_scope::SharedL0ADyn();
 }
 
 inline bool IsL0BBuffer(const tirx::TensorVar &buffer) {
   if (!buffer.defined())
     return false;
-  ffi::String scope = buffer.scope().name();
-  return scope == "shared.l0b" || scope == "shared.l0b.dyn";
+  const runtime::MemoryScope &scope = buffer.scope();
+  return scope == memory_scope::SharedL0B() ||
+         scope == memory_scope::SharedL0BDyn();
 }
 
 // MX scale-factor handles (alloc_l0a_sf/alloc_l0b_sf): dedicated scopes for
@@ -71,11 +90,11 @@ inline bool IsL0BBuffer(const tirx::TensorVar &buffer) {
 // allocation accounting excludes them by scope. Versioning and address reuse
 // group them with their data tile; logical access analysis keeps them separate.
 inline bool IsL0ASFBuffer(const tirx::TensorVar &buffer) {
-  return buffer.defined() && buffer.scope().name() == "shared.l0a.sf";
+  return buffer.defined() && buffer.scope() == memory_scope::SharedL0ASF();
 }
 
 inline bool IsL0BSFBuffer(const tirx::TensorVar &buffer) {
-  return buffer.defined() && buffer.scope().name() == "shared.l0b.sf";
+  return buffer.defined() && buffer.scope() == memory_scope::SharedL0BSF();
 }
 
 inline bool IsL0SFBuffer(const tirx::TensorVar &buffer) {
@@ -85,8 +104,9 @@ inline bool IsL0SFBuffer(const tirx::TensorVar &buffer) {
 inline bool IsL0CBuffer(const tirx::TensorVar &buffer) {
   if (!buffer.defined())
     return false;
-  ffi::String scope = buffer.scope().name();
-  return scope == "shared.l0c" || scope == "shared.l0c.dyn";
+  const runtime::MemoryScope &scope = buffer.scope();
+  return scope == memory_scope::SharedL0C() ||
+         scope == memory_scope::SharedL0CDyn();
 }
 
 inline bool IsAscendOnChipBuffer(const tirx::TensorVar &buffer) {

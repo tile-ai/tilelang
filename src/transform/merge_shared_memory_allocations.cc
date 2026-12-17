@@ -16,6 +16,7 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/stmt.h>
 #include <tvm/ir/type.h>
+#include <tvm/runtime/device_api.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/runtime/memory_scope.h>
 #include <tvm/target/target.h>
@@ -48,6 +49,7 @@
 #include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -58,32 +60,20 @@ using namespace ffi;
 
 namespace {
 
-std::string_view GetVarScopeName(const VarObj *var) {
-  if (var == nullptr) {
-    return "";
-  }
-  if (const auto *tensor_ty = var->ty.as<TensorTypeObj>()) {
-    const ffi::String &name = tensor_ty->scope.name();
-    return std::string_view(name.data(), name.size());
-  }
-  if (const auto *ptr_ty = var->ty.as<PtrTypeObj>()) {
-    const ffi::String &name = ptr_ty->scope.name();
-    return std::string_view(name.data(), name.size());
-  }
-  return "";
-}
-
 bool IsDynamicSharedMemory(const VarObj *var) {
-  return GetVarScopeName(var) == "shared.dyn";
+  auto scope = GetVarMemoryScope(var);
+  return scope.has_value() && scope.value() == memory_scope::SharedDyn();
 }
 
 bool IsStaticSharedMemory(const VarObj *var) {
-  return GetVarScopeName(var) == "shared";
+  auto scope = GetVarMemoryScope(var);
+  return scope.has_value() && scope.value() == memory_scope::Shared();
 }
 
 bool IsAnySharedMemory(const VarObj *var) {
-  std::string_view scope = GetVarScopeName(var);
-  return scope == "shared" || scope == "shared.dyn";
+  auto scope = GetVarMemoryScope(var);
+  return scope.has_value() && (scope.value() == memory_scope::Shared() ||
+                               scope.value() == memory_scope::SharedDyn());
 }
 
 bool IsVirtualThreadLaunch(const RegionStmtObj *op) {
@@ -572,9 +562,24 @@ public:
       }
     }
 
-    // Construct the merged uint8 arena TensorVar.
-    runtime::MemoryScope merged_scope(is_dynamic_ ? "shared.dyn" : "shared");
-    TensorType merged_ty({merged_alloc_size_}, PrimType::UInt(8), merged_scope);
+    // Construct the merged uint8 arena TensorVar, preserving the maximum
+    // explicit alignment across all merged allocations.
+    int merged_align = static_cast<int>(runtime::kAllocAlignment);
+    for (const auto &[_, req_align] : shmem_alignment_map_) {
+      merged_align = std::max(merged_align, req_align);
+    }
+    for (const auto &[_, alloc] : shmem_allocs_) {
+      if (const auto *call = alloc->value.as<CallObj>();
+          call != nullptr && !call->ty_args.empty()) {
+        if (auto tt = call->ty_args[0].as<TensorType>()) {
+          merged_align = std::max(merged_align, tt.value()->data_alignment);
+        }
+      }
+    }
+    runtime::MemoryScope merged_scope =
+        is_dynamic_ ? memory_scope::SharedDyn() : memory_scope::Shared();
+    TensorType merged_ty({merged_alloc_size_}, PrimType::UInt(8), merged_scope,
+                         merged_align);
     merged_buf_var_ =
         TensorVar(is_dynamic_ ? "buf_dyn_shmem" : "buf_shmem", merged_ty);
 
@@ -1722,9 +1727,7 @@ Stmt MergeSharedMemoryAllocations(Stmt stmt, bool merge_static_smem,
                                   bool enable_aggressive_merge,
                                   int align_bytes = 16, bool verbose = false,
                                   bool preserve_aliases = true,
-                                  bool disable_reuse = false,
-                                  const std::unordered_map<std::string, int>
-                                      &explicit_alignments_by_name = {}) {
+                                  bool disable_reuse = false) {
   auto collector = ffi::make_object<AllocateCollector>();
   collector->Visit(stmt);
 
@@ -1732,10 +1735,14 @@ Stmt MergeSharedMemoryAllocations(Stmt stmt, bool merge_static_smem,
       [&](const std::unordered_map<const VarObj *, const BindObj *> &allocs) {
         std::unordered_map<const VarObj *, int> resolved;
         for (const auto &[var, alloc] : allocs) {
-          (void)alloc;
-          auto it = explicit_alignments_by_name.find(std::string(var->name));
-          if (it != explicit_alignments_by_name.end()) {
-            resolved[var] = it->second;
+          if (const auto *call = alloc->value.as<CallObj>();
+              call != nullptr && !call->ty_args.empty()) {
+            if (auto tt = call->ty_args[0].as<TensorType>()) {
+              if (tt.value()->data_alignment >
+                  static_cast<int>(runtime::kAllocAlignment)) {
+                resolved[var] = tt.value()->data_alignment;
+              }
+            }
           }
         }
         return resolved;
@@ -1783,23 +1790,11 @@ MergeSharedMemoryAllocations(bool enable_aggressive_merge = false,
     if (auto target = f->GetAttr(tvm::attr::kTarget); target.has_value()) {
       preserve_aliases = target.value()->kind->name != "webgpu";
     }
-    std::unordered_map<std::string, int> explicit_alignments;
-    if (auto opt =
-            f->GetAttr<ffi::Map<ffi::String, ffi::Any>>(kSmemAlignmentMap)) {
-      for (const auto &[name, val] : opt.value()) {
-        if (auto imm = val.try_cast<int64_t>()) {
-          explicit_alignments[std::string(name)] = static_cast<int>(*imm);
-        } else if (const auto *int_imm = val.as<IntImmObj>()) {
-          explicit_alignments[std::string(name)] =
-              static_cast<int>(IntImmVal(int_imm));
-        }
-      }
-    }
     auto *n = f.CopyOnWrite();
     n->body = tl::MergeSharedMemoryAllocations(
         std::move(n->body), merge_static_smem, enable_aggressive_merge,
         align_bytes, debug_merge_shared_memory_allocations, preserve_aliases,
-        disable_reuse, explicit_alignments);
+        disable_reuse);
     return f;
   };
   return tirx::transform::CreateFunctionPass(pass_func, 0,

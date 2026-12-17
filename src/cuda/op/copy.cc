@@ -135,13 +135,9 @@ bool IsProvably16ByteMultiple(const PrimExpr &bytes,
       prim::FloorMod(bytes, MakeConst(bytes.ty(), 16)), MakeZero(bytes.ty()));
 }
 
-PrimExpr GetCopyMbarPhaseExpr(const Map<String, Any> &annotations,
+PrimExpr GetCopyMbarPhaseExpr(const Optional<PrimExpr> &explicit_phase,
                               const LowerArgs &lower_args) {
-  PrimExpr phase = lower_args.mbar_phase_expr;
-  if (auto explicit_phase = GetAnnotatedMbarPhaseExpr(annotations)) {
-    phase = explicit_phase.value();
-  }
-  return phase;
+  return explicit_phase.value_or(lower_args.mbar_phase_expr);
 }
 
 std::string SanitizeIdentifierPart(const std::string &name) {
@@ -212,9 +208,9 @@ int MinRankInClusterMask(int64_t cluster_mask) {
 }
 
 Optional<PrimExpr> GetBarrier(const CopyNode &op) {
-  if (auto val = op.annotations.Get("barrier")) {
-    if (auto load = val.value().try_cast<TensorLoad>()) {
-      return PrimExpr(load.value());
+  if (op.barrier.has_value()) {
+    if (op.barrier.value().as<TensorLoadObj>() != nullptr) {
+      return op.barrier;
     }
   }
   return std::nullopt;
@@ -2316,13 +2312,13 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
   Optional<PrimExpr> mbar_handle;
   bool is_cluster_barrier = false;
   if (is_load) {
-    if (auto user_barrier = annotations.Get("barrier")) {
-      mbar_handle = user_barrier.value().cast<PrimExpr>();
+    if (op.barrier.has_value()) {
+      mbar_handle = op.barrier.value();
       barrier_base_id = 0;
       if (const auto *bl = mbar_handle.value().as<TensorLoadObj>()) {
         if (auto tv = bl->source.as<TensorVar>()) {
           is_cluster_barrier =
-              tv.value().scope().name() == "shared.cluster_barrier";
+              tv.value().scope() == memory_scope::SharedClusterBarrier();
         }
       }
     } else if (GetIsTmaCopy(op)) {
@@ -2495,9 +2491,10 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
       return producer;
     }
 
-    Stmt wait_stmt = Evaluate(Call(
-        PrimType::Void(), mbarrier_wait_parity(),
-        {mbar_handle.value(), GetCopyMbarPhaseExpr(annotations, lower_args)}));
+    Stmt wait_stmt =
+        Evaluate(Call(PrimType::Void(), mbarrier_wait_parity(),
+                      {mbar_handle.value(),
+                       GetCopyMbarPhaseExpr(op.mbar_phase, lower_args)}));
 
     return SeqStmt({producer, wait_stmt});
   }
@@ -2507,24 +2504,6 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
 
   return tma_copy;
 }
-
-namespace {
-
-Array<PrimExpr> GetGather4Rows(const CopyNode &op) {
-  if (auto val = op.annotations.Get("gather4_rows")) {
-    return val.value().cast<Array<PrimExpr>>();
-  }
-  return {};
-}
-
-Optional<PrimExpr> GetGather4Col(const CopyNode &op) {
-  if (auto val = op.annotations.Get("gather4_col")) {
-    return val.value().cast<PrimExpr>();
-  }
-  return std::nullopt;
-}
-
-} // namespace
 
 Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
                             AnalyzerContext *analyzer, CopyInst copy_inst) {
@@ -2551,8 +2530,8 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
   ICHECK(global_tensor.dtype() == shared_tensor.dtype() &&
          global_tag == shared_tag);
 
-  Array<PrimExpr> rows = GetGather4Rows(op);
-  Optional<PrimExpr> col_opt = GetGather4Col(op);
+  const Array<PrimExpr> &rows = op.gather4_rows;
+  const Optional<PrimExpr> &col_opt = op.gather4_col;
   ICHECK_EQ(rows.size(), 4u);
   ICHECK(col_opt.has_value());
   PrimExpr col = col_opt.value();
@@ -2597,10 +2576,8 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
 
   Optional<PrimExpr> user_barrier;
   if (is_load) {
-    auto barrier = op.annotations.Get("barrier");
-    ICHECK(barrier.has_value())
-        << "tma_gather4 requires a 'barrier' annotation";
-    user_barrier = barrier.value().cast<PrimExpr>();
+    ICHECK(op.barrier.has_value()) << "tma_gather4 requires a barrier argument";
+    user_barrier = op.barrier;
   }
 
   PrimExpr total_elements = IntImm::Int32(plan.box_size);
@@ -2689,8 +2666,8 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
   int barrier_base_id = -1;
   Optional<PrimExpr> mbar_handle;
   if (is_load) {
-    if (auto user_barrier = annotations.Get("barrier")) {
-      mbar_handle = user_barrier.value().cast<PrimExpr>();
+    if (op.barrier.has_value()) {
+      mbar_handle = op.barrier.value();
       barrier_base_id = 0;
     } else if (GetIsTmaCopy(op)) {
       LOG(FATAL) << "T.tma_copy() requires a barrier argument. "
@@ -2779,9 +2756,10 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
       return producer;
     }
 
-    Stmt wait_stmt = Evaluate(Call(
-        PrimType::Void(), mbarrier_wait_parity(),
-        {mbar_handle.value(), GetCopyMbarPhaseExpr(annotations, lower_args)}));
+    Stmt wait_stmt =
+        Evaluate(Call(PrimType::Void(), mbarrier_wait_parity(),
+                      {mbar_handle.value(),
+                       GetCopyMbarPhaseExpr(op.mbar_phase, lower_args)}));
 
     return SeqStmt({producer, wait_stmt});
   }
@@ -2886,8 +2864,8 @@ Stmt Im2Col::Lower(const Im2ColOpNode &op, const LowerArgs &lower_args,
 
   int barrier_base_id = -1;
   Optional<PrimExpr> mbar_handle;
-  if (auto user_barrier = op.annotations_.Get("barrier")) {
-    mbar_handle = user_barrier.value().cast<PrimExpr>();
+  if (op.barrier_.has_value()) {
+    mbar_handle = op.barrier_.value();
     barrier_base_id = 0;
   } else if (lower_args.alloc_mbarrier) {
     barrier_base_id =
@@ -2934,7 +2912,7 @@ Stmt Im2Col::Lower(const Im2ColOpNode &op, const LowerArgs &lower_args,
   Stmt tma_copy_stmt = plan.EmitInstructions(make_copy);
 
   if (barrier_base_id >= 0) {
-    bool ws_barrier = op.annotations_.Get("barrier").has_value();
+    bool ws_barrier = op.barrier_.has_value();
     PrimExpr total_bytes = TMABytesFromElements(
         IntImm::Int32(plan.box_size * plan.rest_size), dst.dtype());
 
@@ -2966,7 +2944,7 @@ Stmt Im2Col::Lower(const Im2ColOpNode &op, const LowerArgs &lower_args,
     Stmt wait_stmt =
         Evaluate(Call(PrimType::Void(), mbarrier_wait_parity(),
                       {mbar_handle.value(),
-                       GetCopyMbarPhaseExpr(op.annotations_, lower_args)}));
+                       GetCopyMbarPhaseExpr(op.mbar_phase_, lower_args)}));
 
     return SeqStmt({producer, wait_stmt});
   }

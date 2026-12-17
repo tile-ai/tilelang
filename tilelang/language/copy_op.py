@@ -91,7 +91,8 @@ def copy(
     if loop_layout is not None and "parallel_loop_layout" not in ann:
         ann["parallel_loop_layout"] = loop_layout
 
-    if isinstance(src, TensorLoad) and isinstance(dst, TensorLoad) and not ann:
+    barrier = ann.pop("barrier", None)
+    if isinstance(src, TensorLoad) and isinstance(dst, TensorLoad) and not ann and barrier is None:
         value: Expr = src
         src_dt = expr_dtype(src)
         dst_dt = expr_dtype(dst)
@@ -99,7 +100,10 @@ def copy(
             value = prim.Cast(dst_dt, src)
         return TensorStore(dst.source, list(dst.indices), value)
 
-    return call_intrin("handle", ir.Op.get("tl.tileop.copy"), src, dst, annotations=ann)
+    args = [src, dst]
+    if barrier is not None:
+        args.append(barrier)
+    return call_intrin("handle", ir.Op.get("tl.tileop.copy"), *args, annotations=ann)
 
 
 def copy_cluster(
@@ -118,12 +122,12 @@ def copy_cluster(
     src, dst = _normalize_copy_regions(src, dst)
 
     ann = _normalize_annotations(annotations)
-    if "dst_block" not in ann and dst_block is not None:
-        ann["dst_block"] = dst_block
+    eff_dst_block = ann.pop("dst_block", dst_block)
+    if isinstance(eff_dst_block, int) and eff_dst_block == -1:
+        eff_dst_block = None
+    eff_barrier = ann.pop("barrier", remote_barrier)
     if "cluster_mask" not in ann and cluster_mask is not None:
         ann["cluster_mask"] = cluster_mask
-    if "barrier" not in ann and remote_barrier is not None:
-        ann["barrier"] = remote_barrier
     if "eviction_policy" not in ann and eviction_policy is not None:
         ann["eviction_policy"] = EVICTION_POLICY_IDS[eviction_policy]
     if "coalesced_width" not in ann and coalesced_width is not None:
@@ -131,7 +135,18 @@ def copy_cluster(
     if loop_layout is not None and "parallel_loop_layout" not in ann:
         ann["parallel_loop_layout"] = loop_layout
 
-    return call_intrin("handle", ir.Op.get("tl.tileop.copy"), src, dst, annotations=ann)
+    if eff_dst_block is not None:
+        if isinstance(eff_dst_block, int):
+            eff_dst_block = ir.const(eff_dst_block, "int32")
+        args = [src, dst, eff_dst_block]
+        if eff_barrier is not None:
+            args.append(eff_barrier)
+        return call_intrin("handle", ir.Op.get("tl.tileop.copy_cluster"), *args, annotations=ann)
+
+    args = [src, dst]
+    if eff_barrier is not None:
+        args.append(eff_barrier)
+    return call_intrin("handle", ir.Op.get("tl.tileop.copy"), *args, annotations=ann)
 
 
 def async_copy(
@@ -190,10 +205,11 @@ def tma_copy(
 
     ann = _normalize_annotations(annotations)
 
+    bar_expr = ann.pop("barrier", None)
     if barrier is not None:
         from .builtin import _mbar_to_buffer_load
 
-        ann["barrier"] = _mbar_to_buffer_load(barrier)
+        bar_expr = _mbar_to_buffer_load(barrier)
 
     if cluster_mask is not None:
         if not isinstance(cluster_mask, int) or cluster_mask <= 0:
@@ -212,7 +228,10 @@ def tma_copy(
     if "eviction_policy" not in ann and eviction_policy is not None:
         ann["eviction_policy"] = EVICTION_POLICY_IDS[eviction_policy]
 
-    return call_intrin("handle", ir.Op.get("tl.tileop.tma_copy"), src, dst, annotations=ann)
+    args = [src, dst]
+    if bar_expr is not None:
+        args.append(bar_expr)
+    return call_intrin("handle", ir.Op.get("tl.tileop.tma_copy"), *args, annotations=ann)
 
 
 _TMA_SUPPORTED_DTYPES = frozenset(
@@ -288,20 +307,19 @@ def tma_gather4(
     dst_region = to_buffer_region(dst, access_type="w", extents=[4, K_box])
 
     ann = _normalize_annotations(annotations)
-    ann.update(
-        {
-            "is_gather4": True,
-            "gather4_rows": rows,
-            "gather4_col": col,
-            "barrier": bar_load,
-            "eviction_policy": ep,
-        }
-    )
+    ann["eviction_policy"] = ep
+    col_expr = ir.const(col, "int32") if isinstance(col, int) else col
     return call_intrin(
         "handle",
-        ir.Op.get("tl.tileop.copy"),
+        ir.Op.get("tl.tileop.tma_gather4"),
         src_region,
         dst_region,
+        bar_load,
+        col_expr,
+        rows[0],
+        rows[1],
+        rows[2],
+        rows[3],
         annotations=ann,
     )
 
@@ -370,19 +388,18 @@ def tma_scatter4(
     dst_region = to_buffer_region(dst, access_type="w", extents=[4, K_box])
 
     ann = _normalize_annotations(annotations)
-    ann.update(
-        {
-            "is_scatter4": True,
-            "gather4_rows": rows,
-            "gather4_col": col,
-            "eviction_policy": ep,
-        }
-    )
+    ann["eviction_policy"] = ep
+    col_expr = ir.const(col, "int32") if isinstance(col, int) else col
     return call_intrin(
         "handle",
-        ir.Op.get("tl.tileop.copy"),
+        ir.Op.get("tl.tileop.tma_scatter4"),
         src_region,
         dst_region,
+        col_expr,
+        rows[0],
+        rows[1],
+        rows[2],
+        rows[3],
         annotations=ann,
     )
 

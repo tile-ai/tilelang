@@ -59,6 +59,7 @@
 
 #include "ascend/transform/attr.h"
 #include "ascend/transform/vf_regions.h"
+#include "auto_schedule/for_attr_utils.h"
 #include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "op/utils.h"
@@ -84,7 +85,7 @@ using ffi::String;
 namespace {
 
 Stmt SubstituteLetVars(const Stmt &stmt, const Map<Var, Expr> &vmap) {
-  return tl::SubstituteStmtExprMapWithAttrs(stmt, vmap);
+  return ascend::SubstituteStmtExprMapWithForAttrs(stmt, vmap);
 }
 
 CoreMask GetUnitCoreMask(const RegionStmtObj *op) {
@@ -279,9 +280,12 @@ private:
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
                                  ffi::InplaceMode mode) final {
     Map<Var, Expr> outer_remap = var_remap_;
-    PrimExpr begin = tl::SubstitutePrimExprMapWithAttrs(op->begin, var_remap_);
-    PrimExpr end = tl::SubstitutePrimExprMapWithAttrs(op->end, var_remap_);
-    PrimExpr step = tl::SubstitutePrimExprMapWithAttrs(op->step, var_remap_);
+    PrimExpr begin =
+        ascend::SubstitutePrimExprMapWithForAttrs(op->begin, var_remap_);
+    PrimExpr end =
+        ascend::SubstitutePrimExprMapWithForAttrs(op->end, var_remap_);
+    PrimExpr step =
+        ascend::SubstitutePrimExprMapWithForAttrs(op->step, var_remap_);
     PrimVar loop_var = op->var.CopyWithSuffix("");
     var_remap_.Set(op->var, loop_var);
     Stmt raw_body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
@@ -292,7 +296,7 @@ private:
       new_annos = tl::MutateAnnotationsMapWith(
           op->annotations,
           [this](const Expr &e) {
-            return tl::SubstituteExprMapWithAttrs(e, var_remap_);
+            return ascend::SubstituteExprMapWithForAttrs(e, var_remap_);
           },
           [this](const Var &v) -> Optional<Var> {
             if (auto rep = var_remap_.Get(v)) {
@@ -315,7 +319,7 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op, ffi::InplaceMode mode) final {
     PrimExpr condition =
-        tl::SubstitutePrimExprMapWithAttrs(op->condition, var_remap_);
+        ascend::SubstitutePrimExprMapWithForAttrs(op->condition, var_remap_);
     Stmt then_case =
         Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
     bool then_dropped = IsDropped(then_case);
@@ -546,8 +550,8 @@ private:
         clamped_substitution.Set(
             op->var, tvm::max(op->begin,
                               tvm::min(op->end - loop_step, op->var - shift)));
-        body.push_back(tl::SubstituteStmtWithCallAttrs(std::move(lowered),
-                                                       clamped_substitution));
+        body.push_back(
+            tl::SubstituteMap(std::move(lowered), clamped_substitution));
         continue;
       }
 
@@ -556,7 +560,7 @@ private:
         condition = op->var < op->end;
       if (stage == max_stage)
         condition = op->var >= op->begin;
-      body.push_back(tl::SubstituteStmtWithCallAttrs(
+      body.push_back(tl::SubstituteMap(
           If(condition, AsSeqStmt(std::move(lowered)), std::nullopt),
           substitution));
     }
@@ -751,7 +755,7 @@ Stmt LowerScheduledKernel(
                   /*allow_shared_scalar_stream=*/true, sid, out_var_remaps);
   }
   bool needs_sid =
-      vector_body.has_value() && StmtUsesVar(vector_body.value(), sid);
+      vector_body.has_value() && tl::UsesVar(vector_body.value(), sid);
   if (needs_sid && vector_count == 2) {
     // Select the subcore once, before entering its pipeline. Interleaving
     // guarded AIV tasks would otherwise test sid throughout the issue stream.
@@ -764,7 +768,7 @@ Stmt LowerScheduledKernel(
           LowerCore(scheduled_body, core, allow_shared_scalar_stream, sid,
                     out_var_remaps);
       if (body.has_value()) {
-        return tl::SubstituteStmtWithCallAttrs(
+        return tl::SubstituteMap(
             body.value(), {{sid, tl::MakeConst(sid_ty, VectorSid(core))}});
       }
       return std::nullopt;

@@ -1,16 +1,7 @@
 /*!
  * \file stmt_attr_utils.h
- * \brief Shared utilities for visiting, mutating, renewing, and deduplicating
- *        Stmts including CallObj::attrs, ForObj::annotations, and
- *        RegionStmtObj::attrs.
- *
- * tvm-tirx's ExprMutator::Mutate_(CallObj*), StmtExprMutator::Mutate_(ForObj*),
- * tirx::RenewDef, and tirx::SubstituteWithDataTypeLegalization intentionally
- * skip CallObj::attrs and ForObj::annotations. Passes that duplicate, renew,
- * or substitute variables across statements carrying dynamic expressions in
- * attrs/annotations (e.g., "barrier", "tl.pipeline_mbar_phase_expr",
- * "gather4_rows", "gather4_col", "dst_block", "parallel_loop_predicate") must
- * use these helpers so no stale or dangling Var references survive.
+ * \brief Shared utilities for renewing, deduplicating, and remapping
+ *        RegionStmtObj/FunctionObj Var-keyed metadata maps.
  */
 #ifndef TVM_TL_TRANSFORM_COMMON_STMT_ATTR_UTILS_H_
 #define TVM_TL_TRANSFORM_COMMON_STMT_ATTR_UTILS_H_
@@ -41,10 +32,7 @@ VisitAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
                         FVisitExpr &&visit_expr, FVisitVar &&visit_var);
 
 /*!
- * \brief Visit Expr values and Var/TensorVar keys inside any annotation value.
- *
- * Uses tvm-ffi's type-erased Array<Any> / Map<Any, Any> checks to handle all
- * typed and nested containers in O(1) dispatch without enumerating value types.
+ * \brief Visit Expr values and Var/TensorVar keys inside any metadata value.
  */
 template <typename FVisitExpr, typename FVisitVar>
 inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
@@ -76,8 +64,7 @@ inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
 }
 
 /*!
- * \brief Visit Expr values and Var/TensorVar keys inside an annotations/attrs
- * map.
+ * \brief Visit Expr values and Var/TensorVar keys inside a metadata map.
  */
 template <typename FVisitExpr, typename FVisitVar>
 inline void
@@ -93,11 +80,10 @@ VisitAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
 }
 
 /*!
- * \brief Visit an Optional<Attrs> (if it is a DictAttrs) via
- * VisitAnnotationsMapWith.
+ * \brief Visit a DictAttrs (e.g. RegionStmtObj::attrs or FunctionObj::attrs).
  */
 template <typename FVisitExpr, typename FVisitVar>
-inline void VisitCallAttrsWith(const ffi::Optional<Attrs> &attrs,
+inline void VisitDictAttrsWith(const ffi::Optional<Attrs> &attrs,
                                FVisitExpr &&visit_expr, FVisitVar &&visit_var) {
   if (!attrs.has_value()) {
     return;
@@ -116,7 +102,7 @@ MutateAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
 
 /*!
  * \brief Recursively mutate Expr values and Var/TensorVar keys inside any
- *        annotation value (Expr, DictAttrs, Array, Map).
+ *        metadata value (Expr, DictAttrs, Array, Map).
  */
 template <typename FMutateExpr, typename FLookupVar>
 inline ffi::Any
@@ -190,14 +176,7 @@ MutateAnnotationAnyWith(const ffi::Any &v, FMutateExpr &&mutate_expr,
 }
 
 /*!
- * \brief Mutate values and Var/TensorVar keys inside an annotations/attrs map.
- *
- * \param annos Input attribute/annotation map.
- * \param mutate_expr Callable `(const Expr&) -> Expr` to mutate expression
- * nodes.
- * \param lookup_var Callable `(const Var&) -> ffi::Optional<Var>` to remap Var
- * keys.
- * \param out_changed Set to true iff any entry changed.
+ * \brief Mutate values and Var/TensorVar keys inside a metadata map.
  */
 template <typename FMutateExpr, typename FLookupVar>
 inline ffi::Map<ffi::String, ffi::Any>
@@ -222,12 +201,12 @@ MutateAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
 }
 
 /*!
- * \brief Mutate an Optional<Attrs> (if it is a DictAttrs) via
+ * \brief Mutate a DictAttrs (e.g. RegionStmtObj::attrs) via
  * MutateAnnotationsMapWith.
  */
 template <typename FMutateExpr, typename FLookupVar>
 inline ffi::Optional<Attrs>
-MutateCallAttrsWith(const ffi::Optional<Attrs> &attrs,
+MutateDictAttrsWith(const ffi::Optional<Attrs> &attrs,
                     FMutateExpr &&mutate_expr, FLookupVar &&lookup_var,
                     bool *out_changed) {
   if (!attrs.has_value()) {
@@ -246,54 +225,6 @@ MutateCallAttrsWith(const ffi::Optional<Attrs> &attrs,
   }
   *out_changed = false;
   return attrs;
-}
-
-/*!
- * \brief Helper for StmtExprMutator::Mutate_(const CallObj*) subclasses that
- *        need to mutate CallObj::attrs in addition to the base Call fields.
- */
-template <typename FMutateExpr, typename FLookupVar>
-inline ffi::UnchangedOr<Expr>
-MutateCallWithAttrs(ffi::UnchangedOr<Expr> base_result, const CallObj *op,
-                    FMutateExpr &&mutate_expr, FLookupVar &&lookup_var) {
-  const bool base_unchanged = base_result.IsUnchanged();
-  Call call = std::move(base_result)
-                  .ValueOrUnchanged(ffi::GetRef<Expr>(op))
-                  .template as_or_throw<Call>();
-  bool ann_changed = false;
-  ffi::Optional<Attrs> new_attrs =
-      MutateCallAttrsWith(call->attrs, std::forward<FMutateExpr>(mutate_expr),
-                          std::forward<FLookupVar>(lookup_var), &ann_changed);
-  if (!ann_changed) {
-    return base_unchanged ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
-                          : ffi::UnchangedOr<Expr>(std::move(call));
-  }
-  return Expr(Call(call->ty, call->op, call->args, std::move(new_attrs),
-                   call->ty_args, call->loc));
-}
-
-/*!
- * \brief Helper for StmtExprMutator::Mutate_(const ForObj*) subclasses that
- *        need to mutate ForObj::annotations in addition to the base For fields.
- */
-template <typename FMutateExpr, typename FLookupVar>
-inline ffi::UnchangedOr<Stmt>
-MutateForWithAnnotations(ffi::UnchangedOr<Stmt> base_result, const ForObj *op,
-                         FMutateExpr &&mutate_expr, FLookupVar &&lookup_var) {
-  const bool base_unchanged = base_result.IsUnchanged();
-  For loop = std::move(base_result)
-                 .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
-                 .template as_or_throw<For>();
-  bool ann_changed = false;
-  ffi::Map<ffi::String, ffi::Any> new_annos = MutateAnnotationsMapWith(
-      loop->annotations, std::forward<FMutateExpr>(mutate_expr),
-      std::forward<FLookupVar>(lookup_var), &ann_changed);
-  if (!ann_changed) {
-    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                          : ffi::UnchangedOr<Stmt>(std::move(loop));
-  }
-  return Stmt(For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
-                  loop->body, std::move(new_annos), loop->loc));
 }
 
 /*!
@@ -330,9 +261,8 @@ MutateRegionStmtWithAttrs(ffi::UnchangedOr<Stmt> base_result,
 /*!
  * \brief Clone every locally-defined Var (Bind, For, RegionStmt::body_params,
  *        RegionStmt::result_vars, prim::Let, LambdaExpr) inside \p stmt and
- *        remap all uses (including CallObj::attrs, ForObj::annotations,
- *        RegionStmtObj::attrs, and TensorType shapes/layouts) while keeping
- *        free variables untouched.
+ *        remap all uses (including RegionStmtObj::attrs and TensorType
+ *        shapes/layouts) while keeping free variables untouched.
  *
  * When \p out_var_remaps is non-null, every (old_var, new_var) renewal pair is
  * appended in traversal order so enclosing scopes can propagate Var-keyed
@@ -366,31 +296,6 @@ PropagateRenewedVarAnnotations(const std::vector<std::pair<Var, Var>> &remaps,
  */
 TL_DLL TensorRegion SubstituteTensorRegion(const TensorRegion &reg,
                                            const ffi::Map<Var, PrimExpr> &vmap);
-
-/*!
- * \brief Substitute variables across \p stmt AND any expressions/maps inside
- *        CallObj::attrs, ForObj::annotations, and RegionStmtObj::attrs.
- */
-TL_DLL Stmt SubstituteStmtWithCallAttrs(const Stmt &stmt,
-                                        const ffi::Map<Var, PrimExpr> &vmap);
-
-/*!
- * \brief Check whether \p stmt references \p target anywhere, including inside
- *        CallObj::attrs, ForObj::annotations, and RegionStmtObj::attrs.
- */
-TL_DLL bool StmtUsesVar(const Stmt &stmt, const Var &target);
-
-/*!
- * \brief Substitute arbitrary Var -> Expr mappings across a Stmt / Expr /
- *        PrimExpr, including CallObj::attrs, ForObj::annotations, and
- *        RegionStmtObj::attrs (remapping Var map keys when mapped to a Var).
- */
-TL_DLL Stmt SubstituteStmtExprMapWithAttrs(const Stmt &stmt,
-                                           const ffi::Map<Var, Expr> &vmap);
-TL_DLL Expr SubstituteExprMapWithAttrs(const Expr &expr,
-                                       const ffi::Map<Var, Expr> &vmap);
-TL_DLL PrimExpr SubstitutePrimExprMapWithAttrs(const PrimExpr &expr,
-                                               const ffi::Map<Var, Expr> &vmap);
 
 } // namespace tl
 } // namespace tvm

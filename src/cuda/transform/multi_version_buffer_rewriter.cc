@@ -28,6 +28,7 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/pipeline_utils.h"
@@ -618,7 +619,7 @@ private:
                                       int num_versions) {
     TensorType old_ty = buffer.ty();
     Array<PrimExpr> new_shape;
-    if (buffer.scope().name() == "shared.barrier") {
+    if (buffer.scope() == memory_scope::SharedBarrier()) {
       // Expand first dimension to keep 1D shape so lower_shared_barrier works.
       ICHECK(!old_ty->shape.empty());
       PrimType shape_dtype = old_ty->shape[0].ty();
@@ -682,7 +683,7 @@ private:
       }
       const TensorVar &buffer = tv_opt.value();
       if (!IsSharedBuffer(buffer) &&
-          buffer.scope().name() != "shared.barrier") {
+          buffer.scope() != memory_scope::SharedBarrier()) {
         continue;
       }
       if (seen.insert(buffer.get()).second) {
@@ -696,7 +697,7 @@ private:
       }
       for (const TensorVar &buffer : map_it->second) {
         if (!IsSharedBuffer(buffer) &&
-            buffer.scope().name() != "shared.barrier") {
+            buffer.scope() != memory_scope::SharedBarrier()) {
           continue;
         }
         if (seen.insert(buffer.get()).second) {
@@ -718,7 +719,7 @@ private:
       already.insert(buffer.get());
     }
     for (const TensorVar &buffer : scoped_buffers) {
-      if (buffer.scope().name() == "shared.barrier" &&
+      if (buffer.scope() == memory_scope::SharedBarrier() &&
           !already.count(buffer.get())) {
         versioned_buffers.push_back(buffer);
       }
@@ -727,7 +728,7 @@ private:
     if (num_stages <= 1) {
       Array<TensorVar> filtered;
       for (const TensorVar &buffer : versioned_buffers) {
-        if (buffer.scope().name() == "shared.barrier") {
+        if (buffer.scope() == memory_scope::SharedBarrier()) {
           filtered.push_back(buffer);
         }
       }
@@ -1004,7 +1005,7 @@ private:
         << "Versioned tensor load escaped pipeline stage context";
 
     Array<PrimExpr> new_indices = load->indices;
-    if (old_tv.scope().name() == "shared.barrier") {
+    if (old_tv.scope() == memory_scope::SharedBarrier()) {
       PrimType index_dtype = new_indices[0].ty();
       PrimExpr version = version_index.value().ty() == index_dtype
                              ? version_index.value()
@@ -1047,7 +1048,7 @@ private:
         << "Versioned tensor store escaped pipeline stage context";
 
     Array<PrimExpr> new_indices = store->indices;
-    if (old_tv.scope().name() == "shared.barrier") {
+    if (old_tv.scope() == memory_scope::SharedBarrier()) {
       PrimType index_dtype = new_indices[0].ty();
       PrimExpr version = version_index.value().ty() == index_dtype
                              ? version_index.value()
@@ -1091,7 +1092,7 @@ private:
         << "Versioned tensor region escaped pipeline stage context";
 
     Array<Range> new_ranges = reg->region;
-    if (old_tv.scope().name() == "shared.barrier") {
+    if (old_tv.scope() == memory_scope::SharedBarrier()) {
       Range r0 = new_ranges[0];
       PrimType index_dtype = r0->begin.ty();
       PrimExpr version = version_index.value().ty() == index_dtype
@@ -1191,7 +1192,7 @@ private:
         parity_cycle_opt.has_value()) {
       if (const auto *load = call->args[0].as<TensorLoadObj>()) {
         if (auto tv = load->source.as<TensorVar>()) {
-          if (tv.value().scope().name() == "shared.barrier") {
+          if (tv.value().scope() == memory_scope::SharedBarrier()) {
             PrimExpr parity_cycle = parity_cycle_opt.value();
             PrimExpr new_parity = parity_cycle;
             AnalyzerContext analyzer;

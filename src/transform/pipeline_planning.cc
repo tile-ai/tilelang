@@ -118,8 +118,7 @@ public:
 
 private:
   static bool IsGlobalLikeBuffer(const TensorVar &buffer) {
-    return IsGlobalBuffer(buffer) ||
-           (buffer.defined() && buffer.scope().name().empty());
+    return IsGlobalBuffer(buffer);
   }
 
   void HandleTileOp(const TileOperator &tile_op) {
@@ -525,8 +524,7 @@ public:
   }
 
   static bool IsGlobalLikeBuffer(const TensorVar &buffer) {
-    return IsGlobalBuffer(buffer) ||
-           (buffer.defined() && buffer.scope().name().empty());
+    return IsGlobalBuffer(buffer);
   }
 
   bool IsPureCopyStmt(const Stmt &stmt) const {

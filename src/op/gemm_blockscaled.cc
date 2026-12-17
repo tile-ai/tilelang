@@ -51,15 +51,18 @@ const GemmBlockScaledImpl *ResolveGemmBlockScaledImpl(const Target &target) {
 
 GemmBlockScaled::GemmBlockScaled(ffi::Array<Expr> args,
                                  OpAnnotations annotations) {
-  ICHECK_EQ(args.size(), 16)
+  ICHECK(args.size() == 16U || args.size() == 17U)
       << "tl.tileop.gemm_blockscaled expects the 13 dense GEMM slots followed "
-         "by SFA, SFB and k_start, but got "
+         "by SFA, SFB and k_start (and optional mbar_phase), but got "
       << args.size() << " arguments.";
   auto node = ffi::make_object<GemmBlockScaledNode>();
   GemmNode::InitFromDenseArgs(node.get(), args, annotations);
   node->sfaRegion_ = NormalizeToBufferRegion(args[13]);
   node->sfbRegion_ = NormalizeToBufferRegion(args[14]);
   node->sfKStart_ = args[15].as_or_throw<PrimExpr>();
+  if (args.size() == 17U) {
+    node->mbarPhase_ = args[16].as_or_throw<PrimExpr>();
+  }
   ICHECK(node->sfaRegion_.defined() && node->sfbRegion_.defined())
       << "Block-scaled GEMM requires both SFA and SFB scale-factor regions.";
   data_ = std::move(node);

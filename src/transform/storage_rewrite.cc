@@ -50,6 +50,7 @@
 #include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -72,9 +73,10 @@ bool IsStorageRewriteOpaqueAllocBuffer(const TensorVar &buffer) {
 MemoryAllocProperty GetMemoryAllocProperty(const MemoryScope &scope) {
   // Dynamic shared memory ("shared.dyn") is merged later by
   // MergeSharedMemoryAllocations (after SplitHostDevice, with
-  // tl.smem_alignment_map and liveness-based reuse). Keep StorageRewrite from
+  // TensorType::data_alignment and liveness-based reuse). Keep StorageRewrite
+  // from
   // merging it prematurely.
-  if (scope.name() == "shared.dyn") {
+  if (scope == memory_scope::SharedDyn()) {
     return MemoryAllocProperty::kNormal;
   }
   static ffi::reflection::TypeAttrColumn state_column(

@@ -154,7 +154,7 @@ def test_pipelined_tma_copy_compiler_generated_barrier_uses_emitted_loop_epoch(n
     mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     copy_calls = collect_calls(mod["main"], op="tl.tileop.copy")
-    assert all("tl.pipeline_mbar_phase_expr" not in (call.attrs or {}) for call in copy_calls)
+    assert all(len(call.args) < 4 for call in copy_calls)
     mod = tl.transform.LayoutInference()(mod)
     mod = tl.transform.LowerTileOp()(mod)
 
@@ -316,17 +316,14 @@ def _collect_var_names(func: tvm_tirx.tirx.Function):
     return {_var_name(var) for var in _vars_of(func.body)}
 
 
-def _for_predicate_annotations(func: tvm_tirx.tirx.Function) -> list:
-    """Every parallel_loop_predicate annotation expression in the function.
-
-    Generic statement visitors do not traverse annotation payloads, so the
-    annotation expressions are read out explicitly here.
-    """
+def _parallel_loop_predicates(func: tvm_tirx.tirx.Function) -> list:
+    """Every If condition guarding a parallel loop after LayoutInference."""
     predicates = []
-    for loop in collect_nodes(func, ir.For):
-        predicate = loop.annotations.get("parallel_loop_predicate", None)
-        if predicate is not None:
-            predicates.append(predicate)
+    for if_stmt in collect_nodes(func, ir.If):
+        if any(
+            isinstance(stmt, ir.For) and stmt.annotations.get("parallel_loop_layout", None) is not None for stmt in if_stmt.then_case.seq
+        ):
+            predicates.append(if_stmt.condition)
     return predicates
 
 
@@ -450,10 +447,11 @@ def test_layout_inference_cpu_parallel_predicate_is_ground():
     func = mod["main"]
 
     # CPU predicates substitute the constant 0 thread index, so they simplify
-    # away; any surviving annotation expression must be ground (Var-free).
-    for predicate in _for_predicate_annotations(func):
+    # away; any surviving predicate If must be ground (Var-free).
+    for predicate in _parallel_loop_predicates(func):
         assert _vars_of(predicate) == [], f"CPU predicate must be ground, got: {predicate}"
     assert "v_thread" not in _collect_var_names(func)
+    _assert_no_unexpected_free_vars(func)
 
 
 def test_layout_inference_metal_parallel_predicate_uses_real_thread_var():
@@ -479,13 +477,14 @@ def test_layout_inference_metal_parallel_predicate_uses_real_thread_var():
 
     thread_vars = _thread_extent_vars(func)
     assert len(thread_vars) == 1, "expected exactly one threadIdx.x binding"
-    predicates = _for_predicate_annotations(func)
-    assert predicates, "expected a parallel_loop_predicate annotation"
+    predicates = _parallel_loop_predicates(func)
+    assert predicates, "expected an If predicate guarding the parallel loop"
     for predicate in predicates:
         predicate_vars = _vars_of(predicate)
         assert predicate_vars, f"predicate should reference threadIdx.x: {predicate}"
         for var in predicate_vars:
             assert any(var.same_as(tv) for tv in thread_vars), f"predicate variable {var} is not the bound threadIdx.x"
+    _assert_no_unexpected_free_vars(func)
 
 
 def test_lower_tile_op_cpu_no_synthetic_thread_var():

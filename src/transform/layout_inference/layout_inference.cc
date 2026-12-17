@@ -69,6 +69,52 @@ using namespace ffi;
 
 namespace {
 
+bool HasNonLocalStoreOrFragmentAccess(const For &root) {
+  bool has_non_local_store = false;
+  bool has_fragment_access = false;
+  auto check_tensor_write = [&](const TensorVar &tv) {
+    if (IsFragmentBuffer(tv) || IsReducerV2Buffer(tv)) {
+      has_fragment_access = true;
+    }
+    if (!IsLocalBuffer(tv)) {
+      has_non_local_store = true;
+    }
+  };
+
+  ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+      root,
+      [&](const TensorLoadObj *load) -> ffi::Expected<ffi::WalkResult> {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (IsFragmentBuffer(tv.value()) || IsReducerV2Buffer(tv.value())) {
+            has_fragment_access = true;
+          }
+        }
+        return ffi::WalkResult::Advance();
+      },
+      [&](const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
+        if (auto tv = store->dest.as<TensorVar>()) {
+          check_tensor_write(tv.value());
+        }
+        return ffi::WalkResult::Advance();
+      },
+      [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (call->op.same_as(tl::reducer_update())) {
+          has_fragment_access = true;
+        } else if ((call->op.same_as(tl::access_ptr()) ||
+                    call->op.same_as(tirx::address_of_op())) &&
+                   !call->args.empty()) {
+          if (auto root_var = ExtractPointerRootVar(call->args[0])) {
+            if (auto tv = root_var.value().as<TensorVar>()) {
+              check_tensor_write(tv.value());
+            }
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
+
+  return has_non_local_store || has_fragment_access;
+}
+
 int64_t GetElementStorageBits(PrimType dtype) {
   // Layout aliasing must be reasoned about in logical storage bits per element,
   // not in bytes.  For sub-byte dtypes such as fp4, `dtype.bytes()` rounds up
@@ -1984,14 +2030,17 @@ private:
                                result_.padding_guard_map[root]);
     }
 
-    // Store the predicate as an annotation if it exists and is not trivially
-    // true
-    if (result_.predicate_map.count(root)) {
+    // Guard with an explicit If when a non-trivial thread predicate exists and
+    // the parallel loop writes non-local storage or accesses a fragment (purely
+    // local-only parallel loops remain unpartitioned and unpredicated in
+    // LowerTileOp so every thread initializes its private local array).
+    if (result_.predicate_map.count(root) &&
+        HasNonLocalStoreOrFragmentAccess(root)) {
       PrimExpr predicate =
           GetSyncedAnalyzer()->Simplify(result_.predicate_map[root]);
-      // Only store predicate if it's not trivially true
       if (!IsConstInt(predicate, 1)) {
-        for_ptr->annotations.Set(attr::kParallelLoopPredicate, predicate);
+        return If(predicate, SeqStmt(std::move(for_node)), std::nullopt,
+                  op->loc);
       }
     }
 

@@ -110,11 +110,10 @@ public:
   // The predicate expression for the loop, if any, mutable for lazy
   // construction.
   mutable Optional<PrimExpr> predicate_;
-  // If the user/compiler provided annotations on the outermost loop, we cache
-  // them here (layout without thread-range binding, and the predicate). This
-  // lets InferLayout adopt them cleanly without re-parsing annotations.
+  // If the user/compiler provided layout annotations on the outermost loop, we
+  // cache them here (layout without thread-range binding). This lets
+  // InferLayout adopt them cleanly without re-parsing annotations.
   mutable Optional<Fragment> annotated_layout_unbound_;
-  mutable Optional<PrimExpr> annotated_predicate_;
   mutable bool annotated_requires_padding_guard_ = false;
 
   // Type key for TVM object system.
@@ -149,7 +148,6 @@ public:
     loop_layout_requires_padding_guard_ =
         other.loop_layout_requires_padding_guard_;
     annotated_layout_unbound_ = other.annotated_layout_unbound_;
-    annotated_predicate_ = other.annotated_predicate_;
     annotated_requires_padding_guard_ = other.annotated_requires_padding_guard_;
   }
 

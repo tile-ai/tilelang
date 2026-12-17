@@ -128,7 +128,7 @@ def test_disable_reuse_no_overlap():
         """Extract merged shared-memory offsets from generated code."""
         # Alias-preserving lowering emits:
         #   half_t* a_shared = ((half_t*)((half_t*)(((char*)buf_dyn_shmem) + 0)));
-        alias_pattern = r"[\w:]+\*\s+\w+\s*=\s*\(\([\w:]+\*\)(?:\(\([\w:]+\*\)\()?\(\(char\*\)buf_dyn_shmem(?:\))?\s*\+\s*(\d+)\)\)\)?;"
+        alias_pattern = r"[\w:]+\*\s+\w+\s*=\s*\(\([\w:]+\*\)(?:\(\([\w:]+\*\))?\(?\(\(char\*\)buf_dyn_shmem(?:\))?\s*\+\s*(\d+)\)\)\)?;"
         # Direct merged-buffer lowering emits access patterns such as:
         #   buf_dyn_shmem)[1024])
         direct_pattern = r"buf_dyn_shmem\)\[(\d+)\]"

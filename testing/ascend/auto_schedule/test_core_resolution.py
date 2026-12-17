@@ -460,7 +460,7 @@ def test_grouped_fixpipe_copies_require_matching_subcore_targets(targets, per_co
         projected = calls(task, "tl.tileop.ascend_copy")
         assert len(projected) == len(copies)
         assert int(task.attrs[key]["core_mask"]) == 2
-        assert {int(call.attrs["sub_blockid"]) for call in projected} == {targets[0]}
+        assert {int(call.args[2]) for call in projected} == {targets[0]}
         assert [int(call.attrs["unit_flag_ctrl"]) for call in projected] == [2, 3]
 
 
@@ -494,7 +494,7 @@ def test_fixpipe_route_keeps_its_task_local_scope(route_kind):
             expected = nodes(task.body, ir.For)[0].var
         else:
             expected = nodes(task.body, ir.TensorStore)[0].dest[0]
-        tvm_tirx.ir.assert_structural_equal(branch.condition, expected == int(operation.attrs["sub_blockid"]))
+        tvm_tirx.ir.assert_structural_equal(branch.condition, expected == int(operation.args[2]))
 
 
 @pytest.mark.parametrize(
@@ -767,5 +767,5 @@ def test_unit_flag_pairing_between_source_copies_remains_caller_managed():
     after = transform.AssignCore()(before)
     copies = calls(after, "tl.tileop.ascend_copy")
     assert len(copies) == 2
-    assert {int(call.attrs["sub_blockid"]) for call in copies} == {0, 1}
+    assert {int(call.args[2]) for call in copies} == {0, 1}
     assert all(int(call.attrs["unit_flag_ctrl"]) == 3 for call in copies)

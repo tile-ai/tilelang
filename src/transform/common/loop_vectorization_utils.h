@@ -771,8 +771,8 @@ protected:
 
   ffi::UnchangedOr<Expr>
   MutateAnnotatedCastExpr_(const CallObj *op, ffi::InplaceMode inplace_mode) {
-    // Vectorize value, optional rbits arg (args[1]), and PrimExpr annotation
-    // entries (e.g. "rbits" for stochastic-rounding casts).
+    // Vectorize value and optional rbits arg (args[1]) for stochastic-rounding
+    // casts.
     PrimExpr orig_val = op->args[0].as_or_throw<PrimExpr>();
     PrimExpr value = Mutate(orig_val, inplace_mode).ValueOrUnchanged(orig_val);
 
@@ -789,22 +789,7 @@ protected:
       }
     }
 
-    ffi::Map<ffi::String, ffi::Any> old_annos = GetCallAnnotations(op);
-    ffi::Map<ffi::String, ffi::Any> new_annos;
-    bool annotations_changed = false;
-    for (const auto &kv : old_annos) {
-      if (auto opt = kv.second.as<PrimExpr>()) {
-        PrimExpr new_v =
-            Mutate(opt.value(), inplace_mode).ValueOrUnchanged(opt.value());
-        new_annos.Set(kv.first, new_v);
-        if (!new_v.same_as(opt.value())) {
-          annotations_changed = true;
-        }
-      } else {
-        new_annos.Set(kv.first, kv.second);
-      }
-    }
-    if (value.same_as(orig_val) && !rbits_changed && !annotations_changed) {
+    if (value.same_as(orig_val) && !rbits_changed) {
       return ffi::Unchanged();
     }
     PrimType op_ty = op->ty.as_or_throw<PrimType>();
@@ -816,9 +801,8 @@ protected:
     if (rbits_changed) {
       new_args.Set(1, std::move(new_rbits.value()));
     }
-    return Call(new_ty, op->op, std::move(new_args),
-                annotations_changed ? MakeCallAttrs(new_annos) : op->attrs,
-                op->ty_args, op->loc);
+    return Call(new_ty, op->op, std::move(new_args), op->attrs, op->ty_args,
+                op->loc);
   }
 
   ffi::Array<PrimExpr> MutateArray(ffi::Array<PrimExpr> arr, int *p_lanes) {

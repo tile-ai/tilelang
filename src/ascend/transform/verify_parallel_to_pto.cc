@@ -236,7 +236,7 @@ private:
       // Scan region metadata expressions (args and DictAttrs) so any
       // TensorLoad in metadata reaches CheckScope.
       if (op->attrs.defined()) {
-        VisitCallAttrsWith(
+        VisitDictAttrsWith(
             op->attrs, [this](const Expr &e) { Visit(e); }, [](const Var &) {});
       }
       return StmtExprVisitor::Visit_(op);
@@ -1105,7 +1105,7 @@ private:
         CheckRegionExprDefined(arg, "region-level RegionStmt metadata");
       }
       if (region->attrs.defined()) {
-        VisitCallAttrsWith(
+        VisitDictAttrsWith(
             region->attrs,
             [this](const Expr &e) {
               CheckRegionExprDefined(e, "region-level RegionStmt metadata");

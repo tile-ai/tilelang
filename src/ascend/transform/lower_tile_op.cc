@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
 #include "ascend/op/utils.h"
 #include "ascend/transform/buffer_addresses.h"
@@ -236,28 +237,26 @@ LowerTileOpHooks MakeAscendLowerTileOpHooks() {
     return tile_op;
   };
 
-  hooks.try_rewrite_pitched_access_ptr =
-      [](const Call &access_ptr_call, const TensorVar &tensor,
-         const Array<PrimExpr> &indices, const Expr &extent,
-         const Expr &rw_mask, const Type &ret_ty, AnalyzerContext *analyzer,
-         const std::function<PrimExpr(const PrimExpr &)> &mutate_prim)
-      -> Optional<Expr> {
-    auto pitch =
-        GetCallAnnotations(access_ptr_call.get()).Get(attr::kL0AccessPitch);
-    if (!pitch.has_value()) {
-      return std::nullopt;
-    }
-    PrimExpr pitch_expr = mutate_prim(pitch.value().as_or_throw<PrimExpr>());
+  hooks.is_pitched_l0_load = [](const Expr &op) -> bool {
+    return op.same_as(ascend_load_cbuf_to_ca()) ||
+           op.same_as(ascend_load_cbuf_to_cb());
+  };
+
+  hooks.rewrite_pitched_access_ptr =
+      [](const TensorVar &tensor, const Array<PrimExpr> &indices,
+         const PrimExpr &pitch_expr, const Expr &extent, const Expr &rw_mask,
+         const Type &ret_ty, const Location &loc,
+         AnalyzerContext *analyzer) -> Expr {
     PrimExpr new_offset =
         ComputeLinearOffsetWithL0Pitch(tensor, indices, pitch_expr, analyzer);
     PrimType access_dtype =
         GetPtrElementPrimType(ret_ty).value_or(tensor.dtype());
     PrimExpr byte_off =
         analyzer->Simplify(ElemOffsetToByteOffset(new_offset, access_dtype));
-    Expr base = MakePtrByteOffset(ret_ty, tensor.data(), std::move(byte_off),
-                                  access_ptr_call->loc);
+    Expr base =
+        MakePtrByteOffset(ret_ty, tensor.data(), std::move(byte_off), loc);
     return Call(ret_ty, tl::access_ptr(), {std::move(base), extent, rw_mask},
-                std::nullopt, {}, access_ptr_call->loc);
+                std::nullopt, {}, loc);
   };
 
   return hooks;

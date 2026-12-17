@@ -9,6 +9,7 @@
 #include <tvm/tirx/op/attr.h>
 
 #include "op/builtin_registry.h"
+#include "support/memory_scope.h"
 
 namespace tvm {
 namespace tl {
@@ -16,6 +17,18 @@ namespace tl {
 using namespace tirx;
 
 TVM_FFI_STATIC_INIT_BLOCK() {
+  using Prop = runtime::MemoryAllocProperty;
+  const std::pair<const char *, Prop> kCudaScopes[] = {
+      {"local.descriptor", Prop::kSeparateAllocations},
+      {"local.descriptor.wgmma", Prop::kSeparateAllocations},
+      {"local.descriptor.tcgen05_smem", Prop::kSeparateAllocations},
+      {"local.descriptor.tcgen05_instr", Prop::kSeparateAllocations},
+      {"shared.barrier", Prop::kNormal},
+      {"shared.cluster_barrier", Prop::kNormal},
+  };
+  for (const auto &[name, prop] : kCudaScopes) {
+    memory_scope::RegisterIfMissing(name, prop);
+  }
   ::tvm::transform::PassContext::RegisterConfigOption<bool>(
       kDisableWarpSpecialized);
   ::tvm::transform::PassContext::RegisterConfigOption<ffi::String>(

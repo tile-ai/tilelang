@@ -33,6 +33,7 @@
 #include "../op/utils.h"
 #include "common/stmt_attr_utils.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -139,8 +140,12 @@ private:
 };
 
 bool IsLocalOrWarpScope(const runtime::MemoryScope &scope) {
-  const std::string name = scope.name();
-  return name == "local" || name.rfind("local.", 0) == 0 || name == "warp";
+  if (scope == memory_scope::Local() || scope == memory_scope::Warp()) {
+    return true;
+  }
+  const ffi::String &name = scope.name();
+  std::string_view sv(name.data(), name.size());
+  return sv.rfind("local.", 0) == 0;
 }
 
 class LoopUnroller : public StmtExprMutator {
@@ -325,7 +330,7 @@ public:
     for (int i = 0; i < value; ++i) {
       vmap.Set(op->var, op->begin + MakeConst(op->var.ty(),
                                               static_cast<int64_t>(i) * step));
-      Stmt step_body = SubstituteStmtWithCallAttrs(body, vmap);
+      Stmt step_body = SubstituteMap(body, vmap);
       step_body = RenewStmtDefs(step_body);
       FlattenSeqAppend(step_body, &unrolled);
     }

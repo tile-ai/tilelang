@@ -571,9 +571,18 @@ FinalizeReducerOp::FinalizeReducerOp(ffi::Array<Expr> args,
   CheckReductionDType(node->reducer.dtype(), "finalize_reducer");
   node->op = static_cast<ReducerV2OpType>(
       *AsConstInt(args[1].as_or_throw<PrimExpr>()));
-  ICHECK(args.size() % 2 == 0) << "finalize_reducer: plan steps must come in "
-                                  "(reducing_threads, scale) pairs";
-  for (size_t i = 2; i + 1 < args.size(); i += 2) {
+  const bool has_seed =
+      TryGetBoolAnnotation(annotations, "has_seed").value_or(false);
+  size_t plan_end = args.size();
+  if (has_seed) {
+    ICHECK_GE(args.size(), 3U)
+        << "finalize_reducer with has_seed=1 is missing trailing seed arg";
+    plan_end -= 1;
+    node->seed = args[plan_end].as_or_throw<PrimExpr>();
+  }
+  ICHECK(plan_end % 2 == 0) << "finalize_reducer: plan steps must come in "
+                               "(reducing_threads, scale) pairs";
+  for (size_t i = 2; i + 1 < plan_end; i += 2) {
     int64_t reducing_threads = *AsConstInt(args[i].as_or_throw<PrimExpr>());
     int64_t scale = *AsConstInt(args[i + 1].as_or_throw<PrimExpr>());
     ICHECK_GT(reducing_threads, 0)
@@ -589,9 +598,6 @@ FinalizeReducerOp::FinalizeReducerOp(ffi::Array<Expr> args,
   }
   if (annotations.count("plan")) {
     node->explicit_plan = true;
-  }
-  if (auto seed_opt = annotations.Get("seed")) {
-    node->seed = seed_opt.value().cast<PrimExpr>();
   }
   data_ = std::move(node);
 }

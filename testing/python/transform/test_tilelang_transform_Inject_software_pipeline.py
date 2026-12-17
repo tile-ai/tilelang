@@ -59,12 +59,6 @@ def _count_attrs_and_calls(func):
     return attr_count, call_count
 
 
-def _collect_call_annotation_values(root, op_name, annotation_key):
-    return [
-        call.attrs[annotation_key] for call in collect_calls(root, op=op_name) if call.attrs is not None and annotation_key in call.attrs
-    ]
-
-
 def _collect_wait_args(func):
     return [
         int(call.args[0])
@@ -322,7 +316,8 @@ def test_pipeline_explicit_gemm_mbar_uses_logical_epoch(num_stages):
     mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     loop = _find_pipelined_loop(mod["main"])
-    phases = _collect_call_annotation_values(loop, "tl.tileop.gemm", "tl.pipeline_mbar_phase_expr")
+    gemm_calls = collect_calls(loop, op="tl.tileop.gemm")
+    phases = [call.args[13] for call in gemm_calls if len(call.args) >= 14]
 
     assert len(phases) == 1
     expected = (loop.var - loop.begin) % 2

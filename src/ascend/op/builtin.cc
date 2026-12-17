@@ -8,91 +8,14 @@
 #include <tvm/ir/attrs.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tirx/op/attr.h>
-#include <tvm/tirx/structural_mutate_with_constraint_context.h>
 
 #include "op/builtin_registry.h"
+#include "support/memory_scope.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
-
-namespace {
-
-ffi::Expected<ffi::Optional<ffi::VisitInterrupt>>
-VmiCallAttrsVisit(StructuralVisitorWithConstraintContextObj *visitor,
-                  ffi::AnyView value) noexcept {
-  TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(
-      visitor->ffi::StructuralVisitorObj::DefaultVisitExpected(value));
-  const auto *self = value.cast<const CallObj *>();
-  if (self->attrs.has_value()) {
-    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(
-        visitor->VisitExpected(self->attrs.value()));
-  }
-  return std::nullopt;
-}
-
-ffi::Expected<ffi::UnchangedOr<ffi::Any>>
-VmiCallAttrsMutate(StructuralMutatorWithConstraintContextObj *mutator,
-                   ffi::AnyView value) noexcept {
-  TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
-      ffi::UnchangedOr<Call>, mapped_call_u,
-      mutator->ffi::StructuralMutatorObj::DefaultMutateExpected(
-          value, ffi::InplaceMode::kDisallow));
-  const auto *self = value.cast<const CallObj *>();
-  ffi::UnchangedOr<Attrs> mapped_attrs_u = ffi::Unchanged();
-  if (self->attrs.has_value()) {
-    TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
-        ffi::UnchangedOr<Attrs>, descended_attrs_u,
-        mutator->MutateExpected(self->attrs.value(),
-                                ffi::InplaceMode::kDisallow));
-    mapped_attrs_u = std::move(descended_attrs_u);
-  }
-  if (mapped_call_u.IsUnchanged() &&
-      (!self->attrs.has_value() ||
-       mapped_attrs_u.UnchangedOrSameAs(self->attrs.value()))) {
-    return ffi::Unchanged();
-  }
-  Call base =
-      std::move(mapped_call_u).ValueOrUnchanged(ffi::GetRef<Call>(self));
-  ffi::ObjectPtr<CallObj> copy = ffi::make_object<CallObj>(*base.get());
-  if (!mapped_attrs_u.IsUnchanged()) {
-    copy->attrs = std::move(mapped_attrs_u).ValueUnchecked();
-  }
-  return ffi::Any(std::move(copy));
-}
-
-ffi::Expected<ffi::UnchangedOr<ffi::Any>> VmiCallAttrsMaybeInplaceMutate(
-    StructuralMutatorWithConstraintContextObj *mutator,
-    ffi::AnyView value) noexcept {
-  TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
-      ffi::UnchangedOr<Call>, mapped_call_u,
-      mutator->ffi::StructuralMutatorObj::DefaultMutateExpected(
-          value, ffi::InplaceMode::kAllow));
-  auto *self = const_cast<CallObj *>(value.cast<const CallObj *>());
-  ffi::UnchangedOr<Attrs> mapped_attrs_u = ffi::Unchanged();
-  if (self->attrs.has_value()) {
-    TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
-        ffi::UnchangedOr<Attrs>, descended_attrs_u,
-        mutator->MutateExpected(self->attrs.value(), ffi::InplaceMode::kAllow));
-    mapped_attrs_u = std::move(descended_attrs_u);
-  }
-  if (mapped_call_u.IsUnchanged()) {
-    if (!mapped_attrs_u.IsUnchanged()) {
-      self->attrs = std::move(mapped_attrs_u).ValueUnchecked();
-    }
-    return ffi::Unchanged();
-  }
-  Call base = std::move(mapped_call_u).ValueUnchecked();
-  if (!mapped_attrs_u.IsUnchanged()) {
-    ffi::ObjectPtr<CallObj> copy = ffi::make_object<CallObj>(*base.get());
-    copy->attrs = std::move(mapped_attrs_u).ValueUnchecked();
-    return ffi::Any(std::move(copy));
-  }
-  return ffi::Any(std::move(base));
-}
-
-} // namespace
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   using tvm::transform::PassContext;
@@ -290,20 +213,28 @@ TIR_DEFINE_TL_VMI_OPAQUE_BUILTIN(vchist)
 TIR_DEFINE_TL_VMI_OPAQUE_BUILTIN(vgather)
 TIR_DEFINE_TL_VMI_OPAQUE_BUILTIN(vscatter)
 
-// tl.vmi.vload and tl.vmi.vstore may store a dynamic stride PrimExpr in
-// CallObj::attrs; traverse attrs during constraint-context visits/mutations.
 TVM_FFI_STATIC_INIT_BLOCK() {
-  for (const char *name : {"tl.vmi.vload", "tl.vmi.vstore"}) {
-    OpDef(name)
-        .set_native_fn_attr<&VmiCallAttrsVisit>(
-            tirx::op_attr::kStructuralVisitWithConstraintContext,
-            /*override=*/true)
-        .set_native_fn_attr<&VmiCallAttrsMutate>(
-            tirx::op_attr::kStructuralMutateWithConstraintContext,
-            /*override=*/true)
-        .set_native_fn_attr<&VmiCallAttrsMaybeInplaceMutate>(
-            tirx::op_attr::kStructuralMaybeInplaceMutateWithConstraintContext,
-            /*override=*/true);
+  using Prop = runtime::MemoryAllocProperty;
+  const std::pair<const char *, Prop> kAscendScopes[] = {
+      {"shared.l1", Prop::kNormal},
+      {"shared.l1.dyn", Prop::kSingleAllocation},
+      {"shared.l0a", Prop::kNormal},
+      {"shared.l0a.dyn", Prop::kSingleAllocation},
+      {"shared.l0a.sf", Prop::kNormal},
+      {"shared.l0b", Prop::kNormal},
+      {"shared.l0b.dyn", Prop::kSingleAllocation},
+      {"shared.l0b.sf", Prop::kNormal},
+      {"shared.l0c", Prop::kNormal},
+      {"shared.l0c.dyn", Prop::kSingleAllocation},
+      {"shared.ss", Prop::kNormal},
+      {"shared.ss.dyn", Prop::kSingleAllocation},
+      {"shared.bt", Prop::kNormal},
+      {"shared.fp", Prop::kNormal},
+      {"shared.aiv0", Prop::kNormal},
+      {"shared.aiv1", Prop::kNormal},
+  };
+  for (const auto &[name, prop] : kAscendScopes) {
+    memory_scope::RegisterIfMissing(name, prop);
   }
 }
 

@@ -71,7 +71,6 @@
 #include "support/analyzer_context.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -303,13 +302,7 @@ public:
     if (op->op.same_as(tl::vmi_vstore())) {
       CheckStore(op);
     }
-    auto res = Base::Visit_(op);
-    if (op->attrs.has_value()) {
-      tl::VisitCallAttrsWith(
-          op->attrs, [this](const Expr &e) { this->Visit(e); },
-          [](const Var &) {});
-    }
-    return res;
+    return Base::Visit_(op);
   }
 
 private:
@@ -853,7 +846,9 @@ private:
     for (const auto &entry : annotations) {
       const std::string key = entry.first;
       if (key == "dist_mode" || key == "group" || key == "stride" ||
-          key == "block_stride" || key == "repeat_stride" || key == "pmode") {
+          key == "block_stride" || key == "has_stride" ||
+          key == "has_block_stride" || key == "repeat_stride" ||
+          key == "pmode") {
         return match;
       }
     }

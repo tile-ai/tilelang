@@ -449,18 +449,6 @@ private:
               return ffi::VisitInterrupt{};
           }
         }
-        tl::VisitCallAttrsWith(
-            op->attrs,
-            [this](const Expr &e) {
-              if (!IsTerminal(result_))
-                Visit(e);
-            },
-            [this](const Var &v) {
-              if (!IsTerminal(result_))
-                Visit(v);
-            });
-        if (IsTerminal(result_))
-          return ffi::VisitInterrupt{};
         MemoryAccessDetector accesses(
             MemoryAccessDetector::AccessMode::kLogical, {}, storage_roots_);
         accesses.Analyze(Evaluate(ffi::GetRef<Call>(op)));
@@ -490,19 +478,7 @@ private:
         if (IsTerminal(result_))
           return ffi::VisitInterrupt{};
       }
-      tl::VisitCallAttrsWith(
-          op->attrs,
-          [this](const Expr &e) {
-            if (!IsTerminal(result_))
-              Visit(e);
-          },
-          [this](const Var &v) {
-            if (!IsTerminal(result_))
-              Visit(v);
-          });
-      return IsTerminal(result_)
-                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
-                 : std::nullopt;
+      return std::nullopt;
     }
 
     // tl.region(TensorLoad|TensorRegion, access_type, extents...)

@@ -11,6 +11,7 @@
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/prim/pattern_match.h>
+#include <tvm/runtime/device_api.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/runtime/memory_scope.h>
 #include <tvm/sym/analyzer.h>
@@ -578,7 +579,6 @@ void CodeGenTileLangCUDA::InitFuncState(const tirx::Function &f) {
   fragment_layouts.clear();
   unroll_factor.clear();
   fp4_packed_buffers_.clear();
-  smem_alignment_map_.clear();
   rng_state_name_map_.clear();
   dtype_tags_ = {};
   local_var_init_map_ = {};
@@ -589,14 +589,6 @@ void CodeGenTileLangCUDA::InitFuncState(const tirx::Function &f) {
   }
   if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
-  }
-  if (auto opt =
-          f->GetAttr<ffi::Map<ffi::String, ffi::Any>>(tl::kSmemAlignmentMap)) {
-    for (const auto &[name, val] : opt.value()) {
-      if (auto align = TryExtractIntAny(val)) {
-        smem_alignment_map_[std::string(name)] = static_cast<int>(*align);
-      }
-    }
   }
   if (auto opt = f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
     local_var_init_map_ = opt.value();
@@ -1763,19 +1755,10 @@ void CodeGenTileLangCUDA::EmitCast_(
   auto get_bool_anno = [&](const char *key, bool dflt) -> bool {
     return tl::TryGetBoolAnnotation(annos, key).value_or(dflt);
   };
-  auto get_expr_anno = [&](const char *key) -> ffi::Optional<PrimExpr> {
-    if (auto opt = annos.Get(key)) {
-      if (auto e = opt.value().try_cast<PrimExpr>()) {
-        return e.value();
-      }
-    }
-    return std::nullopt;
-  };
   std::string cast_dtype = get_str_anno("tl.cast_dtype");
   std::string cast_round = get_str_anno("round");
   bool cast_sat = get_bool_anno("sat", true);
-  ffi::Optional<PrimExpr> cast_rbits =
-      rbits_arg.has_value() ? rbits_arg : get_expr_anno("rbits");
+  const ffi::Optional<PrimExpr> &cast_rbits = rbits_arg;
 
   // Explicit cast to tfloat32 via tl.cast(..., tl.cast_dtype="tfloat32")
   if (cast_dtype == tl::kTFloat32Tag) {
@@ -5323,9 +5306,10 @@ void CodeGenTileLangCUDA::DispatchAllocTensorCUDA_(const BindObj *op,
     if (!is_fp4_scalar_local && !is_int4_scalar_local) {
       if (scope == "shared") {
         int align = barrier_alignment_bytes_;
-        if (auto it = smem_alignment_map_.find(std::string(buffer->name));
-            it != smem_alignment_map_.end() && it->second > align) {
-          align = it->second;
+        if (tensor_ty->data_alignment >
+                static_cast<int>(runtime::kAllocAlignment) &&
+            tensor_ty->data_alignment > align) {
+          align = tensor_ty->data_alignment;
         }
         stream << "__shared__ __align__(" << align << ") ";
       } else {

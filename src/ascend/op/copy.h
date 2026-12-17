@@ -111,6 +111,24 @@ public:
  */
 TL_DLL bool IsAscendCopyCall(const CallObj *call);
 
+/*!
+ * \brief Extract explicit positional `sub_blockid` from an ascend_copy call,
+ *        or std::nullopt when the call has no explicit `sub_blockid`.
+ */
+TL_DLL ffi::Optional<PrimExpr> GetAscendCopySubBlockId(const CallObj *call);
+
+/*!
+ * \brief Return a copy of an ascend_copy call with its positional `sub_blockid`
+ *        set to \p sub_blockid (preserving any trailing `l0_pitch`).
+ */
+TL_DLL Call WithAscendCopySubBlockId(const Call &call, PrimExpr sub_blockid);
+
+/*!
+ * \brief Return a copy of an ascend_copy call with its positional `l0_pitch`
+ *        set to \p l0_pitch (preserving any `sub_blockid`).
+ */
+TL_DLL Call WithAscendCopyL0Pitch(const Call &call, PrimExpr l0_pitch);
+
 namespace ascend {
 
 // The concrete regions transferred by a local data copy. Pitch is retained

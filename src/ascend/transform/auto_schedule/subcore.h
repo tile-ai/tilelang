@@ -149,13 +149,6 @@ public:
           return std::nullopt;
         }
 
-        ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-          tl::VisitCallAttrsWith(
-              op->attrs, [this](const Expr &e) { Visit(e); },
-              [this](const Var &v) { used_->insert(v); });
-          return StmtExprVisitor::Visit_(op);
-        }
-
         ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
           tl::VisitAnnotationsMapWith(
               op->annotations, [this](const Expr &e) { Visit(e); },
@@ -354,29 +347,6 @@ private:
         return std::nullopt;
       }
 
-      ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-        tl::VisitCallAttrsWith(
-            op->attrs,
-            [this](const Expr &e) {
-              if (!varying)
-                Visit(e);
-            },
-            [this](const Var &v) {
-              if (varying)
-                return;
-              if (owner_->varying_.count(v) ||
-                  owner_->varying_.count(owner_->StorageRoot(v))) {
-                varying = true;
-              } else if (auto tv = v.as<TensorVar>()) {
-                if (owner_->Varies(*tv))
-                  varying = true;
-              }
-            });
-        if (varying)
-          return ffi::VisitInterrupt{};
-        return StmtExprVisitor::Visit_(op);
-      }
-
     private:
       const SubcoreProjector *owner_;
     };
@@ -415,25 +385,6 @@ private:
           return record_true();
         }
       }
-      bool attr_varies = false;
-      tl::VisitCallAttrsWith(
-          it->second->attrs,
-          [&](const Expr &e) {
-            if (!attr_varies && VariesExpr(e))
-              attr_varies = true;
-          },
-          [&](const Var &v) {
-            if (attr_varies)
-              return;
-            if (varying_.count(v) || varying_.count(StorageRoot(v))) {
-              attr_varies = true;
-            } else if (auto dep_tv = v.as<TensorVar>()) {
-              if (Varies(*dep_tv))
-                attr_varies = true;
-            }
-          });
-      if (attr_varies)
-        return record_true();
     }
     if (const auto *tt = tv->ty.as<TensorTypeObj>()) {
       for (const PrimExpr &expr : tt->shape) {
@@ -1163,19 +1114,6 @@ private:
                        op->loc));
       }
 
-      ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
-                                     ffi::InplaceMode inplace_mode) final {
-        auto base = StmtExprMutator::Mutate_(op, inplace_mode);
-        return tl::MutateCallWithAttrs(
-            std::move(base), op,
-            [this, inplace_mode](const Expr &e) {
-              return Mutate(e, inplace_mode).ValueOrUnchanged(e);
-            },
-            [this](const Var &v) -> ffi::Optional<Var> {
-              return owner_->VarFor(v, p_);
-            });
-      }
-
       ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
                                      ffi::InplaceMode inplace_mode) final {
         Expr source_value = op->value;
@@ -1191,11 +1129,9 @@ private:
           return Stmt(std::move(statement));
         // AIC executes this task, while its UB destination is owned by p.
         ICHECK_EQ(copy->dual_dst_ctl, 0);
-        ffi::Map<ffi::String, ffi::Any> annotations =
-            tl::GetCallAnnotations(call.get());
         PrimExpr target = IntImm(PrimType::Int(32), p_);
-        if (auto explicit_sid = annotations.Get("sub_blockid"))
-          target = explicit_sid.value().cast<PrimExpr>();
+        if (auto explicit_sid = tl::GetAscendCopySubBlockId(call.get()))
+          target = explicit_sid.value();
         // Keep a single routing target for each projected atomic task.
         if (copy_target_.has_value()) {
           ICHECK(analyzer_.CanProveEqual(target, copy_target_.value()))
@@ -1204,8 +1140,8 @@ private:
                  "separate T.Task scopes";
         }
         copy_target_ = target;
-        annotations.Set("sub_blockid", IntImm(PrimType::Int(32), p_));
-        call.CopyOnWrite()->attrs = DictAttrs(std::move(annotations));
+        call =
+            tl::WithAscendCopySubBlockId(call, IntImm(PrimType::Int(32), p_));
         statement.CopyOnWrite()->value = call;
         Call source = source_value.as_or_throw<Call>();
         if (auto origin = owner_->copy_origins_.find(source);
@@ -1213,11 +1149,9 @@ private:
           source = origin->second;
         // Classify the original route: projection can turn sid and its aliases
         // into constants even though multiple copies execute on the same AIC.
-        auto source_anns = tl::GetCallAnnotations(source.get());
-        auto source_route = source_anns.Get("sub_blockid");
+        auto source_route = tl::GetAscendCopySubBlockId(source.get());
         has_varying_copy_route_ |=
-            !source_route ||
-            owner_->Varies(source_route.value().cast<PrimExpr>());
+            !source_route || owner_->Varies(source_route.value());
         owner_->copy_origins_.emplace(call, std::move(source));
 
         PrimExpr condition = analyzer_.Simplify(target == p_);

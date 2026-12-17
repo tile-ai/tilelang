@@ -39,6 +39,7 @@
 #include "op/builtin.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -68,7 +69,7 @@ public:
         call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) &&
         !call->ty_args.empty()) {
       if (const auto *tensor_ty = call->ty_args[0].as<tirx::TensorTypeObj>()) {
-        if (tensor_ty->scope.name() == "metal.cooperative_tensor") {
+        if (tensor_ty->scope == tl::memory_scope::MetalCooperativeTensor()) {
           uses_cooperative_tensor = true;
         }
       }
@@ -607,9 +608,6 @@ void CodeGenTileLangMetal::Dispatch_(const BindObj *op) {
     TVM_FFI_ICHECK(pointer_type->element_type.as<PrimTypeObj>())
         << "Metal handle binding requires a primitive pointee type: " << op->var
         << " = " << op->value;
-    TVM_FFI_ICHECK(!pointer_type->scope.name().empty())
-        << "Metal handle binding requires an explicit storage scope: "
-        << op->var << " = " << op->value;
   }
   CodeGenC::Dispatch_(op);
 }
@@ -873,7 +871,7 @@ void CodeGenTileLangMetal::DispatchMetalAllocTensor(const BindObj *op,
 void CodeGenTileLangMetal::Dispatch_(const TensorLoadObj *op,
                                      std::ostream &os) {
   if (auto tv = op->source.as<tirx::TensorVar>();
-      tv.has_value() && tv.value().scope().name() == "local.var") {
+      tv.has_value() && tv.value().scope() == tl::memory_scope::LocalVar()) {
     TVM_FFI_ICHECK_EQ(op->indices.size(), 1)
         << "Load from non-flat local.var not supported.";
     os << GetVarID(tv.value().get());
@@ -884,7 +882,7 @@ void CodeGenTileLangMetal::Dispatch_(const TensorLoadObj *op,
 
 void CodeGenTileLangMetal::Dispatch_(const TensorStoreObj *op) {
   if (auto tv = op->dest.as<tirx::TensorVar>();
-      tv.has_value() && tv.value().scope().name() == "local.var") {
+      tv.has_value() && tv.value().scope() == tl::memory_scope::LocalVar()) {
     TVM_FFI_ICHECK_EQ(op->indices.size(), 1)
         << "Store to non-flat local.var not supported.";
     PrintIndent();
@@ -1028,8 +1026,7 @@ CodeGenTileLangMetal::GetStorageScopeOf(const Expr &ptr_expr) const {
       return GetStorageScopeOf(call->args[0]);
     } else if (call->op.same_as(tirx::ptr_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
-      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>();
-          ptr_ty != nullptr && !ptr_ty->scope.name().empty()) {
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>(); ptr_ty != nullptr) {
         return std::string(ptr_ty->scope.name());
       }
       return GetStorageScopeOf(call->args[0]);
@@ -1038,15 +1035,13 @@ CodeGenTileLangMetal::GetStorageScopeOf(const Expr &ptr_expr) const {
       return GetStorageScopeOf(call->args[0]);
     } else if (call->op.same_as(tirx::reinterpret_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
-      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>();
-          ptr_ty != nullptr && !ptr_ty->scope.name().empty()) {
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>(); ptr_ty != nullptr) {
         return std::string(ptr_ty->scope.name());
       }
       return GetStorageScopeOf(call->args[0]);
     }
   }
-  if (const auto *ptr_ty = ptr_expr->ty.as<PtrTypeObj>();
-      ptr_ty != nullptr && !ptr_ty->scope.name().empty()) {
+  if (const auto *ptr_ty = ptr_expr->ty.as<PtrTypeObj>(); ptr_ty != nullptr) {
     return std::string(ptr_ty->scope.name());
   }
   return "";

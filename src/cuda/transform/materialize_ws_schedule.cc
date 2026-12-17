@@ -197,50 +197,20 @@ private:
         }
       }
     }
-    bool ann_changed = false;
-    Optional<Attrs> new_attrs = MutateCallAttrsWith(
-        call->attrs,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return vmap_.Get(v); }, &ann_changed);
-    changed = changed || ann_changed;
     if (!changed) {
       return Unchanged();
     }
-    return Call(std::move(new_ty), call->op, call->args, std::move(new_attrs),
+    return Call(std::move(new_ty), call->op, call->args, call->attrs,
                 call->ty_args, call->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
-    return MutateForWithAnnotations(
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
+    return MutateRegionStmtWithAttrs(
         StmtExprMutator::Mutate_(op, mode), op,
         [this](const Expr &e) {
           return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
         },
         [this](const Var &v) { return vmap_.Get(v); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
-    auto mutated = StmtExprMutator::Mutate_(op, mode);
-    bool base_unchanged = mutated.IsUnchanged();
-    RegionStmt reg = std::move(mutated)
-                         .ValueOrUnchanged(GetRef<Stmt>(op))
-                         .as_or_throw<RegionStmt>();
-    bool ann_changed = false;
-    Optional<Attrs> new_attrs = MutateCallAttrsWith(
-        reg->attrs,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) { return vmap_.Get(v); }, &ann_changed);
-    if (!ann_changed) {
-      return base_unchanged ? UnchangedOr<Stmt>(Unchanged())
-                            : UnchangedOr<Stmt>(std::move(reg));
-    }
-    return RegionStmt(reg->op, reg->args, reg->body_params,
-                      new_attrs.value().as_or_throw<DictAttrs>(), reg->body,
-                      reg->result_vars, reg->loc);
   }
 
   const Map<Var, Var> &vmap_;
@@ -2331,7 +2301,7 @@ private:
   }
 
   static Stmt SubstituteCtxStmt(const RoleCtx &ctx, const Stmt &stmt) {
-    Stmt s = SubstituteStmtWithCallAttrs(stmt, ctx.prim_subs);
+    Stmt s = SubstituteMap(stmt, ctx.prim_subs);
     s = VarExprSubstituter::Apply(std::move(s), ctx.var_subs);
     return s;
   }
@@ -2848,13 +2818,13 @@ private:
       PrimExpr idx =
           CastLike(floormod(phase, MakeConst(phase.ty(), pipeline.depth)),
                    full_bar.ty()->DefaultIndexType());
-      ann.Set("barrier", TensorLoad(full_bar, {std::move(idx)}));
       ann.Set("is_tma_copy", IntImm::Int32(1));
       if (op.fused_arrive) {
         ann.Set("emit_arrive", IntImm::Int32(1));
       }
-      return Evaluate(Call(call->ty, TmaCopyOp(), call->args,
-                           MakeCallAttrs(ann), call->ty_args, call->loc),
+      return Evaluate(WithTileOpBarrier(call,
+                                        TensorLoad(full_bar, {std::move(idx)}),
+                                        TmaCopyOp(), MakeCallAttrs(ann)),
                       ev->loc);
     } else if (op.atom == OpAtom::kCpAsyncCopy) {
       // A copy into an unprotected buffer keeps its own commit/wait.

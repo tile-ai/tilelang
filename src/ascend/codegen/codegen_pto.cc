@@ -1588,7 +1588,7 @@ class MixedSectionLocalVarAnalyzer {
     }
 
     void RecordAllocation(const tirx::TensorVar &buffer) {
-      if (buffer.scope().name() != "local.var") {
+      if (buffer.scope() != tl::memory_scope::LocalVar()) {
         return;
       }
       const VarObj *var = buffer.get();
@@ -1672,7 +1672,7 @@ class MixedSectionLocalVarAnalyzer {
     }
 
     bool IsLocalVar(const tirx::TensorVar &buffer) const {
-      return buffer.scope().name() == "local.var";
+      return buffer.scope() == tl::memory_scope::LocalVar();
     }
 
     void RecordAccess(const tirx::TensorVar &buffer, const VarSet &defined) {
@@ -1821,7 +1821,7 @@ class MixedSectionLocalVarAnalyzer {
 
     static void DefineAllocation(const tirx::TensorVar &buffer,
                                  VarSet *defined) {
-      if (buffer.scope().name() == "local.var") {
+      if (buffer.scope() == tl::memory_scope::LocalVar()) {
         defined->insert(buffer.get());
       }
     }
@@ -5828,14 +5828,36 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallObj *op, std::ostream &os) {
     }
   }
 
+  size_t num_positional_args = op->args.size();
   std::vector<std::pair<std::string, ffi::Any>> kwargs;
-  kwargs.reserve(ann.size());
+  kwargs.reserve(ann.size() + 1);
+  bool has_trailing_stride = false;
+  bool has_trailing_block_stride = false;
   for (const auto &[key, value] : ann) {
     std::string key_str = key;
     if (key_str == "loc" || key_str == "ip") {
       continue;
     }
+    if ((op_name == "tl.vmi.vload" || op_name == "tl.vmi.vstore") &&
+        key_str == "has_stride") {
+      has_trailing_stride =
+          tl::TryGetBoolAnnotation(ann, "has_stride").value_or(false);
+      continue;
+    }
+    if ((op_name == "tl.vmi.vload" || op_name == "tl.vmi.vstore") &&
+        key_str == "has_block_stride") {
+      has_trailing_block_stride =
+          tl::TryGetBoolAnnotation(ann, "has_block_stride").value_or(false);
+      continue;
+    }
     kwargs.emplace_back(std::move(key_str), value);
+  }
+  if (has_trailing_stride || has_trailing_block_stride) {
+    ICHECK_GE(num_positional_args, 1U)
+        << op_name << " missing trailing stride/block_stride argument";
+    num_positional_args -= 1;
+    kwargs.emplace_back(has_trailing_stride ? "stride" : "block_stride",
+                        op->args[num_positional_args]);
   }
   std::sort(kwargs.begin(), kwargs.end(), [](const auto &lhs, const auto &rhs) {
     return lhs.first < rhs.first;
@@ -5963,7 +5985,7 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallObj *op, std::ostream &os) {
     os << ", " << PrintExpr_(op->args[3]) << ", " << PrintExpr_(op->args[4]);
     needs_comma = true;
   } else {
-    for (size_t i = 0; i < op->args.size(); ++i) {
+    for (size_t i = 0; i < num_positional_args; ++i) {
       const Expr &arg = op->args[i];
       auto arg_prim = arg->ty.as<PrimType>();
       if (needs_comma) {
@@ -6438,7 +6460,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
       }
       if (const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>();
           elem_prim != nullptr && ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
-          ptr_ty->scope.name() == "global" &&
+          ptr_ty->scope == tl::memory_scope::Global() &&
           reinterpret_source_kind == PtoValueKind::kHandle) {
         os << RemoveOutermostParentheses(PrintExpr_(src_any));
         return;

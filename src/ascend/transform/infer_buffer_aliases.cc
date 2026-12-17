@@ -61,7 +61,6 @@
 #include "op/utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {

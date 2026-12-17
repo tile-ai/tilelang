@@ -57,7 +57,6 @@
 #include "op/utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -181,9 +180,6 @@ inline bool CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
             }
             for (size_t i = 1; i < op->args.size(); ++i)
               Visit(op->args[i]);
-            tl::VisitCallAttrsWith(
-                op->attrs, [&](const Expr &e) { Visit(e); },
-                [&](const Var &v) { Visit(v); });
             return std::nullopt;
           }
         }
@@ -196,11 +192,7 @@ inline bool CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
                 .same_as(storage_))
           valid = false;
       }
-      auto intr = StmtExprVisitor::Visit_(op);
-      tl::VisitCallAttrsWith(
-          op->attrs, [&](const Expr &e) { Visit(e); },
-          [&](const Var &v) { Visit(v); });
-      return intr;
+      return StmtExprVisitor::Visit_(op);
     }
 
   private:

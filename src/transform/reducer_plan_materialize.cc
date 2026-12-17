@@ -49,6 +49,7 @@
 #include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/memory_scope.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -689,7 +690,7 @@ public:
 
       if (epoch.seed.has_value()) {
         TensorType seed_ty({IntImm::Int32(1)}, old_buffer.dtype(),
-                           runtime::MemoryScope::Get("local"),
+                           memory_scope::Local(),
                            old_buffer.ty()->data_alignment);
         TensorVar seed_tv(std::string(old_buffer->name) + "_seed", seed_ty,
                           old_buffer->loc);
@@ -792,7 +793,7 @@ public:
       }
 
       TensorType frag_ty(old_buffer.shape(), old_buffer.dtype(),
-                         runtime::MemoryScope::Get("local.fragment"),
+                         memory_scope::LocalFragment(),
                          old_buffer.ty()->data_alignment,
                          old_buffer.ty()->layout, old_buffer.ty()->loc);
       plan.new_buffer = TensorVar(old_buffer->name, frag_ty, old_buffer->loc);
@@ -800,7 +801,7 @@ public:
         Array<PrimExpr> packed_shape = old_buffer.shape();
         packed_shape.push_back(IntImm::Int32(2));
         TensorType packed_ty(packed_shape, old_buffer.dtype(),
-                             runtime::MemoryScope::Get("local.fragment"),
+                             memory_scope::LocalFragment(),
                              old_buffer.ty()->data_alignment);
         plan.packed_buffer = TensorVar(std::string(old_buffer->name) + "_pk",
                                        packed_ty, old_buffer->loc);
@@ -1079,7 +1080,8 @@ private:
         Map<String, Any> annotations = call_annos;
         annotations.Set("plan", IntImm::Int32(1));
         if (plan.seed.has_value()) {
-          annotations.Set("seed", plan.seed.value());
+          annotations.Set("has_seed", IntImm::Int32(1));
+          args.push_back(plan.seed.value());
         }
         seq.push_back(
             Evaluate(MakePrimCall(PrimType::Void(), FinalizeReducerOp::Get(),
@@ -1094,15 +1096,16 @@ private:
 
     // Wide plan
     {
+      Array<Expr> args = {MakeFullRegionCall(plan.new_buffer, kAccessReadWrite),
+                          IntImm::Int32(static_cast<int>(plan.op))};
       Map<String, Any> annotations = call_annos;
       if (plan.seed.has_value()) {
-        annotations.Set("seed", plan.seed.value());
+        annotations.Set("has_seed", IntImm::Int32(1));
+        args.push_back(plan.seed.value());
       }
-      seq.push_back(Evaluate(
-          MakePrimCall(PrimType::Void(), FinalizeReducerOp::Get(),
-                       {MakeFullRegionCall(plan.new_buffer, kAccessReadWrite),
-                        IntImm::Int32(static_cast<int>(plan.op))},
-                       annotations)));
+      seq.push_back(
+          Evaluate(MakePrimCall(PrimType::Void(), FinalizeReducerOp::Get(),
+                                std::move(args), annotations)));
     }
 
     if (planner_assigned_dst_layout) {
