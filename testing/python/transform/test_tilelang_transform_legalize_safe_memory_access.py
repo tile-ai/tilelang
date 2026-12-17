@@ -1014,7 +1014,11 @@ def test_cp_async_nonzero_safe_value_partial_oob_fills_all_lanes():
             T.ptx_commit_group()
             T.ptx_wait_group(0)
 
-    _assert_legalize_matches_expected(main, expected, strip_annotations=True)
+    transformed = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": main}))
+    tvm.ir.assert_structural_equal(
+        transformed["main"].with_attr("global_symbol", "main"),
+        expected.with_attr("global_symbol", "main"),
+    )
 
 
 def test_call_extern_whole_buffer_explicit_dense_strides_preserved():
@@ -1036,6 +1040,26 @@ def test_call_extern_whole_buffer_explicit_dense_strides_preserved():
     transformed_symbolic = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": symbolic_dense}))
     assert not collect_nodes(transformed_symbolic["main"].body, tvm.tirx.IfThenElse)
 
+    @T.prim_func
+    def dense_cross_row_span(A: T.Tensor((4, 4), T.float32)):
+        T.call_extern("handle", "use_cross_row_span", T.access_ptr(A[0, 2], "rw", 4))
+
+    transformed_cross = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": dense_cross_row_span}))
+    assert not collect_nodes(transformed_cross["main"].body, tvm.tirx.IfThenElse)
+
+    @T.prim_func
+    def dense_cross_row_loop(A: T.Tensor((4, 4), T.float32)):
+        for r in T.serial(4):
+            T.call_extern("handle", "use_cross_row_span", T.access_ptr(A[r, 2], "rw", 4))
+
+    transformed_loop = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": dense_cross_row_loop}))
+    loops = collect_nodes(transformed_loop["main"].body, tvm.tirx.For)
+    guards = collect_nodes(transformed_loop["main"].body, tvm.tirx.IfThenElse)
+    assert len(loops) == 1 and len(guards) == 1
+    analyzer = tvm.arith.Analyzer()
+    analyzer.bind(loops[0].loop_var, tvm.ir.Range.from_min_extent(0, 4))
+    tvm.ir.assert_structural_equal(analyzer.simplify(guards[0].condition), loops[0].loop_var < 3)
+
 
 def test_call_extern_noncontiguous_strides_restricts_to_single_row():
     @T.prim_func
@@ -1054,6 +1078,133 @@ def test_call_extern_noncontiguous_strides_restricts_to_single_row():
     guards = collect_nodes(transformed_whole["main"].body, tvm.tirx.IfThenElse)
     assert len(guards) == 1
     assert bool(tvm.arith.Analyzer().simplify(guards[0].condition)) is False
+
+
+def test_tvm_access_ptr_reinterpreted_dtype_normalization():
+    @T.prim_func
+    def in_bounds_narrow_ptr(A: T.Tensor((8,), T.float32)):
+        T.call_extern(
+            "handle",
+            "read_f16_pair",
+            T.tvm_access_ptr(T.type_annotation(T.float16), A.data, 12, 2, 1),
+        )
+
+    transformed_in = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": in_bounds_narrow_ptr}))
+    assert not collect_nodes(transformed_in["main"].body, tvm.tirx.IfThenElse)
+
+    @T.prim_func
+    def oob_wide_cp_async(A: T.Tensor((4,), T.float16)):
+        A_shared = T.alloc_buffer((8,), dtype=T.float16, scope="shared")
+        T.ptx_cp_async(
+            T.tvm_access_ptr(T.type_annotation(T.float32), A_shared.data, 0, 4, 2),
+            T.tvm_access_ptr(T.type_annotation(T.float32), A.data, 0, 1, 1),
+            4,
+        )
+        T.ptx_commit_group()
+        T.ptx_wait_group(0)
+
+    transformed_cp = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": oob_wide_cp_async}))
+    cp_calls = collect_calls(transformed_cp["main"].body, op="tl.ptx_cp_async")
+    assert len(cp_calls) == 1 and len(cp_calls[0].args) == 4
+    assert bool(tvm.arith.Analyzer().simplify(cp_calls[0].args[3])) is False
+
+
+def test_cp_async_nonzero_safe_value_strided_destination_fills_physical_span():
+    @T.prim_func
+    def scalar_strided_dst(A: T.Tensor((16,), T.float32)):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float32(3)}})
+            A_shared = T.sblock_alloc_buffer((8,), dtype=T.float32, strides=(2,), scope="shared")
+            T.ptx_cp_async(
+                T.access_ptr(A_shared[0], "w", 4),
+                T.access_ptr(A[14], "r", 4),
+                4,
+            )
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    mod_scalar = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": scalar_strided_dst}))
+    mod_scalar = tl.transform.LowerOpaqueBlock()(mod_scalar)
+    mod_scalar = tl.transform.FlattenBuffer()(mod_scalar)
+    mod_scalar = tvm.tirx.transform.Simplify()(mod_scalar)
+    stores_scalar = collect_nodes(mod_scalar["main"].body, tvm.tirx.BufferStore)
+    assert len(stores_scalar) == 1
+    assert isinstance(stores_scalar[0].indices[0], tvm.tirx.Ramp)
+    assert int(stores_scalar[0].indices[0].base.value) == 0
+    assert int(stores_scalar[0].indices[0].stride.value) == 1
+    assert int(stores_scalar[0].indices[0].lanes) == 4
+
+    @T.prim_func
+    def vector_strided_dst(A: T.Tensor((8,), "float16x2")):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.Broadcast(T.float16(3), 2)}})
+            A_shared = T.sblock_alloc_buffer((8,), dtype="float16x2", strides=(2,), scope="shared")
+            T.ptx_cp_async(
+                T.access_ptr(A_shared[0], "w", 2),
+                T.access_ptr(A[7], "r", 2),
+                2,
+            )
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    mod_vec = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": vector_strided_dst}))
+    mod_vec = tl.transform.LowerOpaqueBlock()(mod_vec)
+    mod_vec = tl.transform.FlattenBuffer()(mod_vec)
+    stores_vec = collect_nodes(mod_vec["main"].body, tvm.tirx.BufferStore)
+    assert len(stores_vec) == 2
+    assert [int(s.indices[0].value) for s in stores_vec] == [0, 1]
+
+
+def test_cp_async_nonzero_safe_value_preserves_explicit_false_predicate_zero_fill():
+    @T.prim_func
+    def main(A: T.Tensor((16,), T.float16), flag: T.int32):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float16(3)}})
+            A_shared = T.sblock_alloc_buffer((16,), dtype=T.float16, scope="shared")
+            for i in T.serial(4):
+                T.ptx_cp_async(
+                    T.access_ptr(A_shared[i * 4], "w", 4),
+                    T.access_ptr(A[i * 4 + 6], "r", 4),
+                    4,
+                    flag != 0,
+                )
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    @T.prim_func
+    def expected(A: T.Tensor((16,), T.float16), flag: T.int32):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float16(3)}})
+            A_shared = T.sblock_alloc_buffer((16,), dtype=T.float16, scope="shared")
+            for i in T.serial(4):
+                if i < 2:
+                    T.ptx_cp_async(
+                        T.access_ptr(A_shared[i * 4], "w", 4),
+                        T.access_ptr(A[i * 4 + 6], "r", 4),
+                        4,
+                        flag != 0,
+                    )
+                else:
+                    A_shared[i * 4 : i * 4 + 4] = T.Broadcast(
+                        T.if_then_else(flag != 0, T.float16(3), T.float16(0)),
+                        4,
+                    )
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    transformed = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": main}))
+    tvm.ir.assert_structural_equal(
+        transformed["main"].with_attr("global_symbol", "main"),
+        expected.with_attr("global_symbol", "main"),
+    )
 
 
 if __name__ == "__main__":

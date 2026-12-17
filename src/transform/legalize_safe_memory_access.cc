@@ -65,6 +65,227 @@ PrimExpr EffectiveAccessExtent(const PrimExpr &extent, int min_elements) {
   return tirx::Max(extent, make_const(extent.dtype(), min_elements));
 }
 
+DataType SelectIndexDType(const Array<PrimExpr> &indices,
+                          const Array<PrimExpr> &shape,
+                          const PrimExpr &extent) {
+  auto needs_i64 = [](DataType dt) {
+    DataType elem = dt.element_of();
+    return elem.bits() > 32 || (elem.is_uint() && elem.bits() == 32);
+  };
+  for (const PrimExpr &idx : indices) {
+    if (needs_i64(idx.dtype())) {
+      return DataType::Int(64);
+    }
+  }
+  for (const PrimExpr &dim : shape) {
+    if (needs_i64(dim.dtype())) {
+      return DataType::Int(64);
+    }
+  }
+  if (needs_i64(extent.dtype())) {
+    return DataType::Int(64);
+  }
+  return DataType::Int(32);
+}
+
+PrimExpr BaseIndexForPhysicalOffset(const PrimExpr &index) {
+  if (const auto *ramp = index.as<RampNode>()) {
+    return ramp->base;
+  }
+  if (const auto *broadcast = index.as<BroadcastNode>()) {
+    return broadcast->value;
+  }
+  return index;
+}
+
+PrimExpr ComputePhysicalLinearOffset(arith::Analyzer *analyzer,
+                                     const Buffer &buffer,
+                                     const Array<PrimExpr> &indices) {
+  size_t ndim = buffer->shape.size();
+  ICHECK_EQ(indices.size(), ndim)
+      << "Expected " << ndim << " indices for buffer " << buffer->name
+      << ", got " << indices.size();
+  PrimExpr base_elem_off = buffer->elem_offset.defined()
+                               ? buffer->elem_offset
+                               : IntImm(DataType::Int(32), 0);
+  DataType idx_dtype = SelectIndexDType(indices, buffer->shape, base_elem_off);
+  if (!buffer->strides.empty()) {
+    DataType stride_dt =
+        SelectIndexDType(buffer->strides, buffer->shape, base_elem_off);
+    if (stride_dt.bits() > idx_dtype.bits()) {
+      idx_dtype = stride_dt;
+    }
+  }
+  auto to_idx = [&](const PrimExpr &e) {
+    PrimExpr scalar = BaseIndexForPhysicalOffset(e);
+    return scalar.dtype() == idx_dtype ? scalar : Cast(idx_dtype, scalar);
+  };
+
+  std::vector<PrimExpr> row_strides(ndim, make_const(idx_dtype, 1));
+  for (size_t rev = ndim; rev > 1; --rev) {
+    size_t d = rev - 2;
+    row_strides[d] = row_strides[d + 1] * to_idx(buffer->shape[d + 1]);
+  }
+
+  PrimExpr offset = to_idx(base_elem_off);
+  bool has_explicit_strides =
+      !buffer->strides.empty() && buffer->strides.size() == ndim;
+  for (size_t d = 0; d < ndim; ++d) {
+    PrimExpr stride =
+        has_explicit_strides ? to_idx(buffer->strides[d]) : row_strides[d];
+    offset = offset + to_idx(indices[d]) * stride;
+  }
+  return analyzer->Simplify(offset);
+}
+
+Buffer MakePhysicalFlatBuffer(arith::Analyzer *analyzer,
+                              const Buffer &orig_buffer,
+                              bool zero_elem_offset) {
+  Buffer flat = orig_buffer.GetFlattenedBuffer();
+  PrimExpr elem_off = orig_buffer->elem_offset.defined()
+                          ? orig_buffer->elem_offset
+                          : make_const(flat->DefaultIndexType(), 0);
+  DataType idx_dtype =
+      SelectIndexDType(orig_buffer->strides, orig_buffer->shape, elem_off);
+  auto to_idx = [&](const PrimExpr &e) {
+    return e.dtype() == idx_dtype ? e : Cast(idx_dtype, e);
+  };
+
+  PrimExpr flat_extent;
+  if (orig_buffer->strides.empty()) {
+    flat_extent = make_const(idx_dtype, 1);
+    for (const PrimExpr &dim : orig_buffer->shape) {
+      flat_extent = flat_extent * to_idx(dim);
+    }
+  } else {
+    flat_extent = make_const(idx_dtype, 1);
+    for (const PrimExpr &dim : flat->shape) {
+      flat_extent = flat_extent * to_idx(dim);
+    }
+    if (orig_buffer->strides.size() == orig_buffer->shape.size()) {
+      bool all_positive_const_dims = !orig_buffer->shape.empty();
+      for (const PrimExpr &dim : orig_buffer->shape) {
+        const int64_t *imm = as_const_int(dim);
+        if (!imm || *imm <= 0) {
+          all_positive_const_dims = false;
+          break;
+        }
+      }
+      if (all_positive_const_dims) {
+        PrimExpr one = make_const(idx_dtype, 1);
+        PrimExpr zero = make_const(idx_dtype, 0);
+        PrimExpr max_offset = one;
+        for (size_t d = 0; d < orig_buffer->shape.size(); ++d) {
+          PrimExpr extent_m1 = to_idx(orig_buffer->shape[d]) - one;
+          PrimExpr pos_stride =
+              tirx::Max(zero, to_idx(orig_buffer->strides[d]));
+          max_offset = max_offset + extent_m1 * pos_stride;
+        }
+        flat_extent = tirx::Max(flat_extent, max_offset);
+      }
+    }
+  }
+  if (zero_elem_offset && !is_zero(elem_off)) {
+    flat_extent =
+        flat_extent + tirx::Max(make_const(idx_dtype, 0), to_idx(elem_off));
+  }
+  flat_extent = analyzer->Simplify(flat_extent);
+
+  auto *writer = flat.CopyOnWrite();
+  writer->shape = {flat_extent};
+  writer->strides = {};
+  writer->axis_separators = {};
+  if (zero_elem_offset) {
+    writer->elem_offset = make_const(flat->DefaultIndexType(), 0);
+  }
+  return flat;
+}
+
+struct ResolvedBufferSpan {
+  Buffer buffer;
+  Array<PrimExpr> indices;
+  PrimExpr extent;
+};
+
+ResolvedBufferSpan ResolveTvmAccessPtrSpan(
+    arith::Analyzer *analyzer, const Buffer &orig_buffer, DataType ptr_dtype,
+    const PrimExpr &raw_offset, const PrimExpr &raw_extent,
+    int min_ptr_elements = 1,
+    const Optional<PrimExpr> &min_ptr_elems_expr = std::nullopt,
+    const Optional<PrimExpr> &min_bytes_expr = std::nullopt) {
+  Buffer flat = MakePhysicalFlatBuffer(analyzer, orig_buffer,
+                                       /*zero_elem_offset=*/false);
+  PrimExpr eff_ptr_extent = EffectiveAccessExtent(raw_extent, min_ptr_elements);
+  if (min_ptr_elems_expr.defined()) {
+    DataType ext_dt =
+        SelectIndexDType({eff_ptr_extent}, {}, min_ptr_elems_expr.value());
+    auto to_ext = [&](const PrimExpr &e) {
+      return e.dtype() == ext_dt ? e : Cast(ext_dt, e);
+    };
+    eff_ptr_extent = analyzer->Simplify(
+        tirx::Max(to_ext(eff_ptr_extent), to_ext(min_ptr_elems_expr.value())));
+  }
+
+  int ptr_bits = ptr_dtype.bits() * ptr_dtype.lanes();
+  int buf_bits = flat->dtype.bits() * flat->dtype.lanes();
+  PrimExpr offset = raw_offset;
+  PrimExpr extent = eff_ptr_extent;
+
+  if (ptr_bits > 0 && buf_bits > 0) {
+    const int64_t *const_bytes = min_bytes_expr.defined()
+                                     ? as_const_int(min_bytes_expr.value())
+                                     : nullptr;
+    bool simple_same_width =
+        ptr_bits == buf_bits &&
+        (!min_bytes_expr.defined() ||
+         (const_bytes != nullptr && (*const_bytes * 8) % buf_bits == 0));
+    if (simple_same_width) {
+      if (const_bytes != nullptr && *const_bytes > 0) {
+        int min_buf_elems = static_cast<int>((*const_bytes * 8) / buf_bits);
+        extent = EffectiveAccessExtent(extent, min_buf_elems);
+      }
+    } else {
+      PrimExpr extra =
+          min_bytes_expr.defined() ? min_bytes_expr.value() : eff_ptr_extent;
+      DataType calc_dtype =
+          SelectIndexDType({raw_offset, eff_ptr_extent}, flat->shape, extra);
+      auto to_calc = [&](const PrimExpr &e) {
+        return e.dtype() == calc_dtype ? e : Cast(calc_dtype, e);
+      };
+      PrimExpr off = to_calc(raw_offset);
+      PrimExpr ext = to_calc(eff_ptr_extent);
+      PrimExpr one = make_const(calc_dtype, 1);
+      PrimExpr ptr_bits_expr = make_const(calc_dtype, ptr_bits);
+      PrimExpr buf_bits_expr = make_const(calc_dtype, buf_bits);
+      PrimExpr transfer_bits = tirx::Max(one, ext) * ptr_bits_expr;
+      if (min_bytes_expr.defined()) {
+        transfer_bits =
+            tirx::Max(transfer_bits, to_calc(min_bytes_expr.value()) *
+                                         make_const(calc_dtype, 8));
+      }
+      PrimExpr start_elem =
+          analyzer->Simplify(floordiv(off * ptr_bits_expr, buf_bits_expr));
+      PrimExpr end_elem = analyzer->Simplify(
+          floordiv(off * ptr_bits_expr + transfer_bits - one, buf_bits_expr));
+      offset = start_elem;
+      extent = analyzer->Simplify(tirx::Max(one, end_elem - start_elem + one));
+    }
+  }
+
+  if (flat->elem_offset.defined() && !is_zero(flat->elem_offset)) {
+    DataType idx_dtype =
+        SelectIndexDType({offset, flat->elem_offset}, flat->shape, extent);
+    auto to_idx = [&](const PrimExpr &e) {
+      return e.dtype() == idx_dtype ? e : Cast(idx_dtype, e);
+    };
+    offset = analyzer->Simplify(to_idx(offset) - to_idx(flat->elem_offset));
+    auto *writer = flat.CopyOnWrite();
+    writer->elem_offset = make_const(flat->DefaultIndexType(), 0);
+  }
+
+  return {flat, {offset}, extent};
+}
+
 // Extract a scalar lane from vector expressions used in bounds predicates.
 // This intentionally expands Ramp/Broadcast/Shuffle by structure instead of
 // using Shuffle::ExtractElement, because the arithmetic prover handles the
@@ -191,14 +412,15 @@ struct SafeMemChecker : public StmtExprVisitor {
       if (const auto *var = op->args[1].as<VarNode>()) {
         Var buffer_data = Downcast<Var>(op->args[1]);
         if (buffer_data_to_buffer_->count(buffer_data)) {
-          Buffer flat =
-              (*buffer_data_to_buffer_)[buffer_data].GetFlattenedBuffer();
+          Buffer orig = (*buffer_data_to_buffer_)[buffer_data];
           int rw_mask = GetConstAccessMask(op->args[4]);
-          PrimExpr extent =
-              EffectiveAccessExtent(op->args[3], current_min_extent_);
-          CheckAccessPtrIndices(flat, {op->args[2]}, extent,
+          ResolvedBufferSpan span = ResolveTvmAccessPtrSpan(
+              analyzer_, orig, op->args[0].dtype(), op->args[2], op->args[3],
+              current_min_extent_);
+          CheckAccessPtrIndices(span.buffer, span.indices, span.extent,
                                 /*is_load=*/(rw_mask & kAccessRead) != 0,
-                                !disableOOBWarning && !IsGlobalBuffer(flat));
+                                !disableOOBWarning &&
+                                    !IsGlobalBuffer(span.buffer));
         }
       }
       if (recursively_collect_conds_) {
@@ -435,23 +657,25 @@ struct SafeMemChecker : public StmtExprVisitor {
     }
 
     auto cast_to = [](const PrimExpr &expr, DataType dtype) {
-      return expr.dtype() == dtype ? expr : Cast(dtype, expr);
+      PrimExpr scalar = BaseIndexForPhysicalOffset(expr);
+      return scalar.dtype() == dtype ? scalar : Cast(dtype, scalar);
     };
 
+    DataType idx_dtype = SelectIndexDType(indices, buffer->shape, extent);
+    PrimExpr ext = cast_to(extent, idx_dtype);
+    PrimExpr one = make_const(idx_dtype, 1);
+    bool ext_positive = false;
+    try {
+      ext_positive =
+          analyzer_->CanProve(ext >= one, arith::ProofStrength::kSymbolicBound);
+    } catch (const std::exception &) {
+      ext_positive = false;
+    }
+
     if (indices.size() == 1) {
-      PrimExpr base = indices[0];
-      DataType idx_dtype = base.dtype();
+      PrimExpr base = cast_to(indices[0], idx_dtype);
       PrimExpr shape_dim = cast_to(buffer->shape[0], idx_dtype);
-      PrimExpr ext = cast_to(extent, idx_dtype);
-      PrimExpr one = make_const(idx_dtype, 1);
       PrimExpr end_index = base + ext - one;
-      bool ext_positive = false;
-      try {
-        ext_positive = analyzer_->CanProve(
-            ext >= one, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &) {
-        ext_positive = false;
-      }
       if (!ext_positive) {
         CheckUpperBoundExpr(buffer, base, shape_dim, throw_warning);
       }
@@ -462,36 +686,27 @@ struct SafeMemChecker : public StmtExprVisitor {
 
     for (size_t i = 0; i + 1 < indices.size(); ++i) {
       PrimExpr index = indices[i];
-      if (IsConstantIndexExpr(index)) {
-        continue;
+      if (!IsConstantIndexExpr(index)) {
+        CheckUpperBoundExpr(buffer, cast_to(index, idx_dtype),
+                            cast_to(buffer->shape[i], idx_dtype),
+                            throw_warning);
       }
-      CheckUpperBoundExpr(buffer, index, buffer->shape[i], throw_warning);
-      CheckLowerBoundExpr(buffer, index, throw_warning);
+      CheckLowerBoundExpr(buffer, cast_to(index, idx_dtype), throw_warning);
     }
 
-    PrimExpr last_idx = indices[indices.size() - 1];
-    DataType idx_dtype = last_idx.dtype();
+    PrimExpr last_idx = cast_to(indices[indices.size() - 1], idx_dtype);
     PrimExpr last_shape = cast_to(buffer->shape[indices.size() - 1], idx_dtype);
-    PrimExpr ext = cast_to(extent, idx_dtype);
-    PrimExpr one = make_const(idx_dtype, 1);
-    bool fits_in_single_row = !HasDenseRowMajorStrides(buffer);
-    if (!fits_in_single_row) {
-      try {
-        fits_in_single_row = analyzer_->CanProve(
-            ext <= last_shape, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &) {
-        fits_in_single_row = false;
+    if (!HasDenseRowMajorStrides(buffer)) {
+      if (!ext_positive) {
+        CheckUpperBoundExpr(buffer, last_idx, last_shape, throw_warning);
       }
-    }
-
-    if (fits_in_single_row) {
       CheckUpperBoundExpr(buffer, last_idx + ext - one, last_shape,
                           throw_warning);
       CheckLowerBoundExpr(buffer, last_idx, throw_warning);
       return;
     }
 
-    if (!IsConstantIndexExpr(last_idx)) {
+    if (!IsConstantIndexExpr(indices[indices.size() - 1])) {
       CheckUpperBoundExpr(buffer, last_idx, last_shape, throw_warning);
     }
     CheckLowerBoundExpr(buffer, last_idx, throw_warning);
@@ -558,9 +773,11 @@ public:
 private:
   struct AccessPtrInfo {
     BufferLoad base_load;
-    PrimExpr extent;
+    PrimExpr raw_offset;
+    PrimExpr raw_extent;
     PrimExpr rw_mask;
     DataType ptr_dtype;
+    bool is_tvm_access_ptr{false};
   };
 
   // Constructor initializing the base class with the analyzer
@@ -734,9 +951,11 @@ private:
       BufferLoad load = Downcast<BufferLoad>(ptr_call->args[0]);
       return AccessPtrInfo{
           load,
+          PrimExpr(),
           ptr_call->args[1],
           ptr_call->args[2],
           load->buffer->dtype,
+          /*is_tvm_access_ptr=*/false,
       };
     }
 
@@ -750,36 +969,68 @@ private:
       ICHECK(buffer_data_to_buffer_.count(buffer_data))
           << "Buffer data var " << buffer_data
           << " is not registered in buffer_data_to_buffer_.";
-      Buffer flat = buffer_data_to_buffer_[buffer_data].GetFlattenedBuffer();
+      Buffer orig = buffer_data_to_buffer_[buffer_data];
       DataType ptr_dtype = ptr_call->args[0].dtype();
-      PrimExpr offset = ptr_call->args[2];
-      PrimExpr extent = ptr_call->args[3];
-      int ptr_bits = ptr_dtype.bits() * ptr_dtype.lanes();
-      int buf_bits = flat->dtype.bits() * flat->dtype.lanes();
-      if (ptr_bits > 0 && buf_bits > 0 && ptr_bits != buf_bits) {
-        DataType idx_dtype = offset.dtype();
-        PrimExpr ext_idx =
-            extent.dtype() == idx_dtype ? extent : Cast(idx_dtype, extent);
-        PrimExpr ptr_bits_expr = make_const(idx_dtype, ptr_bits);
-        PrimExpr buf_bits_expr = make_const(idx_dtype, buf_bits);
-        PrimExpr one = make_const(idx_dtype, 1);
-        PrimExpr start_elem = analyzer_->Simplify(
-            floordiv(offset * ptr_bits_expr, buf_bits_expr));
-        PrimExpr end_elem = analyzer_->Simplify(
-            floordiv((offset + ext_idx) * ptr_bits_expr - one, buf_bits_expr));
-        offset = start_elem;
-        extent =
-            analyzer_->Simplify(tirx::Max(one, end_elem - start_elem + one));
-      }
+      ResolvedBufferSpan span = ResolveTvmAccessPtrSpan(
+          analyzer_, orig, ptr_dtype, ptr_call->args[2], ptr_call->args[3]);
       return AccessPtrInfo{
-          BufferLoad(flat, Array<PrimExpr>{offset}),
-          extent,
+          BufferLoad(span.buffer, span.indices),
+          ptr_call->args[2],
+          ptr_call->args[3],
           ptr_call->args[4],
           ptr_dtype,
+          /*is_tvm_access_ptr=*/true,
       };
     }
 
     return std::nullopt;
+  }
+
+  ResolvedBufferSpan ResolveAccessPtrSpan(
+      const AccessPtrInfo &info, int min_ptr_elements = 1,
+      const Optional<PrimExpr> &min_ptr_elems_expr = std::nullopt,
+      const Optional<PrimExpr> &min_bytes_expr = std::nullopt) {
+    if (info.is_tvm_access_ptr) {
+      Buffer orig = buffer_data_to_buffer_[info.base_load->buffer->data];
+      return ResolveTvmAccessPtrSpan(
+          analyzer_, orig, info.ptr_dtype, info.raw_offset, info.raw_extent,
+          min_ptr_elements, min_ptr_elems_expr, min_bytes_expr);
+    }
+
+    PrimExpr extent = EffectiveAccessExtent(info.raw_extent, min_ptr_elements);
+    if (min_ptr_elems_expr.defined()) {
+      DataType ext_dt =
+          SelectIndexDType({extent}, {}, min_ptr_elems_expr.value());
+      auto to_ext = [&](const PrimExpr &e) {
+        return e.dtype() == ext_dt ? e : Cast(ext_dt, e);
+      };
+      extent = analyzer_->Simplify(
+          tirx::Max(to_ext(extent), to_ext(min_ptr_elems_expr.value())));
+    }
+    if (min_bytes_expr.defined()) {
+      int buf_bits = info.base_load->buffer->dtype.bits() *
+                     info.base_load->buffer->dtype.lanes();
+      if (buf_bits > 0) {
+        if (const int64_t *num_bytes = as_const_int(min_bytes_expr.value());
+            num_bytes && *num_bytes > 0) {
+          int min_buf_elems =
+              static_cast<int>((*num_bytes * 8 + buf_bits - 1) / buf_bits);
+          extent = EffectiveAccessExtent(extent, min_buf_elems);
+        } else {
+          DataType ext_dt =
+              SelectIndexDType({extent}, {}, min_bytes_expr.value());
+          auto to_ext = [&](const PrimExpr &e) {
+            return e.dtype() == ext_dt ? e : Cast(ext_dt, e);
+          };
+          PrimExpr req_elems =
+              floordiv(to_ext(min_bytes_expr.value()) * make_const(ext_dt, 8) +
+                           make_const(ext_dt, buf_bits - 1),
+                       make_const(ext_dt, buf_bits));
+          extent = analyzer_->Simplify(tirx::Max(to_ext(extent), req_elems));
+        }
+      }
+    }
+    return {info.base_load->buffer, info.base_load->indices, extent};
   }
 
   AccessPtrInfo GetRequiredAccessPtrInfo(const PrimExpr &expr,
@@ -802,10 +1053,9 @@ private:
     SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false,
                            &buffer_data_to_buffer_);
     bool is_load = (GetConstAccessMask(info->rw_mask) & kAccessRead) != 0;
-    PrimExpr extent = EffectiveAccessExtent(info->extent, min_elements);
-    checker.CheckAccessPtrIndices(info->base_load->buffer,
-                                  info->base_load->indices, extent, is_load,
-                                  /*throw_warning=*/false);
+    ResolvedBufferSpan span = ResolveAccessPtrSpan(info.value(), min_elements);
+    checker.CheckAccessPtrIndices(span.buffer, span.indices, span.extent,
+                                  is_load, /*throw_warning=*/false);
     return checker.GetConditions();
   }
 
@@ -838,27 +1088,19 @@ private:
       return conditions;
     }
 
-    PrimExpr extent = src_info.extent;
+    Optional<PrimExpr> min_ptr_elems = std::nullopt;
+    Optional<PrimExpr> min_bytes = std::nullopt;
     if (call->op.same_as(tl::ptx_cp_async())) {
-      if (const int64_t *num_elems = as_const_int(call->args[2])) {
-        if (*num_elems > 1) {
-          extent = EffectiveAccessExtent(extent, static_cast<int>(*num_elems));
-        }
-      }
+      min_ptr_elems = call->args[2];
     } else if (call->op.same_as(builtin::ptx_cp_async())) {
-      int elem_bytes = src_info.base_load->buffer->dtype.bytes() *
-                       src_info.base_load->buffer->dtype.lanes();
-      if (const int64_t *num_bytes = as_const_int(call->args[2]);
-          num_bytes && elem_bytes > 0 && (*num_bytes / elem_bytes) > 1) {
-        extent = EffectiveAccessExtent(
-            extent, static_cast<int>(*num_bytes / elem_bytes));
-      }
+      min_bytes = call->args[2];
     }
+    ResolvedBufferSpan span = ResolveAccessPtrSpan(
+        src_info, /*min_ptr_elements=*/1, min_ptr_elems, min_bytes);
 
     SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false,
                            &buffer_data_to_buffer_);
-    checker.CheckAccessPtrIndices(src_info.base_load->buffer,
-                                  src_info.base_load->indices, extent,
+    checker.CheckAccessPtrIndices(span.buffer, span.indices, span.extent,
                                   /*is_load=*/true, /*throw_warning=*/false);
     return checker.GetConditions();
   }
@@ -938,108 +1180,160 @@ private:
     return Optional<PrimExpr>();
   }
 
+  bool HasUnitInnermostStride(const Buffer &buffer) {
+    if (buffer->strides.empty()) {
+      return true;
+    }
+    PrimExpr inner = buffer->strides[buffer->strides.size() - 1];
+    if (!inner.dtype().is_int() && !inner.dtype().is_uint()) {
+      return false;
+    }
+    try {
+      return analyzer_->CanProveEqual(inner, make_const(inner.dtype(), 1));
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+
   int64_t GetCPAsyncDstElements(const Call &call,
                                 const AccessPtrInfo &dst_info) {
     DataType dst_dtype = dst_info.base_load->buffer->dtype;
     int dst_elem_bits = dst_dtype.bits() * dst_dtype.lanes();
+    int ptr_bits = dst_info.ptr_dtype.bits() * dst_info.ptr_dtype.lanes();
     if (call->op.same_as(tl::ptx_cp_async())) {
       if (const int64_t *num_elems = as_const_int(call->args[2]);
           num_elems && *num_elems > 0) {
-        int ptr_bits = dst_info.ptr_dtype.bits() * dst_info.ptr_dtype.lanes();
-        if (ptr_bits > 0 && dst_elem_bits > 0 &&
-            (*num_elems * ptr_bits) % dst_elem_bits == 0) {
-          return (*num_elems * ptr_bits) / dst_elem_bits;
+        if (ptr_bits > 0 && dst_elem_bits > 0) {
+          return std::max<int64_t>(1, (*num_elems * ptr_bits) / dst_elem_bits);
         }
         return *num_elems;
       }
     } else if (call->op.same_as(builtin::ptx_cp_async())) {
       if (const int64_t *num_bytes = as_const_int(call->args[2]);
-          num_bytes && *num_bytes > 0 && dst_elem_bits > 0 &&
-          (*num_bytes * 8) % dst_elem_bits == 0) {
-        return (*num_bytes * 8) / dst_elem_bits;
+          num_bytes && *num_bytes > 0 && dst_elem_bits > 0) {
+        return std::max<int64_t>(1, (*num_bytes * 8) / dst_elem_bits);
       }
     }
-    if (const int64_t *ext = as_const_int(dst_info.extent); ext && *ext > 0) {
+    if (const int64_t *ext = as_const_int(dst_info.raw_extent);
+        ext && *ext > 0) {
+      if (ptr_bits > 0 && dst_elem_bits > 0) {
+        return std::max<int64_t>(1, (*ext * ptr_bits) / dst_elem_bits);
+      }
       return *ext;
     }
     return 1;
   }
 
   Stmt MakeCPAsyncFallbackStore(const AccessPtrInfo &dst_info,
-                                const PrimExpr &safe_value, int64_t dst_elems,
+                                const PrimExpr &fill_value, int64_t dst_elems,
                                 const Span &span) {
     Buffer dst_buffer = dst_info.base_load->buffer;
     Array<PrimExpr> dst_indices = dst_info.base_load->indices;
-    if (dst_elems <= 1 || dst_indices.empty()) {
-      return BufferStore(dst_buffer, safe_value, dst_indices,
+    if (!dst_info.is_tvm_access_ptr &&
+        (dst_elems <= 1 || dst_indices.empty())) {
+      return BufferStore(dst_buffer, fill_value, dst_indices,
                          /*predicate=*/std::nullopt, span);
     }
 
-    size_t last_dim = dst_indices.size() - 1;
-    PrimExpr last_idx = dst_indices[last_dim];
-    DataType idx_dtype = last_idx.dtype();
-    bool crosses_dense_row = false;
-    if (dst_indices.size() > 1 &&
+    bool can_index_last_axis = false;
+    if (!dst_info.is_tvm_access_ptr && !dst_indices.empty() &&
+        dst_buffer->axis_separators.empty() &&
         dst_buffer->shape.size() == dst_indices.size() &&
-        SafeMemChecker(analyzer_, /*recursively_collect_conds=*/false)
-            .HasDenseRowMajorStrides(dst_buffer)) {
-      PrimExpr last_shape = dst_buffer->shape[last_dim].dtype() == idx_dtype
-                                ? dst_buffer->shape[last_dim]
-                                : Cast(idx_dtype, dst_buffer->shape[last_dim]);
-      PrimExpr end_idx =
-          last_idx + make_const(idx_dtype, static_cast<int>(dst_elems));
-      try {
-        crosses_dense_row = !analyzer_->CanProve(
-            end_idx <= last_shape, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &) {
-        crosses_dense_row = true;
+        HasUnitInnermostStride(dst_buffer)) {
+      if (dst_indices.size() == 1) {
+        can_index_last_axis = true;
+      } else {
+        size_t last_dim = dst_indices.size() - 1;
+        PrimExpr last_idx = dst_indices[last_dim];
+        DataType idx_dtype = SelectIndexDType(
+            {last_idx}, {dst_buffer->shape[last_dim]},
+            IntImm(DataType::Int(32), static_cast<int>(dst_elems)));
+        auto to_idx = [&](const PrimExpr &e) {
+          return e.dtype() == idx_dtype ? e : Cast(idx_dtype, e);
+        };
+        PrimExpr end_idx = to_idx(last_idx) +
+                           make_const(idx_dtype, static_cast<int>(dst_elems));
+        try {
+          can_index_last_axis = analyzer_->CanProve(
+              end_idx <= to_idx(dst_buffer->shape[last_dim]),
+              arith::ProofStrength::kSymbolicBound);
+        } catch (const std::exception &) {
+          can_index_last_axis = false;
+        }
       }
     }
 
-    if (!crosses_dense_row && dst_buffer->dtype.is_scalar()) {
-      Array<PrimExpr> vec_indices = dst_indices;
-      vec_indices.Set(last_dim, Ramp(last_idx, make_const(idx_dtype, 1),
-                                     static_cast<int>(dst_elems)));
-      return BufferStore(dst_buffer,
-                         Broadcast(safe_value, static_cast<int>(dst_elems)),
-                         vec_indices, /*predicate=*/std::nullopt, span);
-    }
+    if (can_index_last_axis) {
+      size_t last_dim = dst_indices.size() - 1;
+      PrimExpr last_idx = dst_indices[last_dim];
+      DataType idx_dtype = last_idx.dtype().element_of();
+      if (dst_buffer->dtype.is_scalar()) {
+        Array<PrimExpr> vec_indices = dst_indices;
+        vec_indices.Set(last_dim, Ramp(last_idx, make_const(idx_dtype, 1),
+                                       static_cast<int>(dst_elems)));
+        return BufferStore(dst_buffer,
+                           Broadcast(fill_value, static_cast<int>(dst_elems)),
+                           vec_indices, /*predicate=*/std::nullopt, span);
+      }
 
-    Array<Stmt> stores;
-    if (!crosses_dense_row) {
+      Array<Stmt> stores;
       for (int64_t k = 0; k < dst_elems; ++k) {
         Array<PrimExpr> elem_indices = dst_indices;
         elem_indices.Set(
             last_dim, analyzer_->Simplify(last_idx + make_const(idx_dtype, k)));
-        stores.push_back(BufferStore(dst_buffer, safe_value, elem_indices,
+        stores.push_back(BufferStore(dst_buffer, fill_value, elem_indices,
                                      /*predicate=*/std::nullopt, span));
       }
       return SeqStmt(stores, span);
     }
 
-    auto cast_idx = [&](const PrimExpr &expr) {
-      return expr.dtype() == idx_dtype ? expr : Cast(idx_dtype, expr);
-    };
-    size_t ndim = dst_indices.size();
-    std::vector<PrimExpr> row_strides(ndim, make_const(idx_dtype, 1));
-    for (size_t rev = ndim; rev > 1; --rev) {
-      size_t d = rev - 2;
-      row_strides[d] = row_strides[d + 1] * cast_idx(dst_buffer->shape[d + 1]);
-    }
-    PrimExpr linear_base = make_const(idx_dtype, 0);
-    for (size_t d = 0; d < ndim; ++d) {
-      linear_base = linear_base + cast_idx(dst_indices[d]) * row_strides[d];
-    }
-    for (int64_t k = 0; k < dst_elems; ++k) {
-      PrimExpr rem =
-          analyzer_->Simplify(linear_base + make_const(idx_dtype, k));
-      Array<PrimExpr> coords;
-      for (size_t d = 0; d < ndim; ++d) {
-        coords.push_back(analyzer_->Simplify(floordiv(rem, row_strides[d])));
-        rem = analyzer_->Simplify(floormod(rem, row_strides[d]));
+    Buffer orig_dst = dst_info.is_tvm_access_ptr &&
+                              buffer_data_to_buffer_.count(dst_buffer->data)
+                          ? buffer_data_to_buffer_[dst_buffer->data]
+                          : dst_buffer;
+    Buffer flat_dst = MakePhysicalFlatBuffer(analyzer_, orig_dst,
+                                             /*zero_elem_offset=*/true);
+    PrimExpr phys_base;
+    if (dst_info.is_tvm_access_ptr) {
+      int ptr_bits = dst_info.ptr_dtype.bits() * dst_info.ptr_dtype.lanes();
+      int buf_bits = flat_dst->dtype.bits() * flat_dst->dtype.lanes();
+      if (ptr_bits > 0 && buf_bits > 0 && ptr_bits != buf_bits) {
+        DataType calc_dt =
+            SelectIndexDType({dst_info.raw_offset}, flat_dst->shape,
+                             IntImm(DataType::Int(32), 1));
+        PrimExpr off = dst_info.raw_offset.dtype() == calc_dt
+                           ? dst_info.raw_offset
+                           : Cast(calc_dt, dst_info.raw_offset);
+        phys_base =
+            analyzer_->Simplify(floordiv(off * make_const(calc_dt, ptr_bits),
+                                         make_const(calc_dt, buf_bits)));
+      } else {
+        phys_base = analyzer_->Simplify(dst_info.raw_offset);
       }
-      stores.push_back(BufferStore(dst_buffer, safe_value, coords,
-                                   /*predicate=*/std::nullopt, span));
+    } else {
+      phys_base =
+          ComputePhysicalLinearOffset(analyzer_, dst_buffer, dst_indices);
+    }
+
+    DataType phys_dtype = phys_base.dtype().element_of();
+    if (dst_elems <= 1) {
+      return BufferStore(flat_dst, fill_value, {phys_base},
+                         /*predicate=*/std::nullopt, span);
+    }
+    if (flat_dst->dtype.is_scalar()) {
+      return BufferStore(flat_dst,
+                         Broadcast(fill_value, static_cast<int>(dst_elems)),
+                         {Ramp(phys_base, make_const(phys_dtype, 1),
+                               static_cast<int>(dst_elems))},
+                         /*predicate=*/std::nullopt, span);
+    }
+
+    Array<Stmt> stores;
+    for (int64_t k = 0; k < dst_elems; ++k) {
+      stores.push_back(BufferStore(
+          flat_dst, fill_value,
+          {analyzer_->Simplify(phys_base + make_const(phys_dtype, k))},
+          /*predicate=*/std::nullopt, span));
     }
     return SeqStmt(stores, span);
   }
@@ -1061,6 +1355,14 @@ private:
 
     PrimExpr safe_value = GetSafeValue(src_buffer);
     DataType dst_dtype = dst_info.base_load->buffer->dtype;
+    if (safe_value.dtype().lanes() != dst_dtype.lanes()) {
+      ICHECK(safe_value.dtype().is_scalar() &&
+             dst_dtype.is_fixed_length_vector())
+          << "Cannot adapt safe value " << safe_value << " with dtype "
+          << safe_value.dtype() << " to cp.async destination dtype "
+          << dst_dtype;
+      safe_value = Broadcast(safe_value, dst_dtype.lanes());
+    }
     if (safe_value.dtype() != dst_dtype) {
       safe_value = Cast(dst_dtype, safe_value);
     }
@@ -1079,7 +1381,16 @@ private:
     }
 
     int64_t dst_elems = GetCPAsyncDstElements(call, dst_info);
-    Stmt else_case = MakeCPAsyncFallbackStore(dst_info, safe_value, dst_elems,
+    PrimExpr fill_value = safe_value;
+    if (existing_predicate.defined()) {
+      PrimExpr pred = analyzer_->Simplify(existing_predicate.value());
+      if (is_zero(pred)) {
+        fill_value = make_zero(dst_dtype);
+      } else if (!is_one(pred)) {
+        fill_value = if_then_else(pred, safe_value, make_zero(dst_dtype));
+      }
+    }
+    Stmt else_case = MakeCPAsyncFallbackStore(dst_info, fill_value, dst_elems,
                                               evaluate->span);
     return IfThenElse(combined, evaluate, else_case, evaluate->span);
   }
@@ -1128,6 +1439,16 @@ private:
     }
 
     return evaluate;
+  }
+
+  Stmt VisitStmt_(const AllocBufferNode *op) final {
+    buffer_data_to_buffer_.Set(op->buffer->data, op->buffer);
+    return IRMutatorWithAnalyzer::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const DeclBufferNode *op) final {
+    buffer_data_to_buffer_.Set(op->buffer->data, op->buffer);
+    return IRMutatorWithAnalyzer::VisitStmt_(op);
   }
 
   Stmt VisitStmt_(const SBlockNode *op) final {
