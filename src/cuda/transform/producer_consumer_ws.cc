@@ -940,6 +940,37 @@ FindFirstAsyncProducerConsumerRead(const Stmt &producer_stmt,
   return earliest_read;
 }
 
+// `T.tma_copy` only issues a bulk store: the copy keeps reading its shared
+// source until a later `T.tma_store_wait(0)`. Returns how many consumer
+// statements must run before every store of `buffer_data` that is drained by
+// such a wait in this body has finished reading it (0 if there is none).
+static int FindTmaStoreReleasePos(const Var &buffer_data,
+                                  const Array<Stmt> &consumer_compute_stmts) {
+  static const Op &tma_copy_op = Op::Get("tl.tileop.tma_copy");
+  int release_pos = 0;
+  bool store_in_flight = false;
+  for (int ci = 0; ci < static_cast<int>(consumer_compute_stmts.size()); ++ci) {
+    PostOrderVisit(consumer_compute_stmts[ci], [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (call == nullptr) {
+        return;
+      }
+      if (call->op.same_as(tma_copy_op)) {
+        auto tile_op = ParseOperator(ffi::GetRef<Call>(call));
+        const auto *copy = tile_op.as<CopyNode>();
+        if (copy != nullptr && copy->src->data.same_as(buffer_data)) {
+          store_in_flight = true;
+        }
+      } else if (store_in_flight && call->op.same_as(tma_store_wait()) &&
+                 is_zero(call->args[0])) {
+        store_in_flight = false;
+        release_pos = ci + 1;
+      }
+    });
+  }
+  return release_pos;
+}
+
 static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
                                           const Buffer &barrier_buf,
                                           PrimExpr barrier_id) {
@@ -1286,12 +1317,15 @@ private:
             last_access = static_cast<int>(ci);
           }
         }
+        int release_pos = std::max(
+            last_access + 1, FindTmaStoreReleasePos(write_buffer_data.value(),
+                                                    consumer_compute_stmts));
         if (first_read >= 0) {
           wait_insert_pos[access_group_idx] = first_read;
-          arrive_insert_pos[access_group_idx] = last_access + 1;
+          arrive_insert_pos[access_group_idx] = release_pos;
         } else if (last_access >= 0) {
           wait_insert_pos[access_group_idx] = 0;
-          arrive_insert_pos[access_group_idx] = last_access + 1;
+          arrive_insert_pos[access_group_idx] = release_pos;
         }
       }
       ++access_group_idx;
@@ -1447,6 +1481,9 @@ private:
     for (const auto &stmt : non_tma_producer_stmts) {
       for (const Var &buffer_data :
            CollectProducerWriteBuffers(stmt, buffer_data_to_buffer_)) {
+        arrive_insert_pos[0] = std::max(
+            arrive_insert_pos[0],
+            FindTmaStoreReleasePos(buffer_data, consumer_compute_stmts));
         for (int ci = arrive_insert_pos[0];
              ci < static_cast<int>(consumer_compute_stmts.size()); ++ci) {
           if (!moved_compute_stmts[ci] &&

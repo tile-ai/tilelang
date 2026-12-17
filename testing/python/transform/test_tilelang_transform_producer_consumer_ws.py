@@ -992,3 +992,65 @@ def test_tiled_ws_consumer_release_follows_store_of_simt_tile():
     consumer_branch = _find_after(script, "else:")
     store = _find_after(script, "T.copy(T.region(U", consumer_branch)
     _find_after(script, "T.ptx_arrive_barrier", store)
+
+
+def consumer_tma_store_after_gemm(prefer_instruction, N=32, block_M=128, block_K=256):
+    """A tile stored with T.tma_copy, which does not wait, and drained by the T.tma_store_wait after it."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((block_M * N, block_K), "int8"),
+        C: T.Tensor((64 * N, 32), "int32"),
+        D: T.Tensor((64 * N, 32), "int32"),
+        E: T.Tensor((block_M, block_M), "int32"),
+    ):
+        with T.Kernel(1, threads=128):
+            S = T.alloc_shared((block_M, block_K), "int8")
+            U = T.alloc_shared((64, 32), "int32")
+            acc = T.alloc_fragment((block_M, block_M), "int32")
+            T.clear(acc)
+            for i in T.Pipelined(N, num_stages=2):
+                T.copy(A[i * block_M, 0], S)
+                T.copy(C[i * 64, 0], U, prefer_instruction=prefer_instruction)
+                T.gemm(S, S, acc, transpose_B=True)
+                T.tma_copy(U, D[i * 64, 0])
+                T.tma_store_wait(0)
+            T.copy(acc, E)
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+@pytest.mark.parametrize("prefer_instruction", [None, "sync"], ids=["tma", "simt"])
+def test_tiled_ws_holds_stage_until_tma_store_wait(prefer_instruction):
+    import torch
+
+    N, block_M, block_K = 32, 128, 256
+    kernel = tilelang.compile(consumer_tma_store_after_gemm(prefer_instruction, N, block_M, block_K))
+    a = torch.randint(-128, 127, (block_M * N, block_K), dtype=torch.int8, device="cuda")
+    e = torch.zeros((block_M, block_M), dtype=torch.int32, device="cuda")
+    for _ in range(10):
+        c = torch.randint(0, 127, (64 * N, 32), dtype=torch.int32, device="cuda")
+        d = torch.zeros_like(c)
+        kernel(a, c, d, e)
+        torch.testing.assert_close(d, c, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("prefer_instruction", [None, "sync"], ids=["tma", "simt"])
+def test_tiled_ws_consumer_release_follows_tma_store_wait(prefer_instruction):
+    func = consumer_tma_store_after_gemm(prefer_instruction).with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    script = mod["main"].script()
+
+    assert "tl_tiled_ws_applied" in script
+    consumer_branch = _find_after(script, "else:")
+    store = _find_after(script, "T.tma_copy(T.region(U", consumer_branch)
+    wait = _find_after(script, "T.tma_store_wait", store)
+    # The bulk store keeps reading U until the wait, so no stage may be released in between.
+    assert _find_after(script, "T.ptx_arrive_barrier", store) > wait
