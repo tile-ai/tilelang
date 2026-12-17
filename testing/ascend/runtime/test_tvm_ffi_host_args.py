@@ -69,10 +69,11 @@ def test_tvm_ffi_packs_mixed_width_scalars() -> None:
 def test_tvm_ffi_dynamic_grid(rows: int, replicate: bool) -> None:
     require_npu()
     kernel = tilelang.compile(
-        dynamic_grid_kernel.with_attr("tl.ascend_replicate_args", True) if replicate else dynamic_grid_kernel,
+        dynamic_grid_kernel,
         out_idx=-1,
         target="ascend",
         execution_backend="tvm_ffi",
+        pass_configs={tilelang.PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: replicate},
     )
 
     source = torch.randn(
@@ -98,7 +99,6 @@ def test_tvm_ffi_mixed_core_argument_copies(replicate: bool) -> None:
         add: T.int32,
         wide: T.int64,
     ):
-        T.func_attr({"tl.ascend_replicate_args": replicate})
         with T.Kernel(32) as block:
             with T.Cube():
                 cube_out[block, 0] = wide + source[block] + add
@@ -111,7 +111,10 @@ def test_tvm_ffi_mixed_core_argument_copies(replicate: bool) -> None:
         target="ascend",
         execution_backend="tvm_ffi",
         out_idx=[],
-        pass_configs={"tl.enable_auto_schedule": False},
+        pass_configs={
+            tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False,
+            tilelang.PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: replicate,
+        },
     )
     assert ("get_para_base()" in kernel.get_kernel_source()) == replicate
 

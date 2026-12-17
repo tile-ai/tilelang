@@ -558,7 +558,8 @@ void CodeGenTileLangAscend::PrintType(DataType t, std::ostream &os) {
   LOG(FATAL) << "Cannot convert scalar type " << t << " to Ascend type";
 }
 
-void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
+void CodeGenTileLangAscend::AddFunction(const PrimFunc &f,
+                                        bool replicate_args) {
   ICHECK(IsOutsideVF())
       << "Ascend VF mode leaked across PrimFunc code generation";
   this->InitFuncState(f);
@@ -698,7 +699,6 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
                            "global_symbol attribute";
   current_function_name_ = global_symbol.value();
   bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
-  const bool replicate_args = f->HasNonzeroAttr(tl::ascend_abi::kReplicateArgs);
   std::vector<std::string> abi_names;
 
   this->PrintFuncPrefix(stream);

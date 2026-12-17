@@ -2,7 +2,7 @@ import pytest
 import torch
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
+from tilelang import PassConfigKey, tvm
 from tilelang.cache import _resolve_cache_dispatch
 from tilelang.env import CacheState, env
 from tilelang.jit.kernel import JITKernel
@@ -35,6 +35,27 @@ def probe(
                 output[block, 7] = T.cast(g, T.int64)
 
 
+def test_replicated_abi_pass_context():
+    with tvm.target.Target("ascend"):
+        with tilelang.transform.PassContext(config={PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: True}):
+            source = tilelang.lower(probe, target="ascend").kernel_source
+        assert "get_para_base()" in source
+        assert "get_para_base()" not in tilelang.lower(probe, target="ascend").kernel_source
+
+
+def test_replicated_abi_jit():
+    @tilelang.jit(
+        target="ascend",
+        execution_backend="tvm_ffi",
+        out_idx=1,
+        pass_configs={PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: True},
+    )
+    def build_probe():
+        return probe
+
+    assert "get_para_base()" in build_probe().get_kernel_source()
+
+
 def test_replicated_abi_and_disk_cache(tmp_path, monkeypatch):
     if not torch.npu.is_available():
         pytest.skip("an Ascend NPU is required")
@@ -43,8 +64,8 @@ def test_replicated_abi_and_disk_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(CacheState, "_enabled", True)
     cache, _, _ = _resolve_cache_dispatch("ascend", None, "tvm_ffi", False)
     monkeypatch.setattr(cache, "_memory_cache", {})
-    func = probe.with_attr("tl.ascend_replicate_args", True)
     options = dict(target="ascend", execution_backend="tvm_ffi", out_idx=1)
+    replicated = {PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: True}
 
     def check(kernel, values):
         source = torch.arange(16, dtype=torch.int64, device="npu") * 3 + values[5]
@@ -52,18 +73,32 @@ def test_replicated_abi_and_disk_cache(tmp_path, monkeypatch):
         expected = torch.tensor([[x, *values[:-1], int(values[-1])] for x in source.cpu().tolist()], dtype=torch.int64)
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
-    check(tilelang.compile(func, **options), (-121, -23456, (1 << 44) + 557, 249, 65523, -1521300, 6553.0))
+    # The same PrimFunc must cache two distinct launch ABIs.
+    ordinary = tilelang.compile(probe, **options)
+    kernel = tilelang.compile(probe, pass_configs=replicated, **options)
+    assert "get_para_base()" not in ordinary.get_kernel_source()
+    assert "get_para_base()" in kernel.get_kernel_source()
+    check(kernel, (-121, -23456, (1 << 44) + 557, 249, 65523, -1521300, 6553.0))
     cache._memory_cache.clear()
 
     def forbid_recompile(*args, **kwargs):
         pytest.fail("expected a disk-cache hit")
 
     monkeypatch.setattr(JITKernel, "_compile_and_create_adapter", forbid_recompile)
-    restored = tilelang.compile(tvm.ir.load_json(tvm.ir.save_json(func)), **options)
+    func = tvm.ir.load_json(tvm.ir.save_json(probe))
+    restored = tilelang.compile(func, pass_configs={"tl.enable_ascend_replicate_args": True}, **options)
+    assert "get_para_base()" in restored.get_kernel_source()
     check(restored, (117, 31999, -(1 << 37) + 17, 13, 93, 175223, -94.0))
+    assert "get_para_base()" not in tilelang.compile(func, **options).get_kernel_source()
 
 
 @pytest.mark.parametrize("target,backend", [("ascend", "cython"), ("pto", "tvm_ffi"), ("ascend", "pto")])
 def test_reject_unsupported_replicated_abi(target, backend):
-    with pytest.raises(ValueError, match="tl.ascend_replicate_args requires"):
-        tilelang.compile(probe.with_attr("tl.ascend_replicate_args", True), target=target, execution_backend=backend, out_idx=1)
+    with pytest.raises(ValueError, match="tl.enable_ascend_replicate_args requires"):
+        tilelang.compile(
+            probe,
+            target=target,
+            execution_backend=backend,
+            out_idx=1,
+            pass_configs={PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: True},
+        )

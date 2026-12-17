@@ -39,7 +39,6 @@
 #include <vector>
 
 #include "../op/builtin.h"
-#include "ascend/replicated_args.h"
 #include "common/assume.h"
 #include "common/attr.h"
 #include "tir/analysis/var_use_def_analysis.h"
@@ -81,7 +80,6 @@ public:
 
   void SetHostFuncSignature(const tirx::PrimFunc &func) {
     host_buffer_map_ = func->buffer_map;
-    replicate_args_ = func->HasNonzeroAttr(ascend_abi::kReplicateArgs);
   }
 
   void SetSourceSpan(const Span &span) { source_span_ = span; }
@@ -240,7 +238,6 @@ private:
   };
 
   bool found_device_region_{false};
-  bool replicate_args_{false};
   Map<tirx::Var, tirx::Buffer> host_buffer_map_;
   Array<tirx::Var> non_restrict_params_;
   Optional<Array<Integer>> cluster_dims_{std::nullopt};
@@ -559,9 +556,6 @@ private:
     }
     if (code_block_source_) {
       device_attrs.Set(tl::attr::kCodeBlockSource, code_block_source_.value());
-    }
-    if (replicate_args_) {
-      device_attrs.Set(ascend_abi::kReplicateArgs, Bool(true));
     }
     device_func = WithAttrs(std::move(device_func), device_attrs);
 

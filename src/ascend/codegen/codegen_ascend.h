@@ -20,7 +20,7 @@ public:
   using CodeGenC::PrintType;
 
   void Init(bool output_ssa);
-  void AddFunction(const PrimFunc &f);
+  void AddFunction(const PrimFunc &f, bool replicate_args);
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintType(DataType t, std::ostream &os) final; // NOLINT(*)
   void PrintCCEVectorSuffix(DataType t, std::ostream &os);
@@ -193,7 +193,7 @@ private:
 // runtime modules (mirrors CUDA's ExtractFuncInfo,
 // src/cuda/codegen/rt_mod_cuda.cc).
 ffi::Map<ffi::String, runtime::FunctionInfo>
-ExtractAscendFuncInfo(const IRModule &mod);
+ExtractAscendFuncInfo(const IRModule &mod, bool replicate_args = false);
 
 } // namespace codegen
 } // namespace tvm

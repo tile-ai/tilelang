@@ -1,3 +1,4 @@
+#include "ascend/op/builtin.h"
 #include "ascend/replicated_args.h"
 #include "codegen_ascend.h"
 #include "config.h"
@@ -22,7 +23,13 @@ namespace codegen {
 
 namespace {
 
-std::string AscendCodeGen(IRModule mod) {
+bool ReplicateArgsEnabled() {
+  return tvm::transform::PassContext::Current()
+      ->GetConfig<Bool>(tl::kEnableAscendReplicateArgs, Bool(false))
+      .value();
+}
+
+std::string AscendCodeGen(IRModule mod, bool replicate_args) {
   bool output_ssa = false;
   CodeGenTileLangAscend cg;
   cg.Init(output_ssa);
@@ -42,7 +49,9 @@ std::string AscendCodeGen(IRModule mod) {
         << "CodeGenTileLangAscend: Function must have "
            "calling_conv=kDeviceKernelLaunch "
         << "or be marked as a global function (tir.is_global_func=True)";
-    cg.AddFunction(f);
+    // Only launchable entry points receive an ACL argument buffer.
+    cg.AddFunction(f, replicate_args &&
+                          calling_conv == CallingConv::kDeviceKernelLaunch);
   }
 
   return cg.Finish();
@@ -57,7 +66,7 @@ std::string AscendCodeGen(IRModule mod) {
 // Shared with the PTO runtime module (rt_mod_pto.cc); declared in
 // codegen_ascend.h.
 ffi::Map<ffi::String, runtime::FunctionInfo>
-ExtractAscendFuncInfo(const IRModule &mod) {
+ExtractAscendFuncInfo(const IRModule &mod, bool replicate_args) {
   ffi::Map<ffi::String, runtime::FunctionInfo> fmap;
   for (auto kv : mod->functions) {
     auto f = Downcast<tirx::PrimFunc>(kv.second);
@@ -84,7 +93,7 @@ ExtractAscendFuncInfo(const IRModule &mod) {
     }
 
     // Persist the private launch ABI alongside grid tags in cached modules.
-    if (f->HasNonzeroAttr(tl::ascend_abi::kReplicateArgs)) {
+    if (replicate_args && !f->params.empty()) {
       launch_param_tags.push_back(tl::ascend_abi::kReplicateArgs);
     }
 
@@ -101,7 +110,9 @@ ExtractAscendFuncInfo(const IRModule &mod) {
 }
 
 ffi::Module BuildTileLangAscend(IRModule mod, Target target) {
-  std::string code = AscendCodeGen(mod);
+  // The generated entry point and cached launch metadata must agree on the ABI.
+  const bool replicate_args = ReplicateArgsEnabled();
+  std::string code = AscendCodeGen(mod, replicate_args);
 
   if (const auto f =
           ffi::Function::GetGlobal("tilelang_callback_ascend_postproc")) {
@@ -122,11 +133,11 @@ ffi::Module BuildTileLangAscend(IRModule mod, Target target) {
   source_map.Set("asc", ffi::String(code));
   return ascend::AscendModuleCreate(
       ffi::Bytes(aibin.data(), aibin.size()), ffi::String("aibin"),
-      ExtractAscendFuncInfo(mod), std::move(source_map));
+      ExtractAscendFuncInfo(mod, replicate_args), std::move(source_map));
 }
 
 ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
-  std::string code = AscendCodeGen(mod);
+  std::string code = AscendCodeGen(mod, ReplicateArgsEnabled());
   if (const auto f =
           ffi::Function::GetGlobal("tilelang_callback_ascend_postproc")) {
     code = (*f)(code, target).cast<std::string>();
