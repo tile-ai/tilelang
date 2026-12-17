@@ -256,25 +256,46 @@ def binary_math_kernel(op, dtype, N, rhs_dtype=None, rhs=None):
     return main
 
 
+def binary_math_rhs_group_kernel(op, dtype, N):
+    fn = getattr(T, op)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((N,), dtype),
+        C: T.Tensor((N,), dtype),
+        C_float32: T.Tensor((N,), T.float32),
+        B0: T.Tensor((N,), dtype),
+        B1: T.Tensor((N,), dtype),
+        B2: T.Tensor((N,), dtype),
+    ):
+        with T.Kernel(1, threads=N):
+            i = T.get_thread_binding()
+            value = fn(A[i], C[i])
+            B0[i] = value
+        with T.Kernel(1, threads=N):
+            i = T.get_thread_binding()
+            value = fn(A[i], C_float32[i])
+            B1[i] = value
+        with T.Kernel(1, threads=N):
+            i = T.get_thread_binding()
+            value = fn(A[i], -1.0001)
+            B2[i] = value
+
+    return main
+
+
+def _kernel_bodies(source):
+    marker = 'extern "C" __global__ void __launch_bounds__'
+    return [marker + body for body in source.split(marker)[1:]]
+
+
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize(
-    "name, intrinsic, ref_fn, dtype, rhs_mode",
-    [
-        (n, h, f, d, mode)
-        for n, h, f, dtypes in BINARY_MATH_OPS
-        for d in dtypes
-        for mode in (("same", "float32", "constant") if n in ("atan2", "hypot", "copysign") else ("same",))
-    ],
+    "name, intrinsic, ref_fn, dtype",
+    [(n, h, f, d) for n, h, f, dtypes in BINARY_MATH_OPS for d in dtypes],
 )
-def test_binary_math_intrinsics(name, intrinsic, ref_fn, dtype, rhs_mode):
+def test_binary_math_intrinsics(name, intrinsic, ref_fn, dtype):
     N = 128
-    rhs_dtype = dtype if rhs_mode == "same" else T.float32
-    rhs = -1.0001 if rhs_mode == "constant" else None
-    kernel = tilelang.compile(binary_math_kernel(name, dtype, N, rhs_dtype, rhs), target="cuda")
-    body = kernel.get_kernel_source()
-    body = body[body.rindex("__global__") :]
-    assert body.count(f"{intrinsic}(") == 1
-
     torch_dtype = dtype.as_torch()
     idx = torch.arange(N, device="cuda", dtype=torch.float32)
     if name == "fmod":
@@ -292,22 +313,34 @@ def test_binary_math_intrinsics(name, intrinsic, ref_fn, dtype, rhs_mode):
         # sees all four quadrants, hypot cannot pass as |A|, copysign must flip.
         a = ((idx - 64) * 0.25).to(torch_dtype)
         c = (((idx % 9) - 4) * 2.0).to(torch_dtype)
-    if rhs_mode == "float32":
-        # Keep precision that would be lost by converting C to the output dtype.
-        c = c.float() + 0.0001
-    elif rhs_mode == "constant":
-        c = torch.full((N,), rhs, device="cuda", dtype=torch.float32)
-    b = torch.empty(N, device="cuda", dtype=torch_dtype)
-    kernel(a, c, b)
 
-    ref = ref_fn(a.float(), c.float()).to(torch_dtype)
-    torch.testing.assert_close(
-        b.float(),
-        ref.float(),
-        atol=2e-2,
-        rtol=2e-2,
-        msg=lambda base: f"T.{name} mismatch\n{base}",
-    )
+    if name in ("atan2", "hypot", "copysign"):
+        kernel = tilelang.compile(binary_math_rhs_group_kernel(name, dtype, N), target="cuda")
+        bodies = _kernel_bodies(kernel.get_kernel_source())
+        assert len(bodies) == 3
+        for body in bodies:
+            assert body.count(f"{intrinsic}(") == 1
+
+        c_float32 = c.float() + 0.0001
+        c_constant = torch.full((N,), -1.0001, device="cuda", dtype=torch.float32)
+        b = torch.empty((3, N), device="cuda", dtype=torch_dtype)
+        kernel(a, c, c_float32, b[0], b[1], b[2])
+        references = [
+            ref_fn(a.float(), c.float()).to(torch_dtype),
+            ref_fn(a.float(), c_float32).to(torch_dtype),
+            ref_fn(a.float(), c_constant).to(torch_dtype),
+        ]
+        for actual, ref in zip(b, references):
+            torch.testing.assert_close(actual.float(), ref.float(), atol=2e-2, rtol=2e-2, msg=lambda base: f"T.{name} mismatch\n{base}")
+    else:
+        kernel = tilelang.compile(binary_math_kernel(name, dtype, N), target="cuda")
+        body = kernel.get_kernel_source()
+        body = body[body.rindex("__global__") :]
+        assert body.count(f"{intrinsic}(") == 1
+        b = torch.empty(N, device="cuda", dtype=torch_dtype)
+        kernel(a, c, b)
+        ref = ref_fn(a.float(), c.float()).to(torch_dtype)
+        torch.testing.assert_close(b.float(), ref.float(), atol=2e-2, rtol=2e-2, msg=lambda base: f"T.{name} mismatch\n{base}")
 
 
 @tilelang.testing.requires_cuda
@@ -385,33 +418,72 @@ def test_ldexp_intrinsic(dtype):
     torch.testing.assert_close(b.float(), ref.float(), atol=0, rtol=0)
 
 
-# Fast math can flush bf16 values and wider targets near zero. Check it for
-# both output dtypes when the target is wider than the result.
-@tilelang.testing.requires_cuda
-@pytest.mark.parametrize(
-    "dtype, fast_math, rhs_dtype, rhs",
-    [(T.float16, False, None, None), (T.bfloat16, False, None, None), (T.bfloat16, True, None, None)]
-    + [(d, False, T.float32, 1.0001) for d in (T.float16, T.bfloat16)]
-    + [(d, fast, r, None) for d in (T.float16, T.bfloat16) for fast in (False, True) for r in (T.float32, T.float64)],
-)
-def test_nextafter_intrinsic(dtype, fast_math, rhs_dtype, rhs):
-    N = 128
-    kernel = tilelang.compile(
-        binary_math_kernel("nextafter", dtype, N, rhs_dtype, rhs),
-        target="cuda",
-        pass_configs={"tl.enable_fast_math": fast_math},
-    )
-    body = kernel.get_kernel_source()
-    body = body[body.rindex("__global__") :]
-    assert body.count("hnextafter(") == 1
+_NEXTAFTER_FORMS = ("same", "literal", "float32", "float64")
+_NEXTAFTER_GROUPS = [
+    (T.float16, False, ("same", "literal", "float32", "float64")),
+    (T.float16, True, ("float32", "float64")),
+    (T.bfloat16, False, ("same", "literal", "float32", "float64")),
+    (T.bfloat16, True, ("same", "float32", "float64")),
+]
 
+
+def nextafter_group_kernel(dtype, forms, N=128):
+    @T.prim_func
+    def main(
+        A: T.Tensor((N,), dtype),
+        C_same: T.Tensor((N,), dtype),
+        C_float32: T.Tensor((N,), T.float32),
+        C_float64: T.Tensor((N,), T.float64),
+        B0: T.Tensor((N,), dtype),
+        B1: T.Tensor((N,), dtype),
+        B2: T.Tensor((N,), dtype),
+        B3: T.Tensor((N,), dtype),
+    ):
+        outputs = [B0, B1, B2, B3]
+        for form, output in zip(_NEXTAFTER_FORMS, outputs):
+            if form not in forms:
+                continue
+            with T.Kernel(1, threads=N):
+                i = T.get_thread_binding()
+                if form == "same":
+                    value = T.nextafter(A[i], C_same[i])
+                elif form == "literal":
+                    value = T.nextafter(A[i], 1.0001)
+                elif form == "float32":
+                    value = T.nextafter(A[i], C_float32[i])
+                else:
+                    value = T.nextafter(A[i], C_float64[i])
+                output[i] = value
+
+    return main
+
+
+def _nextafter_wide_input(a, rhs_dtype, idx):
+    direction = torch.where(idx % 2 == 0, float("inf"), -float("inf")).to(rhs_dtype.as_torch())
+    c = torch.nextafter(a.to(rhs_dtype.as_torch()), direction)
+    c[2], c[3] = -0.0, 0.0
+    c[10], c[11] = 1.0, float("nan")
+    return c
+
+
+def _nextafter_wide_reference(a, c):
+    inf, nan = float("inf"), float("nan")
+    torch_dtype = a.dtype
+    wide_a, wide_c = a.double(), c.double()
+    direction = torch.where(wide_a < wide_c, inf, -inf).to(torch_dtype)
+    ref = torch.nextafter(a, direction)
+    ref = torch.where(wide_a == wide_c, c.to(torch_dtype), ref)
+    return torch.where(torch.isnan(a) | torch.isnan(c), nan, ref)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype,fast_math,forms", _NEXTAFTER_GROUPS)
+def test_nextafter_intrinsic(dtype, fast_math, forms):
+    N = 128
     torch_dtype = dtype.as_torch()
     idx = torch.arange(N, device="cuda", dtype=torch.float32)
-    # Steps in both directions on both sides of zero, including x == y.
     a = ((idx - 64) * 0.25).to(torch_dtype)
     c = (((idx % 9) - 4) * 2.0).to(torch_dtype)
-    # The edges the encoding step has to get right: signed zeros, the
-    # smallest subnormal, the largest finite value, infinities and NaN.
     inf, nan = float("inf"), float("nan")
     big = torch.finfo(torch_dtype).max
     tiny = torch.tensor([1], dtype=torch.int16).view(torch_dtype).item()
@@ -419,33 +491,31 @@ def test_nextafter_intrinsic(dtype, fast_math, rhs_dtype, rhs):
     edge_c = [1.0, -1.0, -0.0, 0.0, -1.0, 1.0, inf, -inf, 0.0, 0.0, 1.0, nan]
     a[: len(edge_a)] = torch.tensor(edge_a, dtype=torch_dtype)
     c[: len(edge_c)] = torch.tensor(edge_c, dtype=torch_dtype)
-    if rhs is not None:
-        # For A == 1, rounding the literal to 16 bits would incorrectly stay at 1.
-        c = torch.full((N,), rhs, device="cuda", dtype=rhs_dtype.as_torch())
-    elif rhs_dtype is not None:
-        # One step in the wider dtype usually rounds back to A. Include steps on
-        # both sides of signed zeros, subnormals, finite limits and infinities.
-        direction = torch.where(idx % 2 == 0, inf, -inf).to(rhs_dtype.as_torch())
-        c = torch.nextafter(a.to(rhs_dtype.as_torch()), direction)
-        c[2], c[3] = -0.0, 0.0
-        c[10], c[11] = 1.0, nan
-    b = torch.empty(N, device="cuda", dtype=torch_dtype)
-    kernel(a, c, b)
 
-    if rhs_dtype is None:
-        ref = torch.nextafter(a, c)
-    else:
-        # Choose direction before rounding C, then ask torch to take a 16-bit
-        # step. Preserve equality (including signed zero) and NaN semantics.
-        wide_a, wide_c = a.double(), c.double()
-        direction = torch.where(wide_a < wide_c, inf, -inf).to(torch_dtype)
-        ref = torch.nextafter(a, direction)
-        ref = torch.where(wide_a == wide_c, c.to(torch_dtype), ref)
-        ref = torch.where(torch.isnan(a) | torch.isnan(c), nan, ref)
-    # Compare encodings: the sign of a zero result is part of the answer.
-    non_nan = ~torch.isnan(ref)
-    assert torch.equal(torch.isnan(b), ~non_nan)
-    assert torch.equal(b.view(torch.int16)[non_nan], ref.view(torch.int16)[non_nan])
+    inputs = {
+        "same": c,
+        "literal": torch.full((N,), 1.0001, device="cuda", dtype=torch.float32),
+        "float32": _nextafter_wide_input(a, T.float32, idx) if "float32" in forms else c,
+        "float64": _nextafter_wide_input(a, T.float64, idx) if "float64" in forms else c,
+    }
+    kernel = tilelang.compile(
+        nextafter_group_kernel(dtype, forms, N),
+        out_idx=[4, 5, 6, 7],
+        target="cuda",
+        pass_configs={"tl.enable_fast_math": fast_math},
+    )
+    bodies = _kernel_bodies(kernel.get_kernel_source())
+    assert len(bodies) == len(forms)
+    for body in bodies:
+        assert body.count("hnextafter(") == 1
+
+    all_outputs = kernel(a, inputs["same"], inputs["float32"], inputs["float64"])
+    outputs = [all_outputs[_NEXTAFTER_FORMS.index(form)] for form in forms]
+    for form, actual in zip(forms, outputs):
+        ref = torch.nextafter(a, c) if form == "same" else _nextafter_wide_reference(a, inputs[form])
+        non_nan = ~torch.isnan(ref)
+        assert torch.equal(torch.isnan(actual), ~non_nan)
+        assert torch.equal(actual.view(torch.int16)[non_nan], ref.view(torch.int16)[non_nan])
 
 
 if __name__ == "__main__":

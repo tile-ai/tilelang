@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -26,20 +28,62 @@ def _shared_region_copy(row, col, transposed, swizzled, fragment_rows=16):
     return main
 
 
+_REGION_POSITIONS = [(0, 0), (16, 0), (0, 16), (16, 16), (0, 1)]
+
+
+def _shared_region_copy_group(transposed, swizzled):
+    fragment = make_gemm_fragment_8x8_transposed() if transposed else make_gemm_fragment_8x8()
+    fragment = fragment.repeat([2, 2], repeat_on_thread=False)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 32), T.float16),
+        C0: T.Tensor((16, 16), T.float16),
+        C1: T.Tensor((16, 16), T.float16),
+        C2: T.Tensor((16, 16), T.float16),
+        C3: T.Tensor((16, 16), T.float16),
+        C4: T.Tensor((16, 16), T.float16),
+    ):
+        outputs = [C0, C1, C2, C3, C4]
+        for index, (row, col) in enumerate(_REGION_POSITIONS):
+            with T.Kernel(1, threads=32):
+                As = T.alloc_shared((32, 32), T.float16)
+                Af = T.alloc_fragment((16, 16), T.float16)
+                T.annotate_layout({Af: fragment})
+                if swizzled:
+                    T.annotate_layout({As: make_swizzled_layout(As)})
+                T.copy(A, As)
+                T.copy(As[row : row + 16, col : col + 16], Af)
+                T.copy(Af, outputs[index])
+
+    return main
+
+
+def _kernel_bodies(source):
+    matches = list(re.finditer(r'extern "C" __global__ void __launch_bounds__\([^)]*\)\s+\w+\(', source))
+    return [
+        source[match.start() : matches[index + 1].start() if index + 1 < len(matches) else len(source)]
+        for index, match in enumerate(matches)
+    ]
+
+
 @tilelang.testing.requires_cuda
 @tilelang.testing.requires_cuda_compute_version_ge(7, 5)
-@pytest.mark.parametrize("row, col", [(0, 0), (16, 0), (0, 16), (16, 16), (0, 1)])
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.parametrize("swizzled", [False, True])
-def test_ldmatrix_shared_region(row, col, transposed, swizzled):
-    kernel = tilelang.compile(_shared_region_copy(row, col, transposed, swizzled), out_idx=[1])
-    # An unaligned column origin must keep using the ordinary copy fallback.
-    source = kernel.get_kernel_source()
-    assert ("tl::ptx_ldmatrix" in source) == (col % 8 == 0)
-    if col % 8 == 0:
-        assert ("tl::ptx_ldmatrix_x4_trans" in source) == transposed
+def test_ldmatrix_shared_region(transposed, swizzled):
+    kernel = tilelang.compile(_shared_region_copy_group(transposed, swizzled), out_idx=[1, 2, 3, 4, 5])
+    bodies = _kernel_bodies(kernel.get_kernel_source())
+    assert len(bodies) == len(_REGION_POSITIONS)
+    for body, (_row, col) in zip(bodies, _REGION_POSITIONS):
+        assert ("tl::ptx_ldmatrix" in body) == (col % 8 == 0)
+        if col % 8 == 0:
+            assert ("tl::ptx_ldmatrix_x4_trans" in body) == transposed
+
     a = torch.arange(32 * 32, device="cuda", dtype=torch.float16).reshape(32, 32)
-    torch.testing.assert_close(kernel(a), a[row : row + 16, col : col + 16], rtol=0, atol=0)
+    results = kernel(a)
+    for result, (row, col) in zip(results, _REGION_POSITIONS):
+        torch.testing.assert_close(result, a[row : row + 16, col : col + 16], rtol=0, atol=0)
 
 
 @tilelang.testing.requires_cuda
@@ -51,32 +95,46 @@ def test_ldmatrix_partial_fragment_falls_back():
     torch.testing.assert_close(kernel(a), a[16:32, 16:32], rtol=0, atol=0)
 
 
+def _shared_region_feeds_gemm_group(transpose_a):
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, 32), T.float16),
+        B: T.Tensor((16, 16), T.float16),
+        C0: T.Tensor((16, 16), T.float32),
+        C1: T.Tensor((16, 16), T.float32),
+        C2: T.Tensor((16, 16), T.float32),
+        C3: T.Tensor((16, 16), T.float32),
+    ):
+        outputs = [C0, C1, C2, C3]
+        for index, (row, col) in enumerate(_REGION_POSITIONS[:4]):
+            with T.Kernel(1, threads=32):
+                As = T.alloc_shared((32, 32), T.float16)
+                Bs = T.alloc_shared((16, 16), T.float16)
+                Af = T.alloc_fragment((16, 16), T.float16)
+                Cf = T.alloc_fragment((16, 16), T.float32)
+                T.copy(A, As)
+                T.copy(B, Bs)
+                T.copy(As[row : row + 16, col : col + 16], Af)
+                T.clear(Cf)
+                T.gemm(Af, Bs, Cf, transpose_A=transpose_a)
+                T.copy(Cf, outputs[index])
+
+    return main
+
+
 @tilelang.testing.requires_cuda
 @tilelang.testing.requires_cuda_compute_version_ge(7, 5)
-@pytest.mark.parametrize("row, col", [(0, 0), (16, 0), (0, 16), (16, 16)])
 @pytest.mark.parametrize("transpose_a", [False, True])
-def test_ldmatrix_shared_region_feeds_gemm(row, col, transpose_a):
-    @T.prim_func
-    def main(A: T.Tensor((32, 32), T.float16), B: T.Tensor((16, 16), T.float16), C: T.Tensor((16, 16), T.float32)):
-        with T.Kernel(1, threads=32):
-            As = T.alloc_shared((32, 32), T.float16)
-            Bs = T.alloc_shared((16, 16), T.float16)
-            Af = T.alloc_fragment((16, 16), T.float16)
-            Cf = T.alloc_fragment((16, 16), T.float32)
-            T.copy(A, As)
-            T.copy(B, Bs)
-            T.copy(As[row : row + 16, col : col + 16], Af)
-            T.clear(Cf)
-            T.gemm(Af, Bs, Cf, transpose_A=transpose_a)
-            T.copy(Cf, C)
-
-    kernel = tilelang.compile(main, out_idx=[2])
+def test_ldmatrix_shared_region_feeds_gemm(transpose_a):
+    kernel = tilelang.compile(_shared_region_feeds_gemm_group(transpose_a), out_idx=[2, 3, 4, 5])
     a = torch.randn(32, 32, device="cuda", dtype=torch.float16)
     b = torch.randn(16, 16, device="cuda", dtype=torch.float16)
-    region = a[row : row + 16, col : col + 16].float()
-    if transpose_a:
-        region = region.T
-    torch.testing.assert_close(kernel(a, b), region @ b.float(), rtol=1e-4, atol=1e-4)
+    results = kernel(a, b)
+    for result, (row, col) in zip(results, _REGION_POSITIONS[:4]):
+        region = a[row : row + 16, col : col + 16].float()
+        if transpose_a:
+            region = region.T
+        torch.testing.assert_close(result, region @ b.float(), rtol=1e-4, atol=1e-4)
 
 
 def _shared_region_store(row, col, transposed, swizzled, fragment_row=0, copy_rows=16, dtype=T.float16, lower_dim_first=True):
