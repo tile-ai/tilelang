@@ -4,14 +4,88 @@ from __future__ import annotations
 from typing import Literal, Any
 
 from tilelang._typing import BufferLikeType
-from tilelang.utils.language import (
-    to_buffer_region,
-    legalize_pairwise_extents,
-)
+from tilelang.utils.language import to_buffer_region
+from tilelang.utils import side_effect
 from tilelang.utils.deprecated import deprecated
+from tilelang.language.frame import get_let_value, has_let_value
 from tilelang.language.utils import get_extent, buffer_region_to_tile_region, _normalize_annotations
 import tvm
 from tvm import ir, tirx
+
+
+def _bind_let_vars(expr, analyzer, bound: set) -> None:
+    """Teach ``analyzer`` the values behind the let-bound Vars in ``expr``.
+
+    When we write local aliases, e.g. ``p = n`` and then
+    ``q = p + 1``. Inside a kernel those assignments become TIR Vars with a
+    recorded value, so one extent of a copy may be the Var ``q`` while the
+    other side is written ``n + 1``. But the analyzer cannot prove ``q == n + 1``
+    on its own, because ``q`` is just an opaque symbol, even though we know its
+    value is `n+1`. This function walks ``expr``, finds those Vars, and calls
+    ``analyzer.bind(var, value)`` so ``can_prove_equal`` can later unfold them.
+
+    Example::
+
+        p = n          # Var(p), value = n
+        q = p + 1      # Var(q), value = p + 1
+        # extent Var(q) vs n + 1:
+        #   bind p -> n, then bind q -> p + 1 (which resolves to n + 1)
+        #   now the analyzer can prove q == n + 1
+    """
+    if not isinstance(expr, tirx.PrimExpr):
+        return
+    vars_ = []
+
+    def collect(node):
+        if isinstance(node, tirx.Var):
+            vars_.append(node)
+
+    tirx.stmt_functor.post_order_visit(expr, collect)
+    for var in vars_:
+        if var in bound or not has_let_value(var):
+            continue
+        bound.add(var)
+        value = get_let_value(var)
+        if isinstance(value, tirx.PrimExpr) and side_effect(value) <= tirx.CallEffectKind.Pure.value:
+            # Bind the let vars recursively.
+            _bind_let_vars(value, analyzer, bound)
+            analyzer.bind(var, value)
+
+
+def _simplified_extents(extents: list, analyzer) -> list:
+    """Extents with all known let bindings substituted, for diagnostics."""
+    return [analyzer.simplify(extent) if isinstance(extent, tirx.PrimExpr) else extent for extent in extents]
+
+
+def _extents_equal(x, y, analyzer, bound: set) -> bool:
+    """Return whether ``x == y`` is provable, binding pure let values if needed."""
+    if analyzer.can_prove_equal(x, y):
+        return True
+    _bind_let_vars(x, analyzer, bound)
+    _bind_let_vars(y, analyzer, bound)
+    return analyzer.can_prove_equal(x, y)
+
+
+def _logical_shapes_equal(lhs: list, rhs: list, analyzer, bound: set) -> bool:
+    """Provable per-axis equality of two logical-shape extent lists."""
+    return len(lhs) == len(rhs) and all(_extents_equal(x, y, analyzer, bound) for x, y in zip(lhs, rhs))
+
+
+def _canonicalize_unit_extents(extents: list, analyzer, bound: set) -> list:
+    """Replace extents provably equal to one with a literal one.
+
+    Lowering classifies copy axes with a syntactic unit check. A let-bound
+    extent such as ``u = T.int64(1)`` exists when let inlining is disabled,
+    so it must be emitted as ``1`` to match the shape that was proven here.
+    """
+    return [
+        tirx.IntImm(extent.dtype, 1)
+        if isinstance(extent, tirx.PrimExpr)
+        and not (isinstance(extent, tirx.IntImm) and extent.value == 1)
+        and _extents_equal(extent, 1, analyzer, bound)
+        else extent
+        for extent in extents
+    ]
 
 
 def _normalize_copy_regions(
@@ -20,10 +94,6 @@ def _normalize_copy_regions(
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
 ]:
-    # If both side are buffers, we should make sure their shapes are equal
-    if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
-        ir.assert_structural_equal(src.shape, dst.shape)
-
     src_extent = get_extent(src)
     dst_extent = get_extent(dst)
 
@@ -36,16 +106,59 @@ def _normalize_copy_regions(
         return src, dst
 
     assert src_extent or dst_extent, "Can't deduce copy extents from args. Both src and dst miss extents info."
-    # Treat missing extent as length-matched ones for convenience. This provides limited
-    # broadcasting-like syntactic sugar, but does not implement general broadcasting support.
-    src_extent = list(src_extent) if src_extent else [1] * len(dst_extent)
-    dst_extent = list(dst_extent) if dst_extent else [1] * len(src_extent)
 
-    # Align and broadcast extents from the right (tail) side.
-    # This is majorly for supporting some syntactic sugar, not the whole broadcasting ability of copy op.
-    src_extent, dst_extent = legalize_pairwise_extents(src_extent, dst_extent)
+    def resolve_let_operand(operand: BufferLikeType | tirx.Var) -> BufferLikeType:
+        """Unwrap a let-bound region alias (e.g. ``tile = A[0:8]``)."""
+        if isinstance(operand, tirx.Var) and has_let_value(operand):
+            value = get_let_value(operand)
+            operand = value
+        return operand
 
-    # Use legalized extents for src and dst respectively.
+    def logical_shape(operand: BufferLikeType, extent):
+        if extent is None:
+            return None
+        if isinstance(operand, tirx.BufferLoad):
+            return [size for index, size in zip(operand.indices, extent) if isinstance(index, tirx.Ramp)]
+        # Get the slice axes
+        axes = getattr(operand, "_slice_axes", range(len(extent)))
+        return [extent[i] for i in axes]
+
+    src = resolve_let_operand(src)
+    dst = resolve_let_operand(dst)
+
+    src_shape = logical_shape(src, src_extent)
+    dst_shape = logical_shape(dst, dst_extent)
+
+    analyzer = tvm.arith.Analyzer()
+    bound: set = set()
+    if src_shape is None:
+        src_extent = list(dst_shape)
+    elif dst_shape is None:
+        dst_extent = list(src_shape)
+    elif not _logical_shapes_equal(src_shape, dst_shape, analyzer, bound):
+        for extent in [*src_shape, *dst_shape]:
+            _bind_let_vars(extent, analyzer, bound)
+        resolved_src_shape = _simplified_extents(src_shape, analyzer)
+        resolved_dst_shape = _simplified_extents(dst_shape, analyzer)
+        raise ValueError(f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}. ")
+
+    src_extent = _canonicalize_unit_extents(src_extent, analyzer, bound)
+    dst_extent = _canonicalize_unit_extents(dst_extent, analyzer, bound)
+
+    def with_extents(operand: BufferLikeType, extent: list) -> BufferLikeType:
+        # to_buffer_region clamps a region's own extents with ``extents``; rebuild
+        # canonicalized regions so that clamp cannot reintroduce ``min(u, 1)``.
+        if isinstance(operand, tirx.BufferRegion) and any(not e.same_as(r.extent) for r, e in zip(operand.region, extent)):
+            return tirx.BufferRegion(operand.buffer, [ir.Range.from_min_extent(r.min, e) for r, e in zip(operand.region, extent)])
+        return operand
+
+    src = with_extents(src, src_extent)
+    dst = with_extents(dst, dst_extent)
+
+    for operand, extent in ((src, src_extent), (dst, dst_extent)):
+        if isinstance(operand, tirx.BufferLoad) and len(extent) > len(operand.indices):
+            raise ValueError(f"T.copy cannot infer a rank-{len(extent)} tile at a rank-{len(operand.indices)} start address")
+
     src = to_buffer_region(src, access_type="r", extents=src_extent)
     dst = to_buffer_region(dst, access_type="w", extents=dst_extent)
     return src, dst
@@ -81,31 +194,22 @@ def copy(
             it is attached to the outermost parallel loop generated by this copy.
 
     Raises:
-        TypeError: If copy extents cannot be deduced from arguments
+        ValueError: If the logical shapes differ or the tile cannot be inferred
 
     Returns:
         tirx.Call: A handle to the copy operation
 
-    Range handling notes:
-    - Accepts `Buffer`/`BufferRegion`/`BufferLoad` on either side. Extents are
-      derived as follows: `Buffer -> shape`, `BufferRegion -> [r.extent]`,
-      `BufferLoad -> extents from its inferred/encoded region`.
-    - Normally, we require the extents of both sides to be the same. If they
-      differ, the copy instruction follows an internal rule to select one side
-      as the base range and create iteration space. This may generate unexpected
-      code. And if some dimensions are 1, unexpected errors may happen.
-    - Small Optimization: If both `src` and `dst` are scalar `BufferLoad` without
-      region extents, lowers to a direct store: `dst[...] = src[...]`.
-    - Syntactic Sugar: TileLang supports passing the head address of a buffer to represent
-      the whole buffer if there are no ambiguity. For example, T.copy(A, A_shared[i, j]).
-      To support this, we need some special shape checking. But remember currently we don't
-      support something like "broadcast".
-    - The finalized extents are encoded with `tl.region` via `to_buffer_region`
-      and passed through to the backend; low-level loop construction and any
-      scope-specific decisions happen during lowering.
+    Bare buffers supply their full shape. Explicit slices, including length-one
+    slices, must have provably equal logical extents after fixed indices are
+    removed. A point address infers trailing tile extents from the other operand.
+    Two point addresses copy one element. Logical tiles can cross allocation
+    boundaries and retain the backend's boundary handling.
     """
     src, dst = _normalize_copy_regions(src, dst)
+    return _emit_copy_op(src, dst, coalesced_width, annotations, loop_layout)
 
+
+def _emit_copy_op(src, dst, coalesced_width, annotations, loop_layout):
     # Build annotations dict before selecting the scalar fast path: a scalar
     # copy with metadata must remain a tile op so the metadata is preserved.
     ann = _normalize_annotations(annotations)
@@ -281,21 +385,7 @@ def tma_copy(
     Returns:
         tirx.Call: A handle to the tma_copy operation
     """
-    # If both side are buffers, we should make sure their shapes are equal
-    if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
-        ir.assert_structural_equal(src.shape, dst.shape)
-
-    src_extent = get_extent(src)
-    dst_extent = get_extent(dst)
-
-    assert src_extent or dst_extent, "Can't deduce copy extents from args. Both src and dst miss extents info."
-    src_extent = list(src_extent) if src_extent else [1] * len(dst_extent)
-    dst_extent = list(dst_extent) if dst_extent else [1] * len(src_extent)
-
-    src_extent, dst_extent = legalize_pairwise_extents(src_extent, dst_extent)
-
-    src = to_buffer_region(src, access_type="r", extents=src_extent)
-    dst = to_buffer_region(dst, access_type="w", extents=dst_extent)
+    src, dst = _normalize_copy_regions(src, dst)
 
     ann = _normalize_annotations(annotations)
 
