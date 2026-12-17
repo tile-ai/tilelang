@@ -40,7 +40,22 @@ def test_replicated_abi_pass_context():
         with tilelang.transform.PassContext(config={PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS: True}):
             source = tilelang.lower(probe, target="ascend").kernel_source
         assert "get_para_base()" in source
+        assert "decltype(tl_abi_arg) const " in source
         assert "get_para_base()" not in tilelang.lower(probe, target="ascend").kernel_source
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_replicated_abi_tag_order(position):
+    # Exercise runtime metadata decoding independently of the current emitter's tag order.
+    tags = ["blockIdx.x", "tirx.use_dyn_shared_memory"]
+    tags.insert(position, "tl.ascend_replicate_args")
+    func = tvm.tirx.PrimFunc([tvm.tirx.Var("value", "int32")], tvm.tirx.Evaluate(0))
+    func = func.with_attr("global_symbol", "tag_probe").with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    func = func.with_attr("tirx.kernel_launch_params", tags)
+    build = tvm.ffi.get_global_func("target.build.ascend")
+    module = build(tvm.IRModule({"tag_probe": func}), tvm.target.Target("ascend"))
+    # GetFunction parses the grid and requires the dynamic memory tag to remain last.
+    assert module.get_function("tag_probe") is not None
 
 
 def test_replicated_abi_jit():

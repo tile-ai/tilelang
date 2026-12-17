@@ -777,8 +777,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f,
            << copy << " & " << (tl::ascend_abi::kArgCopies - 1) << "u) * "
            << tl::ascend_abi::kSlotBytes << "u);\n";
     for (size_t i = 0; i < f->params.size(); ++i) {
-      stream << "  const auto " << GetVarID(f->params[i].get()) << " = " << args
-             << ".p" << i << ";\n";
+      stream << "  decltype(" << abi_names[i] << ") const "
+             << GetVarID(f->params[i].get()) << " = " << args << ".p" << i
+             << ";\n";
     }
   }
   int func_scope = this->BeginScope();
