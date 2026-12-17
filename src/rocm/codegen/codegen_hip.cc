@@ -35,14 +35,21 @@ bool IsValidCPAsyncTransferBytes(int64_t bytes) {
 }
 
 // The first element of an FP4 vector access. GetBufferRef addresses the vector
-// as fp4_e2_<lanes>_t number base / lanes, which relies on the vectorizer only
-// emitting FP4 vectors at multiples of their lane count, as the CUDA codegen
-// does.
+// as fp4_e2_<lanes>_t number base / lanes, which is right only for a base that
+// is a multiple of lanes. The vectorizer checks that for the first group of a
+// loop only: (i // 4) * 6 + i % 4 at 4 lanes has group bases 0, 6, 12, ...
 PrimExpr FP4VectorBase(const PrimExpr &index, int lanes) {
   arith::PVar<PrimExpr> base;
   ICHECK(arith::ramp(base, 1, lanes).Match(index))
       << "FP4 vector accesses need a unit-stride index, but got " << index;
   return base.Eval();
+}
+
+bool IsProvablyDivisible(const PrimExpr &expr, int64_t divisor) {
+  ICHECK_GT(divisor, 0);
+  arith::Analyzer analyzer;
+  arith::ModularSet modular_set = analyzer.modular_set(expr);
+  return modular_set->coeff % divisor == 0 && modular_set->base % divisor == 0;
 }
 
 std::optional<DataType> GetAccessPtrElementType(const PrimExpr &expr) {
@@ -2238,9 +2245,15 @@ void CodeGenTileLangHIP::VisitStmt_(const BufferStoreNode *op) {
   }
 
   // FP4 vector store: one fp4_e2_<lanes>_t. CodeGenC would store the lanes
-  // one byte each.
+  // one byte each. A vector at a base not provably a multiple of lanes cannot
+  // be stored one element at a time either: an element store rewrites its whole
+  // byte, which may hold another thread's element. Such a store is rejected, as
+  // packed int4 vector stores are in the CUDA codegen.
   if (element_dtype.is_float4_e2m1fn() && element_dtype.is_scalar()) {
     PrimExpr base = FP4VectorBase(op->indices[0], value_dtype.lanes());
+    ICHECK(IsProvablyDivisible(base, value_dtype.lanes()))
+        << "FP4 vector stores need a base provably divisible by the lane count "
+        << value_dtype.lanes() << ", but got " << op->indices[0];
     std::string value = this->PrintExpr(op->value);
     this->PrintVecStore(op->buffer.get(), value_dtype, base, value);
     return;
@@ -2265,9 +2278,26 @@ void CodeGenTileLangHIP::VisitExpr_(const BufferLoadNode *op,
       << "Predicated buffer load is not supported.";
 
   // FP4 vector load: one fp4_e2_<lanes>_t. CodeGenC would load the lanes one
-  // byte each.
-  PrimExpr base = FP4VectorBase(op->indices[0], value_dtype.lanes());
-  os << GetVecLoad(value_dtype, op->buffer.get(), base);
+  // byte each. A vector at a base not provably a multiple of lanes is loaded
+  // one element at a time, as packed int4 vectors are in the CUDA codegen.
+  int lanes = value_dtype.lanes();
+  PrimExpr base = FP4VectorBase(op->indices[0], lanes);
+  if (IsProvablyDivisible(base, lanes)) {
+    os << GetVecLoad(value_dtype, op->buffer.get(), base);
+    return;
+  }
+  std::string result = name_supply_->FreshName("_");
+  this->PrintIndent();
+  this->PrintType(value_dtype, stream);
+  stream << ' ' << result << ";\n";
+  int ssa_scope = BeginScope();
+  for (int i = 0; i < lanes; ++i) {
+    PrimExpr lane = arith::Analyzer().Simplify(base + i);
+    PrintVecElemStore(result, value_dtype, i,
+                      GetBufferRef(element_dtype, op->buffer.get(), lane));
+  }
+  EndScope(ssa_scope);
+  os << result;
 }
 
 void CodeGenTileLangHIP::VisitExpr_(const RampNode *op, std::ostream &os) {

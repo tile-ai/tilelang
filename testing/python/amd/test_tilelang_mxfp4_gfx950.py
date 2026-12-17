@@ -152,6 +152,41 @@ def test_fp4_typed_copy_vectorized(block_m, block_n, threads):
     torch.testing.assert_close(x.cpu().view(torch.int32), values.view(torch.int32), rtol=0, atol=0)
 
 
+@tilelang.testing.requires_gfx950
+def test_fp4_vector_access_with_unaligned_groups():
+    """FP4 vectors whose later groups start off a multiple of the lane count.
+
+    A[(i // 4) * 6 + i % 4] vectorizes to 4 lanes with group bases 0 and 6. The
+    HIP codegen addresses an FP4 vector as fp4_e2_<lanes>_t number base / lanes,
+    so the second group read elements 4 to 7. Such a load now reads one element
+    at a time; such a store is rejected, as an element store rewrites a byte
+    that may hold another thread's element.
+    """
+    n = 8
+
+    @T.prim_func
+    def load(A: T.Tensor((2 * n,), T.float4_e2m1fn), B: T.Tensor((n,), T.float4_e2m1fn)):
+        with T.Kernel(1, threads=1):
+            for i in T.vectorized(n):
+                B[i] = A[(i // 4) * 6 + i % 4]
+
+    @T.prim_func
+    def store(A: T.Tensor((n,), T.float4_e2m1fn), B: T.Tensor((2 * n,), T.float4_e2m1fn)):
+        with T.Kernel(1, threads=1):
+            for i in T.vectorized(n):
+                B[(i // 4) * 6 + i % 4] = A[i]
+
+    codes = torch.arange(2 * n, dtype=torch.uint8)
+    expected = codes[[0, 1, 2, 3, 6, 7, 8, 9]]
+    b = torch.zeros(n // 2, dtype=torch.uint8, device="cuda")
+    a = (codes[0::2] | (codes[1::2] << 4)).cuda()
+    tilelang.compile(load, target=_hip_target())(a.view(torch.float4_e2m1fn_x2), b.view(torch.float4_e2m1fn_x2))
+    torch.testing.assert_close(b.cpu(), expected[0::2] | (expected[1::2] << 4), rtol=0, atol=0)
+
+    with pytest.raises(Exception, match="FP4 vector stores need a base provably divisible"):
+        tilelang.compile(store, target=_hip_target())
+
+
 # ---------------------------------------------------------------------------
 # Test 2: FP4 -> float16 vectorized cast
 # ---------------------------------------------------------------------------
