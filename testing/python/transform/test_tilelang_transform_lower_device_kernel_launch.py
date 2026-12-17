@@ -1,4 +1,5 @@
 import tilelang
+import tilelang.testing
 import tvm_tirx
 
 
@@ -26,6 +27,7 @@ def test_same_device_cross_target_call_uses_callee_global_symbol():
     assert call.args[0].value == "actual_callee"
 
 
+@tilelang.testing.requires_cuda
 def test_cuda_kernel_launch_emits_cuda_launch_fields():
     import tilelang.language as T
 

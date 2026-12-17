@@ -419,6 +419,10 @@ def copy(  # noqa: A001
                 IntImm("int32", l0_pitch_arg) if isinstance(l0_pitch_arg, int) and not isinstance(l0_pitch_arg, bool) else l0_pitch_arg
             )
             call_ann["has_l0_pitch"] = IntImm("int32", 1)
+        if "unit_flag_ctrl" in call_ann:
+            uf_arg = call_ann.pop("unit_flag_ctrl")
+            call_args.append(IntImm("int32", uf_arg) if isinstance(uf_arg, int) and not isinstance(uf_arg, bool) else uf_arg)
+            call_ann["has_unit_flag_ctrl"] = IntImm("int32", 1)
         return call_intrin(
             "void",
             ir.Op.get("tl.tileop.ascend_copy"),

@@ -916,15 +916,23 @@ bool HasUnitFlagCtrl(const Stmt &stmt) {
   private:
     ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
       OpAnnotations annotations = tl::GetCallAnnotations(op);
+      auto is_nonzero = [](const ffi::Any &val) -> bool {
+        if (const auto *imm = val.as<IntImmObj>()) {
+          return tl::IntImmVal(imm) != 0;
+        }
+        if (auto raw = val.try_cast<int64_t>()) {
+          return *raw != 0;
+        }
+        if (auto flag = val.try_cast<bool>()) {
+          return *flag;
+        }
+        return true;
+      };
       if (auto ann = annotations.Get("unit_flag_ctrl")) {
-        if (const auto *imm = ann->as<IntImmObj>()) {
-          found = tl::IntImmVal(imm) != 0;
-        } else if (auto raw = ann->try_cast<int64_t>()) {
-          found = *raw != 0;
-        } else if (auto flag = ann->try_cast<bool>()) {
-          found = *flag;
-        } else {
-          found = true;
+        found = is_nonzero(*ann);
+      } else if (auto has_uf = annotations.Get("has_unit_flag_ctrl")) {
+        if (is_nonzero(*has_uf) && !op->args.empty()) {
+          found = is_nonzero(op->args.back());
         }
       }
       if (!found)

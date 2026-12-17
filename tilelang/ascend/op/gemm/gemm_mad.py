@@ -69,6 +69,9 @@ class GemmMAD(GemmBase):
 
     @property
     def unit_flag_ctrl(self) -> Expr:
+        uf = getattr(self.gemm_node, "unitFlagCtrl", None)
+        if uf is not None:
+            return uf
         ann = getattr(self.gemm_node, "annotations", {})
         return ann.get("unit_flag_ctrl", ir.const(0, "int32"))
 

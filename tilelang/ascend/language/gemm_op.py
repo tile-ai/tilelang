@@ -10,7 +10,7 @@ from tilelang.language.utils import _normalize_annotations, buffer_region_to_til
 from tilelang.tileop.base import GemmWarpPolicy
 from tilelang.utils.language import prim_expr_equal, retrieve_shape, to_buffer_region
 from tvm_tirx import ir, sym, tirx
-from tvm_tirx.ir import Expr, IntImm, Var
+from tvm_tirx.ir import Call, Expr, IntImm, Var
 
 __all__ = ["gemm", "gemm_blockscaled"]
 
@@ -144,11 +144,8 @@ def gemm_blockscaled(
     the SFA region slice, and MX scales cover 32 K elements per factor.
     """
 
-    ann: dict = {}
-    if unit_flag_ctrl is not None:
-        ann["unit_flag_ctrl"] = unit_flag_ctrl
     assert SFA is not None and SFB is not None, "block-scaled GEMM requires both SFA and SFB"
-    call = _dialect_gemm_call(A, B, C, transpose_A, transpose_B, GemmWarpPolicy.Square, clear_accum, ann or None)
+    call = _dialect_gemm_call(A, B, C, transpose_A, transpose_B, GemmWarpPolicy.Square, clear_accum, None)
     # Re-emit the dense slots under the dedicated tl.tileop.gemm_blockscaled
     # op with the SFA/SFB regions and k_start appended (the 16-slot protocol
     # parsed by GemmBlockScaled). k_start stays 0: the Ascend lowering derives
@@ -161,13 +158,16 @@ def gemm_blockscaled(
     annotations = dict(call.attrs) if call.attrs else {}
     annotations["sf_a_granularity_k"] = 32
     annotations["sf_b_granularity_k"] = 32
+    call_args = [*call.args, sfa_arg, sfb_arg, ir.const(0, "int32")]
+    if unit_flag_ctrl is not None:
+        call_args.append(
+            IntImm("int32", unit_flag_ctrl) if isinstance(unit_flag_ctrl, int) and not isinstance(unit_flag_ctrl, bool) else unit_flag_ctrl
+        )
+        annotations["has_unit_flag_ctrl"] = IntImm("int32", 1)
     return call_intrin(
         "void",
         ir.Op.get("tl.tileop.gemm_blockscaled"),
-        *call.args,
-        sfa_arg,
-        sfb_arg,
-        ir.const(0, "int32"),
+        *call_args,
         annotations=annotations,
     )
 
@@ -212,6 +212,19 @@ def gemm(
         tirx.PrimExpr: A handle to the GEMM operation.
     """
     ann: dict = dict(annotations) if annotations else {}
-    if unit_flag_ctrl is not None:
-        ann.setdefault("unit_flag_ctrl", unit_flag_ctrl)
-    return _dialect_gemm_call(A, B, C, transpose_A, transpose_B, policy, clear_accum, ann or None)
+    uf = ann.pop("unit_flag_ctrl", None)
+    if uf is None:
+        uf = unit_flag_ctrl
+    call = _dialect_gemm_call(A, B, C, transpose_A, transpose_B, policy, clear_accum, ann or None)
+    if uf is not None and isinstance(call, Call):
+        call_ann = dict(call.attrs) if call.attrs else {}
+        call_ann["has_unit_flag_ctrl"] = IntImm("int32", 1)
+        uf_arg = IntImm("int32", uf) if isinstance(uf, int) and not isinstance(uf, bool) else uf
+        return call_intrin(
+            "void",
+            call.op,
+            *call.args,
+            uf_arg,
+            annotations=call_ann,
+        )
+    return call

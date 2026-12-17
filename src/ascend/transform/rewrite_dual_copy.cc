@@ -116,7 +116,7 @@ Optional<Attrs> StripDualCopyAnnotations(const Optional<Attrs> &attrs,
   Map<String, ffi::Any> result;
   for (const auto &[key, value] : annotations) {
     if (key == "dual_dst_ctl" || key == "unit_flag_ctrl" ||
-        (strip_double && key == "double"))
+        key == "has_unit_flag_ctrl" || (strip_double && key == "double"))
       continue;
     result.Set(key, value);
   }

@@ -113,6 +113,7 @@ public:
   PrimExpr clearAccum_ = IntImm::Bool(false);
   Optional<TensorLoad> mbar_; // mbar is optional, only used for TCGEN5MMA
   Optional<PrimExpr> mbarPhase_;
+  Optional<PrimExpr> unitFlagCtrl_;
   Array<PrimExpr> cCoords_;
   // k_pack please ref to bitblas/tl/mfma_macro_generator.py::k_pack
   // only will be enabled under cdna mfma instructions
@@ -144,6 +145,7 @@ public:
         .def_ro("k", &GemmNode::k_)
         .def_ro("clearAccum", &GemmNode::clearAccum_)
         .def_ro("mbar", &GemmNode::mbar_)
+        .def_ro("unitFlagCtrl", &GemmNode::unitFlagCtrl_)
         .def_ro("cCoords", &GemmNode::cCoords_)
         .def_ro("kPack", &GemmNode::kPack_)
         .def_ro("wgWait", &GemmNode::wgWait_)

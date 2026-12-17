@@ -151,7 +151,13 @@ Gemm::Gemm(Array<Expr> args, OpAnnotations annotations) {
   ObjectPtr<GemmNode> node = make_object<GemmNode>();
   GemmNode::InitFromDenseArgs(node.get(), args, annotations);
   if (args.size() == 14U) {
-    node->mbarPhase_ = args[13].as_or_throw<PrimExpr>();
+    bool has_unit_flag_ctrl =
+        TryGetIntAnnotation(annotations, "has_unit_flag_ctrl").value_or(0) != 0;
+    if (has_unit_flag_ctrl) {
+      node->unitFlagCtrl_ = args[13].as_or_throw<PrimExpr>();
+    } else {
+      node->mbarPhase_ = args[13].as_or_throw<PrimExpr>();
+    }
   }
   data_ = std::move(node);
 }

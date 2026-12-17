@@ -120,6 +120,7 @@ def test_tma_swizzled_copy_correctness(pad_elems):
     assert int(dummy.item()) == pad_elems - 1
 
 
+@tilelang.testing.requires_cuda
 def test_smem_alignment_uses_tensor_type_data_alignment():
     """Swizzle alignment lives on TensorType.data_alignment instead of tl.smem_alignment_map."""
     import tvm_tirx

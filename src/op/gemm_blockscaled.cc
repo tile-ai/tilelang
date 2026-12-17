@@ -61,7 +61,13 @@ GemmBlockScaled::GemmBlockScaled(ffi::Array<Expr> args,
   node->sfbRegion_ = NormalizeToBufferRegion(args[14]);
   node->sfKStart_ = args[15].as_or_throw<PrimExpr>();
   if (args.size() == 17U) {
-    node->mbarPhase_ = args[16].as_or_throw<PrimExpr>();
+    bool has_unit_flag_ctrl =
+        TryGetIntAnnotation(annotations, "has_unit_flag_ctrl").value_or(0) != 0;
+    if (has_unit_flag_ctrl) {
+      node->unitFlagCtrl_ = args[16].as_or_throw<PrimExpr>();
+    } else {
+      node->mbarPhase_ = args[16].as_or_throw<PrimExpr>();
+    }
   }
   ICHECK(node->sfaRegion_.defined() && node->sfbRegion_.defined())
       << "Block-scaled GEMM requires both SFA and SFB scale-factor regions.";

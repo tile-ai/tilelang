@@ -1433,13 +1433,17 @@ AscendCopy::AscendCopy(Array<Expr> args, OpAnnotations annotations) {
   node->SetAccessRegions({src_access, dst_access});
   node->annotations = std::move(annotations);
   DecodeAscendCopyAnnotations(node.get());
-  // Positional ABI: (src, dst[, sub_blockid][, l0_pitch]), gated by static
-  // integer flags "has_sub_blockid" / "has_l0_pitch" in annotations.
+  // Positional ABI: (src, dst[, sub_blockid][, l0_pitch][, unit_flag_ctrl]),
+  // gated by static integer flags "has_sub_blockid" / "has_l0_pitch" /
+  // "has_unit_flag_ctrl" in annotations.
   bool has_sub_blockid =
       TryGetIntAnnotation(node->annotations, "has_sub_blockid").value_or(0) !=
       0;
   bool has_l0_pitch =
       TryGetIntAnnotation(node->annotations, "has_l0_pitch").value_or(0) != 0;
+  bool has_unit_flag_ctrl =
+      TryGetIntAnnotation(node->annotations, "has_unit_flag_ctrl")
+          .value_or(0) != 0;
   size_t next_arg = 2U;
   if (has_sub_blockid) {
     ICHECK_LT(next_arg, args.size())
@@ -1450,6 +1454,11 @@ AscendCopy::AscendCopy(Array<Expr> args, OpAnnotations annotations) {
     ICHECK_LT(next_arg, args.size())
         << "tl.tileop.ascend_copy has_l0_pitch set but missing argument";
     node->l0_pitch = args[next_arg++].as_or_throw<PrimExpr>();
+  }
+  if (has_unit_flag_ctrl) {
+    ICHECK_LT(next_arg, args.size())
+        << "tl.tileop.ascend_copy has_unit_flag_ctrl set but missing argument";
+    node->unit_flag_ctl = args[next_arg++].as_or_throw<PrimExpr>();
   }
   ValidateAscendCopyL0Pitch(node.get());
   data_ = std::move(node);
@@ -1540,14 +1549,20 @@ Call WithAscendCopySubBlockId(const Call &call, PrimExpr sub_blockid) {
       TryGetIntAnnotation(annos, "has_sub_blockid").value_or(0) != 0;
   bool has_l0_pitch =
       TryGetIntAnnotation(annos, "has_l0_pitch").value_or(0) != 0;
+  bool has_unit_flag_ctrl =
+      TryGetIntAnnotation(annos, "has_unit_flag_ctrl").value_or(0) != 0;
   Array<Expr> args;
   args.push_back(call->args[0]);
   args.push_back(call->args[1]);
   args.push_back(std::move(sub_blockid));
+  size_t idx = has_sub_blockid ? 3U : 2U;
   if (has_l0_pitch) {
-    size_t pitch_idx = has_sub_blockid ? 3U : 2U;
-    ICHECK_LT(pitch_idx, call->args.size());
-    args.push_back(call->args[pitch_idx]);
+    ICHECK_LT(idx, call->args.size());
+    args.push_back(call->args[idx++]);
+  }
+  if (has_unit_flag_ctrl) {
+    ICHECK_LT(idx, call->args.size());
+    args.push_back(call->args[idx++]);
   }
   annos.Set("has_sub_blockid", IntImm::Int32(1));
   return Call(call->ty, call->op, std::move(args), MakeCallAttrs(annos),
@@ -1558,14 +1573,26 @@ Call WithAscendCopyL0Pitch(const Call &call, PrimExpr l0_pitch) {
   OpAnnotations annos = GetCallAnnotations(call.get());
   bool has_sub_blockid =
       TryGetIntAnnotation(annos, "has_sub_blockid").value_or(0) != 0;
+  bool has_l0_pitch =
+      TryGetIntAnnotation(annos, "has_l0_pitch").value_or(0) != 0;
+  bool has_unit_flag_ctrl =
+      TryGetIntAnnotation(annos, "has_unit_flag_ctrl").value_or(0) != 0;
   Array<Expr> args;
   args.push_back(call->args[0]);
   args.push_back(call->args[1]);
+  size_t idx = 2U;
   if (has_sub_blockid) {
-    ICHECK_GE(call->args.size(), 3U);
-    args.push_back(call->args[2]);
+    ICHECK_LT(idx, call->args.size());
+    args.push_back(call->args[idx++]);
   }
   args.push_back(std::move(l0_pitch));
+  if (has_l0_pitch) {
+    ++idx;
+  }
+  if (has_unit_flag_ctrl) {
+    ICHECK_LT(idx, call->args.size());
+    args.push_back(call->args[idx++]);
+  }
   annos.Set("has_l0_pitch", IntImm::Int32(1));
   return Call(call->ty, call->op, std::move(args), MakeCallAttrs(annos),
               call->ty_args, call->loc);
