@@ -1,7 +1,12 @@
 # Flash Decoding
 
 Run these commands from the repository root with TileLang and PyTorch installed
-for your GPU.
+for your GPU. Install `einops` for the grouped-query example and `pytest` for
+the tests:
+
+```bash
+python -m pip install einops pytest
+```
 
 - [Grouped-query decoding](example_gqa_decode.py) runs a single query token per
   sequence with a fixed KV length. It compares the output with a PyTorch
