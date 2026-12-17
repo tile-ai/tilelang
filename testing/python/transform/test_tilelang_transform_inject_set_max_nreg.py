@@ -62,7 +62,7 @@ def test_inject_set_max_nreg():
                 for k in range(16):
                     T.mbarrier_wait_parity(mbars[k % 3], k // 3 % 2)
                     T.call_extern(
-                        "handle",
+                        "void",
                         "tl::gemm_ss<64, 64, 32, 4, 1, 0, 0>",
                         T.access_ptr(A_shared[k % 3, 0, 0, 0], "r", 2048),
                         T.access_ptr(B_shared[k % 3, 0, 0, 0], "r", 2048),

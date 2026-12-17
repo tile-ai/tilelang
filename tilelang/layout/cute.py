@@ -307,10 +307,11 @@ class ComposedLayout(Node, Scriptable):
         mode = _cute_ffi_api.composed_layout_from_tilelang(layout, least_b_bits)
         if buffer is None or mode is None:
             return mode
+        from tilelang.language.dtypes import get_storage_dtype
         from tilelang.layout.swizzle import _get_buffer_info
 
         _, _, dtype = _get_buffer_info(buffer)
-        return mode.recast(int(tvm_ffi.dtype(str(dtype)).bits), 8)
+        return mode.recast(int(get_storage_dtype(dtype).bits), 8)
 
     def __repr__(self) -> str:
         return tvm_ffi.Object.__repr__(self)

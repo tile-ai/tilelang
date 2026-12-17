@@ -36,7 +36,7 @@ def test_round_ties_to_even_codegen(dtype, intrinsic, lanes):
     if tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
         pytest.skip("TileLang HIP codegen is not enabled")
 
-    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx942"})
+    target = tvm_tirx.target.Target({"kind": "rocm", "mcpu": "gfx942"})
     with tvm_tirx.transform.PassContext():
         artifact = tilelang.lower(_round_kernel(dtype, lanes), target=target, enable_device_compile=False)
 

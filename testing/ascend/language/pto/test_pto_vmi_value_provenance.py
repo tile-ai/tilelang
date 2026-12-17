@@ -244,7 +244,7 @@ def _reinterpret_kernel():
             with T.SimdVF():
                 mask = T.vmi.create_mask(128, size=128)
                 x = T.vmi.vload(work[0], size=128)
-                y = T.reinterpret("int32x128", x)
+                y = T.reinterpret(x, "int32x128")
                 T.vmi.vstore(y, out[0], mask)
             T.copy(out, C)
 
@@ -768,7 +768,7 @@ def _vmi_array_alias_and_reinterpret():
                 regs[0] = T.vmi.vload(work[0], size=64)
                 alias = regs[0]
                 regs[1] = alias
-                y = T.reinterpret("int32x64", regs[1])
+                y = T.reinterpret(regs[1], "int32x64")
                 T.vmi.vstore(y, out[0], mask)
             T.copy(out, Y)
 

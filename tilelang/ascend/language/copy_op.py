@@ -420,7 +420,7 @@ def copy(  # noqa: A001
             )
             call_ann["has_l0_pitch"] = IntImm("int32", 1)
         return call_intrin(
-            "handle",
+            "void",
             ir.Op.get("tl.tileop.ascend_copy"),
             *call_args,
             annotations=call_ann or None,

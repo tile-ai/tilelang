@@ -59,11 +59,6 @@ class KernelParam:
         return cls(dtype, shape, strides=strides, dtype_tag=dtype_tag)
 
     @classmethod
-    def from_buffer(cls, tensor_var: Var, *, dtype_tag: str | None = None):
-        """Alias for :meth:`from_tensor_var` for backwards compatibility."""
-        return cls.from_tensor_var(tensor_var, dtype_tag=dtype_tag)
-
-    @classmethod
     def from_var(cls, var: Var):
         """
         Creates a KernelParam instance from a TVM scalar/pointer Variable object.

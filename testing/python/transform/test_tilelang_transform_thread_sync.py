@@ -455,7 +455,7 @@ def test_sync_shared_dyn_stmatrix_loop_hoist():
                                     ty=T.Ptr(T.uint8, "shared.dyn"),
                                 ),
                                 T.int32(2),
-                                ty="handle",
+                                ty="void",
                             )
                         )
 
@@ -1870,7 +1870,7 @@ def test_unbounded_atomic_touched_range_stays_conservative():
                             T.call_extern(
                                 "fake_fill",
                                 T.call_intrin("tl.access_ptr", A_shared[0], 256, 2, ty=T.Ptr(T.float32, "shared")),
-                                ty="handle",
+                                ty="void",
                             )
                         )
                         # Data-dependent atomic destination: the touched interval relaxes to
@@ -1912,10 +1912,10 @@ def test_sync_grid_acts_as_shared_barrier():
                             T.call_extern(
                                 "fake_fill",
                                 T.call_intrin("tl.access_ptr", A_shared[0], 256, 2, ty=T.Ptr(T.float32, "shared")),
-                                ty="handle",
+                                ty="void",
                             )
                         )
-                        T.evaluate(T.call_intrin("tl.sync_grid", ty="handle"))
+                        T.evaluate(T.call_intrin("tl.sync_grid", ty="void"))
                         for i in range(16):
                             T.evaluate(
                                 T.call_intrin(
@@ -2064,9 +2064,9 @@ def _masked_extern_write_kernel(use_access_ptr):
             TL.sync_threads()
             if tx == 0:
                 if use_access_ptr:
-                    TL.call_extern("handle", "memset", TL.access_ptr(B, "w"), 0, N * 4)
+                    TL.call_extern("void", "memset", TL.access_ptr(B, "w"), 0, N * 4)
                 else:
-                    TL.call_extern("handle", "memset", TL.address_of(B[0]), 0, N * 4)
+                    TL.call_extern("void", "memset", TL.address_of(B[0]), 0, N * 4)
             TL.copy(B, Y)
 
     return kern

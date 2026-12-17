@@ -92,20 +92,23 @@ def host_codegen(
     return context.codegen_host(host_mod)
 
 
-def _prepare_device_codegen_mod(device_mod: tvm_tirx.IRModule) -> tvm_tirx.IRModule:
-    device_mod = tilelang.transform.LowerIntrin()(device_mod)
+def _prepare_device_codegen_mod(device_mod: tvm_tirx.IRModule, target: Target | None = None) -> tvm_tirx.IRModule:
+    if target is not None and target.kind.name == "rocm":
+        device_mod = tilelang.transform.LowerHIPIntrin()(device_mod)
+    else:
+        device_mod = tilelang.transform.LowerIntrin()(device_mod)
     device_mod = tirx.transform.StmtSimplify()(device_mod)
     device_mod = tilelang.transform.HoistBroadcastValues()(device_mod)
     return device_mod
 
 
 def device_codegen(device_mod: tvm_tirx.IRModule, context: BackendContext) -> tvm_tirx.IRModule:
-    device_mod = _prepare_device_codegen_mod(device_mod)
+    device_mod = _prepare_device_codegen_mod(device_mod, context.target)
     return context.codegen_device(device_mod, compile_device=True)
 
 
 def device_codegen_without_compile(device_mod: tvm_tirx.IRModule, context: BackendContext) -> tvm_tirx.IRModule:
-    device_mod = _prepare_device_codegen_mod(device_mod)
+    device_mod = _prepare_device_codegen_mod(device_mod, context.target)
     return context.codegen_device(device_mod, compile_device=False)
 
 

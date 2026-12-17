@@ -140,7 +140,7 @@ def _gemm_impl(
         mbar,
         use_2cta=bool(annotations.get("use_2cta", 0)),
     )
-    return call_intrin("handle", ir.Op.get(op_key), *slots, annotations=annotations)
+    return call_intrin("void", ir.Op.get(op_key), *slots, annotations=annotations)
 
 
 def gemm(
@@ -212,7 +212,7 @@ def _gemm_blockscaled_impl(
         k_start = ir.const(k_start, "int32")
 
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get(op_key),
         *slots,
         SFA_arg,

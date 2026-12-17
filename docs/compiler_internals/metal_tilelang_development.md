@@ -559,7 +559,7 @@ MLX-style swizzle is correct but is not currently the fastest default strategy.
 | --- | --- | --- |
 | Language API | `tilelang/language/gemm_op.py` | Metal GEMM operand and offset handling |
 | Annotation | `tilelang/language/annotations.py` | `T.use_swizzle(..., order="mlx")` mapping |
-| Builtins | `tilelang/language/builtin.py` | cooperative tensor and simdgroup builtin wrappers |
+| Builtins | `tilelang/metal/language/tir.py`, `tilelang/language/builtin.py` | cooperative tensor (via `tvm_tirx.backend.metal`) and simdgroup builtin wrappers |
 | GEMM lowering | `tilelang/metal/op/gemm/gemm_metal.py` | direct-global/shared dataflow split, warp partition, dtype policy |
 | Intrinsic helper | `tilelang/metal/intrinsics/metal_macro_generator.py` | simdgroup and cooperative tensor intrinsic emission |
 | Metal pipeline | `tilelang/metal/pipeline.py` | Metal-specific pipeline transform placement |
@@ -567,7 +567,7 @@ MLX-style swizzle is correct but is not currently the fastest default strategy.
 | Core GEMM op | `src/op/gemm.h`, `src/op/gemm.cc` | GEMM op metadata |
 | Metal op lowering | `src/metal/op/gemm.cc`, `src/metal/op/utils.h` | `SelectInst`, validation, scope utilities |
 | Metal codegen | `src/metal/codegen/codegen_metal.cc`, `.h` | MSL emission |
-| TVM runtime | `3rdparty/tvm/src/runtime/metal/metal_module.mm` | guarded `MTLLanguageVersion4_0` selection |
+| TVM-TIRx runtime | `tvm-tirx` Metal runtime (`src/runtime/metal/metal_module.mm`) | guarded `MTLLanguageVersion4_0` selection |
 | Runtime tests | `testing/python/metal/test_metal_gemm_v2.py` | Metal correctness |
 | Codegen tests | `testing/python/metal/test_metal_gemm_v2_linux.py` | source-level Metal codegen |
 | Simdgroup tests | `testing/python/metal/test_metal_simdgroup_store.py` | simdgroup direct store |
@@ -617,7 +617,7 @@ func = matmul_gemm_v2_global_c(
 )
 
 metal4_target = tvm_tirx.target.Target({"kind": "metal", "keys": ["metal", "gpu", "metal4"]})
-with tvm_tirx.transform.PassContext(), metal4_target:
+with tvm_tirx.transform.PassContext():
     print(tilelang.lower(func, target=metal4_target).kernel_source)
 PY
 ```

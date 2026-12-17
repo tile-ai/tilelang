@@ -40,7 +40,7 @@ def _count_extern_calls_with_prefix(stmt, prefix: str):
 
 def _tcgen05_ld_call(tmem_ref, local_buf):
     return T.call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tcgen05_ld"),
         32,
         128,
@@ -228,9 +228,9 @@ def test_wait_and_arrive_scan_across_neutral_statements():
             C_tmem = T.allocate((1,), T.uint32, scope="shared")
             C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.ptx_arrive_barrier(mbarrier[0])
 
     @T.prim_func
@@ -241,9 +241,9 @@ def test_wait_and_arrive_scan_across_neutral_statements():
             C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
             T.tcgen05_after_thread_sync()
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.tcgen05_before_thread_sync()
             T.ptx_arrive_barrier(mbarrier[0])
 
@@ -261,7 +261,7 @@ def test_sync_boundary_stops_wait_lookahead():
             C_tmem = T.allocate((1,), T.uint32, scope="shared")
             C_local = T.allocate((128,), T.float32, scope="local")
             T.mbarrier_wait_parity(mbarrier[0], 0)
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
             T.ptx_arrive_barrier(mbarrier[0])
             T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
 

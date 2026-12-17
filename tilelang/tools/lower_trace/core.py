@@ -512,7 +512,7 @@ class LowerTraceSession(PassInstrumentationTool):
             backend_hint = ""
             if target_kind == "cuda":
                 backend_hint = " Use execution_backend='nvrtc' for edit-and-recompile support."
-            elif target_kind == "hip":
+            elif target_kind == "rocm":
                 backend_hint = " Use execution_backend='cython' for edit-and-recompile support."
             print(
                 f"  {_ANSI_YELLOW}[lower_trace] codegen/{index:02d}_{name}: NOTE — user edits in "

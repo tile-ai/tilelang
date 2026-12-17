@@ -53,7 +53,7 @@ def atomic_max(
     ann = _normalize_annotations(annotations)
 
     if dst_extent is None and src_extent is None:
-        return_type = expr_dtype(dst) if return_prev else "handle"
+        return_type = expr_dtype(dst) if return_prev else "void"
         atomic_max_op = ir.Op.get("tl.atomic_max_ret_elem_op") if return_prev else ir.Op.get("tl.atomic_max_elem_op")
         memory_order_id = _MEMORY_ORDER_ID_MAP[memory_order] if memory_order else 0
 
@@ -86,7 +86,7 @@ def atomic_max(
     if memory_order is not None:
         ann["memory_order"] = _MEMORY_ORDER_ID_MAP[memory_order]
 
-    return call_intrin("handle", ir.Op.get("tl.tileop.atomicmax"), value, dst, annotations=ann)
+    return call_intrin("void", ir.Op.get("tl.tileop.atomicmax"), value, dst, annotations=ann)
 
 
 def atomic_min(
@@ -102,7 +102,7 @@ def atomic_min(
     ann = _normalize_annotations(annotations)
 
     if dst_extent is None and src_extent is None:
-        return_type = expr_dtype(dst) if return_prev else "handle"
+        return_type = expr_dtype(dst) if return_prev else "void"
         atomic_min_op = ir.Op.get("tl.atomic_min_ret_elem_op") if return_prev else ir.Op.get("tl.atomic_min_elem_op")
         memory_order_id = _MEMORY_ORDER_ID_MAP[memory_order] if memory_order else 0
 
@@ -135,7 +135,7 @@ def atomic_min(
     if memory_order is not None:
         ann["memory_order"] = _MEMORY_ORDER_ID_MAP[memory_order]
 
-    return call_intrin("handle", ir.Op.get("tl.tileop.atomicmin"), value, dst, annotations=ann)
+    return call_intrin("void", ir.Op.get("tl.tileop.atomicmin"), value, dst, annotations=ann)
 
 
 def atomic_add(
@@ -152,7 +152,7 @@ def atomic_add(
 
     if dst_extent is None and src_extent is None:
         atomic_add_op = ir.Op.get("tl.atomic_add_ret_elem_op") if return_prev else ir.Op.get("tl.atomic_add_elem_op")
-        return_type = expr_dtype(dst) if return_prev else "handle"
+        return_type = expr_dtype(dst) if return_prev else "void"
 
         if memory_order is None:
             return call_intrin(return_type, atomic_add_op, access_ptr(dst, "rw"), value, annotations=ann)
@@ -185,20 +185,20 @@ def atomic_add(
     if memory_order is not None:
         ann["memory_order"] = _MEMORY_ORDER_ID_MAP[memory_order]
 
-    return call_intrin("handle", ir.Op.get("tl.tileop.atomicadd"), value, dst, annotations=ann)
+    return call_intrin("void", ir.Op.get("tl.tileop.atomicadd"), value, dst, annotations=ann)
 
 
 def atomic_addx2(dst: BufferLikeType, value: BufferLikeType, return_prev: bool = False) -> Expr:
     """Perform an atomic addition operation with double-width operands."""
     atomic_addx2_op = ir.Op.get("tl.atomic_addx2_ret_elem_op") if return_prev else ir.Op.get("tl.atomic_addx2_elem_op")
-    return_type = _vector_atomic_return_dtype(dst, 2) if return_prev else "handle"
+    return_type = _vector_atomic_return_dtype(dst, 2) if return_prev else "void"
     return call_intrin(return_type, atomic_addx2_op, access_ptr(dst, "rw"), access_ptr(value, "r"))
 
 
 def atomic_addx4(dst: BufferLikeType, value: BufferLikeType, return_prev: bool = False) -> Expr:
     """Perform an atomic addition operation with quad-width operands."""
     atomic_addx4_op = ir.Op.get("tl.atomic_addx4_ret_elem_op") if return_prev else ir.Op.get("tl.atomic_addx4_elem_op")
-    return_type = _vector_atomic_return_dtype(dst, 4) if return_prev else "handle"
+    return_type = _vector_atomic_return_dtype(dst, 4) if return_prev else "void"
     return call_intrin(return_type, atomic_addx4_op, access_ptr(dst, "rw"), access_ptr(value, "r"))
 
 
@@ -215,7 +215,7 @@ def atomic_load(src: BufferLikeType, memory_order: str = "seq_cst") -> Expr:
 def atomic_store(dst: BufferLikeType, src: Expr, memory_order: str = "seq_cst") -> Expr:
     """Perform an atomic store of ``src`` into ``dst`` with the given memory ordering."""
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.atomic_store_elem_op"),
         access_ptr(dst, "w"),
         src,
@@ -229,7 +229,7 @@ def atomic_or(dst: BufferLikeType, value: Expr, memory_order: str | None = None)
         raise NotImplementedError("atomic_or currently supports scalar addresses only")
     memory_order_id = _MEMORY_ORDER_ID_MAP[memory_order] if memory_order else 0
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.atomic_or_elem_op"),
         access_ptr(dst, "rw"),
         value,

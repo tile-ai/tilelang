@@ -226,7 +226,7 @@ def deallocate_tmem(tmem: Var) -> None:
     if str(tmem.scope()) != "tmem":
         raise ValueError(f"T.deallocate_tmem expects a tmem buffer, but got scope={tmem.scope()}.")
 
-    return T_ib.evaluate(call_intrin("handle", ir.Op.get("tl.deallocate_tmem"), tmem))
+    return T_ib.evaluate(call_intrin("void", ir.Op.get("tl.deallocate_tmem"), tmem))
 
 
 def create_tma_descriptor(*args):
@@ -236,12 +236,12 @@ def create_tma_descriptor(*args):
 
 def tma_load(*args):
     """Perform a Tensor Memory Access (TMA) load operation."""
-    return call_intrin("handle", ir.Op.get("tl.tma_load"), *args)
+    return call_intrin("void", ir.Op.get("tl.tma_load"), *args)
 
 
 def tma_load_2sm(*args):
     """Perform a TMA load with 2SM (two Streaming Multiprocessors) on Blackwell."""
-    return call_intrin("handle", ir.Op.get("tl.tma_load"), *args, annotations={"use_2cta": 1})
+    return call_intrin("void", ir.Op.get("tl.tma_load"), *args, annotations={"use_2cta": 1})
 
 
 def fence_proxy_async():
@@ -251,17 +251,17 @@ def fence_proxy_async():
 
 def tma_store_arrive():
     """Signal the arrival of a TMA store operation."""
-    return call_intrin("handle", ir.Op.get("tl.tma_store_arrive"))
+    return call_intrin("void", ir.Op.get("tl.tma_store_arrive"))
 
 
 def tma_store_wait(count: int = 0, read: bool = True):
     """Wait for completion of TMA store operations."""
-    return call_intrin("handle", ir.Op.get("tl.tma_store_wait"), count, read)
+    return call_intrin("void", ir.Op.get("tl.tma_store_wait"), count, read)
 
 
 def set_max_nreg(reg_count: int, is_inc: int):
     """Set the maximum number of registers to use."""
-    return call_intrin("handle", ir.Op.get("tl.set_max_nreg"), reg_count, is_inc)
+    return call_intrin("void", ir.Op.get("tl.set_max_nreg"), reg_count, is_inc)
 
 
 def inc_max_nreg(reg_count: int):
@@ -276,17 +276,17 @@ def dec_max_nreg(reg_count: int):
 
 def annotate_producer_reg_dealloc(reg_count: int = 24):
     """Annotate the producer reg dealloc."""
-    return call_intrin("handle", ir.Op.get("tl.annotate_producer_reg_dealloc"), reg_count)
+    return call_intrin("void", ir.Op.get("tl.annotate_producer_reg_dealloc"), reg_count)
 
 
 def annotate_consumer_reg_alloc(reg_count: int = 240):
     """Annotate the consumer reg alloc."""
-    return call_intrin("handle", ir.Op.get("tl.annotate_consumer_reg_alloc"), reg_count)
+    return call_intrin("void", ir.Op.get("tl.annotate_consumer_reg_alloc"), reg_count)
 
 
 def no_set_max_nreg():
     """Disable the maximum register limit setting."""
-    return call_intrin("handle", ir.Op.get("tl.no_set_max_nreg"))
+    return call_intrin("void", ir.Op.get("tl.no_set_max_nreg"))
 
 
 def disable_warp_group_reg_alloc():
@@ -296,13 +296,13 @@ def disable_warp_group_reg_alloc():
 
 def ptx_arrive_cluster_barrier(mbarrier: BarrierType, cta_id: int | Var):
     """Arrive at a shared barrier in cluster."""
-    return call_intrin("handle", ir.Op.get("tl.ptx_arrive_cluster_barrier"), mbarrier, cta_id)
+    return call_intrin("void", ir.Op.get("tl.ptx_arrive_cluster_barrier"), mbarrier, cta_id)
 
 
 def mbarrier_wait_parity(mbarrier: BarrierType, parity: int | Var):
     """Wait for memory barrier parity condition."""
     mbarrier = _mbar_to_buffer_load(mbarrier)
-    return call_intrin("handle", ir.Op.get("tl.mbarrier_wait_parity"), mbarrier, parity)
+    return call_intrin("void", ir.Op.get("tl.mbarrier_wait_parity"), mbarrier, parity)
 
 
 def mbarrier_arrive(mbarrier: BarrierType, cta_id: int | Var | None = None):
@@ -320,7 +320,7 @@ def mbarrier_arrive(mbarrier: BarrierType, cta_id: int | Var | None = None):
 def mbarrier_expect_tx(mbarrier: BarrierType, tx: int):
     """Set expected transaction count for memory barrier."""
     mbarrier = _mbar_to_buffer_load(mbarrier)
-    return call_intrin("handle", ir.Op.get("tl.mbarrier_expect_tx"), mbarrier, tx)
+    return call_intrin("void", ir.Op.get("tl.mbarrier_expect_tx"), mbarrier, tx)
 
 
 def mbarrier_arrive_expect_tx(mbarrier: BarrierType, tx: int):
@@ -333,17 +333,17 @@ def mbarrier_arrive_expect_tx(mbarrier: BarrierType, tx: int):
 
 def warpgroup_arrive():
     """Signal warpgroup readiness for subsequent WGMMA operations."""
-    return call_intrin("handle", ir.Op.get("tl.warpgroup_arrive"))
+    return call_intrin("void", ir.Op.get("tl.warpgroup_arrive"))
 
 
 def warpgroup_commit_batch():
     """Commit the current warpgroup batch for WGMMA operations."""
-    return call_intrin("handle", ir.Op.get("tl.warpgroup_commit_batch"))
+    return call_intrin("void", ir.Op.get("tl.warpgroup_commit_batch"))
 
 
 def warpgroup_wait(num_mma: int):
     """Wait for completion of the specified warpgroup batch."""
-    return call_intrin("handle", ir.Op.get("tl.warpgroup_wait"), num_mma)
+    return call_intrin("void", ir.Op.get("tl.warpgroup_wait"), num_mma)
 
 
 def get_lane_idx(warp_size: int | Expr | None = None) -> Expr:
@@ -422,7 +422,7 @@ def warpgroup_fence_operand(
             raise ValueError("num_regs must be provided when passing a TensorLoad.")
         return T_ib.evaluate(
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get("tl.warpgroup_fence_operand"),
                 str(dtype),
                 data_ptr,
@@ -485,7 +485,7 @@ def warpgroup_fence_operand(
                 raise ValueError("warpgroup_fence_operand requires num_regs when TensorRegion extent is symbolic.")
         return T_ib.evaluate(
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get("tl.warpgroup_fence_operand"),
                 str(dtype),
                 data_ptr,
@@ -523,7 +523,7 @@ def warpgroup_fence_operand(
 
     return T_ib.evaluate(
         call_intrin(
-            "handle",
+            "void",
             ir.Op.get("tl.warpgroup_fence_operand"),
             str(dtype),
             data_ptr,
@@ -535,7 +535,7 @@ def warpgroup_fence_operand(
 
 def wait_wgmma(id: int):
     """Wait for WGMMA (Warp Group Matrix Multiply-Accumulate) operations to complete."""
-    return call_intrin("handle", ir.Op.get("tl.wait_wgmma"), id)
+    return call_intrin("void", ir.Op.get("tl.wait_wgmma"), id)
 
 
 def barrier_wait(mbarrier: BarrierType, parity: int | Var):
@@ -611,7 +611,7 @@ def sync_threads(barrier_id: int | None = None, arrive_count: int | None = None)
 
 def named_barrier_arrive(barrier_id, thread_count):
     """CTA named barrier one-sided arrive (bar.arrive)."""
-    return call_intrin("handle", ir.Op.get("tl.named_barrier_arrive"), barrier_id, thread_count)
+    return call_intrin("void", ir.Op.get("tl.named_barrier_arrive"), barrier_id, thread_count)
 
 
 def sync_warp(mask: int | None = None):
@@ -723,7 +723,7 @@ def match_all_sync(value: int | Expr, mask: int | Expr = _FULL_WARP_MASK) -> Exp
 
 def sync_grid():
     """Synchronize all threads in a grid."""
-    return call_intrin("handle", ir.Op.get("tl.sync_grid"))
+    return call_intrin("void", ir.Op.get("tl.sync_grid"))
 
 
 def _check_descriptor(descriptor) -> TensorLoad:
@@ -749,7 +749,7 @@ def initialize_wgmma_descriptor(
     descriptor = _check_descriptor(descriptor)
     return T_ib.evaluate(
         call_intrin(
-            "handle",
+            "void",
             ir.Op.get("tl.initialize_wgmma_descriptor"),
             descriptor,
             start_address,
@@ -773,7 +773,7 @@ def initialize_tcgen05_descriptor(
     descriptor = _check_descriptor(descriptor)
     return T_ib.evaluate(
         call_intrin(
-            "handle",
+            "void",
             ir.Op.get("tl.initialize_tcgen05_descriptor"),
             descriptor,
             start_address,
@@ -789,127 +789,13 @@ def initialize_tcgen05_descriptor(
 def increase_descriptor_offset(descriptor: Expr, offset: Expr) -> Expr:
     """Increase the offset of a memory descriptor."""
     descriptor = _check_descriptor(descriptor)
-    return T_ib.evaluate(call_intrin("handle", ir.Op.get("tl.increase_descriptor_offset"), descriptor, offset))
-
-
-def cooperative_tensor_fill(data, idx, value, rows: int, cols: int):
-    return T_ib.evaluate(
-        call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.cooperative_tensor_fill"),
-            data,
-            idx,
-            value,
-            rows,
-            cols,
-        )
-    )
-
-
-def cooperative_tensor_load(
-    data,
-    idx,
-    ptr,
-    stride,
-    rows: int,
-    cols: int,
-    transposed,
-    tile_m: int,
-    tile_n: int,
-    tile_k: int,
-    operand_role: int,
-):
-    return T_ib.evaluate(
-        call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.cooperative_tensor_load"),
-            data,
-            idx,
-            ptr,
-            stride,
-            rows,
-            cols,
-            transposed,
-            tile_m,
-            tile_n,
-            tile_k,
-            operand_role,
-        )
-    )
-
-
-def cooperative_tensor_store(
-    data,
-    idx,
-    ptr,
-    stride,
-    rows: int,
-    cols: int,
-    transposed,
-    tile_m: int,
-    tile_n: int,
-    tile_k: int,
-    operand_role: int,
-):
-    return T_ib.evaluate(
-        call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.cooperative_tensor_store"),
-            data,
-            idx,
-            ptr,
-            stride,
-            rows,
-            cols,
-            transposed,
-            tile_m,
-            tile_n,
-            tile_k,
-            operand_role,
-        )
-    )
-
-
-def cooperative_tensor_multiply_accumulate(
-    c_data,
-    c_idx,
-    a_data,
-    a_idx,
-    b_data,
-    b_idx,
-    d_data,
-    d_idx,
-    m: int,
-    n: int,
-    k: int,
-    trans_a,
-    trans_b,
-):
-    return T_ib.evaluate(
-        call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.cooperative_tensor_multiply_accumulate"),
-            c_data,
-            c_idx,
-            a_data,
-            a_idx,
-            b_data,
-            b_idx,
-            d_data,
-            d_idx,
-            m,
-            n,
-            k,
-            trans_a,
-            trans_b,
-        )
-    )
+    return T_ib.evaluate(call_intrin("void", ir.Op.get("tl.increase_descriptor_offset"), descriptor, offset))
 
 
 def cp_async_barrier_noinc(barrier: BarrierType):
     """Perform a ptx async copy barrier using cp.async.mbarrier.arrive.noinc."""
     barrier = _mbar_to_buffer_load(barrier)
-    return call_intrin("handle", ir.Op.get("tl.ptx_cp_async_barrier_noinc"), barrier)
+    return call_intrin("void", ir.Op.get("tl.ptx_cp_async_barrier_noinc"), barrier)
 
 
 def tcgen05_mma_arrive(mbar: Var | TensorLoad | Expr, arrive_2cta: bool = False):
@@ -1013,7 +899,7 @@ def ptx_mma_sm70(
 ):
     """Intrinsic for ptx tensor core mma instructions on SM70 (Volta)."""
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.ptx_mma_sm70"),
         shape,
         A_layout,
@@ -1116,8 +1002,8 @@ def stg32(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
         raise TypeError(f"T.stg32 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
     if pred is None:
-        return call_intrin("handle", ir.Op.get("tl.stg32"), ptr, value)
-    return call_intrin("handle", ir.Op.get("tl.stg32"), ptr, value, pred)
+        return call_intrin("void", ir.Op.get("tl.stg32"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.stg32"), ptr, value, pred)
 
 
 def stg64(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
@@ -1126,8 +1012,8 @@ def stg64(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
         raise TypeError(f"T.stg64 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
     if pred is None:
-        return call_intrin("handle", ir.Op.get("tl.stg64"), ptr, value)
-    return call_intrin("handle", ir.Op.get("tl.stg64"), ptr, value, pred)
+        return call_intrin("void", ir.Op.get("tl.stg64"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.stg64"), ptr, value, pred)
 
 
 def stg128(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
@@ -1136,8 +1022,8 @@ def stg128(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
         raise TypeError(f"T.stg128 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
     if pred is None:
-        return call_intrin("handle", ir.Op.get("tl.stg128"), ptr, value)
-    return call_intrin("handle", ir.Op.get("tl.stg128"), ptr, value, pred)
+        return call_intrin("void", ir.Op.get("tl.stg128"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.stg128"), ptr, value, pred)
 
 
 def sts32(dst: BufferLikeType, value: Expr) -> Expr:
@@ -1145,7 +1031,7 @@ def sts32(dst: BufferLikeType, value: Expr) -> Expr:
     if not is_buffer_like(dst):
         raise TypeError(f"T.sts32 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
-    return call_intrin("handle", ir.Op.get("tl.sts32"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.sts32"), ptr, value)
 
 
 def sts64(dst: BufferLikeType, value: Expr) -> Expr:
@@ -1153,7 +1039,7 @@ def sts64(dst: BufferLikeType, value: Expr) -> Expr:
     if not is_buffer_like(dst):
         raise TypeError(f"T.sts64 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
-    return call_intrin("handle", ir.Op.get("tl.sts64"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.sts64"), ptr, value)
 
 
 def sts128(dst: BufferLikeType, value: Expr) -> Expr:
@@ -1161,7 +1047,7 @@ def sts128(dst: BufferLikeType, value: Expr) -> Expr:
     if not is_buffer_like(dst):
         raise TypeError(f"T.sts128 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
-    return call_intrin("handle", ir.Op.get("tl.sts128"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.sts128"), ptr, value)
 
 
 def stg256(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
@@ -1170,5 +1056,5 @@ def stg256(dst: BufferLikeType, value: Expr, pred: Expr | None = None) -> Expr:
         raise TypeError(f"T.stg256 expects TensorVar, TensorRegion, or TensorLoad. Got {type(dst)}: {dst}")
     ptr = retrieve_ptr(dst, access_type="w")
     if pred is None:
-        return call_intrin("handle", ir.Op.get("tl.stg256"), ptr, value)
-    return call_intrin("handle", ir.Op.get("tl.stg256"), ptr, value, pred)
+        return call_intrin("void", ir.Op.get("tl.stg256"), ptr, value)
+    return call_intrin("void", ir.Op.get("tl.stg256"), ptr, value, pred)

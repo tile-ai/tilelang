@@ -486,7 +486,7 @@ def test_call_checker_does_not_exclude_different_buffer_guard():
             if P[0] < 4:
                 B[i] = A[i]
             if Q[0] < 4:
-                T.evaluate(T.call_extern("handle", "generic_op"))
+                T.evaluate(T.call_extern("void", "generic_op"))
 
     _check(before, before)
 

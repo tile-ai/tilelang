@@ -13,24 +13,12 @@ from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
 from tilelang._typing import DType, ShapeType
 from tilelang.jit.exceptions import JITNoBuilderError
 from tilelang.language import dtypes as _dtypes
-from tilelang.language.utils import (
-    get_tensor_strides as _get_tensor_strides,
-    make_tile_layout as _make_tile_layout,
-)
+from tilelang.language.utils import make_tile_layout as _make_tile_layout
 from tilelang.utils import deprecated
 
 
-def _tensor_strides_property(ty: tirx.TensorType, expr: Expr) -> list[Any]:
-    del ty
-    return _get_tensor_strides(expr)
-
-
-if "strides" not in tirx.TensorType.__expr_properties__:
-    tirx.TensorType.__expr_properties__["strides"] = _tensor_strides_property
-
-
 def _is_dtype_arg(obj: Any) -> bool:
-    return isinstance(obj, (str, _dtypes.dtype, _dtypes.TaggedDType)) or obj is ptr
+    return isinstance(obj, (str, tvm_ffi.dtype, _dtypes.dtype, _dtypes.TaggedDType)) or obj is ptr
 
 
 def _infer_scope_from_data(data: Any) -> Any:

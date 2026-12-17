@@ -376,7 +376,7 @@ def region_atomic_target(request):
     kind = request.param
     if tvm_ffi.get_global_func(f"target.build.tilelang_{kind}_without_compile", allow_missing=True) is None:
         pytest.skip(f"TileLang {kind} codegen is not enabled")
-    config = {"kind": "cuda", "arch": "sm_89"} if kind == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
+    config = {"kind": "cuda", "arch": "sm_89"} if kind == "cuda" else {"kind": "rocm", "mcpu": "gfx942"}
     return tvm_tirx.target.Target(config)
 
 

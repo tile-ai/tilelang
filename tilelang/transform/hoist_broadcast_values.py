@@ -6,6 +6,8 @@ from tvm_tirx.ir import Bind, FloatImm, IntImm, PrimType, SeqStmt, TensorStore, 
 from tvm_tirx.tirx import Function
 from tvm_tirx.tirx.transform import function_pass
 
+from tilelang.language.dtypes import is_bool_dtype, is_float_dtype
+
 
 def HoistBroadcastValues():
     """
@@ -31,9 +33,9 @@ def HoistBroadcastValues():
                     inner = op.value.value
                     target_ty = op.value.ty
                     if isinstance(target_ty, PrimType) and target_ty.dtype.lanes == 1:
-                        if target_ty.dtype.is_float:
+                        if is_float_dtype(target_ty.dtype):
                             val = FloatImm(target_ty, float(inner.value), loc=op.value.loc)
-                        elif target_ty.dtype.is_bool:
+                        elif is_bool_dtype(target_ty.dtype):
                             val = ir.const(bool(inner.value), target_ty, loc=op.value.loc)
                         else:
                             val = IntImm(target_ty, int(inner.value), loc=op.value.loc)

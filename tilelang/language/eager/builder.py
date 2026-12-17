@@ -170,7 +170,7 @@ def _coerce_ifexp_arm(val: Any, other_expr: Expr) -> Any:
     if not isinstance(ty, ir.PrimType) or ty.dtype.lanes != 1:
         return val
     dtype_val = ty.dtype
-    if isinstance(val, float) and not dtype_val.is_float:
+    if isinstance(val, float) and not dt.is_float_dtype(dtype_val):
         return val
     if dtype_val.type_code == int(DataTypeCode.UINT) and isinstance(val, int) and not isinstance(val, bool) and val < 0:
         return val

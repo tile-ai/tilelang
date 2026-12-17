@@ -246,7 +246,7 @@ def is_cuda_target(target: Target) -> bool:
 
 
 def is_hip_target(target: Target) -> bool:
-    return target.kind.name == "hip"
+    return target.kind.name == "rocm"
 
 
 def is_cpu_target(target: Target) -> bool:

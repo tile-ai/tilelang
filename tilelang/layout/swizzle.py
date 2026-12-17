@@ -57,8 +57,10 @@ def _get_element_size(buffer_or_load_or_region: BufferLikeType) -> int:
     Returns:
         int: Element size in bits
     """
+    from tilelang.language.dtypes import get_storage_dtype
+
     _, _, dtype = _get_buffer_info(buffer_or_load_or_region)
-    return int(tvm_ffi.dtype(str(dtype)).bits)
+    return int(get_storage_dtype(dtype).bits)
 
 
 # Use a stable swizzled layout to ensure consistent memory access patterns.

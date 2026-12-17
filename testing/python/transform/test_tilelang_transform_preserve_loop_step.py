@@ -104,11 +104,11 @@ def _build_loop_source(backend, start, stop, step, kind, unroll_factor=None, lex
     build = tvm_ffi.get_global_func(f"target.build.tilelang_{backend}_without_compile", allow_missing=True)
     if build is None:
         pytest.skip(f"TileLang was built without the {backend} code generator")
-    target_config = {"kind": "cuda", "arch": "sm_80"} if backend == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
+    target_config = {"kind": "cuda", "arch": "sm_80"} if backend == "cuda" else {"kind": "rocm", "mcpu": "gfx942"}
     return build(mod, tvm_tirx.target.Target(target_config)).inspect_source()
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
 @pytest.mark.parametrize("kind", [ir.ForKind.DEFAULT, ir.ForKind.UNROLLED])
 @pytest.mark.parametrize(
     "start, stop, step",
@@ -122,7 +122,7 @@ def test_loop_step_codegen(backend, start, stop, step, kind):
     assert ("#pragma unroll\n" in source) == (kind == ir.ForKind.UNROLLED)
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
 @pytest.mark.parametrize("start", [0, 3])
 def test_loop_codegen_simplifies_expressions(backend, start):
     n = ir.Var("n", "int32")
@@ -134,7 +134,7 @@ def test_loop_codegen_simplifies_expressions(backend, start):
     assert f"for (int i = {start}; i < n; i += 2) {{" in source
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
 @pytest.mark.parametrize("kind", [ir.ForKind.DEFAULT, ir.ForKind.UNROLLED])
 def test_symbolic_loop_step_codegen(backend, kind):
     step = ir.Var("step", "int32")
@@ -143,7 +143,7 @@ def test_symbolic_loop_step_codegen(backend, kind):
     assert "for (int i = 3; i < 13; i += step) {" in source
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
 def test_loop_step_preserves_lexical_scope(backend):
     source = _build_loop_source(backend, 3, 13, 3, ir.ForKind.UNROLLED, lexical_scope=True)
 

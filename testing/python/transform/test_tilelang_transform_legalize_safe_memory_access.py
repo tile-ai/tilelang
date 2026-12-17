@@ -421,7 +421,7 @@ def call_extern_access_ptr_mask_legalize(access_type: str):
     ):
         for i in T.serial(4):
             T.call_extern(
-                "handle",
+                "void",
                 "use_ptr",
                 T.access_ptr(A[i * 4 + 10], access_type, 1),
             )
@@ -433,7 +433,7 @@ def call_extern_access_ptr_mask_legalize(access_type: str):
         for i in T.serial(4):
             if i * 4 + 10 < 16:
                 T.call_extern(
-                    "handle",
+                    "void",
                     "use_ptr",
                     T.access_ptr(A[i * 4 + 10], access_type, 1),
                 )
@@ -451,7 +451,7 @@ def call_extern_multiple_access_ptrs_legalize():
     ):
         for i in T.serial(4):
             T.call_extern(
-                "handle",
+                "void",
                 "use_two_ptrs",
                 T.access_ptr(A[i * 4 + 10], "r", 1),
                 T.access_ptr(B[i * 4 + 6], "w", 1),
@@ -466,7 +466,7 @@ def call_extern_multiple_access_ptrs_legalize():
             if i * 4 + 6 < 12:  # noqa: SIM102
                 if i * 4 + 10 < 16:
                     T.call_extern(
-                        "handle",
+                        "void",
                         "use_two_ptrs",
                         T.access_ptr(A[i * 4 + 10], "r", 1),
                         T.access_ptr(B[i * 4 + 6], "w", 1),

@@ -36,9 +36,48 @@ DTYPE_TAGS_ATTR = "tl.dtype_tags"
 TFLOAT32_TAG = "tfloat32"
 FLOAT4_E2M1_UNPACKED_TAG = "float4_e2m1_unpacked"
 
+
+def _make_raw_dtype(s: str) -> tvm_ffi.dtype:
+    """Construct a plain ``tvm_ffi.dtype`` directly."""
+    return tvm_ffi.dtype(s)
+
+
+_FLOAT_TYPE_CODES = frozenset(
+    _builtins.int(code)
+    for code in (
+        tvm_tirx.DataTypeCode.FLOAT,
+        tvm_tirx.DataTypeCode.BFLOAT,
+        tvm_tirx.DataTypeCode.Float8E3M4,
+        tvm_tirx.DataTypeCode.Float8E4M3,
+        tvm_tirx.DataTypeCode.Float8E4M3B11FNUZ,
+        tvm_tirx.DataTypeCode.Float8E4M3FN,
+        tvm_tirx.DataTypeCode.Float8E4M3FNUZ,
+        tvm_tirx.DataTypeCode.Float8E5M2,
+        tvm_tirx.DataTypeCode.Float8E5M2FNUZ,
+        tvm_tirx.DataTypeCode.Float8E8M0FNU,
+        tvm_tirx.DataTypeCode.Float6E2M3FN,
+        tvm_tirx.DataTypeCode.Float6E3M2FN,
+        tvm_tirx.DataTypeCode.Float4E2M1FN,
+    )
+)
+_BOOL_TYPE_CODE = _builtins.int(tvm_tirx.DataTypeCode.BOOL)
+_FLOAT4_E2M1FN_BITS = 4
+_FLOAT4_E2M1FN_TYPE_CODE = _builtins.int(tvm_tirx.DataTypeCode.Float4E2M1FN)
+
+
+def is_float_dtype(dt: tvm_ffi.dtype) -> bool:
+    """Whether *dt* has a floating-point DLPack type code."""
+    return _builtins.int(dt.type_code) in _FLOAT_TYPE_CODES
+
+
+def is_bool_dtype(dt: tvm_ffi.dtype) -> bool:
+    """Whether *dt* has the boolean DLPack type code."""
+    return _builtins.int(dt.type_code) == _BOOL_TYPE_CODE
+
+
 if TYPE_CHECKING:
 
-    class dtype(Generic[_T]):
+    class dtype(tvm_ffi.dtype, Generic[_T]):
         @property
         def bits(self) -> int: ...
         @property
@@ -54,16 +93,86 @@ if TYPE_CHECKING:
         def is_float4_e2m1fn(self) -> bool: ...
         def is_float4_e2m1_unpacked(self) -> bool: ...
         def is_float4(self) -> bool: ...
+        def __call__(self, *args, is_size_var: bool = False): ...
 else:
-    dtype = tvm_ffi.dtype
 
+    class dtype(tvm_ffi.dtype):
+        """TileLang dtype subclass extending ``tvm_ffi.dtype`` without mutating it."""
 
-_orig_dtype_new = tvm_ffi.dtype.__new__
+        def __new__(cls, value: AnyDType) -> dtype | TaggedDType:
+            if isinstance(value, (dtype, TaggedDType)):
+                return value
+            if isinstance(value, tvm_ffi.dtype):
+                return super().__new__(cls, str(value))
+            if isinstance(value, ir.PrimType):
+                return super().__new__(cls, str(value.dtype))
+            if isinstance(value, str):
+                tagged = _try_parse_tagged_dtype_str(value)
+                if tagged is not None:
+                    return tagged
+                return super().__new__(cls, _CANONICAL_TO_DISPLAY_STR.get(value, value))
+            if value in _DTYPE_TO_STR:
+                return super().__new__(cls, _DTYPE_TO_STR[value])
+            expected = set(list(_DTYPE_TO_STR.keys()) + list(_DTYPE_TO_STR.values()))
+            raise TypeError(f"Invalid DataType {value}({type(value)}), expect one of {expected}")
 
+        def __call__(self, *args, is_size_var: bool = False):
+            # When called with multiple args, pack the scalars into a vector via Shuffle.
+            # e.g. T.bfloat16x2(a, b) -> prim.Shuffle([a, b], [0, 1]) : bfloat16x2
+            if len(args) > 1:
+                return prim.Shuffle(list(args), [ir.IntImm("int32", i) for i in range(len(args))])
+            expr = args[0] if args else None
+            if expr is None:
+                return ir.Var("v", ir.PrimType(self))
+            if isinstance(expr, (EqualOp, NotEqualOp)):
+                expr = expr.__tvm_ffi_object__()
+            if isinstance(expr, (_builtins.bool, _builtins.int, _builtins.float)):
+                return ir.const(expr, self)
+            if isinstance(expr, str):
+                if is_float_dtype(self):
+                    return ir.FloatImm(self, _builtins.float(expr))
+                return ir.const(_builtins.int(expr), self)
+            if isinstance(expr, ir.Expr):
+                if ir.is_prim_expr(expr):
+                    if expr.ty == ir.PrimType(self):
+                        return expr
+                    return prim.Cast(self, expr)
+                if tirx.is_tensor_var(expr) and str(expr.scope()) == "local.var":
+                    loaded = expr[0]
+                    if loaded.ty == ir.PrimType(self):
+                        return loaded
+                    return prim.Cast(self, loaded)
+                return prim.Cast(self, expr)
+            raise TypeError(f"Cannot convert {expr!r} ({type(expr).__name__}) to dtype `{self}`")
 
-def _make_raw_dtype(s: str) -> tvm_ffi.dtype:
-    """Construct a plain ``tvm_ffi.dtype`` directly via its original ``__new__``."""
-    return _orig_dtype_new(tvm_ffi.dtype, s)
+        def with_lanes(self, lanes: int) -> dtype:
+            return type(self)(super().with_lanes(lanes))
+
+        @property
+        def bytes(self) -> int:
+            """Return the number of bytes for this dtype."""
+            return self.itemsize
+
+        def as_torch(self) -> torch.dtype:
+            """Convert TileLang dtype to PyTorch dtype."""
+            return _dtype_str_to_torch(str(self))
+
+        def is_float4_e2m1fn(self) -> bool:
+            """Packed 4-bit FP4 E2M1 (CUTLASS float_e2m1_t).
+
+            Use for pure FP4 workloads on tcgen05 mxf4 / mxf4nvf4 (packed SMEM, half
+            the footprint). Global tensors and packed SMEM roundtrips use this dtype.
+            TMA: ``CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B``.
+            """
+            return self.bits == _FLOAT4_E2M1FN_BITS and _builtins.int(self.type_code) == _FLOAT4_E2M1FN_TYPE_CODE
+
+        def is_float4_e2m1_unpacked(self) -> bool:
+            """Plain DLPack dtypes are never unpacked FP4; see :class:`TaggedDType`."""
+            return False
+
+        def is_float4(self) -> bool:
+            """Whether this is any FP4 E2M1 logical variant (packed or unpacked storage)."""
+            return self.is_float4_e2m1fn()
 
 
 class TaggedDType:
@@ -174,13 +283,13 @@ class TaggedDType:
 
 
 # Keep a typing alias separate from the tuple used by runtime checks.
-AnyDType = ir.Type | str | type | torch.dtype | dtype | TaggedDType
+AnyDType = ir.Type | str | type | torch.dtype | tvm_ffi.dtype | dtype | TaggedDType
 
 
 def _is_any_dtype(obj: object) -> bool:
     """Check if obj is a dtype-like value. Use instead of isinstance(obj, AnyDType)
     to keep the runtime check explicit."""
-    return isinstance(obj, (ir.Type, str, type, torch.dtype, dtype, TaggedDType))
+    return isinstance(obj, (ir.Type, str, type, torch.dtype, tvm_ffi.dtype, dtype, TaggedDType))
 
 
 _PYTHON_DTYPE_TO_STR = {bool: "bool", int: "int32", float: "float32"}
@@ -277,41 +386,9 @@ def _try_parse_tagged_dtype_str(value: str) -> TaggedDType | None:
     return None
 
 
-def __dtype_call__(self: dtype, *args, is_size_var: bool = False):
-    # When called with multiple args, pack the scalars into a vector via Shuffle.
-    # e.g. T.bfloat16x2(a, b) -> prim.Shuffle([a, b], [0, 1]) : bfloat16x2
-    if len(args) > 1:
-        return prim.Shuffle(list(args), [ir.IntImm("int32", i) for i in range(len(args))])
-    expr = args[0] if args else None
-    if expr is None:
-        return ir.Var("v", ir.PrimType(self))
-    if isinstance(expr, (EqualOp, NotEqualOp)):
-        expr = expr.__tvm_ffi_object__()
-    if isinstance(expr, (_builtins.bool, _builtins.int, _builtins.float)):
-        return ir.const(expr, self)
-    if isinstance(expr, str):
-        if self.is_float:
-            return ir.FloatImm(self, _builtins.float(expr))
-        return ir.const(_builtins.int(expr), self)
-    if isinstance(expr, ir.Expr):
-        if ir.is_prim_expr(expr):
-            if expr.ty == ir.PrimType(self):
-                return expr
-            return prim.Cast(self, expr)
-        if tirx.is_tensor_var(expr) and str(expr.scope()) == "local.var":
-            loaded = expr[0]
-            if loaded.ty == ir.PrimType(self):
-                return loaded
-            return prim.Cast(self, loaded)
-        return prim.Cast(self, expr)
-    raise TypeError(f"Cannot convert {expr!r} ({type(expr).__name__}) to dtype `{self}`")
-
-
 @functools.cache
-def __dtype_as_torch__(self: dtype) -> torch.dtype:
-    """Convert TileLang dtype to PyTorch dtype."""
-    dtype_str = str(self)
-
+def _dtype_str_to_torch(dtype_str: str) -> torch.dtype:
+    """Convert a TileLang dtype string to PyTorch dtype."""
     if dtype_str == "float8_e4m3":
         # Check if we're on HIP (AMD ROCm) or CUDA
         if torch.version.hip is not None:
@@ -361,51 +438,6 @@ def __dtype_as_torch__(self: dtype) -> torch.dtype:
     raise ValueError(f"Cannot convert dtype '{dtype_str}' to torch.dtype. Supported dtypes: {list(_STR_TO_TORCH_DTYPE.keys())}")
 
 
-def __dtype_new__(cls, value: AnyDType) -> dtype | TaggedDType:
-    if isinstance(value, (dtype, TaggedDType)):
-        return value
-    if isinstance(value, ir.PrimType):
-        return value.dtype
-    if isinstance(value, str):
-        tagged = _try_parse_tagged_dtype_str(value)
-        if tagged is not None:
-            return tagged
-        return _orig_dtype_new(cls, _CANONICAL_TO_DISPLAY_STR.get(value, value))
-    if value in _DTYPE_TO_STR:
-        return _orig_dtype_new(cls, _DTYPE_TO_STR[value])
-    expected = set(list(_DTYPE_TO_STR.keys()) + list(_DTYPE_TO_STR.values()))
-    raise TypeError(f"Invalid DataType {value}({type(value)}), expect one of {expected}")
-
-
-def __dtype_bytes__(self: dtype) -> int:
-    """Return the number of bytes for this dtype."""
-    return self.itemsize
-
-
-_FLOAT4_E2M1FN_BITS = 4
-_FLOAT4_E2M1FN_TYPE_CODE = _builtins.int(tvm_tirx.DataTypeCode.Float4E2M1FN)
-
-
-def __dtype_is_float4_e2m1fn__(self: dtype) -> bool:
-    """Packed 4-bit FP4 E2M1 (CUTLASS float_e2m1_t).
-
-    Use for pure FP4 workloads on tcgen05 mxf4 / mxf4nvf4 (packed SMEM, half
-    the footprint). Global tensors and packed SMEM roundtrips use this dtype.
-    TMA: ``CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B``.
-    """
-    return self.bits == _FLOAT4_E2M1FN_BITS and _builtins.int(self.type_code) == _FLOAT4_E2M1FN_TYPE_CODE
-
-
-def __dtype_is_float4_e2m1_unpacked__(self: dtype) -> bool:
-    """Plain DLPack dtypes are never unpacked FP4; see :class:`TaggedDType`."""
-    return False
-
-
-def __dtype_is_float4__(self: dtype) -> bool:
-    """Whether this is any FP4 E2M1 logical variant (packed or unpacked storage)."""
-    return __dtype_is_float4_e2m1fn__(self)
-
-
 def is_float4_e2m1fn(value: AnyDType) -> bool:
     """Whether *value* is the packed 4-bit FP4 E2M1 variant."""
     return get_tvm_dtype(value).is_float4_e2m1fn()
@@ -451,20 +483,11 @@ def validate_gemm_ab_dtypes(
     raise ValueError(f"Mixed-dtype GEMM only supports f8f6f4 family operands currently, got A={a_dtype}, B={b_dtype}")
 
 
-dtype.__call__ = __dtype_call__
-dtype.__new__ = __dtype_new__
-dtype.as_torch = __dtype_as_torch__
-dtype.bytes = property(__dtype_bytes__)
-dtype.is_float4_e2m1fn = __dtype_is_float4_e2m1fn__
-dtype.is_float4_e2m1_unpacked = __dtype_is_float4_e2m1_unpacked__
-dtype.is_float4 = __dtype_is_float4__
-
-
 def get_tvm_dtype(value: AnyDType) -> dtype | TaggedDType:
     if isinstance(value, (dtype, TaggedDType)):
         return value
     if isinstance(value, ir.PrimType):
-        return value.dtype
+        return dtype(value.dtype)
     if isinstance(value, ir.Type):
         return value
     return dtype(value)
@@ -581,7 +604,7 @@ def resolve_tensor_logical_dtype(tensor_var: object) -> dtype | TaggedDType:
     tag = get_tensor_dtype_tag(tensor_var)
     if tag is not None:
         return get_tvm_dtype(tag)
-    return expr_dtype(tensor_var)
+    return get_tvm_dtype(expr_dtype(tensor_var))
 
 
 @tvm_ffi.register_global_func("tl.tvm_ffi.resolve_output_storage_dtype", override=True)

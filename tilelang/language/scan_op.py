@@ -33,7 +33,7 @@ def _scan_fragment(
     scan_smem = alloc_shared(src_shape, dtype, "shared.dyn")
     copy(src, scan_smem)
     call_intrin(
-        "handle",
+        "void",
         ir.Op.get(op_key),
         to_tile_region(scan_smem, access_type="r"),
         to_tile_region(scan_smem, access_type="w"),
@@ -92,7 +92,7 @@ def cumsum(
         return
 
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get(_CUMSUM_OP_KEY),
         to_tile_region(src, access_type="r"),
         to_tile_region(dst, access_type="w"),
@@ -129,7 +129,7 @@ def cummax(
         return
 
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get(_CUMMAX_OP_KEY),
         to_tile_region(src, access_type="r"),
         to_tile_region(dst, access_type="w"),

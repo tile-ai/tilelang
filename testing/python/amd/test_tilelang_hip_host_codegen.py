@@ -23,8 +23,8 @@ pytestmark = pytest.mark.skipif(
     reason="Requires the ROCm backend to be built",
 )
 
-_HIP_TARGET_CDNA = {"kind": "hip", "mcpu": "gfx942"}
-_HIP_TARGET_RDNA = {"kind": "hip", "mcpu": "gfx1200"}
+_HIP_TARGET_CDNA = {"kind": "rocm", "mcpu": "gfx942"}
+_HIP_TARGET_RDNA = {"kind": "rocm", "mcpu": "gfx1200"}
 
 
 def _bf16_bits(value: float) -> int:
@@ -221,7 +221,7 @@ def test_hip_rocm_module_abi_packing_and_coop_launch(tmp_path):
             def mock_hip_compile(code, target, config):
                 return b"\\x7fELF_MOCK_HSACO"
 
-            target = {"kind": "hip", "mcpu": "gfx942"}
+            target = {"kind": "rocm", "mcpu": "gfx942"}
             arr = torch.zeros(64, dtype=torch.float32)
 
             @T.prim_func

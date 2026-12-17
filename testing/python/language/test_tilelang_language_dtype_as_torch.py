@@ -1,8 +1,24 @@
 import pytest
 import torch
+import tvm_ffi
+import tvm_tirx
 
 import tilelang.language as T
-from tilelang.language.dtypes import resolve_torch_storage_dtype
+from tilelang.language.dtypes import dtype as tl_dtype, resolve_torch_storage_dtype
+
+
+def test_import_does_not_monkey_patch_tvm_ffi_dtype_or_tensor_type():
+    """TileLang extends dtypes via subclassing and never mutates upstream classes."""
+    assert issubclass(tl_dtype, tvm_ffi.dtype)
+    assert isinstance(T.float32, tl_dtype)
+    assert isinstance(T.float32, tvm_ffi.dtype)
+    assert isinstance(T.float32.with_lanes(4), tl_dtype)
+    assert not hasattr(tvm_ffi.dtype, "as_torch")
+    assert not hasattr(tvm_ffi.dtype, "bytes")
+    assert not hasattr(tvm_ffi.dtype, "is_float4")
+    assert "strides" not in tvm_tirx.tirx.TensorType.__expr_properties__
+    assert T.float32("1.5").value == 1.5
+    assert T.int32("42").value == 42
 
 
 @pytest.mark.skipif(

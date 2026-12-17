@@ -724,7 +724,7 @@ def test_reduce_rejects_invalid_destination_shape(out_shape):
             # before layout reshape could accept an unrelated equal-size shape.
             T.evaluate(
                 T.call_intrin(
-                    "handle", tvm_tirx.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), "sum", 1, True
+                    "void", tvm_tirx.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), "sum", 1, True
                 )
             )
             T.copy(dst, B)
@@ -1307,7 +1307,7 @@ def test_reduce_rejects_subbyte_accumulator(dtype, op, scope):
             # Exercise the native contract, including TIR that bypasses Python.
             T.evaluate(
                 T.call_intrin(
-                    "handle", tvm_tirx.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), op, 1, True
+                    "void", tvm_tirx.ir.Op.get("tl.tileop.reduce"), to_tile_region(src, "r"), to_tile_region(dst, "w"), op, 1, True
                 )
             )
             T.copy(dst, B)

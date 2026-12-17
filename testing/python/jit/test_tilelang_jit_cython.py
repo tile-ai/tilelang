@@ -50,10 +50,10 @@ def test_scalar_parameter_output_shapes(backend, rows, trailing_shape, cached, m
 
     lib = CaptureLibrary()
     params = [
-        KernelParam.from_buffer(outputs[0]),
+        KernelParam.from_tensor_var(outputs[0]),
         KernelParam.from_var(size),
-        KernelParam.from_buffer(source),
-        KernelParam.from_buffer(outputs[1]),
+        KernelParam.from_tensor_var(source),
+        KernelParam.from_tensor_var(outputs[1]),
         KernelParam.from_var(other_size),
     ]
     if cached:
@@ -121,7 +121,7 @@ def test_scalar_parameter_output_shape_disk_cache(tmp_path, monkeypatch):
         [rows, output, source],
         tvm_tirx.ir.Evaluate(0),
     ).with_attr("global_symbol", "main")
-    params = [KernelParam.from_var(rows), KernelParam.from_buffer(output), KernelParam.from_buffer(source)]
+    params = [KernelParam.from_var(rows), KernelParam.from_tensor_var(output), KernelParam.from_tensor_var(source)]
     lib_path = tmp_path / "kernel.so"
     lib_path.write_bytes(b"mock launch library")
     kernel = SimpleNamespace(
@@ -177,7 +177,7 @@ def test_cython_dynamic_symbol_shared_by_shape_and_stride(present):
             return 0
 
     lib = CaptureLibrary()
-    params = [KernelParam.from_buffer(buffer) for buffer in (a_buffer, b_buffer)]
+    params = [KernelParam.from_tensor_var(buffer) for buffer in (a_buffer, b_buffer)]
     wrapper = CythonKernelWrapper([], params, lib)
     wrapper.set_dynamic_symbolic_map(adapter._process_dynamic_symbolic())
     wrapper.set_dynamic_symbolic_sources(adapter._process_dynamic_symbolic_sources())
@@ -205,7 +205,7 @@ def test_host_mapped_wrapper_keeps_default_cuda_resolver(monkeypatch):
     from tilelang.jit.adapter.cython.adapter import CythonKernelWrapper
 
     buffer = tvm_tirx.tirx.Var("buffer", tvm_tirx.tirx.TensorType((1,), "float32"))
-    params = [KernelParam.from_buffer(buffer)]
+    params = [KernelParam.from_tensor_var(buffer)]
     lookup = Mock(return_value=lambda pointer: ctypes.c_void_p(pointer.value + 128))
     monkeypatch.setattr(tvm_ffi, "get_global_func", lookup)
     lib = SimpleNamespace(call=Mock(return_value=0))

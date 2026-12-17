@@ -28,7 +28,7 @@ def _roundtrip(n, dtype, source=T.float32):
             for i in T.Parallel(n):
                 Y[i] = T.cast(T.cast(X[i], dtype), T.float32)
 
-    return tilelang.compile(kernel, target={"kind": "hip", "mcpu": _arch()})
+    return tilelang.compile(kernel, target={"kind": "rocm", "mcpu": _arch()})
 
 
 def _reference_fp4(x: torch.Tensor) -> torch.Tensor:

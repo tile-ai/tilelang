@@ -53,7 +53,7 @@ def test_fp8_e5m2_const_lower(mcpu, dtype, kernel):
     """E5M2 constants are printed through fp8_e5_t (no GPU needed)."""
     if tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
         pytest.skip("TileLang HIP codegen is not enabled")
-    target = {"kind": "hip", "mcpu": mcpu}
+    target = {"kind": "rocm", "mcpu": mcpu}
     with tvm_tirx.transform.PassContext(opt_level=3):
         src = tilelang.lower(KERNELS[kernel](dtype), target=target).kernel_source
     assert "fp8_e5_t(" in src

@@ -57,7 +57,7 @@ def _build_vector_select_source(
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("rocm")).inspect_source()
 
 
 def _build_vector_select_with_vector_argument_source():
@@ -78,7 +78,7 @@ def _build_vector_select_with_vector_argument_source():
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("rocm")).inspect_source()
 
 
 def _make_lane_changing_reinterpret_select_module(source_dtype, source_lanes, result_dtype, result_lanes):
@@ -107,7 +107,7 @@ def _build_lane_changing_reinterpret_select_source(source_dtype, source_lanes, r
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("rocm")).inspect_source()
 
 
 def _make_narrow_vector_select_module(dtype, lanes):
@@ -131,7 +131,7 @@ def _build_narrow_vector_select_source(dtype, lanes):
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("rocm")).inspect_source()
 
 
 def _build_scalar_select_source():
@@ -152,7 +152,7 @@ def _build_scalar_select_source():
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("rocm")).inspect_source()
 
 
 def test_vector_condition_select_is_scalarized_in_hip_source():
@@ -395,7 +395,7 @@ def test_wide_bool_vector_results_use_packed_bit_access(lanes, carrier_type):
 def test_narrow_vector_select_compiles_with_packed_hip_carriers(dtype, lanes):
     mod = _make_narrow_vector_select_module(dtype, lanes)
     build = tvm_ffi.get_global_func("target.build.tilelang_hip")
-    build(mod, tvm_tirx.target.Target("hip"))
+    build(mod, tvm_tirx.target.Target("rocm"))
 
 
 @tilelang.testing.requires_rocm
@@ -406,7 +406,7 @@ def test_narrow_vector_select_compiles_with_packed_hip_carriers(dtype, lanes):
 def test_lane_changing_reinterpret_select_compiles(source_dtype, source_lanes, result_dtype, result_lanes):
     mod = _make_lane_changing_reinterpret_select_module(source_dtype, source_lanes, result_dtype, result_lanes)
     build = tvm_ffi.get_global_func("target.build.tilelang_hip")
-    build(mod, tvm_tirx.target.Target("hip"))
+    build(mod, tvm_tirx.target.Target("rocm"))
 
 
 if __name__ == "__main__":

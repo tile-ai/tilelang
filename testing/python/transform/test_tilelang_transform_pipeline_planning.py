@@ -17,7 +17,7 @@ def _supports_software_pipelining(target) -> bool:
     # PipelinePlanning strips the pipeline annotations on ROCm targets other than
     # gfx950, which fall back to a plain sequential loop.
     # See the TargetIsRocm/TargetIsGfx950 guard in src/transform/pipeline_planning.cc.
-    if target.kind.name == "hip":
+    if target.kind.name == "rocm":
         from tilelang.rocm.target import target_is_gfx950
 
         return target_is_gfx950(target)

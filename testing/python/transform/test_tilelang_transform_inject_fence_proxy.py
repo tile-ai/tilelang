@@ -50,7 +50,7 @@ def test_async_to_generic_no_double_fence():
                 16,
             )
             T.fence_proxy_async()
-            T.call_extern("handle", "generic_op")
+            T.call_extern("void", "generic_op")
 
     mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
@@ -154,7 +154,7 @@ def test_unknown_extern_default_is_none():
         with T.Kernel(1):
             smem = T.alloc_shared((1,), T.float16, scope="shared")
             smem[0] = T.float16(0)
-            T.evaluate(T.call_extern("handle", "custom_op"))
+            T.evaluate(T.call_extern("void", "custom_op"))
 
     mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
@@ -190,7 +190,7 @@ def test_unknown_extern_shared_store_then_wgmma_injects_fence_proxy():
             C_local = T.alloc_local((32,), T.float16)
             T.evaluate(
                 T.call_extern(
-                    "handle",
+                    "void",
                     "custom_smem_store",
                     T.access_ptr(smem[0], "w", 16),
                 )
@@ -224,7 +224,7 @@ def test_unknown_extern_shared_store_then_wgmma_injects_fence_proxy():
             C_local = T.alloc_local((32,), T.float16)
             T.evaluate(
                 T.call_extern(
-                    "handle",
+                    "void",
                     "custom_smem_store",
                     T.access_ptr(smem[0], "w", 16),
                 )
@@ -262,7 +262,7 @@ def test_unknown_extern_address_of_shared_then_wgmma_injects_fence_proxy():
             desc_a = T.alloc_descriptor("wgmma")
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
-            T.evaluate(T.call_extern("handle", "custom_ptr_store", T.address_of(smem[0])))
+            T.evaluate(T.call_extern("void", "custom_ptr_store", T.address_of(smem[0])))
             T.warpgroup_arrive()
             T.ptx_wgmma_ss(
                 T.float16,
@@ -290,7 +290,7 @@ def test_unknown_extern_address_of_shared_then_wgmma_injects_fence_proxy():
             desc_a = T.alloc_descriptor("wgmma")
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
-            T.evaluate(T.call_extern("handle", "custom_ptr_store", T.address_of(smem[0])))
+            T.evaluate(T.call_extern("void", "custom_ptr_store", T.address_of(smem[0])))
             T.warpgroup_arrive()
             T.fence_proxy_async()
             T.ptx_wgmma_ss(
@@ -321,7 +321,7 @@ def test_inject_fence_proxy_does_not_inject_tma_store_sync():
     def before():
         with T.Kernel(8):
             A_global = T.allocate((128,), T.float16, scope="global")
-            T.evaluate(T.call_intrin("handle", ir.Op.get("tl.tma_store"), A_global.data))
+            T.evaluate(T.call_intrin("void", ir.Op.get("tl.tma_store"), A_global.data))
 
     mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
@@ -408,7 +408,7 @@ def test_sparse_mma_intrinsics_marked_async():
             with T.Kernel(1):
                 smem = T.alloc_shared((1,), T.float16, scope="shared")
                 smem[0] = T.float16(0)
-                T.evaluate(T.call_intrin("handle", target_op))
+                T.evaluate(T.call_intrin("void", target_op))
 
         mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
         mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
@@ -588,8 +588,8 @@ def test_regression_0219_fence_no_fence_inserted():
                 with T.launch_thread("threadIdx.x", 256) as tx:
                     mbarrier = T.allocate((6,), "uint64", scope="shared.barrier")
                     if T.shuffle_elect(0):
-                        T.call_intrin("handle", ir.Op.get("tl.prefetch_tma_descriptor"), A_desc)
-                        T.call_intrin("handle", ir.Op.get("tl.prefetch_tma_descriptor"), B_desc)
+                        T.call_intrin("void", ir.Op.get("tl.prefetch_tma_descriptor"), A_desc)
+                        T.call_intrin("void", ir.Op.get("tl.prefetch_tma_descriptor"), B_desc)
                         T.ptx_init_barrier_thread_count(mbarrier[0], 128)
                         T.ptx_init_barrier_thread_count(mbarrier[1], 128)
                         T.ptx_init_barrier_thread_count(mbarrier[2], 128)
@@ -736,8 +736,8 @@ def test_regression_0219_fence_no_fence_inserted():
                 with T.launch_thread("threadIdx.x", 256) as tx:
                     mbarrier = T.allocate((6,), "uint64", scope="shared.barrier")
                     if T.shuffle_elect(0):
-                        T.call_intrin("handle", ir.Op.get("tl.prefetch_tma_descriptor"), A_desc)
-                        T.call_intrin("handle", ir.Op.get("tl.prefetch_tma_descriptor"), B_desc)
+                        T.call_intrin("void", ir.Op.get("tl.prefetch_tma_descriptor"), A_desc)
+                        T.call_intrin("void", ir.Op.get("tl.prefetch_tma_descriptor"), B_desc)
                         T.ptx_init_barrier_thread_count(mbarrier[0], 128)
                         T.ptx_init_barrier_thread_count(mbarrier[1], 128)
                         T.ptx_init_barrier_thread_count(mbarrier[2], 128)
@@ -866,7 +866,7 @@ def test_ldmatrix_then_wgmma_does_not_inject_fence_proxy():
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
             T.call_intrin(
-                "handle",
+                "void",
                 ir.Op.get("tl.ptx_ldmatrix"),
                 T.int32(0),
                 1,
@@ -906,7 +906,7 @@ def test_stmatrix_then_wgmma_injects_fence_proxy():
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
             T.call_intrin(
-                "handle",
+                "void",
                 ir.Op.get("tl.ptx_stmatrix"),
                 T.int32(0),
                 1,
@@ -941,7 +941,7 @@ def test_stmatrix_then_wgmma_injects_fence_proxy():
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
             T.call_intrin(
-                "handle",
+                "void",
                 ir.Op.get("tl.ptx_stmatrix"),
                 T.int32(0),
                 1,

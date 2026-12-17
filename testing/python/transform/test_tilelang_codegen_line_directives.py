@@ -174,7 +174,7 @@ def test_cuda_source_maps_statements():
 
 @tilelang.testing.requires_rocm
 def test_hip_source_maps_statements():
-    assert (_marker_line("line_marker_store_device"), __file__) in _device_directives({"kind": "hip"})
+    assert (_marker_line("line_marker_store_device"), __file__) in _device_directives({"kind": "rocm"})
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, 1), (2, 3)], ids=["statement", "per_line"])

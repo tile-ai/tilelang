@@ -5,7 +5,6 @@
 file(GLOB TILE_LANG_ROCM_ALWAYS_SRCS
   src/rocm/codegen/intrin_rule_hip.cc
   src/rocm/op/builtin.cc
-  src/rocm/target.cc
   src/rocm/target_utils.cc
 )
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_ROCM_ALWAYS_SRCS})

@@ -81,7 +81,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("tl.pow_of_int")
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure,
                 /*override=*/true)
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", pow_of_int_op,
+      .set_attr<FLowerIntrinsic>("tl.hip.FLowerIntrinsic", pow_of_int_op,
                                  /*override=*/true)
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", pow_of_int_op,
                                  /*override=*/true)
@@ -92,7 +92,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                 /*override=*/true)
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", infinity_op,
                                  /*override=*/true)
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", infinity_op,
+      .set_attr<FLowerIntrinsic>("tl.hip.FLowerIntrinsic", infinity_op,
                                  /*override=*/true)
       .set_attr<FLowerIntrinsic>("default.FLowerIntrinsic", infinity_op,
                                  /*override=*/true)
@@ -105,7 +105,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
                                  round_ties_away_from_zero_op,
                                  /*override=*/true)
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+      .set_attr<FLowerIntrinsic>("tl.hip.FLowerIntrinsic",
                                  round_ties_away_from_zero_op,
                                  /*override=*/true)
       .expose();

@@ -33,7 +33,7 @@ def test_gemm_fp8_e4m3_lower(mcpu, dtype):
     """All E4M3 names lower to the 16x16x32 fp8 MFMA (no GPU needed)."""
     if tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
         pytest.skip("TileLang HIP codegen is not enabled")
-    target = {"kind": "hip", "mcpu": mcpu}
+    target = {"kind": "rocm", "mcpu": mcpu}
     with tvm_tirx.transform.PassContext(opt_level=3):
         artifact = tilelang.lower(_gemm(64, 64, 32, dtype), target=target)
     src = artifact.kernel_source

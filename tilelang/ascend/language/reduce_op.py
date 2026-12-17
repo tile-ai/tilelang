@@ -83,7 +83,7 @@ def reduce(
 
     return evaluate(
         call_intrin(
-            "handle",
+            "void",
             ir.Op.get(_REDUCE_OP_KEY),
             to_tile_region(buffer, access_type="r"),
             to_tile_region(out, access_type="w"),

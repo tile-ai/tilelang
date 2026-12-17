@@ -70,7 +70,7 @@ def _l0_gemm_call(A_region, B_region, C_region, transpose_A, transpose_B, policy
     C_arg = buffer_region_to_tile_region(C_region, "w" if isinstance(clear_accum, bool) and clear_accum else "rw", list(C_shape))
 
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.gemm"),
         A_arg,
         B_arg,
@@ -162,7 +162,7 @@ def gemm_blockscaled(
     annotations["sf_a_granularity_k"] = 32
     annotations["sf_b_granularity_k"] = 32
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.gemm_blockscaled"),
         *call.args,
         sfa_arg,

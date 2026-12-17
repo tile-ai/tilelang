@@ -207,9 +207,9 @@ def test_gemm_blockscaled_parses_to_its_own_tile_op():
     # The dense op refuses the 16-slot protocol rather than ignoring SFA/SFB,
     # and a short call is rejected up front instead of indexing out of range.
     dense_builder = tvm_tirx.ir.Op.get("tl.tileop.gemm").get_attr("TLOpBuilder")
-    with pytest.raises(Exception, match="exactly 13 positional slots, but got 16"):
+    with pytest.raises(Exception, match=r"13 positional slots \(or 14 with explicit mbar_phase\), but got 16"):
         dense_builder(call.args, _annotations(call))
-    with pytest.raises(Exception, match="exactly 13 positional slots, but got 12"):
+    with pytest.raises(Exception, match=r"13 positional slots \(or 14 with explicit mbar_phase\), but got 12"):
         dense_builder(call.args[:12], _annotations(call))
 
 

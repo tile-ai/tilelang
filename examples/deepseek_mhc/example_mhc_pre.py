@@ -32,7 +32,7 @@ def mhc_pre_big_fuse_tilelang(
     hc_mult3 = hc_mult * (2 + hc_mult)
     hidden_block = math.gcd(512, hidden_size)
     target = determine_target("auto", return_object=True)
-    is_hip = target.kind.name == "hip"
+    is_hip = target.kind.name == "rocm"
     if is_hip:
         target_warp_size = target.attrs.get("thread_warp_size")
         if target_warp_size is None:
@@ -159,7 +159,7 @@ def mhc_pre_gemm_sqrsum_tilelang(
     num_tokens = T.dynamic("num_tokens")
     assert hc_hidden_size % hidden_block == 0
     target = determine_target("auto", return_object=True)
-    is_hip = target.kind.name == "hip"
+    is_hip = target.kind.name == "rocm"
     fn_dtype = T.float32 if is_hip else T.tfloat32
     gemm_dtype = T.bfloat16 if is_hip else T.tfloat32
 

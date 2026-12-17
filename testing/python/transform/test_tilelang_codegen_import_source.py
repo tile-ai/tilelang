@@ -28,7 +28,7 @@ CODEGENS = [
     ),
     pytest.param(
         "hip_without_compile",
-        {"kind": "hip", "mcpu": "gfx90a"},
+        {"kind": "rocm", "mcpu": "gfx90a"},
         "__device__",
         marks=tilelang.testing.requires_rocm.marks(support_required="compile-only"),
         id="hip",

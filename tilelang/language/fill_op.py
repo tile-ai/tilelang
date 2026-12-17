@@ -30,7 +30,7 @@ def fill(buffer: BufferLikeType, value: Expr, annotations: dict | None = None) -
     else:
         extents = []
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.fill"),
         to_buffer_region(buffer, access_type="w", extents=extents),
         value,

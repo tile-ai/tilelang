@@ -412,7 +412,7 @@ def _simd_array_reinterpret():
             with T.SimdVF():
                 regs = T.simd.alloc_local((2,), "float32")
                 regs[0] = T.simd.vld(src[0])
-                y = T.reinterpret("int32x64", regs[0])
+                y = T.reinterpret(regs[0], "int32x64")
                 T.simd.vsts(dst[0], y)
             T.copy(dst, Y)
 

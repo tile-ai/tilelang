@@ -2,6 +2,7 @@
 
 import tilelang
 import tilelang.ascend.language as T
+from tilelang.language.utils import get_tensor_strides
 
 from ..config import GemmType, Major
 from .common import COMPILE_FLAGS, MK_ALIGNMENT, MX_SF_DIVISOR, physical_shape
@@ -93,7 +94,7 @@ def _build_kernel(
             tensor,
             (*tensor.shape[:-1], tensor.shape[-1] * 2),
             "float4_e2m1fn",
-            strides=(*[stride * 2 for stride in tensor.strides[:-1]], 1),
+            strides=(*[stride * 2 for stride in get_tensor_strides(tensor)[:-1]], 1),
         )
 
     @T.prim_func

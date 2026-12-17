@@ -382,7 +382,7 @@ def ptx_tcgen05_mma_ss(
             enable_ws = bool(variant)
 
     return _call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.ptx_tcgen05_mma_ss"),
         kind_dtype,
         desc_a,
@@ -421,7 +421,7 @@ def ptx_tcgen05_mma_ts(
 ):
     """TileLang intrinsic for tcgen05.mma tensor-memory x shared-memory instructions."""
     return _call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.ptx_tcgen05_mma_ts"),
         kind_dtype,
         A_ptr,
@@ -461,7 +461,7 @@ def ptx_tcgen05_mma_blockscaled_ss(
 ):
     """TileLang intrinsic for tcgen05.mma block-scaled (mxf8f6f4.block_scale) instructions."""
     return _call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.ptx_tcgen05_mma_blockscaled_ss"),
         kind_dtype,
         desc_a,
@@ -491,7 +491,7 @@ def mma_fill(dtype, local_size, local_ptr, offset):
 def ptx_ldmatrix(trans, num, src_access_ptr, dst_access_ptr):
     """TileLang intrinsic for PTX ldmatrix from shared memory."""
     return _call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.ptx_ldmatrix"),
         trans,
         num,
@@ -502,7 +502,7 @@ def ptx_ldmatrix(trans, num, src_access_ptr, dst_access_ptr):
 
 def ptx_fence_barrier_init():
     """TileLang intrinsic for PTX fence barrier initialization."""
-    return _call_intrin("handle", ir.Op.get("tl.ptx_fence_barrier_init"))
+    return _call_intrin("void", ir.Op.get("tl.ptx_fence_barrier_init"))
 
 
 __all__ = tuple(sorted(CUDA_ONLY_TIR_EXPORTS | SHARED_LEGACY_TIR_EXPORTS))

@@ -169,7 +169,7 @@ def _plan_atomic_loop(
             byte_offset = idx0 * ir.IntImm(idx0.ty.dtype, elem_bytes)
         base = tirx.ptr_byte_offset(output.data, byte_offset, ty=output.data.ty)
         ptr = ir.Call(ir.Op.get("tl.access_ptr"), [base, ir.IntImm("int32", 1), ir.IntImm("int32", 3)], ty=output.data.ty)
-    atomic = T.call_intrin("handle", "tl.atomic_add_elem_op", ptr, ir.TensorLoad(source, [i - loop_min]), 0)
+    atomic = T.call_intrin("void", "tl.atomic_add_elem_op", ptr, ir.TensorLoad(source, [i - loop_min]), 0)
     body = ir.For(i, loop_min, loop_min + 8, 1, ir.ForKind.VECTORIZED, ir.SeqStmt([ir.Evaluate(atomic)]))
     func = tirx.Function([source, output, offset], ir.SeqStmt([body]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
     return tvm_tirx.IRModule({"main": func})

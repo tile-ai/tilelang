@@ -973,7 +973,7 @@ def test_ws_shared_prelude_bind_runs():
 def test_ws_pass_keeps_prelude_outside_outer_loop():
     script = _apply_ws_pass(prelude_before_outer_serial())["main"].script()
     assert "tl_tiled_ws_applied" in script
-    fill = script.index("tl.tileop.fill(tl.region(C_l[0, 0], 2, 64, 64, ty=T.Ptr(T.void)), 7, ty=T.Ptr(T.void))")
+    fill = script.index("tl.tileop.fill(tl.region(C_l[0, 0], 2, 64, 64, ty=T.Ptr(T.void)), 7, ty=T.void)")
     assert fill < script.index("for p in range(2)")
 
 

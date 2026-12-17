@@ -86,7 +86,7 @@ def _gemm_sp_impl(
     B_arg = buffer_region_to_tile_region(B_region, "r", list(B_shape))
     C_arg = buffer_region_to_tile_region(C_region, "rw", list(C_shape))
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get(op_key),
         A_arg,
         E_arg,

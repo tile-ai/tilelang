@@ -103,7 +103,7 @@ def copy(
     args = [src, dst]
     if barrier is not None:
         args.append(barrier)
-    return call_intrin("handle", ir.Op.get("tl.tileop.copy"), *args, annotations=ann)
+    return call_intrin("void", ir.Op.get("tl.tileop.copy"), *args, annotations=ann)
 
 
 def copy_cluster(
@@ -141,12 +141,12 @@ def copy_cluster(
         args = [src, dst, eff_dst_block]
         if eff_barrier is not None:
             args.append(eff_barrier)
-        return call_intrin("handle", ir.Op.get("tl.tileop.copy_cluster"), *args, annotations=ann)
+        return call_intrin("void", ir.Op.get("tl.tileop.copy_cluster"), *args, annotations=ann)
 
     args = [src, dst]
     if eff_barrier is not None:
         args.append(eff_barrier)
-    return call_intrin("handle", ir.Op.get("tl.tileop.copy"), *args, annotations=ann)
+    return call_intrin("void", ir.Op.get("tl.tileop.copy"), *args, annotations=ann)
 
 
 def async_copy(
@@ -169,7 +169,7 @@ def async_copy(
         return TensorStore(dst.source, list(dst.indices), src)
 
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.async_copy"),
         src,
         dst,
@@ -231,7 +231,7 @@ def tma_copy(
     args = [src, dst]
     if bar_expr is not None:
         args.append(bar_expr)
-    return call_intrin("handle", ir.Op.get("tl.tileop.tma_copy"), *args, annotations=ann)
+    return call_intrin("void", ir.Op.get("tl.tileop.tma_copy"), *args, annotations=ann)
 
 
 _TMA_SUPPORTED_DTYPES = frozenset(
@@ -310,7 +310,7 @@ def tma_gather4(
     ann["eviction_policy"] = ep
     col_expr = ir.const(col, "int32") if isinstance(col, int) else col
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.tma_gather4"),
         src_region,
         dst_region,
@@ -391,7 +391,7 @@ def tma_scatter4(
     ann["eviction_policy"] = ep
     col_expr = ir.const(col, "int32") if isinstance(col, int) else col
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.tma_scatter4"),
         src_region,
         dst_region,
@@ -424,7 +424,7 @@ def transpose(
     dst = buffer_region_to_tile_region(dst_region, "w", list(dst_extent))
 
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.transpose"),
         src,
         dst,
@@ -455,7 +455,7 @@ def im2col_impl(
     img_region = buffer_region_to_tile_region(img_region, "r", img_extents)
     col_region = buffer_region_to_tile_region(col_region, "w", col_extents)
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.im2col"),
         img_region,
         col_region,

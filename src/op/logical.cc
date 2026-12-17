@@ -48,7 +48,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                 /*override=*/true)
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", any_of_op,
                                  /*override=*/true)
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", any_of_op,
+      .set_attr<FLowerIntrinsic>("tl.hip.FLowerIntrinsic", any_of_op,
                                  /*override=*/true)
       .expose();
 
@@ -57,7 +57,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                 /*override=*/true)
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", all_of_op,
                                  /*override=*/true)
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", all_of_op,
+      .set_attr<FLowerIntrinsic>("tl.hip.FLowerIntrinsic", all_of_op,
                                  /*override=*/true)
       .expose();
 }

@@ -36,10 +36,10 @@ The pass is part of the default TileLang lowering pipeline. To apply it manually
 
 ```python
 from tilelang import tl
-from tvm import IRModule
+import tvm_tirx
 
-mod = IRModule({"main": prim_func})
-with tvm.transform.PassContext():
+mod = tvm_tirx.IRModule({"main": prim_func})
+with tvm_tirx.transform.PassContext():
     mod = tl.cuda.transform.InjectFenceProxy()(mod)
 ```
 

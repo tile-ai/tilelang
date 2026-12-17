@@ -348,12 +348,12 @@ def _cpu_target(with_host: bool = False) -> tvm_tirx.target.Target:
     return tvm_tirx.target.Target("c", host) if with_host else tvm_tirx.target.Target("c")
 
 
-@pytest.mark.parametrize("target_kind", ["cuda", "hip"])
+@pytest.mark.parametrize("target_kind", ["cuda", "rocm"])
 @pytest.mark.parametrize("rows,cols,threads,thread_start", [(1, 2, 2, 0), (2, 8, 4, 0), (3, 5, 8, 0), (2, 8, 8, 4)])
 def test_lower_tile_op_parallel_let_indices(target_kind, rows, cols, threads, thread_start):
-    if target_kind == "hip" and "hip" not in tvm_tirx.target.Target.list_kinds():
-        pytest.skip("HIP target is not enabled")
-    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"} if target_kind == "cuda" else {"kind": "hip", "mcpu": "gfx1100"})
+    if target_kind == "rocm" and "rocm" not in tvm_tirx.target.Target.list_kinds():
+        pytest.skip("ROCm target is not enabled")
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"} if target_kind == "cuda" else {"kind": "rocm", "mcpu": "gfx1100"})
     size = 2 * rows * cols + 8
 
     @T.prim_func

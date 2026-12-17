@@ -398,6 +398,11 @@ def LowerIntrin():
     return _tirx_transform.LowerIntrin()
 
 
+def LowerHIPIntrin():
+    """LowerHIPIntrin: lower TileLang HIP C++ intrinsics without invoking LLVM AMDGPU rules."""
+    return _ffi_api.LowerHIPIntrin()  # type: ignore
+
+
 def LowerDeviceKernelLaunch():
     """
     Create and return a transform pass that lowers device kernel launch constructs to target-specific IR.

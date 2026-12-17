@@ -42,7 +42,7 @@ def _tir_u8_to_f4_to_bf16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, scale: T.
 
 def _get_target():
     """Return TVM hip target for gfx950."""
-    return tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx950"})
+    return tvm_tirx.target.Target({"kind": "rocm", "mcpu": "gfx950"})
 
 
 def get_configs():
@@ -58,7 +58,7 @@ def get_configs():
 
 
 @tilelang.autotune(configs=get_configs())
-@tilelang.jit(out_idx=[-1], target={"kind": "hip", "mcpu": "gfx950"})
+@tilelang.jit(out_idx=[-1], target={"kind": "rocm", "mcpu": "gfx950"})
 def matmul(
     M,
     N,

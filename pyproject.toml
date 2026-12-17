@@ -82,7 +82,6 @@ requires = [
     "apache-tvm-tirx>=0.1.1.dev0",
     "cython>=3.1.0",
     "scikit-build-core",
-    "patchelf>=0.17.2; platform_system == 'Linux'",
     # Under PEP 517 build isolation on Windows, provide nvcc and CUDA headers so
     # CMake's find_package(CUDAToolkit) succeeds without a host CUDA install.
     # Windows ARM64 uses the native CUDA 13.4 preview installer or a system toolkit.

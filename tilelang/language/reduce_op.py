@@ -79,7 +79,7 @@ def reduce(
     if is_local(buffer) and str(out_buffer.scope()) in ("local", "local.var"):
         return T_ib.evaluate(
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get(_REDUCE_OP_KEY),
                 to_tile_region(buffer, access_type="r"),
                 to_tile_region(out_buffer, access_type="w"),
@@ -114,7 +114,7 @@ def reduce(
 
             copy(buffer, red_frag_in)
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get(_REDUCE_OP_KEY),
                 to_tile_region(red_frag_in, access_type="r"),
                 to_tile_region(red_frag_out, access_type="w"),
@@ -130,7 +130,7 @@ def reduce(
 
             copy(buffer, red_frag_in)
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get(_REDUCE_OP_KEY),
                 to_tile_region(red_frag_in, access_type="r"),
                 to_tile_region(out, access_type="w"),
@@ -147,7 +147,7 @@ def reduce(
                 copy(out, red_frag_out)
 
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get(_REDUCE_OP_KEY),
                 to_tile_region(buffer, access_type="r"),
                 to_tile_region(red_frag_out, access_type="w"),
@@ -159,7 +159,7 @@ def reduce(
             copy(red_frag_out, out)
         elif is_fragment(buffer) and is_fragment(out):
             call_intrin(
-                "handle",
+                "void",
                 ir.Op.get(_REDUCE_OP_KEY),
                 to_tile_region(buffer, access_type="r"),
                 to_tile_region(out, access_type="w"),
@@ -251,7 +251,7 @@ def reducer_init(reducer: Var, init=None) -> Expr:
             init = ir.const(init, reducer.dtype)
         args.append(init)
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.reducer_init"),
         *args,
     )
@@ -269,7 +269,7 @@ def reducer_update(target: TensorLoad, value) -> Expr:
     elif ir.is_prim_expr(value) and expr_dtype(value) != dt:
         value = prim.Cast(dt, value)
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.reducer_update"),
         target,
         value,
@@ -285,14 +285,14 @@ def finalize_reducer(reducer: Var, dst: Var | None = None, batch: int = 1, annot
         annotations["batch"] = batch
     if dst is not None:
         return call_intrin(
-            "handle",
+            "void",
             ir.Op.get("tl.tileop.finalize_reducer_v2"),
             to_tile_region(reducer, access_type="rw"),
             to_tile_region(dst, access_type="w"),
             annotations=annotations,
         )
     return call_intrin(
-        "handle",
+        "void",
         ir.Op.get("tl.tileop.finalize_reducer"),
         to_tile_region(reducer, access_type="w"),
         annotations=annotations,

@@ -204,7 +204,7 @@ def compile_flashattn_for_current_device(batch, heads, seqlen_q, seqlen_kv, dim,
     for block_M, block_N in _TILE_CANDIDATES:
         kernel = flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_N)
         config = {"block_M": block_M, "block_N": block_N}
-        if kernel.target.kind.name != "hip":
+        if kernel.target.kind.name != "rocm":
             return kernel, config
 
         fits, reason = _fits_current_hip_device(kernel)

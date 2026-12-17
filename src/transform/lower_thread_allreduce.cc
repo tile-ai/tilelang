@@ -99,8 +99,7 @@ public:
   explicit ThreadAllreduceBuilder(const TargetObj *target,
                                   const Array<Var> &params,
                                   bool is_dynamic = false)
-      : target_(target), is_rocm_target_(target->kind->name == "rocm" ||
-                                         target->kind->name == "hip"),
+      : target_(target), is_rocm_target_(target->kind->name == "rocm"),
         warp_size_(static_cast<int>(
             target->GetAttr<int64_t>("thread_warp_size", 1).value())),
         max_num_threads_(static_cast<int>(
@@ -876,8 +875,7 @@ private:
 
   bool IsWarpReduction(const std::vector<PrimType> &dtypes, int group_extent,
                        int reduce_extent, int contiguous_reduce_extent) {
-    const bool is_rocm_target =
-        target_->kind->name == "rocm" || target_->kind->name == "hip";
+    const bool is_rocm_target = target_->kind->name == "rocm";
     if ((target_->kind->name != "cuda") && !is_rocm_target &&
         (target_->kind->name != "metal") && (target_->kind->name != "webgpu")) {
       return false;

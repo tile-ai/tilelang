@@ -24,7 +24,7 @@ import tvm_tirx
 
 
 def _hip_target():
-    return {"kind": "hip", "mcpu": "gfx950"}
+    return {"kind": "rocm", "mcpu": "gfx950"}
 
 
 def _fp4_encode(vals):
@@ -62,7 +62,7 @@ def test_static_fp4_shared_allocation_uses_packed_extent():
             A_shared = T.alloc_shared((127,), T.float4_e2m1fn, scope="shared")
             A_shared[126] = T.cast(0.0, T.float4_e2m1fn)
 
-    artifact = tilelang.lower(kernel, target={"kind": "hip", "mcpu": "gfx950"})
+    artifact = tilelang.lower(kernel, target={"kind": "rocm", "mcpu": "gfx950"})
 
     assert "fp4_e2_t A_shared[64];" in artifact.kernel_source
 
@@ -232,7 +232,7 @@ def test_get_mxfp_intrin_group_returns_hip_source():
     """get_mxfp_intrin_group() returns HIP C++ source (not CUDA PTX) for gfx950."""
     from examples.dequantize_gemm.quantize import get_mxfp_intrin_group
 
-    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx950"})
+    target = tvm_tirx.target.Target({"kind": "rocm", "mcpu": "gfx950"})
     info = get_mxfp_intrin_group(
         out_dtype=T.bfloat16,
         source_bit=4,

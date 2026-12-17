@@ -19,7 +19,7 @@ def _build_vector_not_source(lanes):
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(_make_vector_not_module(lanes), tvm_tirx.target.Target("hip")).inspect_source()
+    return build(_make_vector_not_module(lanes), tvm_tirx.target.Target("rocm")).inspect_source()
 
 
 @pytest.mark.parametrize("lanes", [2, 3, 4])
@@ -34,7 +34,7 @@ def test_vector_not_is_scalarized(lanes):
 @pytest.mark.parametrize("lanes", [2, 3, 4])
 def test_vector_not_compiles(lanes):
     build = tvm_ffi.get_global_func("target.build.tilelang_hip")
-    build(_make_vector_not_module(lanes), tvm_tirx.target.Target("hip"))
+    build(_make_vector_not_module(lanes), tvm_tirx.target.Target("rocm"))
 
 
 if __name__ == "__main__":
