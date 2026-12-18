@@ -759,6 +759,146 @@ def test_device_bound_descriptor_tma_is_rejected_when_ws_disabled():
         )
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    ("dtype", "expect_tma"),
+    [("int8", True), ("int4", False), ("uint4", False)],
+)
+def test_tma_copy_falls_back_for_dtype_without_tensor_map_encoding(dtype, expect_tma):
+    # 4-bit integers have no CUtensorMapDataType, so their global<->shared
+    # copies must use the normal lowering instead of aborting while building a
+    # tensor map. The int8 case checks that the same kernel does use TMA.
+    M, K, BM, BK = 256, 512, 64, 128
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), dtype), B: T.Tensor((M, K), dtype)):
+        with T.Kernel(M // BM, threads=128) as bx:
+            A_shared = T.alloc_shared((BM, BK), dtype)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(A[bx * BM, k * BK], A_shared)
+                T.copy(A_shared, B[bx * BM, k * BK])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    device_source = str(artifact.kernel_source)
+    assert ("tl::tma_load" in device_source) == expect_tma
+    assert ("tl::tma_store" in device_source) == expect_tma
+
+
+@tilelang.testing.requires_cuda
+def test_int4_gemm_lowers_on_tma_capable_target():
+    # The pipelined int4 GEMM of examples/gemm_int4 aborted lowering on sm_90+.
+    M = N = K = 128
+    block_M = block_N = block_K = 64
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.int4),
+        B: T.Tensor((N, K), T.int4),
+        C: T.Tensor((M, N), T.int32),
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), T.int4)
+            B_shared = T.alloc_shared((block_N, block_K), T.int4)
+            C_local = T.alloc_fragment((block_M, block_N), T.int32)
+            T.clear(C_local)
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=3):
+                T.copy(A[by * block_M, ko * block_K], A_shared)
+                T.copy(B[bx * block_N, ko * block_K], B_shared)
+                T.gemm(A_shared, B_shared, C_local, transpose_B=True)
+            T.copy(C_local, C[by * block_M, bx * block_N])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    assert "CUtensorMap" not in str(artifact.kernel_source)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+@pytest.mark.parametrize("width", [32, 64])
+def test_tma_copy_keeps_1d_tma_for_contiguous_tile_in_serial_loop(dtype, width):
+    # A contiguous tile needs no tensor map. Its offset comes from a serial
+    # loop, whose range layout inference does not bind, and it must still be
+    # accepted as a 1D TMA copy rather than rejected for its dtype.
+    @T.prim_func
+    def main(A: T.Tensor((256, width), dtype), B: T.Tensor((256, width), dtype)):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((64, width), dtype)
+            mbar = T.alloc_barrier(128)
+            for k in T.serial(4):
+                T.tma_copy(A[k * 64, 0], A_shared, barrier=mbar)
+                T.barrier_arrive(mbar)
+                T.barrier_wait(mbar, k % 2)
+                T.tma_copy(A_shared, B[k * 64, 0])
+                T.tma_store_wait(0)
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    device_source = str(artifact.kernel_source)
+    assert "tl::tma_load" in device_source
+    assert "tl::tma_store" in device_source
+    assert "CUtensorMap" not in device_source
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+@pytest.mark.parametrize("rows", [512, 500])
+def test_int4_plain_copy_in_pipelined_loop_compiles(dtype, rows):
+    # Warp specialization classifies these copies before the loop range is bound.
+    # It must not turn them into T.tma_copy, which cannot fall back when the last
+    # tile is partial (rows=500).
+    @T.prim_func
+    def main(A: T.Tensor((rows, 64), dtype), B: T.Tensor((512, 64), dtype)):
+        with T.Kernel(4, threads=128) as bx:
+            A_shared = T.alloc_shared((32, 64), dtype)
+            for i in T.Pipelined(4, num_stages=3):
+                T.copy(A[(bx * 4 + i) * 32, 0], A_shared)
+                T.copy(A_shared, B[(bx * 4 + i) * 32, 0])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    assert "CUtensorMap" not in str(artifact.kernel_source)
+
+
+@tilelang.testing.requires_cuda
+def test_int4_partial_tile_falls_back_instead_of_using_tensor_map():
+    # The last tile runs past the end of A. It is contiguous, but cannot use 1D
+    # TMA, and int4 has no tensor map for the descriptor-based path.
+    @T.prim_func
+    def main(A: T.Tensor((250, 32), T.int4), B: T.Tensor((256, 32), T.int4)):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((64, 32), T.int4)
+            for k in T.serial(4):
+                T.copy(A[k * 64, 0], A_shared)
+                T.copy(A_shared, B[k * 64, 0])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    assert "CUtensorMap" not in str(artifact.kernel_source)
+
+
+@tilelang.testing.requires_cuda
+def test_int4_tma_copy_of_non_contiguous_tile_is_rejected():
+    @T.prim_func
+    def main(A: T.Tensor((128, 64), T.int4), B: T.Tensor((64, 32), T.int4)):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((64, 32), T.int4)
+            mbar = T.alloc_barrier(128)
+            T.tma_copy(A[0, 0], A_shared, barrier=mbar)
+            T.barrier_arrive(mbar)
+            T.barrier_wait(mbar, 0)
+            T.copy(A_shared, B)
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target, pytest.raises(Exception, match="has no CUtensorMap data type"):
+        tilelang.lower(main, target=target, enable_device_compile=False)
+
+
 def run_fp4_tma_copy_unpacked_smem_load():
     program = fp4_tma_copy_unpacked_smem_load()
     kernel = tilelang.compile(

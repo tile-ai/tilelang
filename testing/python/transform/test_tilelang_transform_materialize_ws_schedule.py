@@ -339,6 +339,56 @@ def test_tma_copy_conversion_carries_barrier():
 
 
 @tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype", ["int8", "int4", "uint4"])
+def test_1d_tma_store_of_generic_writes_is_proxy_fenced(dtype):
+    """A 1D TMA store reads the pipeline buffer through the async proxy, so the
+    producer must fence its generic writes before the arrive. int4/uint4 have no
+    CUtensorMap data type, yet their contiguous stores still lower to 1D TMA."""
+
+    @T.prim_func
+    def kernel(A: T.Tensor((256, 32), dtype), B: T.Tensor((256, 32), dtype)):
+        with T.Kernel(1, threads=128) as _:
+            A_shared = T.alloc_shared((64, 32), dtype)
+            T.annotate_ws_schedule(
+                T.WSSchedule(
+                    num_warps=8,
+                    roles=[
+                        T.WSRole("Producer", warps_lo=0, warps_hi=4, max_nreg=64),
+                        T.WSRole("Consumer", warps_lo=4, warps_hi=8, max_nreg=128),
+                    ],
+                    pipelines=[T.WSPipeline("buf", [A_shared], depth=2)],
+                    scopes=[
+                        T.WSScope(
+                            "loop_k",
+                            {
+                                "Producer": [
+                                    T.WSSync.producer_acquire("buf", stage=0),
+                                    "copy_in",
+                                    T.WSSync.producer_commit("buf", stage=0),
+                                ],
+                                "Consumer": [
+                                    T.WSSync.consumer_wait("buf", stage=0),
+                                    "copy_out",
+                                    T.WSSync.consumer_release("buf", stage=0),
+                                ],
+                            },
+                        ),
+                        T.WSScope(T.WSScope.ROOT, {"Producer": ["loop_k"], "Consumer": ["loop_k"]}),
+                    ],
+                )
+            )
+            for i in T.Pipelined(4, num_stages=2, annotations={T.WSID: "loop_k"}):
+                T.copy(A[i * 64, 0], A_shared, prefer_instruction="sync", annotations={T.WSID: "copy_in"})
+                T.copy(A_shared, B[i * 64, 0], annotations={T.WSID: "copy_out"})
+
+    func = _materialize(kernel)
+    producer = _role_body(func, 0)
+    (fence,) = collect_calls(producer, op="tl.fence_proxy_async")
+    (arrive,) = _barrier_calls(producer, "tirx.ptx_arrive_barrier", _barrier(func, "buf_full"))
+    _assert_stmt_order(producer, _call_stmt(producer, fence), _call_stmt(producer, arrive))
+
+
+@tilelang.testing.requires_cuda
 def test_guarded_tma_copy_keeps_unconditional_syncs():
     """A source-guarded TMA copy skips only the copy itself: the
     acquire/commit and the per-thread arrives stay unconditional, so the

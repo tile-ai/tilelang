@@ -214,8 +214,10 @@ PrimExpr MakeAccessPtrFromBufferLoad(const BufferLoad &load, int rw_mask) {
   return Call(DataType::Handle(), builtin::tvm_access_ptr(), acc_args);
 }
 
-// Maps TVM DataType to CUDA's CUtensorMapDataType enum value.
-int to_CUtensorMapDataType(DataType dtype) {
+// Maps TVM DataType to CUDA's CUtensorMapDataType enum value, or returns
+// std::nullopt when the tensor-map format has no encoding for `dtype` (for
+// example 4-bit integers).
+std::optional<int> TryGetCUtensorMapDataType(DataType dtype) {
   // CUDA 13 adds packed U4 TensorMap formats. The vendored CUDA stub may lag
   // the installed toolkit, so keep the enum value by CUDA's documented order.
   constexpr int kTensorMapDataType16U4Align8B = 13;
@@ -243,7 +245,7 @@ int to_CUtensorMapDataType(DataType dtype) {
       tp = CU_TENSOR_MAP_DATA_TYPE_UINT8;
       break;
     default:
-      ICHECK(0) << dtype;
+      return std::nullopt;
     }
   } else if (dtype.is_bfloat16()) {
     tp = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
@@ -267,7 +269,7 @@ int to_CUtensorMapDataType(DataType dtype) {
       tp = CU_TENSOR_MAP_DATA_TYPE_UINT8;
       break;
     default:
-      ICHECK(0) << dtype;
+      return std::nullopt;
     }
   } else if (dtype.is_uint()) {
     switch (dtype.bits()) {
@@ -284,12 +286,20 @@ int to_CUtensorMapDataType(DataType dtype) {
       tp = CU_TENSOR_MAP_DATA_TYPE_UINT8;
       break;
     default:
-      ICHECK(0) << dtype;
+      return std::nullopt;
     }
   } else {
-    ICHECK(0) << dtype;
+    return std::nullopt;
   }
   return static_cast<int>(tp);
+}
+
+// Maps TVM DataType to CUDA's CUtensorMapDataType enum value.
+int to_CUtensorMapDataType(DataType dtype) {
+  std::optional<int> tp = TryGetCUtensorMapDataType(dtype);
+  ICHECK(tp.has_value()) << "dtype " << dtype
+                         << " has no CUtensorMapDataType encoding";
+  return *tp;
 }
 
 } // namespace tl

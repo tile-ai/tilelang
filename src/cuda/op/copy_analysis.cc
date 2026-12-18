@@ -558,6 +558,12 @@ std::string MakeTmaUnavailableReason(const CopyNode &op) {
   oss << "T.tma_copy() requires TMA-capable target and global<->shared copy "
          "pattern, but TMA is not available for src="
       << op.src->name << ", dst=" << op.dst->name;
+  if (!TryGetCUtensorMapDataType(op.src->dtype)) {
+    oss << ". Note: dtype " << op.src->dtype
+        << " has no CUtensorMap data type, so only 1D TMA can copy it (CUDA "
+           "backend, contiguous in-bounds global region, linear shared "
+           "layout)";
+  }
   return oss.str();
 }
 
@@ -705,6 +711,40 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   facts.can_stsm = CheckSTSMCopy(op, ctx.target);
   facts.can_tmem_load = CheckTMemLoad(op, ctx.target);
   facts.can_tmem_store = CheckTMemStore(op, ctx.target);
+  // A descriptor-based copy cannot encode an element type that has no
+  // CUtensorMap data type (e.g. int4/uint4), but the 1D copies need no
+  // descriptor. Lowering therefore never takes the descriptor path for such a
+  // type. Layout inference and warp-specialization classification run before
+  // the loop ranges needed to prove a 1D copy in bounds are known. There the
+  // path stays open while neither the region nor the shared layout rules out
+  // 1D, so that a store which may lower to TMA still gets its async-proxy
+  // fence. A load also needs an explicit TMA request: warp specialization
+  // rewrites a plain T.copy load classified as TMA into a T.tma_copy, which
+  // can no longer fall back.
+  bool global_to_shared = IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst);
+  bool shared_to_global = IsSharedBuffer(op.src) && IsGlobalBuffer(op.dst);
+  bool lacks_tensor_map =
+      (global_to_shared && !TryGetCUtensorMapDataType(op.src->dtype)) ||
+      (shared_to_global && !TryGetCUtensorMapDataType(op.dst->dtype));
+  if (lacks_tensor_map) {
+    bool requests_tma =
+        facts.explicit_tma ||
+        facts.prefer_instruction == PreferredCopyInstruction::kTMA;
+    bool may_lower_to_1d =
+        !ctx.is_lowering && !is_cutedsl &&
+        (shared_to_global
+             ? CheckBulkCopy1D(op.dst, op.src, op.dst_range, op.src_range,
+                               layout_map, analyzer)
+             : requests_tma &&
+                   CheckBulkCopy1D(op.src, op.dst, op.src_range, op.dst_range,
+                                   layout_map, analyzer));
+    if (!may_lower_to_1d) {
+      facts.can_bulk_load = false;
+      facts.can_bulk_store = false;
+      facts.can_bulk_load_ignore_last_dim = false;
+      facts.can_bulk_store_ignore_last_dim = false;
+    }
+  }
   if (facts.tma_descriptor_base_is_device_bound) {
     // BulkLoad1D/BulkStore1D pass the device-computed address directly and do
     // not create a host-side TensorMap descriptor, so keep those facts intact.
@@ -747,6 +787,9 @@ CopyInstSelection SelectCopyInstForLowering(const CopyNode &op,
            "meet TMA bulk-load constraints. src="
         << op.src->name << " (scope=" << op.src.scope()
         << "), dst=" << op.dst->name << " (scope=" << op.dst.scope() << ").";
+    if (!TryGetCUtensorMapDataType(op.src->dtype)) {
+      oss << " Dtype " << op.src->dtype << " has no CUtensorMap data type.";
+    }
     return Unsupported(oss.str());
   }
 
