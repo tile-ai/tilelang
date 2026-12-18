@@ -64,7 +64,7 @@ def test_static_fp4_shared_allocation_uses_packed_extent():
 
     artifact = tilelang.lower(kernel, target={"kind": "hip", "mcpu": "gfx950"})
 
-    assert "fp4_e2_t A_shared[64];" in artifact.kernel_source
+    assert "__shared__ __align__(16) fp4_e2_t A_shared[64];" in artifact.kernel_source
 
 
 # ---------------------------------------------------------------------------

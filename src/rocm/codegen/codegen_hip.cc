@@ -2161,6 +2161,10 @@ void CodeGenTileLangHIP::VisitStmt_(const AllocBufferNode *op) {
 
   if (!is_fp4_scalar_local) {
     PrintStorageScope(scope, stream);
+    // Vector accesses read FP4 shared arrays as fp4_e2_<N>_t, up to 16 bytes.
+    if (scope == "shared" && dtype.is_float4_e2m1fn() && dtype.is_scalar()) {
+      stream << "__align__(16) ";
+    }
     PrintType(dtype, stream);
   }
 
