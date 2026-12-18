@@ -1731,6 +1731,22 @@ std::string CodeGenTileLangCUDA::CastFromTo(std::string value, DataType from,
                                             DataType target) {
   if (from == target)
     return value;
+  if (from.is_scalar() && target.is_scalar() &&
+      (from.is_int() || from.is_uint()) && from.bits() == 64 &&
+      (target.is_float16() || target.is_bfloat16())) {
+    // cutlass::half_t and cutlass::bfloat16_t define constructors for
+    // float, double, int, and unsigned int, but not 64-bit integers, so a
+    // direct cast is ambiguous. Use CUDA's 64-bit integer conversion
+    // intrinsics to resolve the ambiguity with single round-to-nearest-even
+    // (avoiding double rounding in bfloat16, where even the double constructor
+    // delegates through float).
+    std::ostringstream os;
+    this->PrintType(target, os);
+    os << "(" << (from.is_uint() ? "__ull2" : "__ll2")
+       << (target.is_float16() ? "half_rn" : "bfloat16_rn") << "(" << value
+       << "))";
+    return os.str();
+  }
   std::ostringstream os;
   os << "((";
   this->PrintType(target, os);
@@ -2384,13 +2400,27 @@ void CodeGenTileLangCUDA::VisitExpr_(const CastNode *op, std::ostream &os) {
   // Fallback: elementwise cast.
   // fp16<->bf16 elements load as native __half/__nv_bfloat16, where a direct
   // `(half_t)(__nv_bfloat16)` (or reverse) is an ambiguous conversion; route
-  // through float to disambiguate.
+  // through float to disambiguate. 64-bit integer -> fp16/bf16 delegates to
+  // CastFromTo to avoid the same CUTLASS constructor ambiguity and double
+  // rounding as the scalar path.
+  DataType from_elem = from_ty.element_of();
+  DataType target_elem = target_ty.element_of();
   bool cross_half = (from_ty.is_float16() && target_ty.is_bfloat16()) ||
                     (from_ty.is_bfloat16() && target_ty.is_float16());
+  bool i64_to_half = (from_elem.is_int() || from_elem.is_uint()) &&
+                     from_elem.bits() == 64 &&
+                     (target_elem.is_float16() || target_elem.is_bfloat16());
   for (int i = 0, lanes = from_ty.lanes(); i < lanes; ++i) {
+    if (i64_to_half) {
+      std::ostringstream elem;
+      PrintVecElemLoad(src, from_ty, i, elem);
+      PrintVecElemStore(sret, target_ty, i,
+                        CastFromTo(elem.str(), from_elem, target_elem));
+      continue;
+    }
     std::ostringstream val;
     val << "(";
-    PrintType(target_ty.element_of(), val);
+    PrintType(target_elem, val);
     val << ")(";
     if (cross_half)
       val << "(float)(";
