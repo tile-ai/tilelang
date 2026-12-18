@@ -1617,6 +1617,13 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       // - A[i%2] write, A[i%2] read: After shift, comparing A[i%2] vs
       // A[(i+1)%2],
       //   which are disjoint for modulo buffering
+      bool has_unconditional_sync = false;
+      for (const StmtEntry &s : seq) {
+        if (IsUnconditionalFullSyncStmt(s)) {
+          has_unconditional_sync = true;
+          break;
+        }
+      }
       for (size_t i = 0; i < seq.size(); ++i) {
         const StmtEntry &s = seq[i];
         if (syncs_inserted_.count(s.stmt) != 0)
@@ -1627,14 +1634,14 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         for (const AccessEntry &acc : s.access) {
           if (acc.type == kRead) {
             // Loop-carry conflict: pass loop for iteration shift analysis
-            if (FindConflict(writes, acc, loop)) {
+            if (FindConflict(writes, acc, loop, has_unconditional_sync)) {
               need_loop_sync = true;
               break;
             }
           } else if (acc.type == kWrite) {
             // Loop-carry conflict: pass loop for iteration shift analysis
-            if (FindConflict(reads, acc, loop) ||
-                FindConflict(writes, acc, loop)) {
+            if (FindConflict(reads, acc, loop, has_unconditional_sync) ||
+                FindConflict(writes, acc, loop, has_unconditional_sync)) {
               need_loop_sync = true;
               break;
             }
@@ -1748,8 +1755,40 @@ private:
       return;
     syncs_inserted_.insert(obj);
   }
+  bool IsUnconditionalFullSyncStmt(const StmtEntry &entry) const {
+    if (syncs_inserted_.count(entry.stmt) != 0) {
+      return true;
+    }
+    const auto *eval =
+        (entry.stmt != nullptr && entry.stmt->IsInstance<EvaluateNode>())
+            ? static_cast<const EvaluateNode *>(entry.stmt)
+            : nullptr;
+    if (eval == nullptr) {
+      return false;
+    }
+    const auto *call = eval->value.as<CallNode>();
+    if (call == nullptr) {
+      return false;
+    }
+    if (call->op.same_as(tl::sync_grid())) {
+      return true;
+    }
+    if (call->op.same_as(builtin::tvm_storage_sync()) &&
+        call->args.size() == 1) {
+      if (const auto *s = call->args[0].as<StringImmNode>()) {
+        StorageScope scope = StorageScope::Create(s->value);
+        if (scope == sync_scope_) {
+          return true;
+        }
+        return sync_scope_.rank == StorageRank::kShared &&
+               scope.rank == StorageRank::kShared && scope.tag != ".barrier";
+      }
+    }
+    return false;
+  }
   bool PointerAccessIsDisjoint(const AccessEntry &lhs, const AccessEntry &rhs,
-                               const ForNode *loop) {
+                               const ForNode *loop,
+                               bool has_unconditional_sync) {
     if (lhs.touched.size() != 1 || rhs.touched.size() != 1) {
       return false;
     }
@@ -1795,7 +1834,8 @@ private:
       }
       if (analyzer.CanProve(loop->extent <= step,
                             arith::ProofStrength::kSymbolicBound) ||
-          prev_cset.CanProve(loop->extent <= step)) {
+          prev_cset.CanProve(loop->extent <= step) ||
+          curr_cset.CanProve(loop->extent <= step)) {
         return true;
       }
       if (loop_dtype.is_uint() &&
@@ -1806,9 +1846,26 @@ private:
       }
       PrimExpr adjusted_extent = loop->extent - step;
       prev_sub.Set(loop->loop_var, loop->loop_var);
-      curr_sub.Set(loop->loop_var, loop->loop_var + step);
       analyzer.Bind(loop->loop_var,
                     Range::FromMinExtent(loop->min, adjusted_extent));
+      // An adjacent shift (loop_var + step) is only sufficient when every
+      // iteration executes a top-level full barrier that orders iteration i
+      // against iteration i + 2*step and beyond. Otherwise (e.g., guarded
+      // accesses such as `if i % 2 == 0` that skip iterations, or multi-stage
+      // pipelines with no intra-iteration barrier), model any later iteration.
+      if (has_unconditional_sync) {
+        curr_sub.Set(loop->loop_var, loop->loop_var + step);
+      } else {
+        Var next_loop_var(loop->loop_var->name_hint + "<NEXT>", loop_dtype);
+        curr_sub.Set(loop->loop_var, next_loop_var);
+        analyzer.Bind(next_loop_var,
+                      Range::FromMinExtent(loop->min + step, adjusted_extent));
+        analyzer.EnterConstraint(next_loop_var >= loop->loop_var + step);
+        if (!is_one(step)) {
+          analyzer.EnterConstraint(
+              floormod(next_loop_var - loop->loop_var, step) == zero);
+        }
+      }
       auto rename_inner_ranges = [&](const ConstrSet &cset,
                                      const std::string &suffix,
                                      Map<Var, PrimExpr> &subs) {
@@ -1966,7 +2023,7 @@ private:
    * \return true if the accesses conflict and need synchronization
    */
   bool FindConflict(const AccessEntry &prev, const AccessEntry &curr,
-                    const ForNode *loop) {
+                    const ForNode *loop, bool has_unconditional_sync = false) {
     // Special case: ignore conflicts between async-copy writes (e.g., TMA
     // loads into shared memory). Multiple async writes do not require
     // interspersed barriers among themselves. We still respect conflicts with
@@ -1997,7 +2054,7 @@ private:
       // disjointness using their byte ranges. If both sides expose a touched
       // interval and we can show they don't overlap, skip the conflict.
       if (prev.is_pointer_access && curr.is_pointer_access &&
-          PointerAccessIsDisjoint(prev, curr, loop)) {
+          PointerAccessIsDisjoint(prev, curr, loop, has_unconditional_sync)) {
         return false;
       }
       // Otherwise fall back to the conservative answer: treat them as
@@ -2245,9 +2302,10 @@ private:
   }
 
   bool FindConflict(const std::vector<AccessEntry> &prev,
-                    const AccessEntry &curr, const ForNode *loop) {
+                    const AccessEntry &curr, const ForNode *loop,
+                    bool has_unconditional_sync = false) {
     for (const AccessEntry &x : prev) {
-      if (FindConflict(x, curr, loop)) {
+      if (FindConflict(x, curr, loop, has_unconditional_sync)) {
         return true;
       }
     }

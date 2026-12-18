@@ -2254,5 +2254,106 @@ def test_thread_sync_pointer_access_respects_loop_step(start, stop, step, expect
     assert len(_storage_syncs(loops[0], "shared")) == expected_syncs
 
 
+def test_thread_sync_pointer_access_guarded_skipping_iterations():
+    """Iteration-skipping guards without a top-level loop barrier must retain loop-carried ordering."""
+
+    @T.prim_func(private=True)
+    def func():
+        A_shared = T.alloc_buffer((128,), "float32", scope="shared")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in T.serial(3):
+            if i % 2 == 0:
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "consume_even",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, tx, 1, 1),
+                    )
+                )
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "produce_even",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, 127 - tx, 1, 2),
+                    )
+                )
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    loops = collect_nodes(lowered, tirx.For)
+    assert len(loops) == 1
+    guards = collect_nodes(loops[0], tirx.IfThenElse)
+    assert len(guards) == 1
+    all_syncs = _storage_syncs(loops[0], "shared")
+    branch_syncs = _storage_syncs(guards[0], "shared")
+    assert len(all_syncs) == 2
+    assert len(branch_syncs) == 1
+    outer_sync = next(call for call in all_syncs if call not in branch_syncs)
+    _assert_stmt_order(loops[0], _sync_stmt(loops[0], outer_sync), guards[0])
+
+
+def test_thread_sync_pointer_access_multi_distance_and_forward_disjoint():
+    """Multi-distance RAW pointer hazards need a sync, while forward-only disjoint accesses stay sync-free."""
+
+    @T.prim_func(private=True)
+    def multi_distance_hazard():
+        A_shared = T.alloc_buffer((768,), "float32", scope="shared")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in T.serial(4):
+            T.evaluate(
+                T.call_extern(
+                    "handle",
+                    "consume_window",
+                    T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, i * 128 + tx, 1, 1),
+                )
+            )
+            T.evaluate(
+                T.call_extern(
+                    "handle",
+                    "produce_dist2_window",
+                    T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, (i + 2) * 128 + (127 - tx), 1, 2),
+                )
+            )
+
+    @T.prim_func(private=True)
+    def forward_disjoint():
+        A_shared = T.alloc_buffer((1024,), "float32", scope="shared")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in T.serial(4):
+            T.evaluate(
+                T.call_extern(
+                    "handle",
+                    "write_even",
+                    T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, (i * 2) * 128 + tx, 1, 2),
+                )
+            )
+            T.evaluate(
+                T.call_extern(
+                    "handle",
+                    "read_odd",
+                    T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, (i * 2 + 1) * 128 + (127 - tx), 1, 1),
+                )
+            )
+
+    lowered_hazard = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": multi_distance_hazard}))["main"]
+    hazard_loop = collect_nodes(lowered_hazard, tirx.For)[0]
+    hazard_syncs = _storage_syncs(hazard_loop, "shared")
+    assert len(hazard_syncs) == 1
+    extern_evals = [
+        node
+        for node in collect_nodes(hazard_loop, tirx.Evaluate)
+        if isinstance(node.value, tirx.Call) and node.value.op.name == "tirx.call_extern"
+    ]
+    _assert_stmt_order(hazard_loop, _sync_stmt(hazard_loop, hazard_syncs[0]), extern_evals[0], extern_evals[1])
+
+    lowered_disjoint = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": forward_disjoint}))["main"]
+    assert not _storage_syncs(lowered_disjoint, "shared")
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
