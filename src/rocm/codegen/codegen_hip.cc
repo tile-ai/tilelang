@@ -2289,7 +2289,7 @@ void CodeGenTileLangHIP::VisitExpr_(const BufferLoadNode *op,
   std::string result = name_supply_->FreshName("_");
   this->PrintIndent();
   this->PrintType(value_dtype, stream);
-  stream << ' ' << result << ";\n";
+  stream << ' ' << result << "{};\n";
   int ssa_scope = BeginScope();
   for (int i = 0; i < lanes; ++i) {
     PrimExpr lane = arith::Analyzer().Simplify(base + i);
