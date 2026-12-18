@@ -8483,6 +8483,23 @@ void CodeGenTileLangPTO::VisitStmt_(const IfThenElseNode *op) {
   }
 }
 
+void CodeGenTileLangPTO::EmitDeviceAssert_(const PrimExpr &cond_expr) {
+  // TODO(PTOAS): 等pto支持打印后放开msg传递
+  std::string condition = PrintCondition(cond_expr);
+  PrintIndent();
+  stream << "if (" << condition << ") == 0:\n";
+  int trap_scope = BeginScope();
+  PrintIndent();
+  // pto.trap() lowers to Bisheng's AICore-only @llvm.hivm.TRAP() intrinsic,
+  // which crashes Bisheng inside outlined simt_entry helpers (T.SimtVF).
+  stream << (inside_simtvf_body_ ? "tl.simt_trap()\n" : "pto.trap()\n");
+  EndScope(trap_scope);
+}
+
+void CodeGenTileLangPTO::VisitStmt_(const AssertStmtNode *op) {
+  EmitDeviceAssert_(op->condition);
+}
+
 void CodeGenTileLangPTO::VisitStmt_(const EvaluateNode *op) {
   if (is_const_int(op->value))
     return;
@@ -8495,14 +8512,7 @@ void CodeGenTileLangPTO::VisitStmt_(const EvaluateNode *op) {
                           "arguments (condition, msg)"
                         : "tl.device_assert expects exactly 1 argument "
                           "(condition)");
-    // TODO(PTOAS): 等pto支持打印后放开msg传递
-    std::string condition = PrintCondition(call->args[0]);
-    PrintIndent();
-    stream << "if (" << condition << ") == 0:\n";
-    int trap_scope = BeginScope();
-    PrintIndent();
-    stream << "pto.trap()\n";
-    EndScope(trap_scope);
+    EmitDeviceAssert_(call->args[0]);
     return;
   }
   std::string emitted = PrintExpr_(op->value);

@@ -207,3 +207,18 @@ def atomic_max(ptr, value, logical_dtype, *, l2cache="nmfv"):
 def atomic_min(ptr, value, logical_dtype, *, l2cache="nmfv"):
     """Atomically min an integer value through PTO's signless atomic carrier."""
     return _atomic_integer_compat(pto.atomic_min, ptr, value, logical_dtype, l2cache=l2cache, with_signedness=True)
+
+
+def simt_trap() -> None:
+    """Trigger a SIMT device trap via a volatile out-of-bounds GM byte store.
+
+    ``pto.trap`` lowers to Bisheng's AICore-only ``@llvm.hivm.TRAP()``
+    intrinsic, which segfaults Bisheng when emitted inside an outlined
+    ``simt_entry`` function. Mirror AscendC's SIMT ``__trap()`` sequence
+    (``*((volatile __gm__ uint8_t *)-1) = 0``) so SIMT assertions compile
+    cleanly and fault immediately when reached at runtime.
+    """
+    gm_ptr_type = llvm.PointerType.get(1)
+    bad_addr = llvm.IntToPtrOp(gm_ptr_type, unwrap_surface_value(pto.const(-1, dtype=pto.i64))).res
+    zero_i8 = unwrap_surface_value(pto.const(0, dtype=pto.i8))
+    llvm.StoreOp(zero_i8, bad_addr, alignment=1, volatile_=True)

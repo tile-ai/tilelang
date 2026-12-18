@@ -41,6 +41,7 @@ protected:
   void VisitStmt_(const WhileNode *op) override;
   void VisitStmt_(const SBlockNode *op) override;
   void VisitStmt_(const IfThenElseNode *op) override;
+  void VisitStmt_(const AssertStmtNode *op) override;
   void VisitStmt_(const EvaluateNode *op) override;
 
   void VisitExpr_(const BroadcastNode *op,
@@ -119,6 +120,7 @@ private:
                              const char *context) const;
   std::string EmitAllReduceExpr_(const std::string &func_name,
                                  const CallNode *op);
+  void EmitDeviceAssert_(const PrimExpr &cond_expr);
   void EmitInlineSimtVF(const SBlockNode *op, int64_t thread_x,
                         int64_t thread_y, int64_t thread_z);
   void ExtractSimtThreadExtents(const SBlockNode *op, int64_t *thread_x,
