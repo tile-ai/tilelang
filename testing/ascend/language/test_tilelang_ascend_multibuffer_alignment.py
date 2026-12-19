@@ -1,5 +1,6 @@
 """Runtime regression for 32-byte alignment between physical UB versions."""
 
+import pytest
 import torch
 import torch_npu  # noqa: F401
 
@@ -93,6 +94,31 @@ def test_layout_remap_preserves_multibuffer_version_owner():
     kernel = tilelang.compile(layout_remap_kernel_builder(), target="ascend", out_idx=-1)
     source = torch.arange(512, dtype=torch.float32, device="npu").reshape(2, 16, 16).to(torch.bfloat16)
     torch.testing.assert_close(kernel(source), source, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype,slot_extent", [("float16", 10), ("uint8", 20)])
+def test_manual_reshaped_ring_dma_alignment(dtype, slot_extent):
+    # Both views describe a 20-byte logical slot. Keep GM rows aligned so the
+    # only unaligned address in the original kernel is the second UB slot.
+    row_extent = 32 if dtype == "uint8" else 16
+
+    @T.prim_func
+    def main(A: T.Tensor((4, row_extent), dtype), B: T.Tensor((4, row_extent), dtype)):
+        with T.Kernel(1):
+            raw = T.alloc_shared((20,), "float16")
+            if dtype == "float16":
+                ring = T.reshape(raw, (2, slot_extent))
+            else:
+                ring = T.view(raw, (2, slot_extent), dtype=dtype)
+            T.annotate_manual_multi_buffer(ring)
+            for k in T.serial(4):
+                T.copy(A[k, :slot_extent], ring[k % 2, :])
+                T.copy(ring[k % 2, :], B[k, :slot_extent])
+
+    kernel = tilelang.compile(main, target="ascend", out_idx=-1)
+    a = torch.arange(4 * row_extent, dtype=torch.int32).reshape(4, row_extent).to(getattr(torch, dtype)).npu()
+    actual = kernel(a)
+    torch.testing.assert_close(actual[:, :slot_extent].cpu(), a[:, :slot_extent].cpu(), rtol=0, atol=0)
 
 
 if __name__ == "__main__":
