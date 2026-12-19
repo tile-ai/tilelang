@@ -25,6 +25,7 @@
 #include <tvm/tirx/stmt.h>
 
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace tvm {
@@ -35,15 +36,20 @@ using namespace ffi;
 
 namespace {
 
+// Use the same backend predicate for inference and lowering.
+auto &ReduceFragmentCheckRegistry() {
+  static std::unordered_map<ReduceTargetPredicate, ReduceFragmentCheck> checks;
+  return checks;
+}
+
 std::vector<ReduceImpl> &ReduceImplRegistry() {
   static std::vector<ReduceImpl> registry;
   return registry;
 }
 
-const ReduceImpl &ResolveReduceImpl(Target target) {
-  const auto &registry = ReduceImplRegistry();
+const ReduceImpl *FindReduceImpl(Target target) {
   const ReduceImpl *matched_impl = nullptr;
-  for (const ReduceImpl &impl : registry) {
+  for (const ReduceImpl &impl : ReduceImplRegistry()) {
     if (impl.match_target(target)) {
       ICHECK(matched_impl == nullptr)
           << "tl.reduce found multiple target-specific implementations for "
@@ -52,6 +58,11 @@ const ReduceImpl &ResolveReduceImpl(Target target) {
       matched_impl = &impl;
     }
   }
+  return matched_impl;
+}
+
+const ReduceImpl &ResolveReduceImpl(Target target) {
+  const ReduceImpl *matched_impl = FindReduceImpl(target);
   ICHECK(matched_impl != nullptr)
       << "tl.reduce requires a target-specific implementation, but no reduce "
          "implementation is registered for "
@@ -66,6 +77,15 @@ void RegisterReduceImpl(ReduceImpl impl) {
   ICHECK(impl.match_target != nullptr);
   ICHECK(impl.lower != nullptr);
   ReduceImplRegistry().push_back(impl);
+}
+
+bool RegisterReduceFragmentCheck(ReduceTargetPredicate match_target,
+                                 ReduceFragmentCheck check) {
+  ICHECK(match_target != nullptr && check != nullptr);
+  const bool inserted =
+      ReduceFragmentCheckRegistry().emplace(match_target, check).second;
+  ICHECK(inserted) << "duplicate tl.reduce fragment check for target predicate";
+  return true;
 }
 
 void CheckReductionDType(DataType dtype, const char *op) {
@@ -235,6 +255,94 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
              "layout";
       throw LayoutConflictException(oss.str());
     }
+  } else if (level == InferLevel::kFree && layout_args.is_fallback &&
+             IsFragmentBuffer(src) && IsFragmentBuffer(dst) &&
+             !layout_args.layout_map.count(src) &&
+             layout_args.layout_map.count(dst)) {
+    if (this->dim < 0 || static_cast<size_t>(this->dim) >= src->shape.size()) {
+      return {};
+    }
+    auto orig_dst_layout =
+        layout_args.layout_map.Get(dst).value().as<Fragment>().value();
+    auto src_layout_opt =
+        TryComputeReduceSrcLayout(orig_dst_layout, src->shape, this->dim);
+    if (!src_layout_opt.has_value()) {
+      return {};
+    }
+    Fragment src_layout = src_layout_opt.value();
+    if (!src_layout->ThreadRange().defined()) {
+      src_layout = src_layout->BindThreadRange(layout_args.thread_bounds);
+    }
+
+    // Warp-specialized regions can have equal sizes but different offsets.
+    // The source range must start at the op's first thread and fit inside it.
+    Range src_range = src_layout->ThreadRange();
+    PrimExpr src_threads_expr = src_layout->ThreadExtent();
+    const int64_t *src_threads = as_const_int(src_threads_expr);
+    const int64_t *src_min = as_const_int(src_range->min);
+    const int64_t *src_range_extent = as_const_int(src_range->extent);
+    const int64_t *block_min = as_const_int(layout_args.thread_bounds->min);
+    const int64_t *block_threads =
+        as_const_int(layout_args.thread_bounds->extent);
+    if (!src_threads || !src_min || !src_range_extent || !block_min ||
+        !block_threads || *src_threads <= 0 || *src_range_extent <= 0 ||
+        *block_threads <= 0 || *src_min != *block_min ||
+        *src_threads > *src_range_extent ||
+        *src_range_extent > *block_threads) {
+      return {};
+    }
+
+    // Check that the backend can lower this layout and recover the destination.
+    Fragment reducer_layout = ComputeReducerLayout(src_layout, this->dim);
+    const ReduceImpl *impl = FindReduceImpl(layout_args.target);
+    if (!impl) {
+      return {};
+    }
+    const auto &checks = ReduceFragmentCheckRegistry();
+    auto check = checks.find(impl->match_target);
+    if (check == checks.end() ||
+        !check->second(*this, src_layout, reducer_layout,
+                       layout_args.thread_bounds, layout_args.target)) {
+      return {};
+    }
+    Array<PrimExpr> expected_shape = reducer_layout->InputShape();
+    if (dst->shape.size() == src_layout->InputShape().size()) {
+      expected_shape = src_layout->InputShape();
+      expected_shape.Set(dim, make_const(expected_shape[dim].dtype(), 1));
+    }
+    if (dst->shape.size() != expected_shape.size()) {
+      return {};
+    }
+    for (size_t i = 0; i < expected_shape.size(); ++i) {
+      if (!layout_args.analyzer->CanProveEqual(dst->shape[i],
+                                               expected_shape[i])) {
+        return {};
+      }
+    }
+    reducer_layout = Downcast<Fragment>(
+        reducer_layout->Reshape(dst->shape, layout_args.analyzer));
+
+    arith::Analyzer analyzer;
+    if (analyzer.CanProve(orig_dst_layout->ReplicateExtent() >
+                          reducer_layout->ReplicateExtent())) {
+      return {};
+    }
+    Array<Var> idx_vars = MakeLayoutVars(reducer_layout->InputDim());
+    Array<PrimExpr> indices;
+    indices.reserve(idx_vars.size());
+    for (size_t i = 0; i < idx_vars.size(); ++i) {
+      analyzer.Bind(idx_vars[i], Range(0, reducer_layout->InputShape()[i]));
+      indices.push_back(idx_vars[i]);
+    }
+    try {
+      if (!ProveFragmentContains(orig_dst_layout, reducer_layout, indices,
+                                 indices, analyzer)) {
+        return {};
+      }
+    } catch (const std::exception &) {
+      return {};
+    }
+    return {{src, src_layout}};
   }
   return {};
 }

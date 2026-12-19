@@ -90,6 +90,14 @@ Array<IterVar> ToIterVars(const Map<Var, Range> &vmap);
 Fragment ComputeReducerLayout(const Fragment &src_layout, int dim);
 
 /*!
+ * \brief Infer an unreplicated source layout by splitting the reduction axis
+ * equally among destination replicas. Return std::nullopt if inference fails.
+ */
+Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
+                                             const Array<PrimExpr> &src_shape,
+                                             int reduce_dim);
+
+/*!
  * \brief Check whether the threads that access elements of a smaller fragment
  *        are a subset of the threads that access elements of a larger fragment.
  *

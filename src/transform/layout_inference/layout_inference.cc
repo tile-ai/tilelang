@@ -284,7 +284,8 @@ public:
                                                   bind_var_to_expr_,
                                                   false,
                                                   strict_layout_map,
-                                                  candidate_vector_size_limit},
+                                                  candidate_vector_size_limit,
+                                                  is_fallback_},
                                   level);
     } catch (const std::bad_optional_access &e) {
       LOG(FATAL) << "bad_optional_access while inferring layout for op "
@@ -1314,6 +1315,18 @@ private:
   std::vector<std::unique_ptr<arith::Analyzer>> analyzer_vec_;
   Target target_;
   LayoutMap annotated_layout_map_;
+  bool is_fallback_ = false;
+
+  struct ScopedBoolGuard {
+    bool &flag;
+    bool prev;
+    explicit ScopedBoolGuard(bool &f, bool val = true) : flag(f), prev(f) {
+      flag = val;
+    }
+    ~ScopedBoolGuard() { flag = prev; }
+    ScopedBoolGuard(const ScopedBoolGuard &) = delete;
+    ScopedBoolGuard &operator=(const ScopedBoolGuard &) = delete;
+  };
 
   std::vector<TileOperator> BackupInferList() {
     std::vector<TileOperator> back_infer_list;
@@ -1326,7 +1339,7 @@ private:
 
   // One complete free-mode attempt over `members`: seed pre-owned layouts
   // (used by the wide fallback), solve `attempt_root` first, propagate
-  // breadth-first, then run the remaining members in program order. A
+  // breadth-first, then run the remaining members in the supplied order. A
   // finalize that runs before its update nests are solved stays silent; the
   // reducer-edge wake in RunInferStep re-enqueues it the moment a site nest
   // solves (see ReducerDstSteering::FinalizesAwaitingSite), so every
@@ -1418,6 +1431,7 @@ private:
         uf.Union(first_idx, infer_indices[i]);
       }
     }
+
     // Additionally, union across buffers that share the same underlying
     // buffer->data (Var). This handles cases like reshape where multiple
     // Buffer objects alias the same storage.
@@ -1534,6 +1548,29 @@ private:
                                        strict_layout_map, seeds, *cost_model);
           if (outcome) {
             adopt(std::move(*outcome), members.front());
+          }
+        }
+      }
+      if (!has_best) {
+        DLOG(INFO) << "[InferInFreeMode] all standard attempts failed; "
+                   << "retrying with fallback inference enabled";
+        ScopedBoolGuard fallback_guard(is_fallback_, true);
+        // Visit known layouts first so reductions can infer their inputs
+        // before producers choose a layout.
+        std::stable_partition(members.begin(), members.end(), [&](int idx) {
+          return HasKnownLayoutAnchor(idx, layout_map);
+        });
+        for (int attempt_infer_root : members) {
+          auto outcome = RunOneAttempt(attempt_infer_root, members, layout_map,
+                                       strict_layout_map, /*seed_layouts=*/{},
+                                       *cost_model);
+          if (!outcome) {
+            continue;
+          }
+          if (!has_best || outcome->cost.BetterThan(best_cost) ||
+              (!best_cost.BetterThan(outcome->cost) &&
+               attempt_infer_root < best_infer_root)) {
+            adopt(std::move(*outcome), attempt_infer_root);
           }
         }
       }
