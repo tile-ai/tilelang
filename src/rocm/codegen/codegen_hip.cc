@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "arith/pattern_match.h"
 #include "backend/common/codegen/codegen_utils.h"
 #include "backend/common/target_utils.h"
 #include "rocm/op/builtin.h"
@@ -32,6 +33,24 @@ namespace {
 
 bool IsValidCPAsyncTransferBytes(int64_t bytes) {
   return bytes == 4 || bytes == 8 || bytes == 16;
+}
+
+// The first element of an FP4 vector access. GetBufferRef addresses the vector
+// as fp4_e2_<lanes>_t number base / lanes, which is right only for a base that
+// is a multiple of lanes. The vectorizer checks that for the first group of a
+// loop only: (i // 4) * 6 + i % 4 at 4 lanes has group bases 0, 6, 12, ...
+PrimExpr FP4VectorBase(const PrimExpr &index, int lanes) {
+  arith::PVar<PrimExpr> base;
+  ICHECK(arith::ramp(base, 1, lanes).Match(index))
+      << "FP4 vector accesses need a unit-stride index, but got " << index;
+  return base.Eval();
+}
+
+bool IsProvablyDivisible(const PrimExpr &expr, int64_t divisor) {
+  ICHECK_GT(divisor, 0);
+  arith::Analyzer analyzer;
+  arith::ModularSet modular_set = analyzer.modular_set(expr);
+  return modular_set->coeff % divisor == 0 && modular_set->base % divisor == 0;
 }
 
 std::optional<DataType> GetAccessPtrElementType(const PrimExpr &expr) {
@@ -1436,6 +1455,11 @@ std::string CodeGenTileLangHIP::GetBufferRef(DataType t,
     }
     return os.str();
   }
+  // Vector accesses to a local FP4 buffer address its packed array too.
+  auto packed_it = fp4_packed_buffers_.find(buffer_var);
+  if (packed_it != fp4_packed_buffers_.end()) {
+    vid = packed_it->second;
+  }
 
   // bool is_vol = IsVolatile(buffer_var);
   // always false for tl cutlass backend.
@@ -2138,6 +2162,10 @@ void CodeGenTileLangHIP::VisitStmt_(const AllocBufferNode *op) {
 
   if (!is_fp4_scalar_local) {
     PrintStorageScope(scope, stream);
+    // Vector accesses read FP4 shared arrays as fp4_e2_<N>_t, up to 16 bytes.
+    if (scope == "shared" && dtype.is_float4_e2m1fn() && dtype.is_scalar()) {
+      stream << "__align__(16) ";
+    }
     PrintType(dtype, stream);
   }
 
@@ -2165,10 +2193,11 @@ void CodeGenTileLangHIP::VisitStmt_(const AllocBufferNode *op) {
       // Use fp4_e2_2_t (2 elements per byte) as packed storage for FP4
       // local register arrays.  Record the mapping so BufferLoad/Store
       // can emit tl_fp4_packed_load / tl_fp4_packed_store calls.
+      // Vector accesses read it as fp4_e2_<N>_t, aligned up to 16 bytes.
       enable_fp4_ = true;
       auto vid_packed = vid + "_packed";
-      stream << "fp4_e2_2_t " << vid_packed << '[' << (constant_size + 1) / 2
-             << "];\n";
+      stream << "alignas(16) fp4_e2_2_t " << vid_packed << '['
+             << (constant_size + 1) / 2 << "];\n";
       fp4_packed_buffers_[op->buffer->data] = vid_packed;
     } else if (scope == "local.var") {
       // Single-element variable: emit an initializer so the value is defined.
@@ -2220,8 +2249,60 @@ void CodeGenTileLangHIP::VisitStmt_(const BufferStoreNode *op) {
     return;
   }
 
+  // FP4 vector store: one fp4_e2_<lanes>_t. CodeGenC would store the lanes
+  // one byte each. A vector at a base not provably a multiple of lanes cannot
+  // be stored one element at a time either: an element store rewrites its whole
+  // byte, which may hold another thread's element. Such a store is rejected, as
+  // packed int4 vector stores are in the CUDA codegen.
+  if (element_dtype.is_float4_e2m1fn() && element_dtype.is_scalar()) {
+    PrimExpr base = FP4VectorBase(op->indices[0], value_dtype.lanes());
+    ICHECK(IsProvablyDivisible(base, value_dtype.lanes()))
+        << "FP4 vector stores need a base provably divisible by the lane count "
+        << value_dtype.lanes() << ", but got " << op->indices[0];
+    std::string value = this->PrintExpr(op->value);
+    this->PrintVecStore(op->buffer.get(), value_dtype, base, value);
+    return;
+  }
+
   // Default path for all other types.
   CodeGenC::VisitStmt_(op);
+}
+
+void CodeGenTileLangHIP::VisitExpr_(const BufferLoadNode *op,
+                                    std::ostream &os) { // NOLINT(*)
+  DataType value_dtype = op->dtype;
+  DataType element_dtype = op->buffer->dtype;
+  if (!element_dtype.is_float4_e2m1fn() || !element_dtype.is_scalar() ||
+      value_dtype.is_scalar()) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+  ICHECK_EQ(op->indices.size(), 1)
+      << "Load from non-flat memory not supported.";
+  ICHECK(!op->predicate.defined())
+      << "Predicated buffer load is not supported.";
+
+  // FP4 vector load: one fp4_e2_<lanes>_t. CodeGenC would load the lanes one
+  // byte each. A vector at a base not provably a multiple of lanes is loaded
+  // one element at a time, as packed int4 vectors are in the CUDA codegen.
+  int lanes = value_dtype.lanes();
+  PrimExpr base = FP4VectorBase(op->indices[0], lanes);
+  if (IsProvablyDivisible(base, lanes)) {
+    os << GetVecLoad(value_dtype, op->buffer.get(), base);
+    return;
+  }
+  std::string result = name_supply_->FreshName("_");
+  this->PrintIndent();
+  this->PrintType(value_dtype, stream);
+  stream << ' ' << result << "{};\n";
+  int ssa_scope = BeginScope();
+  for (int i = 0; i < lanes; ++i) {
+    PrimExpr lane = arith::Analyzer().Simplify(base + i);
+    PrintVecElemStore(result, value_dtype, i,
+                      GetBufferRef(element_dtype, op->buffer.get(), lane));
+  }
+  EndScope(ssa_scope);
+  os << result;
 }
 
 void CodeGenTileLangHIP::VisitExpr_(const RampNode *op, std::ostream &os) {
