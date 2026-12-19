@@ -71,16 +71,27 @@ public:
             << "Conflicting buffer version counts for storage " << data;
         versions_.Set(data, version);
       }
+    } else if (op->attr_key == kManualMultiBufferSlotBits) {
+      arith::Analyzer analyzer;
+      for (const auto &[data, bits] :
+           op->node.cast<ManualBufferSlotBitsMap>()) {
+        if (auto existing = manual_slot_bits_.Get(data)) {
+          ICHECK(analyzer.CanProveEqual(existing.value(), bits))
+              << "Conflicting manual slot sizes for " << data;
+        }
+        manual_slot_bits_.Set(data, bits);
+      }
     }
     StmtExprVisitor::VisitStmt_(op);
   }
 
   BufferVersionMap versions_;
+  ManualBufferSlotBitsMap manual_slot_bits_;
 };
 
 struct StorageAllocationInfo {
-  bool has_allocation{false};
-  Optional<Buffer> version_carrier;
+  Optional<Buffer> allocation;
+  Array<Buffer> declared_carriers;
 };
 
 using StorageAllocationTable =
@@ -94,20 +105,28 @@ public:
 
   void VisitStmt_(const AllocBufferNode *op) final {
     const Buffer &buffer = op->buffer;
-    auto version = versions_.find(buffer->data);
-    if (version != versions_.end()) {
-      StorageAllocationInfo &info = allocations_[buffer->data];
-      info.has_allocation = true;
-      if (!info.version_carrier.has_value() && !buffer->shape.empty()) {
-        arith::Analyzer analyzer;
-        if (analyzer.CanProveEqual(
-                buffer->shape[0],
-                make_const(buffer->shape[0].dtype(), (*version).second))) {
-          info.version_carrier = buffer;
-        }
-      }
+    if (versions_.count(buffer->data)) {
+      allocations_[buffer->data].allocation = buffer;
     }
     StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const DeclBufferNode *op) final {
+    const Buffer &buffer = op->buffer;
+    auto version = versions_.find(buffer->data);
+    if (version != versions_.end() &&
+        CarriesVersions(buffer, (*version).second)) {
+      allocations_[buffer->data].declared_carriers.push_back(buffer);
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  static bool CarriesVersions(const Buffer &buffer, int num_versions) {
+    arith::Analyzer analyzer;
+    return !buffer->shape.empty() &&
+           analyzer.CanProveEqual(
+               buffer->shape[0],
+               make_const(buffer->shape[0].dtype(), num_versions));
   }
 
   StorageAllocationTable allocations_;
@@ -139,7 +158,8 @@ public:
   static PrimFunc Rewrite(PrimFunc func) {
     BufferVersionCollector version_collector;
     version_collector(func->body);
-    if (version_collector.versions_.empty()) {
+    if (version_collector.versions_.empty() &&
+        version_collector.manual_slot_bits_.empty()) {
       return func;
     }
     VersionedStorageAllocationCollector allocation_collector(
@@ -159,45 +179,59 @@ public:
 
       auto allocation = allocation_collector.allocations_.find(data);
       ICHECK(allocation != allocation_collector.allocations_.end() &&
-             allocation->second.has_allocation)
+             allocation->second.allocation.has_value())
           << "No allocation owner found for versioned storage " << data;
-
-      // The pass only owns the layout of a storage whose accesses lay out the
-      // versions as N equal slots along a leading axis (auto-versioned buffers
-      // and the bare-buffer form of `annotate_manual_multi_buffer`, where the
-      // allocation has a leading version dim equal to `num_versions`). A
-      // count-only manual annotation (`{buf: N}`) on a flat buffer
-      // intentionally decouples the ring size from the shape and hand-lays-out
-      // disjoint slots plus padding/workspace; it has no such version-carrying
-      // alias, so leave its layout untouched.
-      Optional<Buffer> version_alias = allocation->second.version_carrier;
-      if (!version_alias.has_value()) {
-        continue;
-      }
-      const Buffer &owner = version_alias.value();
-
+      const Buffer &owner = allocation->second.allocation.value();
       DataType index_dtype = owner->DefaultIndexType();
       ICHECK(index_dtype.is_int() || index_dtype.is_uint())
           << "Versioned buffer " << owner->name
           << " must use an integer index dtype";
-      // The leading axis carries the versions; the trailing axes are one
-      // logical slot. Compute the slot size in bits so aliases of a different
-      // dtype resolve against the same shared storage.
-      int elem_bits = owner->dtype.bits() * owner->dtype.lanes();
+      int elem_bits = ElementBits(owner->dtype);
+      PrimExpr compact_slot_bits;
+      if (VersionedStorageAllocationCollector::CarriesVersions(owner,
+                                                               num_versions)) {
+        // Preserve the physical pitch of existing automatic/explicit owners.
+        compact_slot_bits = ShapeBits(owner, 1, index_dtype);
+      } else {
+        // The frontend preserves the pitch of a bare-buffer view before
+        // LowerTileOp/LowerAccessPtr erase its shape. A zero pitch explicitly
+        // denotes manual layout, where the count alone must not imply padding.
+        if (auto bits = version_collector.manual_slot_bits_.Get(data)) {
+          compact_slot_bits = bits.value();
+          if (layout_analyzer.CanProveEqual(compact_slot_bits, 0)) {
+            continue;
+          }
+        } else {
+          // Earlier/hand-written TIR may still explicitly declare the view.
+          for (const Buffer &alias : allocation->second.declared_carriers) {
+            if (IsCompact(alias, &layout_analyzer) &&
+                layout_analyzer.CanProveEqual(
+                    ShapeBits(owner, 0, index_dtype),
+                    ShapeBits(alias, 0, index_dtype))) {
+              compact_slot_bits = ShapeBits(alias, 1, index_dtype);
+              break;
+            }
+          }
+          if (!compact_slot_bits.defined()) {
+            continue;
+          }
+        }
+        if (compact_slot_bits.dtype() != index_dtype) {
+          compact_slot_bits = cast(index_dtype, compact_slot_bits);
+        }
+        // Only reinterpret a whole compact allocation as equal slots. A
+        // partial view or a nonzero storage base cannot establish its pitch.
+        if (!IsCompact(owner, &layout_analyzer) ||
+            !layout_analyzer.CanProveEqual(
+                ShapeBits(owner, 0, index_dtype),
+                compact_slot_bits * make_const(index_dtype, num_versions))) {
+          continue;
+        }
+      }
       ICHECK_EQ(kVersionAlignmentBits % elem_bits, 0)
           << "32-byte version alignment cannot be represented in "
           << owner->dtype << " elements";
-      PrimExpr slot_elems = make_const(index_dtype, 1);
-      for (size_t i = 1; i < owner->shape.size(); ++i) {
-        PrimExpr axis = owner->shape[i];
-        if (axis.dtype() != index_dtype) {
-          axis = cast(index_dtype, axis);
-        }
-        slot_elems = slot_elems * axis;
-      }
-      slot_elems = layout_analyzer.Simplify(slot_elems);
-      PrimExpr compact_slot_bits =
-          slot_elems * make_const(index_dtype, elem_bits);
+      compact_slot_bits = layout_analyzer.Simplify(compact_slot_bits);
       PrimExpr aligned_slot_bits = layout_analyzer.Simplify(
           indexdiv(compact_slot_bits +
                        make_const(index_dtype, kVersionAlignmentBits - 1),
@@ -245,7 +279,8 @@ private:
       : IRMutatorWithAnalyzer(analyzer), layouts_(std::move(layouts)) {}
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tl::attr::kBufferVersion) {
+    if (op->attr_key == tl::attr::kBufferVersion ||
+        op->attr_key == kManualMultiBufferSlotBits) {
       return VisitStmt(op->body);
     }
     return IRMutatorWithAnalyzer::VisitStmt_(op);
@@ -350,6 +385,37 @@ private:
                  << compact_offset << ", extent=" << extent
                  << ", compact_slot_bits=" << compact_slot;
     }
+  }
+
+  static bool IsCompact(const Buffer &buffer, arith::Analyzer *analyzer) {
+    if (!analyzer->CanProveEqual(buffer->elem_offset, 0)) {
+      return false;
+    }
+    if (buffer->strides.empty()) {
+      return true;
+    }
+    PrimExpr stride = make_const(buffer->DefaultIndexType(), 1);
+    for (size_t i = buffer->shape.size(); i > 0; --i) {
+      if (!analyzer->CanProveEqual(buffer->shape[i - 1], 1) &&
+          !analyzer->CanProveEqual(buffer->strides[i - 1], stride)) {
+        return false;
+      }
+      stride = stride * buffer->shape[i - 1];
+    }
+    return true;
+  }
+
+  static PrimExpr ShapeBits(const Buffer &buffer, size_t begin,
+                            DataType index_dtype) {
+    PrimExpr bits = make_const(index_dtype, ElementBits(buffer->dtype));
+    for (size_t i = begin; i < buffer->shape.size(); ++i) {
+      PrimExpr axis = buffer->shape[i];
+      if (axis.dtype() != index_dtype) {
+        axis = cast(index_dtype, axis);
+      }
+      bits = bits * axis;
+    }
+    return bits;
   }
 
   static int ElementBits(DataType dtype) {
