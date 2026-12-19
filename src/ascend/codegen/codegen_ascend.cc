@@ -19,6 +19,7 @@
 
 #include "arith/pattern_match.h"
 
+#include "ascend/codegen/core_placement.h"
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
 #include "backend/common/target_utils.h"
@@ -574,29 +575,15 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     }
   }
 
-  // Pre-scan body to determine kernel mode (Mix / Vector / Cube)
-  bool has_cube = false, has_vector = false;
-  bool has_vector_subcores = false;
+  // Validate placement and determine the kernel mode once.
+  auto core_placement = tl::AnalyzeAscendCorePlacement(f);
+  bool has_cube = core_placement.has_cube;
+  bool has_vector = core_placement.has_vector;
+  bool has_vector_subcores = core_placement.has_vector_subcores;
   bool has_nd2nz_post_copy = false;
   bool has_cooperative_groups = false;
-  int vector_count = 2;
+  int vector_count = core_placement.vector_count;
   tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
-    if (const auto *block = n.as<SBlockNode>()) {
-      if (block->name_hint == "CUBE")
-        has_cube = true;
-      else if (block->name_hint == "VECTOR") {
-        has_vector = true;
-        if (auto opt = block->annotations.Get("vector_count")) {
-          has_vector_subcores = true;
-          const auto *count = opt.value().as<IntImmNode>();
-          ICHECK(count != nullptr && (count->value == 1 || count->value == 2))
-              << "Mixed-kernel vector_count must be the constant integer 1 or "
-                 "2, got "
-              << opt.value();
-          vector_count = count->value;
-        }
-      }
-    }
     if (const auto *call = n.as<CallNode>()) {
       if (call->op.same_as(tl::ascend_gemm_l1()) ||
           call->op.same_as(tl::ascend_blockscaled_gemm_l1())) {
