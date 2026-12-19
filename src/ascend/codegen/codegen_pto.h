@@ -256,8 +256,6 @@ private:
   bool HasAscendGemmL1(const PrimFunc &func) const;
   bool HasAscendBlockscaledGemmL1(const PrimFunc &func) const;
   bool HasAscendMad(const PrimFunc &func) const;
-  bool IsAscendCubeKernel(const PrimFunc &func) const;
-  bool IsAscendMixedKernel(const PrimFunc &func) const;
 
   bool current_function_has_gemm_{false};
   bool current_function_is_cube_{false};
