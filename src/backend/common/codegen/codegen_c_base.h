@@ -120,6 +120,10 @@ protected:
   /*! \brief Emit backend headers whose requirements are known after codegen. */
   virtual void EmitPreamble_(std::ostream &) const {}
 
+  /*! \brief Whether non-empty C source was imported. It follows the headers
+   * and may depend on them. */
+  bool HasImportedC() const { return has_imported_c_; }
+
   /*! \brief Anchor the next line, then pass raw user source through verbatim.
    *
    * A directive inside a macro continuation or string literal would corrupt it.
@@ -151,6 +155,7 @@ private:
       const auto *source = attr->value.as<StringImmNode>();
       TVM_FFI_ICHECK(source != nullptr)
           << "pragma_import_c expects a string-valued source";
+      has_imported_c_ = has_imported_c_ || !source->value.empty();
       // The second newline survives a trailing backslash-newline splice.
       import_c_stream_ << source->value << "\n\n";
       PrintStmt(attr->body);
@@ -344,6 +349,8 @@ private:
   std::streampos last_directive_pos_{};
   /*! \brief Imported source, in visitation order. */
   std::ostringstream import_c_stream_;
+  /*! \brief Whether non-empty C source was imported. */
+  bool has_imported_c_{false};
 };
 
 } // namespace codegen

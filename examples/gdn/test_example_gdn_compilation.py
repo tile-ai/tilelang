@@ -1,3 +1,4 @@
+import pytest
 import torch
 import tilelang.testing
 from tilelang import language as T
@@ -204,6 +205,50 @@ def test_example_chunk_o_bwd_compilation():
     dq_tilelang, dk_tilelang, dw_tilelang, dg_tilelang = kernel(Q, K, V, h, G, dO, dh, dv, W)  # noqa: F841
     if use_g:
         dg_tilelang = dg_tilelang.sum(dim=0)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("gradient", ["dk", "dg"])
+def test_example_chunk_o_bwd_chunk_end_gradients(gradient):
+    from example_chunk_o_bwd import tilelang_chunk_o_bwd_dqkwg
+
+    seq_len, dim = 64, 64
+    k = torch.zeros((1, seq_len, 1, dim), device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    h = torch.zeros((1, 1, 1, dim, dim), device="cuda", dtype=torch.bfloat16)
+    dh = torch.zeros_like(h)
+    k[..., 0], v[..., 0], h[..., 0, 0], dh[..., 0, 0] = 1, 2, 3, 1
+    zero = torch.zeros_like(k)
+    gates = -torch.arange(1, seq_len + 1, device="cuda", dtype=torch.float32) / 32
+
+    kernel = tilelang_chunk_o_bwd_dqkwg(
+        1,
+        seq_len,
+        1,
+        dim,
+        dim,
+        input_dtype,
+        output_dtype,
+        accum_dtype,
+        gate_dtype,
+        state_dtype,
+        seq_len,
+        1.0,
+        block_DK=dim,
+        block_DV=dim,
+        threads=128,
+    )
+    _, dk, _, dg = kernel(zero, k, v, h, gates.view(1, seq_len, 1), zero, dh, zero, zero)
+
+    # With zero output gradients, the loss is the first component of the chunk's outgoing state.
+    key = k[0, :, 0, 0].float().requires_grad_()
+    gate = gates.clone().requires_grad_()
+    state = h[0, 0, 0, 0, 0].float() * gate[-1].exp() + (key * v[0, :, 0, 0].float() * (gate[-1] - gate).exp()).sum()
+    expected_dk, expected_dg = torch.autograd.grad(state, (key, gate))
+    if gradient == "dk":
+        torch.testing.assert_close(dk[0, :, 0, 0], expected_dk.to(dk.dtype))
+    else:
+        torch.testing.assert_close(dg[0, 0, :, 0], expected_dg)
 
 
 def test_example_chunk_scaled_dot_kkt_compilation():

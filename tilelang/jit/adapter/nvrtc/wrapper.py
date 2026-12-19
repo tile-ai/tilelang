@@ -492,7 +492,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
                 raise ValueError(f"Ambiguous L2 persistent buffer name: {buffer_name}")
             buffer_name = self._argument_names[matches[0]]
             # Get persisting_l2_cache_max_size
-            from tilelang.carver.arch.driver import get_persisting_l2_cache_max_size
+            from tilelang.cuda.driver import get_persisting_l2_cache_max_size
 
             persisting_l2_cache_max_size = get_persisting_l2_cache_max_size()
             try:

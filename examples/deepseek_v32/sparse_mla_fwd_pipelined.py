@@ -102,6 +102,8 @@ def sparse_mla_fwd(
         bar_k_free = T.alloc_barrier(arrive_count=[256] * num_stages)
         bar_sScale_and_sS_ready = T.alloc_barrier(arrive_count=256)
         bar_sScale_and_sS_free = T.alloc_barrier(arrive_count=256)
+        # Left warpgroup publishes sum_exp_shared; right warpgroup reads it in its rescale.
+        bar_sum_exp_ready = T.alloc_barrier(arrive_count=128)
 
         b_i, g_i = by, bz
         s_i = (bx + (KV_stride - 1 if CP0 else 0)) if REPLICATE_H == 1 else (bx // REPLICATE_H + (KV_stride - 1 if CP0 else 0))
@@ -163,6 +165,7 @@ def sparse_mla_fwd(
             # Rescale
             for h_i in T.Parallel(H_per_block):
                 sum_exp_shared[h_i] = sumexp[h_i]
+            T.barrier_arrive(bar_sum_exp_ready)
             for h_i, d_i in T.Parallel(H_per_block, D // 2):
                 acc_o_l[h_i, d_i] /= sumexp[h_i]
             for h_i in T.Parallel(H_per_block):
@@ -184,7 +187,8 @@ def sparse_mla_fwd(
                     if stage != num_stages - 1 or i_i != T.ceildiv(NI, num_stages) - 1:
                         T.barrier_arrive(bar_sScale_and_sS_free)
 
-            # Rescale
+            # Rescale: wait until the left warpgroup has written sum_exp_shared.
+            T.barrier_wait(bar_sum_exp_ready, 0)
             for h_i, d_i in T.Parallel(H_per_block, D // 2):
                 acc_o_r[h_i, d_i] /= sum_exp_shared[h_i]
 

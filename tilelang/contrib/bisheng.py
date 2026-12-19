@@ -163,6 +163,11 @@ def get_bisheng_compile_options(
     return result
 
 
+def get_aibin_linker_options() -> list[str]:
+    """Return options used to turn relocatable code into executable ELF."""
+    return ["-static", "-m", "aicorelinux", "-Ttext", "0", "--no-mmap-output-file"]
+
+
 def _run_command(command: list[str], code: str, verbose: bool, stage: str) -> None:
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     output = py_str(proc.stdout)
@@ -179,7 +184,7 @@ def compile_ascend(
     path_target=None,
     verbose=False,
 ):
-    """Compile Ascend source code with the bisheng compiler.
+    """Compile Ascend source code into a linked executable ELF (aibin).
 
     Parameters
     ----------
@@ -218,9 +223,19 @@ def compile_ascend(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
+    bisheng_path = find_bisheng_path()
+    ld_lld_path = os.path.join(os.path.dirname(bisheng_path), "ld.lld")
+    if not os.path.isfile(ld_lld_path):
+        ld_lld_path = shutil.which("ld.lld")
+        if ld_lld_path is None:
+            raise RuntimeError(
+                f"Cannot find ld.lld next to the bisheng compiler ({os.path.dirname(bisheng_path)}) or on PATH. "
+                "Install a complete Ascend toolkit or place ld.lld beside bisheng."
+            )
+
     compile_options = get_bisheng_compile_options(npu_arch, options)
     compile_command = [
-        find_bisheng_path(),
+        bisheng_path,
         *compile_options,
         "--cce-aicore-only",
         "--cce-disable-device-cvlink-mmap",  # Avoid ld.lld mmap write amplification on distributed FS
@@ -229,6 +244,17 @@ def compile_ascend(
         file_target,
     ]
     _run_command(compile_command, code, verbose, "device compilation")
+
+    # ACL requires a linked executable ELF (aibin), link stage needed,
+    # Skipping the link leaves global symbols unresolved.
+    link_command = [
+        ld_lld_path,
+        *get_aibin_linker_options(),
+        file_target,
+        "-o",
+        file_target,
+    ]
+    _run_command(link_command, code, verbose, "device link")
 
     with open(file_target, "rb") as f:
         data = bytearray(f.read())

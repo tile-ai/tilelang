@@ -13,6 +13,34 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class DeviceInfo:
+    """Minimal hardware descriptor consumed by :class:`Analyzer`."""
+
+    compute_capability: str
+    bandwidth: tuple[int, int] = (750, 12080)
+
+    @classmethod
+    def from_current_device(cls) -> DeviceInfo:
+        import torch
+
+        if torch.version.hip is not None:
+            dev = tvm.runtime.rocm(0)
+            if not dev.exist:
+                raise RuntimeError("Cannot find HIP device 0.")
+            return cls(
+                compute_capability=dev.compute_version.replace(".", ""),
+                bandwidth=(1300, 14000),
+            )
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+            return cls(
+                compute_capability=f"{major}{minor}",
+                bandwidth=(750, 12080),
+            )
+        raise RuntimeError("No CUDA or HIP device is available to infer DeviceInfo.")
+
+
+@dataclass(frozen=True)
 class AnalysisResult:
     """
     A data class to store the results of the analysis.
@@ -37,18 +65,18 @@ class Analyzer:
     It calculates metrics such as FLOPs, memory bandwidth, and estimated execution time.
     """
 
-    def __init__(self, fn, device):
+    def __init__(self, fn, device=None):
         """
         Initialize the Analyzer.
         Args:
             fn: A TVM IRModule or PrimFunc to analyze.
-            device: The target device information.
+            device: Optional target device information (defaults to current device).
         """
         if isinstance(fn, tvm.tirx.function.PrimFunc):
             self.fn = tvm.IRModule({"main": fn})
         else:
             self.fn = fn
-        self.device = device
+        self.device = DeviceInfo.from_current_device() if device is None else device
         self.total_flops = 0  # Total floating-point operations
         self.total_global_bytes = 0  # Total global memory bytes
         self.block_counts = {"blockIdx.x": 1, "blockIdx.y": 1}  # Block dimensions
@@ -213,12 +241,12 @@ class Analyzer:
         )
 
     @classmethod
-    def analysis(cls, fn, device):
+    def analysis(cls, fn, device=None):
         """
         Perform a full analysis of the given IR module or PrimFunc.
         Args:
             fn: A TVM IRModule or PrimFunc to analyze.
-            device: The target device information.
+            device: Optional target device information (defaults to current device).
         Returns:
             AnalysisResult: The calculated performance metrics.
         """

@@ -119,12 +119,12 @@ jobs:
       matrix:
         target:
           # Build wheels for the minimum supported Python ABI.
-          - { runner: ubuntu-latest, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.10" }
-          - { runner: ubuntu-24.04-arm, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.10" }
-          - { runner: windows-latest, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.10" }
+          - { runner: ubuntu-latest, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.11" }
+          - { runner: ubuntu-24.04-arm, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.11" }
+          - { runner: windows-latest, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.11" }
           # CUDA 13.4 and its Windows ARM64 PyTorch wheel are developer previews.
           - { runner: windows-11-arm, toolkit: "CUDA-13.4", test_backends: "cu134", torch_backend: "cu134", torch_package: "torch==2.14.0.dev20260728+cu134", torch_index_url: "https://pypi.nvidia.com/nvtorch_oot_nightly/", python_version: "3.13" }
-          - { runner: macos-latest, toolkit: "Metal", python_version: "3.10" }
+          - { runner: macos-latest, toolkit: "Metal", python_version: "3.11" }
           # - "3.14t"  # let user to build from source for now
           # TODO: Add cp315-abi3.abi3t after PEP 803
       fail-fast: false
@@ -234,7 +234,7 @@ jobs:
 
       - name: Build wheels
         if: runner.os != 'Windows'
-        uses: pypa/cibuildwheel@v4.3
+        uses: pypa/cibuildwheel@v4.4
         with:
           package-dir: .
           output-dir: wheelhouse
@@ -242,7 +242,7 @@ jobs:
 
       # Fixed dependency paths allow ccache direct hits across runner instances.
       # cibuildwheel's random PEP 517 directories forced 700/703 warm hits through
-      # preprocessing and also installed/tested the same cp310 wheel twice.
+      # preprocessing and also installed/tested the same cp311 wheel twice.
       - name: Build wheels (Windows)
         id: windows_wheel
         if: runner.os == 'Windows'

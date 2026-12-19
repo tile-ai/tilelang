@@ -11,7 +11,7 @@
 #ifndef TVM_TL_ASCEND_OP_COPY_H_
 #define TVM_TL_ASCEND_OP_COPY_H_
 
-#include "op/copy.h"
+#include "../../op/copy.h"
 
 #include <tvm/ir/cow.h>
 

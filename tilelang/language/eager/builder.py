@@ -21,9 +21,8 @@ from tvm.tirx import Buffer
 from tvm.script.ir_builder import tirx, IRBuilder
 
 from tvm.tirx.expr import BufferLoad, CallEffectKind, EqualOp, FloatImm, IntImm, NotEqualOp, PrimExpr, StringImm, Var
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, ForwardRef, Literal, get_origin, ParamSpec
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, ForwardRef, Literal, get_origin, ParamSpec, Self
 from collections.abc import Callable
-from typing_extensions import Self
 from collections.abc import Hashable
 from collections.abc import Sequence
 

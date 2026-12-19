@@ -20,7 +20,6 @@ uniform runtime arithmetic. The store-free ``coord`` may use a compile-time
 from __future__ import annotations
 
 import tilelang.language as T
-from tilelang.carver.arch import driver
 from tilelang.language.meta import meta_class
 
 
@@ -132,8 +131,8 @@ class PersistentTileScheduler(BaseTileScheduler):
         Number of tiles along N (``ceildiv(N, block_N)``).
     num_workers : int | PrimExpr, optional
         Persistent stride = number of resident workers/clusters. Defaults to
-        ``driver.get_num_sms() // cluster_size`` (one block per SM, grouped into
-        clusters).
+        ``tilelang.cuda.driver.get_num_sms() // cluster_size`` (one block per SM,
+        grouped into clusters).
     swizzle_size : int
         L2 swizzle panel width (default ``1`` = no swizzle).
     column_major : bool
@@ -232,7 +231,9 @@ class PersistentTileScheduler(BaseTileScheduler):
         super().__init__(stateful=stateful, name=name)
         self.cluster_size = cluster_size
         if num_workers is None:
-            num_workers = driver.get_num_sms() // cluster_size
+            from tilelang.cuda.driver import get_num_sms
+
+            num_workers = get_num_sms() // cluster_size
         self.num_workers = num_workers
         self.swizzle_size = swizzle_size
         self._column_major = column_major
