@@ -1088,6 +1088,52 @@ def test_reduce_absmax_bf16_noncontiguous_packed_layout_regression():
 
 
 @tilelang.testing.requires_cuda
+def test_reduce_sum_permuted_destination_register_order():
+    @T.prim_func
+    def kernel(out: T.Tensor((2, 64), T.float32)):
+        with T.Kernel(1, threads=32):
+            src = T.alloc_fragment((2, 2, 64), T.float32)
+            dst = T.alloc_fragment((2, 64), T.float32)
+            # Both fragments assign column j to lane j % 32. Only the register order differs.
+            T.annotate_layout(
+                {
+                    src: T.Fragment(src.shape, forward_thread_fn=lambda i, r, j: j % 32),
+                    dst: T.Fragment(dst.shape, forward_thread_fn=lambda i, j: j % 32, forward_index_fn=lambda i, j: (j // 32) * 2 + i),
+                }
+            )
+            for i, r, j in T.Parallel(2, 2, 64):
+                src[i, r, j] = i * 64 + j + r
+            T.reduce_sum(src, dst, dim=1)
+            T.copy(dst, out)
+
+    expected = 2 * torch.arange(128, device="cuda", dtype=torch.float32).reshape(2, 64) + 1
+    actual = tilelang.compile(kernel, out_idx=0, target="cuda", execution_backend="nvrtc")()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+def test_reduce_sum_mma_destination_register_order():
+    @T.prim_func
+    def kernel(out: T.Tensor((16, 16), T.float32)):
+        with T.Kernel(1, threads=32):
+            a = T.alloc_shared((16, 16), T.float16)
+            dst = T.alloc_fragment((16, 16), T.float32)
+            src = T.alloc_fragment((16, 2, 16), T.float32)
+
+            # GEMM fixes the destination layout and initializes every accumulator to zero.
+            T.clear(a)
+            T.gemm(a, a, dst, clear_accum=True)
+            for i, r, j in T.Parallel(16, 2, 16):
+                src[i, r, j] = dst[i, j] + i * 16 + j + r
+            T.reduce_sum(src, dst, dim=1)
+            T.copy(dst, out)
+
+    expected = 2 * torch.arange(256, device="cuda", dtype=torch.float32).reshape(16, 16) + 1
+    actual = tilelang.compile(kernel, out_idx=0, target="cuda", execution_backend="nvrtc")()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@tilelang.testing.requires_cuda
 def test_reduce_sum_reshape_straddle_layout_regression():
     tile_m = 2
     hidden = 192
