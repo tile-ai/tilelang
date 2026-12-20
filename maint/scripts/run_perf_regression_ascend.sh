@@ -172,6 +172,8 @@ import json, os
 
 old = json.load(open(os.environ["OLD_JSON"]))
 new = json.load(open(os.environ["NEW_JSON"]))
+if not old and not new:
+    raise SystemExit("Ascend regression collected no measurements on either ref. Check the benchmark logs.")
 
 
 def fmt(v):
