@@ -309,6 +309,9 @@ def copy(  # noqa: A001
     Returns:
         tirx.PrimExpr | tirx.Stmt: A handle to the copy operation.
     """
+    if not isinstance(data_select, bool):
+        raise TypeError(f"T.copy: data_select must be a bool, got {type(data_select).__name__}")
+
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         src_elems = prod(src.shape)
         dst_elems = prod(dst.shape)
