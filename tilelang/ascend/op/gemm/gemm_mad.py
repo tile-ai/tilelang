@@ -127,7 +127,8 @@ class GemmMAD(GemmBase):
         self._prepare_lower(layout_map)
 
         if self._is_l1_input():
-            assert not self.trans_A and self.trans_B, "Ascend L1 GEMM currently only supports trans_A=False, trans_B=True (NT)."
+            if self.trans_A or not self.trans_B:
+                raise ValueError("Ascend L1 GEMM currently only supports trans_A=False, trans_B=True (NT).")
             return self._lower_l1()
         return self._lower_l0()
 
@@ -146,11 +147,12 @@ class GemmMAD(GemmBase):
 
         def require_zero_origin(name, region) -> None:
             for axis, rng in enumerate(region.region[-2:], start=-2):
-                assert prove_equal(rng.min, tirx.const(0, rng.min.dtype)), (
-                    f"Ascend compact L0 region {name} requires zero origin on "
-                    f"trailing axis {axis}, got min={rng.min}. Split/non-zero-"
-                    "origin L0 tiles are not supported."
-                )
+                if not prove_equal(rng.min, tirx.const(0, rng.min.dtype)):
+                    raise ValueError(
+                        f"Ascend compact L0 region {name} requires zero origin on "
+                        f"trailing axis {axis}, got min={rng.min}. Split/non-zero-"
+                        "origin L0 tiles are not supported."
+                    )
 
         require_zero_origin("A", self.ARegion)
         require_zero_origin("B", self.BRegion)
@@ -163,9 +165,12 @@ class GemmMAD(GemmBase):
         b_n = self.BRegion.region[-2].extent if self.trans_B else self.BRegion.region[-1].extent
         b_k = self.BRegion.region[-1].extent if self.trans_B else self.BRegion.region[-2].extent
 
-        assert prove_equal(a_m, m), f"Ascend L0 GEMM M-region mismatch: A={a_m}, C={m}"
-        assert prove_equal(b_n, n), f"Ascend L0 GEMM N-region mismatch: B={b_n}, C={n}"
-        assert prove_equal(b_k, k), f"Ascend L0 GEMM K-region mismatch: A={k}, B={b_k}"
+        if not prove_equal(a_m, m):
+            raise ValueError(f"Ascend L0 GEMM M-region mismatch: A={a_m}, C={m}")
+        if not prove_equal(b_n, n):
+            raise ValueError(f"Ascend L0 GEMM N-region mismatch: B={b_n}, C={n}")
+        if not prove_equal(b_k, k):
+            raise ValueError(f"Ascend L0 GEMM K-region mismatch: A={k}, B={b_k}")
         return m, n, k
 
     def _input_dtype(self):
