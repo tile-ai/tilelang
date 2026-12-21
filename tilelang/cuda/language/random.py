@@ -22,16 +22,23 @@ def rng_init(seed, seq=None, off=0, generator="curandStatePhilox4_32_10_t") -> t
 
     Returns
     -------
-    state : PrimExpr
-        The random number generator state handle.
+    call : PrimExpr
+        The void ``tl.rng_init`` call. It has no value: the state it initializes
+        is implicit and is used by later ``rng_rand`` / ``rng_rand_float`` calls.
     """
     assert generator in ["curandStateMRG32k3a_t", "curandStatePhilox4_32_10_t", "curandStateXORWOW_t"]
     seed = tirx.convert(seed)
     if seq is None:
-        bx = T.get_block_binding()
-        ex = T.get_thread_extent()
-        tx = T.get_thread_binding()
-        id = tx + bx * ex
+        # Row-major linear id over every thread and block axis, so threads that
+        # differ only in y/z get distinct sequences. Unit axes are skipped, which
+        # keeps the previous ``tx + bx * blockDim.x`` for 1-D launches.
+        axes = list(zip(T.get_thread_bindings(), T.get_thread_extents()))
+        axes += list(zip(T.get_block_bindings(), T.KernelLaunchFrame.Current().grid_extents))
+        id, stride = 0, 1
+        for index, extent in axes:
+            if not (isinstance(extent, (int, tirx.IntImm)) and int(extent) == 1):
+                id = id + index * stride
+            stride = stride * extent
         seq = tirx.convert(id)
     else:
         seq = tirx.convert(seq)
