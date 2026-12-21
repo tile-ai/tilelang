@@ -166,6 +166,11 @@ using StmtRewriteMap =
 struct LocalAccessSummary {
   BufferSet read_buffers;
   BufferSet write_buffers;
+  // Buffer objects can be distinct wrappers around the same underlying data
+  // Var after aliasing or branch rewriting. Keep the data identity as a
+  // second conflict key so a kept local store cannot race with its alias.
+  VarSet read_data_vars;
+  VarSet write_data_vars;
   VarSet read_vars;
   VarSet def_vars;
 
@@ -202,6 +207,10 @@ static void MergeLocalAccessSummary(LocalAccessSummary *dst,
                                     const LocalAccessSummary &src) {
   dst->read_buffers.insert(src.read_buffers.begin(), src.read_buffers.end());
   dst->write_buffers.insert(src.write_buffers.begin(), src.write_buffers.end());
+  dst->read_data_vars.insert(src.read_data_vars.begin(),
+                             src.read_data_vars.end());
+  dst->write_data_vars.insert(src.write_data_vars.begin(),
+                              src.write_data_vars.end());
   dst->read_vars.insert(src.read_vars.begin(), src.read_vars.end());
   dst->def_vars.insert(src.def_vars.begin(), src.def_vars.end());
 }
@@ -283,6 +292,7 @@ private:
   void VisitExpr_(const BufferLoadNode *op) final {
     if (IsBranchPrivateBuffer(op->buffer)) {
       summary_.read_buffers.insert(op->buffer);
+      summary_.read_data_vars.insert(op->buffer->data);
     }
     StmtExprVisitor::VisitExpr_(op);
   }
@@ -290,6 +300,7 @@ private:
   void VisitStmt_(const BufferStoreNode *op) final {
     if (IsBranchPrivateBuffer(op->buffer)) {
       summary_.write_buffers.insert(op->buffer);
+      summary_.write_data_vars.insert(op->buffer->data);
     }
     StmtExprVisitor::VisitStmt_(op);
   }
@@ -307,9 +318,11 @@ private:
       if (const auto *copy = tile_op.as<CopyNode>()) {
         if (IsBranchPrivateBuffer(copy->src)) {
           summary_.read_buffers.insert(copy->src);
+          summary_.read_data_vars.insert(copy->src->data);
         }
         if (IsBranchPrivateBuffer(copy->dst)) {
           summary_.write_buffers.insert(copy->dst);
+          summary_.write_data_vars.insert(copy->dst->data);
         }
         for (const auto &range : copy->src_range) {
           VisitExpr(range->min);
@@ -324,6 +337,7 @@ private:
       if (const auto *fill = tile_op.as<FillNode>()) {
         if (IsBranchPrivateBuffer(fill->dst)) {
           summary_.write_buffers.insert(fill->dst);
+          summary_.write_data_vars.insert(fill->dst->data);
         }
         VisitExpr(fill->value);
         for (const auto &range : fill->region) {
@@ -341,6 +355,7 @@ private:
         // sub-block is still captured after the early return below.
         if (IsBranchPrivateBuffer(gemm->aRegion_->buffer)) {
           summary_.read_buffers.insert(gemm->aRegion_->buffer);
+          summary_.read_data_vars.insert(gemm->aRegion_->buffer->data);
         }
         for (const auto &range : gemm->aRegion_->region) {
           VisitExpr(range->min);
@@ -348,6 +363,7 @@ private:
         }
         if (IsBranchPrivateBuffer(gemm->bRegion_->buffer)) {
           summary_.read_buffers.insert(gemm->bRegion_->buffer);
+          summary_.read_data_vars.insert(gemm->bRegion_->buffer->data);
         }
         for (const auto &range : gemm->bRegion_->region) {
           VisitExpr(range->min);
@@ -355,8 +371,10 @@ private:
         }
         if (IsBranchPrivateBuffer(gemm->cRegion_->buffer)) {
           summary_.write_buffers.insert(gemm->cRegion_->buffer);
+          summary_.write_data_vars.insert(gemm->cRegion_->buffer->data);
           if (!is_one(gemm->clearAccum_)) {
             summary_.read_buffers.insert(gemm->cRegion_->buffer);
+            summary_.read_data_vars.insert(gemm->cRegion_->buffer->data);
           }
         }
         for (const auto &range : gemm->cRegion_->region) {
@@ -366,6 +384,7 @@ private:
         if (const auto *bs = AsGemmBlockScaled(*gemm)) {
           if (IsBranchPrivateBuffer(bs->sfaRegion_->buffer)) {
             summary_.read_buffers.insert(bs->sfaRegion_->buffer);
+            summary_.read_data_vars.insert(bs->sfaRegion_->buffer->data);
           }
           for (const auto &range : bs->sfaRegion_->region) {
             VisitExpr(range->min);
@@ -373,6 +392,7 @@ private:
           }
           if (IsBranchPrivateBuffer(bs->sfbRegion_->buffer)) {
             summary_.read_buffers.insert(bs->sfbRegion_->buffer);
+            summary_.read_data_vars.insert(bs->sfbRegion_->buffer->data);
           }
           for (const auto &range : bs->sfbRegion_->region) {
             VisitExpr(range->min);
@@ -393,9 +413,11 @@ private:
         int rw_mask = GetConstAccessMask(op->args[2]);
         if (rw_mask & 1) {
           summary_.read_buffers.insert(base_load->buffer);
+          summary_.read_data_vars.insert(base_load->buffer->data);
         }
         if (rw_mask & 2) {
           summary_.write_buffers.insert(base_load->buffer);
+          summary_.write_data_vars.insert(base_load->buffer->data);
         }
       }
       for (const auto &index : base_load->indices) {
@@ -415,9 +437,11 @@ private:
         int rw_mask = GetConstAccessMask(op->args[4]);
         if (rw_mask & 1) {
           summary_.read_buffers.insert(it->second);
+          summary_.read_data_vars.insert(it->second->data);
         }
         if (rw_mask & 2) {
           summary_.write_buffers.insert(it->second);
+          summary_.write_data_vars.insert(it->second->data);
         }
       }
       VisitExpr(op->args[2]);
@@ -555,6 +579,63 @@ static bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
     }
   });
   return has_allowed_work && !has_disallowed;
+}
+
+// A simple local/fragment store (for example `valid = 1`) need not block
+// collection of a later binding that the producer needs. Calls and shared
+// loads are excluded because their effects cannot be recovered by the local
+// access summary below.
+static bool IsSkippableLocalStoreStmt(const Stmt &stmt) {
+  const auto *store = stmt.as<BufferStoreNode>();
+  if (store == nullptr ||
+      (!IsFragmentBuffer(store->buffer) &&
+       !IsLocalBuffer(store->buffer, true))) {
+    return false;
+  }
+  bool skippable = true;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (!skippable) {
+      return;
+    }
+    if (node.as<CallNode>()) {
+      skippable = false;
+      return;
+    }
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      if (IsSharedBuffer(load->buffer)) {
+        skippable = false;
+      }
+    }
+  });
+  return skippable;
+}
+
+static bool LocalAccessConflicts(const LocalAccessSummary &a,
+                                 const LocalAccessSummary &b) {
+  // Check object identity first for the common path, then data identity for
+  // aliases. Read/read remains safe; every write/read or write/write pair is
+  // rejected before any prefix statement is marked as moved.
+  for (const auto &buf : a.write_buffers) {
+    if (b.read_buffers.count(buf) || b.write_buffers.count(buf)) {
+      return true;
+    }
+  }
+  for (const auto &buf : b.write_buffers) {
+    if (a.read_buffers.count(buf)) {
+      return true;
+    }
+  }
+  for (const auto &data : a.write_data_vars) {
+    if (b.read_data_vars.count(data) || b.write_data_vars.count(data)) {
+      return true;
+    }
+  }
+  for (const auto &data : b.write_data_vars) {
+    if (a.read_data_vars.count(data)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,12 +1216,19 @@ private:
       return StmtExprMutator::VisitStmt_(op);
 
     // --- Build the WS transformation ---
-    return BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
-                        kinds, outer_leading_bindings, inner_leading_bindings,
-                        loop_body_condition, pipeline_under_outer_for);
+    // BuildWSBlock declines (returns nullopt) when a kept local store
+    // conflicts with the producer; fall back to the original loop, and the
+    // pass-level fallback strips its pipeline annotation.
+    Optional<Stmt> ws_block =
+        BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
+                     kinds, outer_leading_bindings, inner_leading_bindings,
+                     loop_body_condition, pipeline_under_outer_for);
+    if (!ws_block.defined())
+      return StmtExprMutator::VisitStmt_(op);
+    return ws_block.value();
   }
 
-  Stmt BuildWSBlock(
+  Optional<Stmt> BuildWSBlock(
       const SBlockRealizeNode *orig_realize, const SBlock &orig_block,
       const For &pipeline_loop, int num_stages, const Array<Stmt> &flat_stmts,
       const std::vector<TileStmtKind> &kinds,
@@ -1346,10 +1434,13 @@ private:
           LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
     }
     LocalLiveSet producer_body_live;
+    LocalAccessSummary producer_body_summary;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (IsProducer(kinds[i])) {
-        producer_body_live.AddUses(LocalAccessCollector::Collect(
-            flat_stmts[i], buffer_data_to_buffer_));
+        LocalAccessSummary summary = LocalAccessCollector::Collect(
+            flat_stmts[i], buffer_data_to_buffer_);
+        producer_body_live.AddUses(summary);
+        MergeLocalAccessSummary(&producer_body_summary, summary);
       }
     }
     int compute_cursor = 0;
@@ -1360,6 +1451,9 @@ private:
         continue;
       }
       bool all_movable = true;
+      // Simple local/fragment stores stay in the consumer while bindings
+      // behind them are considered for producer movement.
+      std::vector<bool> keep_in_consumer(consumer_compute_stmts.size(), false);
       LocalLiveSet movable_probe_live = producer_body_live;
       for (int ci = compute_cursor; ci < wait_pos; ++ci) {
         const LocalAccessSummary &summary = consumer_compute_summaries[ci];
@@ -1371,15 +1465,22 @@ private:
           movable_probe_live.AddUses(summary);
           continue;
         }
-        if (!IsProducerMovableLoopPrefixStmt(consumer_compute_stmts[ci],
-                                             target_)) {
-          all_movable = false;
-          break;
+        if (IsProducerMovableLoopPrefixStmt(consumer_compute_stmts[ci],
+                                            target_)) {
+          movable_probe_live.AddUses(summary);
+          continue;
         }
-        movable_probe_live.AddUses(summary);
+        if (IsSkippableLocalStoreStmt(consumer_compute_stmts[ci])) {
+          keep_in_consumer[ci] = true;
+          continue;
+        }
+        all_movable = false;
+        break;
       }
       if (all_movable) {
         std::vector<bool> add_to_producer(consumer_compute_stmts.size(), false);
+        std::vector<bool> move_from_consumer(consumer_compute_stmts.size(),
+                                             false);
         LocalLiveSet producer_live = producer_body_live;
         LocalLiveSet consumer_live;
         for (int ci = wait_pos;
@@ -1390,11 +1491,15 @@ private:
         }
         for (int ci = wait_pos - 1; ci >= compute_cursor; --ci) {
           const LocalAccessSummary &summary = consumer_compute_summaries[ci];
+          if (keep_in_consumer[ci]) {
+            consumer_live.AddUses(summary);
+            continue;
+          }
           const bool is_bind =
               consumer_compute_stmts[ci].as<BindNode>() != nullptr;
           if (!is_bind) {
             add_to_producer[ci] = true;
-            moved_compute_stmts[ci] = true;
+            move_from_consumer[ci] = true;
             producer_live.AddUses(summary);
             continue;
           }
@@ -1408,10 +1513,39 @@ private:
           if (!producer_needs || consumer_needs) {
             consumer_live.AddUses(summary);
           } else {
-            moved_compute_stmts[ci] = true;
+            move_from_consumer[ci] = true;
           }
         }
+        bool kept_store_conflicts = false;
+        for (int ci = compute_cursor; ci < wait_pos && !kept_store_conflicts;
+             ++ci) {
+          if (!keep_in_consumer[ci]) {
+            continue;
+          }
+          const LocalAccessSummary &kept = consumer_compute_summaries[ci];
+          if (LocalAccessConflicts(kept, producer_body_summary)) {
+            kept_store_conflicts = true;
+            break;
+          }
+          for (int cj = compute_cursor; cj < wait_pos; ++cj) {
+            if (add_to_producer[cj] &&
+                LocalAccessConflicts(kept, consumer_compute_summaries[cj])) {
+              kept_store_conflicts = true;
+              break;
+            }
+          }
+        }
+        if (kept_store_conflicts) {
+          // The producer still needs the prefix (or touches the kept local
+          // itself), so merely not moving the prefix would leave its
+          // definitions unbound in the producer branch. Decline WS for
+          // this loop instead; nothing has been committed yet.
+          return Optional<Stmt>();
+        }
         for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+          if (move_from_consumer[ci]) {
+            moved_compute_stmts[ci] = true;
+          }
           if (add_to_producer[ci]) {
             producer_loop_prefix_stmts[ti].push_back(
                 consumer_compute_stmts[ci]);
@@ -1965,7 +2099,7 @@ private:
     // Rebuild SBlockRealize.
     SBlockRealize new_realize = GetRef<SBlockRealize>(orig_realize);
     new_realize.CopyOnWrite()->block = new_block;
-    return new_realize;
+    return Stmt(new_realize);
   }
 
   class PipelineLoopFinder : public StmtVisitor {
