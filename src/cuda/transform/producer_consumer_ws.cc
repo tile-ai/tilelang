@@ -1076,7 +1076,11 @@ public:
     T.target_ = target.value();
     f.CopyOnWrite()->body = T(f->body);
 
-    if (T.ws_transformed_) {
+    // A declined loop anywhere vetoes the whole function: leaving the
+    // other loops warp-specialized would keep the declined loop's MVB
+    // rewrite and pipeline annotation without WS, so suppress the applied
+    // marker and let the pass-level fallback restore the original.
+    if (T.ws_transformed_ && !T.ws_declined_) {
       f = WithAttr(std::move(f), kTiledWSApplied, IntImm(DataType::Int(32), 1));
     }
     return f;
@@ -1223,8 +1227,10 @@ private:
         BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
                      kinds, outer_leading_bindings, inner_leading_bindings,
                      loop_body_condition, pipeline_under_outer_for);
-    if (!ws_block.defined())
+    if (!ws_block.defined()) {
+      ws_declined_ = true;
       return StmtExprMutator::VisitStmt_(op);
+    }
     return ws_block.value();
   }
 
@@ -1441,6 +1447,20 @@ private:
             flat_stmts[i], buffer_data_to_buffer_);
         producer_body_live.AddUses(summary);
         MergeLocalAccessSummary(&producer_body_summary, summary);
+      }
+    }
+    // Leading bindings are prepended to both branches, so the producer
+    // also reads whatever they read. Fold them into the producer summary
+    // or a kept local store (e.g. scratch[0] after a leading
+    // page = table[scratch[0]]) would race the producer's copy of the
+    // binding without tripping the conflict check below.
+    for (const auto *bindings :
+         {&outer_leading_bindings, &inner_leading_bindings}) {
+      for (const auto &[var, value] : *bindings) {
+        MergeLocalAccessSummary(
+            &producer_body_summary,
+            LocalAccessCollector::Collect(tirx::Bind(var, value),
+                                          buffer_data_to_buffer_));
       }
     }
     int compute_cursor = 0;
@@ -2653,6 +2673,7 @@ private:
   IterVar thread_iv_;
   Optional<PrimExpr> num_threads_; // total (consumer + producer)
   bool ws_transformed_{false};
+  bool ws_declined_{false};
   BufferDataToBufferMap buffer_data_to_buffer_;
   StmtRewriteMap common_prelude_rewrites_;
   LocalLiveSet shared_prelude_live_seed_;

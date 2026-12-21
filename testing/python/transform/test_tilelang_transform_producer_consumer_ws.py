@@ -1004,6 +1004,141 @@ def test_tiled_ws_rejects_data_var_alias_conflict():
     assert page_bind < page_use
 
 
+def _leading_binding_local_conflict_ws(guarded):
+    """Page binding peeled as a leading bind, local store kept in consumer.
+
+    ``page = table[idx + scratch[0]]`` is the first statement of the loop
+    body (or of its guard), so it is peeled into the leading bindings and
+    prepended to both WS branches. The ``scratch[0]`` store behind it stays
+    in the consumer, which would race the producer's copy of the binding.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if guarded:
+                    if idx >= 0:
+                        page = table[idx + scratch[0]]
+                        scratch[0] = 0
+                        valid = 1
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                else:
+                    page = table[idx + scratch[0]]
+                    scratch[0] = 0
+                    valid = 1
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+def _two_kernel_ws(conflict_first):
+    """Two kernel blocks, one clean pipelined loop and one conflicting loop."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if conflict_first:
+                        scratch[0] = 0
+                        valid = 1
+                        page = table[idx + scratch[0]]
+                    else:
+                        valid = 1
+                        page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+        with T.Kernel(1, threads=128):
+            tile2 = T.alloc_shared((64, 64), T.float16)
+            valid2 = T.alloc_var(T.int32)
+            valid2 = 0
+            scratch2 = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if conflict_first:
+                        valid2 = 1
+                        page = table[idx]
+                    else:
+                        scratch2[0] = 0
+                        valid2 = 1
+                        page = table[idx + scratch2[0]]
+                    T.copy(pages[page, :, :], tile2)
+                    T.copy(tile2, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid2
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_rejects_leading_binding_reading_kept_local():
+    """A leading binding reading a kept local declines WS, guarded or not.
+
+    The binding is duplicated into the producer branch, so the consumer-kept
+    ``scratch[0]`` store conflicts with the producer even though no producer
+    statement in the flattened loop body touches ``scratch``.
+    """
+
+    for guarded in (True, False):
+        script = _lower_page_table_gather_script(
+            _leading_binding_local_conflict_ws(guarded)
+        )
+        assert "tl_tiled_ws_applied" not in script
+        assert "kWarpSpecializationScope" not in script
+        assert "T.tma_copy" not in script
+        page_bind = _find_after(script, "table[")
+        page_use = _find_after(script, "pages[page")
+        assert page_bind < page_use
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_declined_loop_rolls_back_whole_function():
+    """One declined loop vetoes WS for the whole function.
+
+    When the other loop transforms, the declined loop must not be left with
+    its multi-version-buffer rewrite and pipeline annotation but no warp
+    specialization; the pass falls back to the original function with every
+    pipeline annotation stripped, in either loop order.
+    """
+
+    for conflict_first in (True, False):
+        script = _lower_page_table_gather_script(_two_kernel_ws(conflict_first))
+        assert "tl_tiled_ws_applied" not in script
+        assert "kWarpSpecializationScope" not in script
+        assert "T.tma_copy" not in script
+        assert "num_stages" not in script
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a
