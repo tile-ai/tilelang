@@ -81,7 +81,8 @@ void RegisterGemmImpl(GemmImpl impl) {
  *   Backend lowering knobs (k_pack, wg_wait) ride in the annotations map.
  */
 void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
-                                 const Map<String, ObjectRef> &annotations) {
+                                 const Map<String, ObjectRef> &annotations,
+                                 bool allow_nonzero_wg_wait) {
   auto a_access = NormalizeToAccessRegion(args[0], kAccessRead);
   auto b_access = NormalizeToAccessRegion(args[1], kAccessRead);
   auto c_access = NormalizeToAccessRegion(args[2], kAccessReadWrite);
@@ -128,7 +129,7 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
     ICHECK(int_val) << "is_tcgen05 annotation must be IntImmNode";
     node->isTcgen05_ = int_val->value != 0;
   }
-  if (!node->isWgmma_ && !node->isTcgen05_) {
+  if (!allow_nonzero_wg_wait) {
     CHECK_EQ(wg_wait_val, 0, ValueError)
         << "Synchronous GEMM requires wg_wait == 0, but got " << wg_wait_val
         << "; use T.wgmma_gemm(...) with T.wait_wgmma(...) for asynchronous "
@@ -142,7 +143,8 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
   node->annotations_ = annotations;
 }
 
-Gemm::Gemm(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+Gemm::Gemm(Array<PrimExpr> args, Map<String, ObjectRef> annotations,
+           bool allow_nonzero_wg_wait) {
   ICHECK_EQ(args.size(), 13)
       << "tl.tileop.gemm expects exactly 13 positional slots, but got "
       << args.size()
@@ -150,7 +152,8 @@ Gemm::Gemm(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
          "tl.tileop.gemm_blockscaled so the scale factors are not silently "
          "ignored.";
   ObjectPtr<GemmNode> node = make_object<GemmNode>();
-  GemmNode::InitFromDenseArgs(node.get(), args, annotations);
+  GemmNode::InitFromDenseArgs(node.get(), args, annotations,
+                              allow_nonzero_wg_wait);
   data_ = std::move(node);
 }
 
@@ -292,7 +295,8 @@ TVM_REGISTER_OP("tl.tileop.wgmma_gemm")
                                Map<String, ObjectRef> ann = annotations;
                                ann.Set("is_wgmma",
                                        IntImm(DataType::Int(32), 1));
-                               return Gemm(args, ann);
+                               return Gemm(args, ann,
+                                           /*allow_nonzero_wg_wait=*/true);
                              })
     .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind",
@@ -306,7 +310,8 @@ TVM_REGISTER_OP("tl.tileop.tcgen05_gemm")
                                Map<String, ObjectRef> ann = annotations;
                                ann.Set("is_tcgen05",
                                        IntImm(DataType::Int(32), 1));
-                               return Gemm(args, ann);
+                               return Gemm(args, ann,
+                                           /*allow_nonzero_wg_wait=*/true);
                              })
     .set_num_inputs(-1)
     .set_attr<TCallEffectKind>("TCallEffectKind",

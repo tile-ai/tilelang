@@ -35,7 +35,8 @@ TVM_REGISTER_OP("tl.tileop.tcgen05_gemm_blockscaled")
         [](ffi::Array<PrimExpr> args,
            ffi::Map<ffi::String, ffi::ObjectRef> annotations) {
           annotations.Set("is_tcgen05", IntImm(DataType::Int(32), 1));
-          return GemmBlockScaled(std::move(args), std::move(annotations));
+          return GemmBlockScaled(std::move(args), std::move(annotations),
+                                 /*allow_nonzero_wg_wait=*/true);
         })
     .set_num_inputs(-1)
     .set_attr<tirx::TCallEffectKind>("TCallEffectKind",

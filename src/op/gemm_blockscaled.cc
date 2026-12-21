@@ -50,13 +50,15 @@ const GemmBlockScaledImpl *ResolveGemmBlockScaledImpl(const Target &target) {
 
 GemmBlockScaled::GemmBlockScaled(
     ffi::Array<PrimExpr> args,
-    ffi::Map<ffi::String, ffi::ObjectRef> annotations) {
+    ffi::Map<ffi::String, ffi::ObjectRef> annotations,
+    bool allow_nonzero_wg_wait) {
   ICHECK_EQ(args.size(), 16)
       << "tl.tileop.gemm_blockscaled expects the 13 dense GEMM slots followed "
          "by SFA, SFB and k_start, but got "
       << args.size() << " arguments.";
   auto node = ffi::make_object<GemmBlockScaledNode>();
-  GemmNode::InitFromDenseArgs(node.get(), args, annotations);
+  GemmNode::InitFromDenseArgs(node.get(), args, annotations,
+                              allow_nonzero_wg_wait);
   node->sfaRegion_ = NormalizeToBufferRegion(args[13]);
   node->sfbRegion_ = NormalizeToBufferRegion(args[14]);
   node->sfKStart_ = args[15].as<PrimExpr>().value();

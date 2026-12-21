@@ -191,6 +191,35 @@ def test_gemm_rejects_nonzero_wg_wait_annotation():
     assert ok_zero is not None
 
 
+@pytest.mark.parametrize(
+    "ann",
+    [
+        {"wg_wait": 1},
+        {"wg_wait": -1, "is_wgmma": 1},
+        {"wg_wait": -1, "is_tcgen05": 1},
+        {"wg_wait": tirx.IntImm("int64", 1 << 32)},
+    ],
+)
+def test_raw_sync_gemm_builder_rejects_nonzero_wg_wait(ann):
+    """Raw tl.tileop.gemm must reject non-zero wg_wait in C++ based on the
+    registered operator kind, even if caller-supplied is_wgmma/is_tcgen05 flags
+    or 64-bit values that narrow to 0 as int32 are present."""
+    from tilelang.language.gemm_op import GemmWarpPolicy, _gemm_dense_slots
+
+    a = tirx.decl_buffer((64, 64), "float16", name="A", scope="shared")
+    b = tirx.decl_buffer((64, 64), "float16", name="B", scope="shared")
+    c = tirx.decl_buffer((64, 64), "float32", name="C", scope="local.fragment")
+    slots = _gemm_dense_slots("T.gemm", a, b, c, False, False, GemmWarpPolicy.Square, False, None, False)
+    call = tirx.call_intrin("handle", tirx.op.Op.get("tl.tileop.gemm"), *slots, annotations=ann)
+    with pytest.raises(ValueError, match="Synchronous GEMM requires wg_wait == 0"):
+        call.op.get_attr("TLOpBuilder")(call.args, call.annotations)
+
+    # Explicit async op builder retains its non-zero wg_wait exemption.
+    async_call = tirx.call_intrin("handle", tirx.op.Op.get("tl.tileop.wgmma_gemm"), *slots, annotations={"wg_wait": -1})
+    op = async_call.op.get_attr("TLOpBuilder")(async_call.args, async_call.annotations)
+    assert op.wg_wait == -1
+
+
 def test_rocm_gemm_k_pack_traces_and_validates():
     @Trocm.prim_func
     def main(A: Trocm.Tensor((64, 64), "float16"), B: Trocm.Tensor((64, 64), "float16"), C: Trocm.Tensor((64, 64), "float32")):
