@@ -1,3 +1,4 @@
+import pytest
 import torch
 import tilelang
 import tilelang.testing
@@ -138,6 +139,29 @@ def test_nullable_shared_shape_with_no_source_buffers_but_other_tensor_present()
     # This should run because `a`/`b` are unused by the kernel body.
     kernel(None, None, out)
     torch.testing.assert_close(out, out_ref)
+
+
+@tilelang.testing.requires_cuda
+def test_rank_mismatch_for_nullable_and_required_buffers():
+    @tilelang.jit(execution_backend="tvm_ffi", target="cuda", target_host="c")
+    def get_kernel():
+        @T.prim_func
+        def test_kernel(unused: T.Tensor[(1,), T.int32], out: T.Tensor[(1,), T.int32]):
+            with T.Kernel(1, threads=1):
+                out[0] = 1
+
+        return test_kernel
+
+    kernel = get_kernel()
+    out = torch.zeros((1,), device="cuda", dtype=torch.int32)
+    kernel(None, out)
+    torch.testing.assert_close(out, torch.ones_like(out))
+
+    with pytest.raises(RuntimeError, match=r"ndim mismatch, expected 1"):
+        kernel(out.unsqueeze(0), out)
+
+    with pytest.raises(RuntimeError, match=r"ndim mismatch; expected: 1, got: 2"):
+        kernel(None, out.unsqueeze(0))
 
 
 if __name__ == "__main__":
