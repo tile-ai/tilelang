@@ -1157,17 +1157,38 @@ private:
     if (num_tma == 0)
       return StmtExprMutator::VisitStmt_(op);
 
-    // Decline loops containing GEMMs with wg_wait != 0 (e.g. T.wgmma_gemm or
-    // T.gemm_sp with non-zero wg_wait): ProducerConsumerWSRewriter releases
-    // each stage's back-pressure mbarrier immediately after the GEMM's last
-    // syntactic access, which would race with still-in-flight MMAs reading
-    // those shared operands. Matches AutoWarpSpecialization's guard.
+    // Defense-in-depth: ProducerConsumerWarpSpecialized strips num_stages from
+    // async-GEMM loops before MVB, so this should not trigger under normal pass
+    // execution. If reached directly, strip num_stages from this declined loop
+    // independently so mixed-region kernels do not leak it to PipelinePlanning.
     if (ContainsAsyncWgmmaGemm(loop_body)) {
       LOG(WARNING)
           << "ProducerConsumerWarpSpecialized skipped: pipelined loop contains "
              "a GEMM with wg_wait != 0 that completes asynchronously; delayed "
              "wgmma waits are not supported yet";
-      return StmtExprMutator::VisitStmt_(op);
+      class StripLoopNumStages : public tirx::StmtExprMutator {
+      public:
+        explicit StripLoopNumStages(Var target_var)
+            : target_var_(std::move(target_var)) {}
+        tirx::Stmt VisitStmt_(const tirx::ForNode *for_op) final {
+          auto stmt = tirx::StmtExprMutator::VisitStmt_(for_op);
+          const auto *for_node = stmt.as<tirx::ForNode>();
+          ICHECK(for_node);
+          if (for_node->loop_var.same_as(target_var_) &&
+              for_node->annotations.count("num_stages")) {
+            tirx::For new_for = Downcast<tirx::For>(stmt);
+            new_for.CopyOnWrite()->annotations.erase("num_stages");
+            return std::move(new_for);
+          }
+          return stmt;
+        }
+
+      private:
+        Var target_var_;
+      };
+      StripLoopNumStages stripper(pipeline_loop->loop_var);
+      Stmt stripped = stripper(GetRef<Stmt>(op));
+      return StmtExprMutator::VisitStmt(stripped);
     }
 
     // --- Build the WS transformation ---
@@ -2673,6 +2694,53 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
     if (!TiledWSCandidate::Check(f->body, target.value())) {
       DLOG(WARNING) << "[WS] skipped: no TMA copies in pipeline loop";
       return f;
+    }
+    // Decline pipelined loops that contain asynchronous GEMMs (wg_wait != 0,
+    // e.g. T.wgmma_gemm or T.gemm_sp with non-zero wg_wait) BEFORE running MVB.
+    // Stripping num_stages per loop here avoids multi-versioning declined
+    // loops' shared buffers and prevents declined loops in mixed-region
+    // PrimFuncs from leaking num_stages into downstream PipelinePlanning.
+    class StripAsyncWgmmaPipelineLoops : public tirx::StmtExprMutator {
+    public:
+      tirx::Stmt VisitStmt_(const tirx::ForNode *op) final {
+        auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
+        const auto *for_node = stmt.as<tirx::ForNode>();
+        ICHECK(for_node);
+        auto num_stages_anno = for_node->annotations.Get("num_stages");
+        if (!num_stages_anno) {
+          return stmt;
+        }
+        const auto *imm = num_stages_anno->as<IntImmNode>();
+        if (imm == nullptr || imm->value < 1) {
+          return stmt;
+        }
+        if (ContainsAsyncWgmmaGemm(for_node->body)) {
+          LOG(WARNING)
+              << "ProducerConsumerWarpSpecialized skipped: pipelined loop '"
+              << for_node->loop_var->name_hint
+              << "' contains a GEMM with wg_wait != 0 that completes "
+                 "asynchronously; delayed wgmma waits are not supported yet";
+          tirx::For new_for = Downcast<tirx::For>(stmt);
+          new_for.CopyOnWrite()->annotations.erase("num_stages");
+          stripped_ = true;
+          return std::move(new_for);
+        }
+        return stmt;
+      }
+
+      bool stripped() const { return stripped_; }
+
+    private:
+      bool stripped_{false};
+    };
+    StripAsyncWgmmaPipelineLoops async_stripper;
+    Stmt stripped_async_body = async_stripper(f->body);
+    if (async_stripper.stripped()) {
+      f.CopyOnWrite()->body = std::move(stripped_async_body);
+      if (!TiledWSCandidate::Check(f->body, target.value())) {
+        DLOG(WARNING) << "[WS] skipped: all candidate loops have async GEMM";
+        return f;
+      }
     }
     DLOG(WARNING) << "[WS] candidate found, applying MVB + WS";
     // Expand shared buffers for pipelining before the WS split.

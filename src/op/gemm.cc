@@ -127,7 +127,7 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
     node->isTcgen05_ = int_val->value != 0;
   }
   if (!node->isWgmma_ && !node->isTcgen05_) {
-    ICHECK_EQ(node->wgWait_, 0)
+    CHECK_EQ(node->wgWait_, 0, ValueError)
         << "Synchronous GEMM requires wg_wait == 0, but got " << node->wgWait_
         << "; use T.wgmma_gemm(...) with T.wait_wgmma(...) for asynchronous "
            "Hopper WGMMA scheduling.";
