@@ -111,10 +111,12 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
   }
   // wg_wait is a Hopper warpgroup knob set by the CUDA dialect; like k_pack
   // it rides in the annotations rather than the positional call protocol.
+  int64_t wg_wait_val = 0;
   if (auto val = annotations.Get("wg_wait")) {
     const auto *int_val = val->as<IntImmNode>();
     ICHECK(int_val) << "wg_wait annotation must be IntImmNode";
-    node->wgWait_ = int_val->value;
+    wg_wait_val = int_val->value;
+    node->wgWait_ = static_cast<int>(wg_wait_val);
   }
   if (auto val = annotations.Get("is_wgmma")) {
     const auto *int_val = val->as<IntImmNode>();
@@ -127,8 +129,8 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
     node->isTcgen05_ = int_val->value != 0;
   }
   if (!node->isWgmma_ && !node->isTcgen05_) {
-    CHECK_EQ(node->wgWait_, 0, ValueError)
-        << "Synchronous GEMM requires wg_wait == 0, but got " << node->wgWait_
+    CHECK_EQ(wg_wait_val, 0, ValueError)
+        << "Synchronous GEMM requires wg_wait == 0, but got " << wg_wait_val
         << "; use T.wgmma_gemm(...) with T.wait_wgmma(...) for asynchronous "
            "Hopper WGMMA scheduling.";
   }
