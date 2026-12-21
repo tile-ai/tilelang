@@ -136,6 +136,61 @@ def test_cuda_wgmma_gemm_records_wg_wait_annotation():
     assert int(ann["wg_wait"]) == -1
 
 
+def test_gemm_rejects_nonzero_wg_wait_annotation():
+    """T.gemm is synchronous and must reject non-zero or non-int wg_wait annotations,
+    while T.wgmma_gemm must reject custom wg_wait overrides."""
+    with pytest.raises(ValueError, match="T.gemm is synchronous"):
+
+        @T.prim_func
+        def bad_nonzero(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 64), "float16"), C: T.Tensor((64, 64), "float32")):
+            with T.Kernel(1, threads=128):
+                a = T.alloc_shared((64, 64), "float16")
+                b = T.alloc_shared((64, 64), "float16")
+                c = T.alloc_fragment((64, 64), "float32")
+                T.gemm(a, b, c, annotations={"wg_wait": 1})
+
+    with pytest.raises(ValueError, match="T.gemm is synchronous"):
+
+        @T.prim_func
+        def bad_negative(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 64), "float16"), C: T.Tensor((64, 64), "float32")):
+            with T.Kernel(1, threads=128):
+                a = T.alloc_shared((64, 64), "float16")
+                b = T.alloc_shared((64, 64), "float16")
+                c = T.alloc_fragment((64, 64), "float32")
+                T.gemm(a, b, c, annotations={"wg_wait": -1})
+
+    with pytest.raises(ValueError, match="T.gemm is synchronous"):
+
+        @T.prim_func
+        def bad_bool(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 64), "float16"), C: T.Tensor((64, 64), "float32")):
+            with T.Kernel(1, threads=128):
+                a = T.alloc_shared((64, 64), "float16")
+                b = T.alloc_shared((64, 64), "float16")
+                c = T.alloc_fragment((64, 64), "float32")
+                T.gemm(a, b, c, annotations={"wg_wait": True})
+
+    with pytest.raises(ValueError, match="T.wgmma_gemm never auto-emits"):
+
+        @T.prim_func
+        def bad_wgmma_override(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 64), "float16"), C: T.Tensor((64, 64), "float32")):
+            with T.Kernel(1, threads=128):
+                a = T.alloc_shared((64, 64), "float16")
+                b = T.alloc_shared((64, 64), "float16")
+                c = T.alloc_fragment((64, 64), "float32")
+                T.wgmma_gemm(a, b, c, annotations={"wg_wait": 1})
+
+    # Explicit wg_wait=0 on T.gemm matches synchronous default and stays valid.
+    @T.prim_func
+    def ok_zero(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 64), "float16"), C: T.Tensor((64, 64), "float32")):
+        with T.Kernel(1, threads=128):
+            a = T.alloc_shared((64, 64), "float16")
+            b = T.alloc_shared((64, 64), "float16")
+            c = T.alloc_fragment((64, 64), "float32")
+            T.gemm(a, b, c, annotations={"wg_wait": 0})
+
+    assert ok_zero is not None
+
+
 def test_rocm_gemm_k_pack_traces_and_validates():
     @Trocm.prim_func
     def main(A: Trocm.Tensor((64, 64), "float16"), B: Trocm.Tensor((64, 64), "float16"), C: Trocm.Tensor((64, 64), "float32")):

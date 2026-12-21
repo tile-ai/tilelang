@@ -980,6 +980,29 @@ static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
   return rewriter.Rewrite(stmt);
 }
 
+/// Return true if stmt contains any dense or sparse GEMM with wg_wait != 0
+/// (e.g. T.wgmma_gemm or T.gemm_sp with non-zero wg_wait).
+static bool ContainsAsyncWgmmaGemm(const Stmt &stmt) {
+  bool found = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (found) {
+      return;
+    }
+    const auto *call = node.as<CallNode>();
+    if (call == nullptr) {
+      return;
+    }
+    if (auto tile_op = ParseOperator(GetRef<Call>(call)); tile_op.defined()) {
+      if (auto gemm = GetGemmInfo(tile_op)) {
+        if (gemm->wg_wait != 0) {
+          found = true;
+        }
+      }
+    }
+  });
+  return found;
+}
+
 // ---------------------------------------------------------------------------
 // Main rewriter
 // ---------------------------------------------------------------------------
@@ -1133,6 +1156,19 @@ private:
     // Require at least one TMA producer.
     if (num_tma == 0)
       return StmtExprMutator::VisitStmt_(op);
+
+    // Decline loops containing GEMMs with wg_wait != 0 (e.g. T.wgmma_gemm or
+    // T.gemm_sp with non-zero wg_wait): ProducerConsumerWSRewriter releases
+    // each stage's back-pressure mbarrier immediately after the GEMM's last
+    // syntactic access, which would race with still-in-flight MMAs reading
+    // those shared operands. Matches AutoWarpSpecialization's guard.
+    if (ContainsAsyncWgmmaGemm(loop_body)) {
+      LOG(WARNING)
+          << "ProducerConsumerWarpSpecialized skipped: pipelined loop contains "
+             "a GEMM with wg_wait != 0 that completes asynchronously; delayed "
+             "wgmma waits are not supported yet";
+      return StmtExprMutator::VisitStmt_(op);
+    }
 
     // --- Build the WS transformation ---
     return BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
