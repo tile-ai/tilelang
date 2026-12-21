@@ -659,6 +659,7 @@ def z3_schedule_loop_python(
             info_file = schedule_dir / "schedule_info.json"
             with open(info_file, "w") as f:
                 json.dump(schedule_info, f, indent=2)
+            print(f"[Python Z3 Loop] Schedule information saved as JSON: {info_file}")
 
             # Directly generate matplotlib visualization (PNG and PDF)
             try:
@@ -801,8 +802,6 @@ def z3_schedule_loop_python(
                 print(f"[Python Z3 Loop] Warning: matplotlib not available, skipping visualization: {e}")
             except Exception as e:
                 print(f"[Python Z3 Loop] Warning: Failed to generate visualization: {e}")
-
-            print(f"[Python Z3 Loop] Schedule visualization saved to {schedule_dir}/ (text, JSON, PNG, PDF)")
 
         except Exception as e:
             print(f"[Python Z3 Loop] Warning: Failed to save schedule visualization: {e}")
