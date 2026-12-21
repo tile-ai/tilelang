@@ -1139,6 +1139,62 @@ def test_tiled_ws_declined_loop_rolls_back_whole_function():
         assert "num_stages" not in script
 
 
+def _guard_local_conflict_ws():
+    """Guard reads a local buffer that a kept store writes in the loop.
+
+    The guard is evaluated by both WS branches, so the producer reads its
+    own clone of ``scratch`` while the consumer-kept ``scratch[0] = 0``
+    updates only the original. The two guards can then diverge, with the
+    producer issuing copies the consumer skips.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = T.alloc_local((1,), T.int32)
+            scratch[0] = 1
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if scratch[0] > 0:
+                    scratch[0] = 0
+                    valid = 1
+                    page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_rejects_guard_reading_kept_local():
+    """A kept store writing the guard's buffer declines WS.
+
+    ``loop_body_condition`` reads ``scratch``, so folding its reads into
+    the producer summary must make the kept-store check decline the split
+    through the existing fallback instead of letting the producer guard
+    read a stale clone.
+    """
+
+    script = _lower_page_table_gather_script(_guard_local_conflict_ws())
+    assert "tl_tiled_ws_applied" not in script
+    assert "kWarpSpecializationScope" not in script
+    assert "T.tma_copy" not in script
+    page_bind = _find_after(script, "table[")
+    page_use = _find_after(script, "pages[page")
+    assert page_bind < page_use
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a

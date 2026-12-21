@@ -1463,6 +1463,17 @@ private:
                                           buffer_data_to_buffer_));
       }
     }
+    // The loop-body guard is evaluated by both branches, so the
+    // producer also reads whatever it reads. Fold those reads into the
+    // producer summary or a kept local store writing the guard's buffer
+    // would leave the producer guard reading a stale clone while the
+    // consumer updates the original, and the two guards could diverge.
+    if (loop_body_condition.defined()) {
+      MergeLocalAccessSummary(
+          &producer_body_summary,
+          LocalAccessCollector::Collect(Evaluate(loop_body_condition.value()),
+                                        buffer_data_to_buffer_));
+    }
     int compute_cursor = 0;
     for (int ti = 0; ti < num_producer_groups; ++ti) {
       int wait_pos = wait_insert_pos[ti];
