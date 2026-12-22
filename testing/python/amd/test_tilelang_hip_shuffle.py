@@ -227,14 +227,15 @@ def test_hip_shfl_16bit_bit_exact(dtype_name: str):
     for builtin in ("__shfl", "__shfl_xor", "__shfl_down", "__shfl_up"):
         assert len(re.findall(rf"\b{builtin}\(", body)) == 2
 
-    raw_in_cpu = torch.tensor(RAW_16BIT_PATTERNS[dtype_name], dtype=torch.uint16)
-    a = raw_in_cpu.to("cuda").view(torch_dtype)
+    patterns = RAW_16BIT_PATTERNS[dtype_name]
+    signed_i16 = [p - 0x10000 if p >= 0x8000 else p for p in patterns]
+    a = torch.tensor(signed_i16, device="cuda", dtype=torch.int16).view(torch_dtype)
     b = torch.empty((len(SHFL_OPS), 32), device="cuda", dtype=torch_dtype)
     kernel(a, b)
 
-    got_u16 = b.view(torch.uint16).cpu()
+    got_u16 = b.view(torch.int16).cpu().to(torch.int32) & 0xFFFF
     for row, (builtin, src_lane) in enumerate(SHFL_OPS):
-        expected_u16 = raw_in_cpu[[src_lane(lane) for lane in range(32)]]
+        expected_u16 = torch.tensor([patterns[src_lane(lane)] for lane in range(32)], dtype=torch.int32)
         assert torch.equal(got_u16[row], expected_u16), (
             f"{builtin} on {dtype_name} altered bits at row {row}: "
             f"got {[hex(x) for x in got_u16[row].tolist()]}, "
