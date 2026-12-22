@@ -108,7 +108,7 @@ If you don't have CUDA installed on the host, you can use pip-provided CUDA pack
 git clone --recursive https://github.com/tile-ai/tilelang.git
 cd tilelang
 pip install -r requirements-dev.txt
-pip install "nvidia-cuda-nvcc>=13" "nvidia-cuda-cccl>=13" "nvidia-cuda-nvrtc>=13"
+pip install torch "cuda-toolkit[cccl,crt,nvcc,nvrtc,nvvm]>=13"
 pip install . -v --no-build-isolation
 ```
 

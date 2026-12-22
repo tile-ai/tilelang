@@ -56,9 +56,12 @@ vis = ["matplotlib"]
 # if you want to build with CUDA NVCC support
 nvcc = [
     "torch",
-    "nvidia-cuda-nvcc>=13.0.48; platform_system != 'Windows' or platform_machine != 'ARM64'",
+    # nvcc rejects CUDA headers from another minor version. On Linux, torch pins
+    # those headers through cuda-toolkit, so take nvcc from the same metapackage.
+    "cuda-toolkit[cccl,crt,nvcc,nvvm]>=13.0; platform_system == 'Linux'",
+    "nvidia-cuda-nvcc>=13.0.48; platform_system == 'Windows' and platform_machine != 'ARM64'",
     "nvidia-cuda-nvcc>=13.4.46rc1,<13.5; platform_system == 'Windows' and platform_machine == 'ARM64'",
-    "nvidia-cuda-cccl>=13.0.50; platform_system != 'Windows' or platform_machine != 'ARM64'",
+    "nvidia-cuda-cccl>=13.0.50; platform_system == 'Windows' and platform_machine != 'ARM64'",
     "nvidia-cuda-cccl>=13.3.4.1.2rc1,<13.5; platform_system == 'Windows' and platform_machine == 'ARM64'",
     # On Windows, ship nvrtc through the runtime deps so `pip install tilelang`
     # works without a host CUDA install (TileLang JITs CUDA kernels via nvrtc).
