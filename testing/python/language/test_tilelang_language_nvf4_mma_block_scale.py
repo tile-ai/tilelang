@@ -173,6 +173,7 @@ def _make_nvf4_matmul_codegen_kernel(
     fragment_scales=False,
     transpose_a=False,
     policy=T.GemmWarpPolicy.Square,
+    use_tile_k_start=True,
 ):
     chunk = K if chunk is None else chunk
     assert chunk % 64 == 0 and K % chunk == 0
@@ -255,7 +256,7 @@ def _make_nvf4_matmul_codegen_kernel(
                     transpose_B=True,
                     policy=policy,
                     clear_accum=ko == 0,
-                    k_start=ko * block_K,
+                    k_start=ko * block_K if use_tile_k_start else 0,
                     sf_a_granularity_k=16,
                     sf_b_granularity_k=16,
                     sf_layout=sf_layout,
@@ -808,22 +809,33 @@ def test_nvf4_mma_block_scale_constant_scale_correctness(K, input_mode):
 @tilelang.testing.requires_cuda_compute_version_ge(12, 0)
 @tilelang.testing.requires_cuda_compute_version_lt(13, 0)
 @pytest.mark.parametrize(
-    "K, chunk",
+    "K, chunk, fragment_a, fragment_scales",
     [
-        (128, 128),
+        (128, 128, False, False),
         # Two K tiles: per-tile scales with k_start=ko * block_K, via the mma
         # (block_K=128) and the four-atom ldscale (block_K=256) paths.
-        (256, 128),
-        (512, 256),
+        (256, 128, False, False),
+        (512, 256, False, False),
+        # Rowmajor fragment-scale paths across two K tiles.
+        (256, 128, True, True),
+        (512, 256, False, True),
     ],
 )
-def test_nvf4_mma_block_scale_varying_scale_correctness(K, chunk):
+def test_nvf4_mma_block_scale_varying_scale_correctness(K, chunk, fragment_a, fragment_scales):
     import torch
 
     torch.manual_seed(0)
     M = N = 128
     kernel = tilelang.compile(
-        _make_nvf4_matmul_codegen_kernel(M, N, K, chunk=chunk),
+        _make_nvf4_matmul_codegen_kernel(
+            M,
+            N,
+            K,
+            num_stages=0 if fragment_scales else 2,
+            chunk=chunk,
+            fragment_a=fragment_a,
+            fragment_scales=fragment_scales,
+        ),
         target="cuda",
         out_idx=[4],
     )
@@ -835,6 +847,21 @@ def test_nvf4_mma_block_scale_varying_scale_correctness(K, chunk):
     C = kernel(A, B, SFA, SFB)
     ref = _reference_blockscaled_gemm(A, B, sfa_bytes, sfb_bytes, M, N, K)
     torch.testing.assert_close(C, ref, rtol=0.0, atol=0.0)
+
+
+@tilelang.testing.requires_cuda(support_required="compile-only")
+@pytest.mark.parametrize("chunk", [128, 256])
+def test_nvf4_mma_block_scale_aligned_tile_k_start_matches_zero_codegen(chunk):
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_120a"})
+
+    def lower_source(use_tile_k_start):
+        program = _make_nvf4_matmul_codegen_kernel(128, 128, 2 * chunk, chunk=chunk, use_tile_k_start=use_tile_k_start)
+        with target:
+            return tilelang.lower(program, target=target, enable_device_compile=False).kernel_source
+
+    source = lower_source(True)
+    assert "tl::sm120_mma_sync_blockscaled<" in source
+    assert source == lower_source(False)
 
 
 @tilelang.testing.requires_cuda
