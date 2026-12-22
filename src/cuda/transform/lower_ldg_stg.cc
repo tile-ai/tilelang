@@ -311,6 +311,25 @@ private:
   ffi::Optional<PrimExpr>
       current_predicate_; // Track predicate context for nested loads
 
+  static bool IsSupportedLDGSTGBitWidth(int bits) {
+    return bits == 32 || bits == 64 || bits == 128 || bits == 256;
+  }
+
+  static bool CanLowerGlobalLoadToPredicatedLDG(const BufferLoadNode *load) {
+    if (!IsGlobalBuffer(load->buffer) || load->indices.size() != 1) {
+      return false;
+    }
+    if (const auto *ramp = load->indices[0].as<RampNode>()) {
+      const auto *stride_imm = ramp->stride.as<IntImmNode>();
+      if (!stride_imm || stride_imm->value != 1) {
+        return false;
+      }
+      int lanes = load->indices[0]->dtype.lanes();
+      return IsSupportedLDGSTGBitWidth(lanes * load->buffer->dtype.bits());
+    }
+    return IsSupportedLDGSTGBitWidth(load->buffer->dtype.bits());
+  }
+
   bool CanEvaluateStoreValueOutsidePredicate(const PrimExpr &value) {
     bool safe = true;
     PostOrderVisit(value, [&](const ObjectRef &node) {
@@ -318,7 +337,7 @@ private:
         return;
       }
       if (const auto *load = node.as<BufferLoadNode>()) {
-        safe = IsGlobalBuffer(load->buffer);
+        safe = CanLowerGlobalLoadToPredicatedLDG(load);
       }
     });
     return safe;

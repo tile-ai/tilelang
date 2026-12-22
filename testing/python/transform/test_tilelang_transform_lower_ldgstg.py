@@ -337,6 +337,36 @@ def test_predicated_store_with_shared_load_keeps_explicit_guard():
 
 
 @requires_ldgstg
+@pytest.mark.parametrize("src_dtype", ["float16", "int8"])
+def test_predicated_store_with_sub32bit_global_load_keeps_explicit_guard(src_dtype):
+    """Do not hoist sub-32-bit global loads out of a predicated 32-bit global store."""
+
+    @T.prim_func
+    def func(A: T.Buffer((128,), src_dtype), B: T.Buffer((128,), "float32"), pred: T.int32):
+        for i in T.thread_binding(128, "threadIdx.x"):
+            with T.If(pred > 0), T.Then():
+                B[i] = T.cast(A[i], "float32")
+
+    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = _apply_passes(mod, enable_predicated=True)
+
+    lowered = mod["main"]
+    guards = collect_nodes(lowered, tirx.IfThenElse)
+    assert len(guards) == 1
+    guard = guards[0]
+    tvm.ir.assert_structural_equal(guard.condition, lowered.params[-1] > 0)
+    global_loads = [load for load in collect_nodes(lowered, tirx.BufferLoad) if load.buffer.scope() == "global"]
+    assert len(global_loads) == 1
+    guarded_loads = collect_nodes(guard.then_case, tirx.BufferLoad)
+    assert len(guarded_loads) == 1 and global_loads[0].same_as(guarded_loads[0])
+    stores = collect_nodes(lowered, tirx.BufferStore)
+    guarded_stores = collect_nodes(guard.then_case, tirx.BufferStore)
+    assert len(stores) == len(guarded_stores) == 1
+    assert stores[0].same_as(guarded_stores[0])
+    _assert_no_global_intrinsics(lowered)
+
+
+@requires_ldgstg
 def test_predicated_disabled():
     """Test that predicated lowering can be disabled."""
 
