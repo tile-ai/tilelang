@@ -675,6 +675,106 @@ def test_loop_carry_modulo_buffering():
 
 
 @tilelang.testing.requires_cuda
+@pytest.mark.parametrize(("period", "write_at", "read_at"), [(2, 0, 1), (4, 0, 2), (4, 0, 0)])
+def test_loop_carry_guards_on_the_loop_variable(period, write_at, read_at):
+    """A guarded write reaches the next iteration whose guard lets it read.
+
+    That is the following iteration for period 2 and a later one for period 4,
+    where no iteration in between runs a barrier.
+    """
+
+    @T.prim_func(private=True)
+    def func():
+        buf = T.alloc_buffer([128], dtype="float32", scope="shared")
+        acc = T.alloc_buffer([1], dtype="float32", scope="local")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in range(8):
+            if i % period == read_at:
+                acc[0] = acc[0] + buf[127 - tx]
+            if i % period == write_at:
+                T.tvm_storage_sync("shared")
+                buf[tx] = acc[0]
+
+    mod = tvm.IRModule({"main": func})
+    mod = tilelang.transform.ThreadSync("shared")(mod)
+    # The barrier above only orders a read before the write that follows it.
+    assert len(_storage_syncs(mod["main"])) == 2
+
+
+@tilelang.testing.requires_cuda
+def test_loop_carry_guards_on_an_inner_loop():
+    """Two iterations run their own inner loops, so `j == i` holds in both."""
+
+    @T.prim_func(private=True)
+    def func():
+        ping = T.alloc_buffer([128], dtype="float32", scope="shared")
+        acc = T.alloc_buffer([1], dtype="float32", scope="local")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in range(8):
+            for j in range(8):
+                if j == i:
+                    if i % 2 == 0:
+                        ping[tx] = acc[0]
+                    else:
+                        acc[0] = acc[0] + ping[127 - tx]
+
+    mod = tvm.IRModule({"main": func})
+    mod = tilelang.transform.ThreadSync("shared")(mod)
+    assert _storage_syncs(mod["main"])
+
+
+@tilelang.testing.requires_cuda
+def test_loop_carry_guards_with_continue():
+    """A barrier after `continue` does not run in every iteration."""
+
+    @T.prim_func(private=True)
+    def func():
+        ping = T.alloc_buffer([128], dtype="float32", scope="shared")
+        acc = T.alloc_buffer([1], dtype="float32", scope="local")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in range(8):
+            if i % 4 == 2:
+                acc[0] = acc[0] + ping[127 - tx]
+            if i % 4 == 1:
+                T.continue_loop()
+            T.tvm_storage_sync("shared")
+            if i % 4 == 0:
+                ping[tx] = acc[0]
+
+    mod = tvm.IRModule({"main": func})
+    mod = tilelang.transform.ThreadSync("shared")(mod)
+    assert len(_storage_syncs(mod["main"])) == 2
+
+
+@tilelang.testing.requires_cuda
+def test_loop_carry_guards_need_no_second_barrier():
+    """A barrier in every iteration already orders the guarded accesses."""
+
+    @T.prim_func(private=True)
+    def func():
+        buf = T.alloc_buffer([256], dtype="float32", scope="shared")
+        acc = T.alloc_buffer([1], dtype="float32", scope="local")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in range(8):
+            if i < 7:
+                buf[(i + 1) % 2 * 128 + tx] = acc[0]
+            T.tvm_storage_sync("shared")
+            acc[0] = acc[0] + buf[(i + 1) % 2 * 128 + 127 - tx]
+
+    mod = tvm.IRModule({"main": func})
+    mod = tilelang.transform.ThreadSync("shared")(mod)
+    assert len(_storage_syncs(mod["main"])) == 1
+
+
+@tilelang.testing.requires_cuda
 def test_loop_carry_different_indices():
     """Test that A[i] write followed by A[i+1] read does NOT need barrier.
 
