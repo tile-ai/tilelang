@@ -1,4 +1,5 @@
 import pytest
+import torch
 
 import tilelang as tl
 import tilelang.language as T
@@ -510,3 +511,44 @@ def test_overflow_promotion_preserves_atomic_vector_lanes():
                 T.atomic_addx4(A[indices[i], i * lanes], values[i, 0])
 
     _run_layout_inference(main)
+
+
+@pytest.mark.parametrize("case", ["swap", "clear_guard", "dependent_loads"])
+def test_guarded_store_uses_values_loaded_before_it(case):
+    """Scalarizing a guarded store must not load its inputs again."""
+    N = 256
+
+    @T.prim_func
+    def main(A: T.Tensor((N,), T.float32), B: T.Tensor((N,), T.float32)):
+        with T.Kernel(1, threads=1):
+            for i in T.Parallel(N):
+                if case == "swap":
+                    a = A[i]
+                    b = B[i]
+                    if a > b:
+                        A[i] = b
+                        B[i] = a
+                elif case == "clear_guard":
+                    if A[i] > 0:
+                        A[i] = 0
+                        B[i] = 5
+                else:
+                    a = A[i]
+                    total = B[i] + a
+                    if total > 0:
+                        B[i] = total
+
+    torch.manual_seed(0)
+    a, b = torch.randn(N), torch.randn(N)
+    if case == "swap":
+        expected = torch.minimum(a, b), torch.maximum(a, b)
+    elif case == "clear_guard":
+        expected = torch.where(a > 0, 0, a), torch.where(a > 0, 5, b)
+    else:
+        expected = a, torch.where(a + b > 0, a + b, b)
+
+    kernel = tl.compile(main, target="c", target_host="c", execution_backend="cython")
+    A, B = a.clone(), b.clone()
+    kernel(A, B)
+    torch.testing.assert_close(A, expected[0])
+    torch.testing.assert_close(B, expected[1])

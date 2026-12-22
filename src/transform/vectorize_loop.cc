@@ -912,7 +912,7 @@ public:
     ICHECK(!op->extent.dtype().is_scalable_or_fixed_length_vector());
     PrimExpr extent = this->VisitExpr(op->extent);
     if (extent.dtype().is_scalable_or_fixed_length_vector()) {
-      return Scalarize(GetRef<Stmt>(op));
+      return ScalarizeNested(GetRef<Stmt>(op));
     }
     Stmt body = this->VisitStmt(op->body);
     if (extent.same_as(op->extent) && body.same_as(op->body)) {
@@ -928,7 +928,7 @@ public:
     ICHECK(!op->condition.dtype().is_scalable_or_fixed_length_vector());
     PrimExpr condition = this->VisitExpr(op->condition);
     if (condition.dtype().is_scalable_or_fixed_length_vector()) {
-      return Scalarize(GetRef<Stmt>(op));
+      return ScalarizeNested(GetRef<Stmt>(op));
     }
     Stmt then_case = this->VisitStmt(op->then_case);
     Optional<Stmt> else_case = std::nullopt;
@@ -984,6 +984,29 @@ public:
     }
 
     return StmtMutator::VisitStmt_(op);
+  }
+
+  // Scalarize one statement of the loop body. Scalarize() evaluates the bound
+  // values that the statement uses again, next to it. That is wrong for a value
+  // that reads a buffer, since an earlier store may have changed it, and leaves
+  // variables unbound if the value uses another bound value. Scalarize the
+  // whole body in those cases.
+  Stmt ScalarizeNested(const Stmt &stmt) {
+    auto is_bound = [this](const VarNode *v) {
+      return let_value_binding_.count(GetRef<Var>(v)) > 0;
+    };
+    bool needs_original_value = UsesVar(stmt, [&](const VarNode *v) {
+      if (!is_bound(v))
+        return false;
+      const PrimExpr &value = let_value_binding_.at(GetRef<Var>(v));
+      return SideEffect(value) > CallEffectKind::kPure ||
+             UsesVar(value, is_bound);
+    });
+    if (needs_original_value) {
+      need_scalarize_ = true;
+      return stmt;
+    }
+    return Scalarize(stmt);
   }
 
   // scalarize the statement
