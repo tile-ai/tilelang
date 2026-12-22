@@ -3,6 +3,7 @@
  * \brief Utility to generate PTO Python source.
  */
 #include "ascend/codegen/codegen_pto.h"
+#include "ascend/codegen/core_placement.h"
 #include "ascend/codegen/sfu_precision.h"
 #include "ascend/op/nd2nz.h"
 
@@ -698,9 +699,11 @@ void CheckAllReduceDtype(const CallNode *call) {
          "finalized result afterward.";
 }
 
-void ValidateKernelCapabilities(const PrimFunc &func) {
-  bool has_cube_block = false;
-  bool has_vector_block = false;
+void ValidateKernelCapabilities(
+    const PrimFunc &func,
+    const tl::core_placement_detail::CorePlacementResult &placement) {
+  bool has_cube_block = placement.has_cube_block;
+  bool has_vector_block = placement.has_vector_block;
   bool has_gemm_l1 = false;
   bool has_blockscaled_gemm_l1 = false;
   bool has_mad = false;
@@ -712,14 +715,6 @@ void ValidateKernelCapabilities(const PrimFunc &func) {
   (void)0; // has_unsupported_cube_op removed: nd2nz ops are emitted below
 
   PostOrderVisit(func->body, [&](const ffi::ObjectRef &node) {
-    if (const auto *block = node.as<SBlockNode>()) {
-      if (block->name_hint == "CUBE") {
-        has_cube_block = true;
-      } else if (block->name_hint == "VECTOR") {
-        has_vector_block = true;
-      }
-    }
-
     if (const auto *call = node.as<CallNode>()) {
       if ((call->op.same_as(builtin::call_extern()) ||
            call->op.same_as(builtin::call_pure_extern())) &&
@@ -2172,7 +2167,8 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   name_supply_->ReserveName("pto");
   name_supply_->ReserveName("scalar");
   name_supply_->ReserveName("tl");
-  ValidateKernelCapabilities(func);
+  auto core_placement = tl::AnalyzeAscendCorePlacement(func);
+  ValidateKernelCapabilities(func, core_placement);
   persistent_buffer_vars_ = SimtPersistentBufferCollector().Collect(func->body);
   hf32_mode_by_gemm_ = PTOHf32ModeAnalyzer::Analyze(func);
   n_direction_by_mad_ = PTOMmadDirectionAnalyzer::Analyze(func);
@@ -2203,8 +2199,9 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   bool func_has_blockscaled_gemm_l1 = HasAscendBlockscaledGemmL1(func);
   current_function_has_gemm_ =
       func_has_gemm_l1 || func_has_blockscaled_gemm_l1 || HasAscendMad(func);
-  current_function_is_cube_ = IsAscendCubeKernel(func);
-  current_function_is_mixed_ = IsAscendMixedKernel(func);
+  current_function_is_cube_ = core_placement.has_cube;
+  current_function_is_mixed_ =
+      core_placement.has_cube_block && core_placement.has_vector_block;
   if (current_function_is_mixed_) {
     MixedSectionVariableInfo mixed_info =
         MixedSectionLocalVarAnalyzer::Analyze(func->body);
@@ -2417,34 +2414,6 @@ bool CodeGenTileLangPTO::HasAscendBlockscaledGemmL1(
   return found;
 }
 
-bool CodeGenTileLangPTO::IsAscendCubeKernel(const PrimFunc &func) const {
-  bool found = false;
-  tirx::PostOrderVisit(func->body, [&](const ObjectRef &node) {
-    if (found) {
-      return;
-    }
-    if (const auto *block = node.as<SBlockNode>()) {
-      found = block->name_hint == "CUBE";
-    }
-    if (const auto *call = node.as<CallNode>()) {
-      found = call->op.same_as(tl::ascend_gemm_l1()) ||
-              call->op.same_as(tl::ascend_blockscaled_gemm_l1()) ||
-              call->op.same_as(tl::ascend_mad()) ||
-              call->op.same_as(tl::ascend_mad_mx()) ||
-              call->op.same_as(tl::ascend_copy_gm_to_cbuf()) ||
-              call->op.same_as(tl::ascend_fill_l1()) ||
-              call->op.same_as(tl::ascend_load_cbuf_to_ca()) ||
-              call->op.same_as(tl::ascend_load_cbuf_to_cb()) ||
-              call->op.same_as(tl::ascend_load_ca_sf()) ||
-              call->op.same_as(tl::ascend_load_cb_sf()) ||
-              call->op.same_as(tl::ascend_copy_ubuf_to_cbuf()) ||
-              call->op.same_as(tl::ascend_copy_matrix_cc_to_ub()) ||
-              call->op.same_as(tl::ascend_copy_matrix_cc_to_gm());
-    }
-  });
-  return found;
-}
-
 bool CodeGenTileLangPTO::HasAscendMad(const PrimFunc &func) const {
   bool found = false;
   tirx::PostOrderVisit(func->body, [&](const ObjectRef &node) {
@@ -2456,18 +2425,6 @@ bool CodeGenTileLangPTO::HasAscendMad(const PrimFunc &func) const {
     }
   });
   return found;
-}
-
-bool CodeGenTileLangPTO::IsAscendMixedKernel(const PrimFunc &func) const {
-  bool has_cube = false;
-  bool has_vector = false;
-  tirx::PostOrderVisit(func->body, [&](const ObjectRef &node) {
-    if (const auto *block = node.as<SBlockNode>()) {
-      has_cube = has_cube || block->name_hint == "CUBE";
-      has_vector = has_vector || block->name_hint == "VECTOR";
-    }
-  });
-  return has_cube && has_vector;
 }
 
 bool CodeGenTileLangPTO::IsInlineableInvariantSimdBind(
