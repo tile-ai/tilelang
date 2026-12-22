@@ -2101,5 +2101,44 @@ def test_full_sync_after_possibly_empty_thread_loop():
     _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), output_write)
 
 
+@pytest.mark.parametrize("may_run_zero_times", [True, False])
+def test_sync_in_loop_body_orders_outer_accesses_only_if_loop_runs(may_run_zero_times):
+    """A barrier inside a loop does not run when the loop runs zero times.
+
+    This is the shape a software pipeline leaves when its steady-state loop
+    has a runtime trip count: the prologue writes shared memory, only the loop
+    body has barriers, and the epilogue reads the data written before the loop
+    (https://github.com/tile-ai/tilelang/issues/4842). With a trip count that
+    is provably positive, the barrier in the body is enough.
+    """
+    min_trips = 0 if may_run_zero_times else 1
+
+    @T.prim_func(private=True)
+    def func(n: T.int32):
+        shared = T.alloc_buffer((128,), "float32", scope="shared")
+        local = T.alloc_buffer((1,), "float32", scope="local")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        local[0] = T.float32(0)
+        shared[tx] = T.float32(1)
+        for i in T.serial(T.max(n, min_trips)):
+            T.evaluate(T.tvm_storage_sync("shared"))
+            local[0] = local[0] + shared[(tx + 1) % 128]
+        local[0] = local[0] + shared[(tx + 64) % 128]
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    loop = collect_nodes(lowered, tirx.For)[0]
+    outer_syncs = [call for call in _storage_syncs(lowered) if not any(call.same_as(c) for c in _storage_syncs(loop.body))]
+    if not may_run_zero_times:
+        assert not outer_syncs
+        return
+    assert len(outer_syncs) == 1
+    stores = collect_nodes(lowered, tirx.BufferStore)
+    shared_write = next(store for store in stores if store.buffer.scope() == "shared")
+    final_read = stores[-1]
+    _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, outer_syncs[0]), final_read)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
