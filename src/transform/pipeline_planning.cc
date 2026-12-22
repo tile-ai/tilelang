@@ -1140,7 +1140,14 @@ private:
 
     if (!num_stages_anno)
       return StmtExprMutator::VisitStmt_(loop);
-    int num_stages = num_stages_anno->as<IntImmNode>()->value;
+    int num_stages;
+    if (const auto *imm = num_stages_anno->as<IntImmNode>()) {
+      num_stages = imm->value;
+    } else {
+      auto value = num_stages_anno->as<int64_t>();
+      ICHECK(value.has_value()) << "num_stages annotation must be an integer";
+      num_stages = *value;
+    }
     // Skip software pipelining on ROCm targets where async-copy pipelining
     // has not been validated.  Currently only gfx950 (CDNA4 / MI350) supports
     // the full HIP async-copy pipeline path.  gfx942 (CDNA3 / MI300X) has

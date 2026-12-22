@@ -55,6 +55,26 @@ def _run_pipeline_planning(func, target=auto_target):
     return mod
 
 
+@pytest.mark.parametrize("stages", [2, "invalid"])
+def test_serial_num_stages_annotation(stages):
+    @T.prim_func
+    def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=32):
+            buf = T.alloc_shared((32,), T.float32)
+            for k in T.serial(4, annotations={"num_stages": stages}):
+                T.copy(A[k * 32], buf)
+                T.copy(buf, B[k * 32])
+
+    if stages == "invalid":
+        with pytest.raises(Exception, match="num_stages annotation must be an integer"):
+            _run_pipeline_planning(before, sm80_target)
+        return
+
+    mod = _run_pipeline_planning(before, sm80_target)
+    (annotations,) = _collect_pipeline_loop_annotations(mod["main"])
+    assert int(annotations["tl_pipelined_num_stages"]) == stages
+
+
 def test_pipeline_planning_before_after_copy_gemm_num_stages_plan():
     @T.prim_func
     def before(
