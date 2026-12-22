@@ -55,8 +55,11 @@ def _run_pipeline_planning(func, target=auto_target):
     return mod
 
 
-@pytest.mark.parametrize("stages", [2, "invalid"])
-def test_serial_num_stages_annotation(stages):
+@pytest.mark.parametrize(
+    ("stages", "error"),
+    [(2, None), ("invalid", "must be an integer"), (-4294967294, "is out of range")],
+)
+def test_serial_num_stages_annotation(stages, error):
     @T.prim_func
     def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
         with T.Kernel(1, threads=32):
@@ -65,8 +68,8 @@ def test_serial_num_stages_annotation(stages):
                 T.copy(A[k * 32], buf)
                 T.copy(buf, B[k * 32])
 
-    if stages == "invalid":
-        with pytest.raises(Exception, match="num_stages annotation must be an integer"):
+    if error is not None:
+        with pytest.raises(Exception, match=f"num_stages annotation {error}"):
             _run_pipeline_planning(before, sm80_target)
         return
 
