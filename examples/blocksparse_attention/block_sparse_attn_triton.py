@@ -48,7 +48,7 @@ def _fwd_kernel_inner(
     sm_scale,
     seqlen_k,
     past_len,
-    LAST_K_BLOCK: tl.constexpr,
+    LAST_K_BLOCK,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -59,7 +59,7 @@ def _fwd_kernel_inner(
         start_n = k_block_col_idx * BLOCK_N
         # -- compute qk ----
 
-        k = tl.load(k_ptrs + start_n * stride_kt)
+        k = tl.load(k_ptrs + start_n * stride_kt, mask=start_n + offs_n[None, :] < seqlen_k, other=0.0)
 
         qk = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         qk += tl.dot(q, k)
@@ -71,15 +71,16 @@ def _fwd_kernel_inner(
             qk += tl.where(offs_m[:, None] + past_len >= (start_n + offs_n[None, :]), 0, float("-inf"))
 
         m_ij = tl.maximum(m_i, tl.max(qk, 1))
-        qk -= m_ij[:, None]
+        safe_m_ij = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+        qk -= safe_m_ij[:, None]
         p = tl.exp(qk)
         l_ij = tl.sum(p, 1)
-        alpha = tl.exp(m_i - m_ij)
+        alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - safe_m_ij))
         l_i = l_i * alpha + l_ij
         acc = acc * alpha[:, None]
 
         # update acc
-        v = tl.load(v_ptrs + start_n * stride_vt)
+        v = tl.load(v_ptrs + start_n * stride_vt, mask=start_n + offs_n[:, None] < seqlen_k, other=0.0)
 
         p = p.to(v.type.element_ty)
 
@@ -155,7 +156,8 @@ def _fwd_kernel(
     q = tl.load(q_ptrs, mask=offs_m[:, None] < Q_LEN)
 
     k_block_start = 0
-    k_block_end = tl.cdiv((start_m + 1) * BLOCK_M, BLOCK_N)
+    k_block_end = tl.cdiv((start_m + 1) * BLOCK_M + PAST_LEN, BLOCK_N)
+    first_causal_block = (start_m * BLOCK_M + PAST_LEN) // BLOCK_N
 
     # loop over k, v and update accumulator
     for col_idx in range(k_block_start, k_block_end):
@@ -176,19 +178,19 @@ def _fwd_kernel(
             sm_scale,
             N_CTX,
             PAST_LEN,
-            col_idx == k_block_end - 1,
+            col_idx >= first_causal_block,
             BLOCK_M,
             BLOCK_N,
         )
 
     m_i += tl.math.log(l_i)
-    l_recip = 1 / l_i[:, None]
+    l_recip = tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
     acc = acc * l_recip
     acc = acc.to(Out.dtype.element_ty)
 
     off_o = off_z * stride_oz + off_h * stride_oh + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od
     out_ptrs = Out + off_o
-    tl.store(out_ptrs, acc, mask=offs_m[:, None] < N_CTX)
+    tl.store(out_ptrs, acc, mask=offs_m[:, None] < Q_LEN)
 
 
 def _forward(ctx, q, k, v, block_sparse_mask, sm_scale, BLOCK_M=64, BLOCK_N=64, num_warps=None, num_stages=1, out=None):
