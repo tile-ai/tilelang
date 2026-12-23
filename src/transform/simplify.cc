@@ -11,6 +11,7 @@
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/buffer.h>
 #include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -501,6 +502,25 @@ private:
 
   private:
     using StmtExprMutator::VisitExpr_;
+
+    // TVM leaves integer bitwise_and intact even when const_int_bound proves
+    // the mask redundant, e.g. i & 127 equals i for i in [0, 128).
+    PrimExpr VisitExpr_(const CallNode *op) final {
+      PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+      if (op->op.same_as(builtin::bitwise_and()) && IsIndexType(op->dtype)) {
+        const auto &args = expr.as<CallNode>()->args;
+        int mask_index = is_const_int(args[0]) ? 0 : 1;
+        const auto *mask = as_const_int(args[mask_index]);
+        if (mask && *mask >= 0 && (*mask & (*mask + 1ULL)) == 0) {
+          const auto &value = args[1 - mask_index];
+          auto bound = analyzer_->const_int_bound(value);
+          if (bound->min_value >= 0 && bound->max_value <= *mask) {
+            return value;
+          }
+        }
+      }
+      return expr;
+    }
 
     PrimExpr VisitExpr_(const FloorDivNode *op) final {
       PrimExpr expr = StmtExprMutator::VisitExpr_(op);
