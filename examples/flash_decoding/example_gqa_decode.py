@@ -87,7 +87,7 @@ def flashattn(batch, heads, groups, seqlen_kv, dim, block_N, block_H, num_split,
         mask: T.Tensor([batch, seqlen_kv, groups], "uint8"),
         Output: T.Tensor(shape_o, dtype),
     ):
-        glse = T.alloc_global([batch, heads, num_split], dtype)
+        glse = T.alloc_global([batch, heads, num_split], accum_dtype)
         Output_partial = T.alloc_global(part_shape, dtype)
         # split
         with T.Kernel(batch, heads // valid_block_H, num_split, threads=threads) as (bx, by, bz):
@@ -162,7 +162,7 @@ def flashattn(batch, heads, groups, seqlen_kv, dim, block_N, block_H, num_split,
         with T.Kernel(heads, batch, threads=128) as (by, bz):
             po_local = T.alloc_fragment([dim], dtype)
             o_accum_local = T.alloc_fragment([dim], accum_dtype)
-            lse_local = T.alloc_fragment([num_split, 128], dtype)
+            lse_local = T.alloc_fragment([num_split, 128], accum_dtype)
             lse_logsum_local = T.alloc_fragment([128], accum_dtype)
             lse_max_local = T.alloc_fragment([128], accum_dtype)
             scale_local = T.alloc_fragment([128], accum_dtype)
@@ -175,7 +175,7 @@ def flashattn(batch, heads, groups, seqlen_kv, dim, block_N, block_H, num_split,
             # A fully masked row has only -inf split LSEs. Use a finite shift
             # and a unit denominator so every split still has zero weight.
             for j in T.Parallel(128):
-                lse_max_local[j] = T.max(lse_max_local[j], T.min_value(dtype))
+                lse_max_local[j] = T.max(lse_max_local[j], T.min_value(accum_dtype))
             for k in T.serial(num_split):
                 for j in T.Parallel(128):
                     lse_logsum_local[j] += T.exp2(lse_local[k, j] - lse_max_local[j])

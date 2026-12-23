@@ -45,6 +45,22 @@ def test_gqa_decode_split_boundaries(length, num_split, heads):
     torch.testing.assert_close(kernel(q, k, v, mask), expected, atol=1e-2, rtol=0)
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("key_value", [-64.0, 64.0], ids=["negative-lse", "positive-lse"])
+def test_gqa_decode_single_key_large_lse(key_value):
+    q = torch.full((1, 32, 128), 64.0, dtype=torch.float16, device="cuda")
+    k = q.new_zeros((1, 129, 8, 128))
+    v = torch.zeros_like(k)
+    mask = torch.zeros(k.shape[:-1], dtype=torch.uint8, device=q.device)
+    # Only the last key contributes, even when its split LSE exceeds the FP16 range.
+    k[:, -1] = key_value
+    v[:, -1] = 1
+    mask[:, -1] = 1
+
+    kernel = example_gqa_decode.flashattn(1, 32, 8, 129, 128, block_N=64, block_H=64, num_split=2, num_stages=1, threads=128)
+    torch.testing.assert_close(kernel(q, k, v, mask), torch.ones_like(q), atol=0, rtol=0)
+
+
 def test_example_example_mha_inference():
     example_mha_inference.main(BATCH=1, H=32, Q_CTX=128, KV_CTX=2048, D_HEAD=128, causal=False)
 
