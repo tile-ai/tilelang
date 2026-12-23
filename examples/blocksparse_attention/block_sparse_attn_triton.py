@@ -335,7 +335,12 @@ def test_topk_sparse_attention_qlt_kl():
             x_ds[:, :, 3, 1] = 100
         elif downsample_len == 3:
             x_ds[:, :, 0, 0] = 100
-            x_ds[:, :, 1:, 1] = 100
+            x_ds[:, :, 1, 1] = 100
+            x_ds[:, :, 2, 2] = 100
+            # Force (0, 0) row 1 to pick col 2 (> row 1) so tril_() clears row 1,
+            # exercising per-row selection, empty-row normalization, and partial K tail.
+            x_ds[0, 0, 1, :2] = -100
+            x_ds[0, 0, 1, 2] = 100
         else:
             x_ds[:, :, :, 0] = 100
         block_mask = get_sparse_attn_mask_from_topk(x_ds, topk=TOPK)
