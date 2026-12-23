@@ -68,9 +68,16 @@ def flashattn(batch, heads, groups, seqlen_kv, dim, block_N, block_H, num_split,
     valid_block_H = min(block_H, kv_group_num)
     num_tiles = (seqlen_kv + block_N - 1) // block_N
     tiles_per_split = (num_tiles + num_split - 1) // num_split
-    # A masked first tile must not rescale by exp2(-inf - -inf). Use a finite
-    # power of two below the FP16 dot products so scaling it is exact.
+    # Below any finite FP16 dot product. Scaling this power of two is exact,
+    # so two initial maxima cancel even with a fused multiply-add.
     initial_max = -(2.0**64)
+
+    # Use one 16-row MMA tile for small GQA groups and share probabilities
+    # across column-partitioned warps. Keep the original layout for tiny
+    # output slices, which may not have a valid FullCol store layout.
+    compact = valid_block_H in (4, 8, 16) and block_H == 64 and threads == 128 and block_N in (64, 128) and dim in (64, 128)
+    split_block_H = 16 if compact else block_H
+    split_policy = T.GemmWarpPolicy.FullCol if compact else T.GemmWarpPolicy.FullRow
 
     @T.prim_func
     def flashattn_gqa_decode_split(
@@ -84,62 +91,68 @@ def flashattn(batch, heads, groups, seqlen_kv, dim, block_N, block_H, num_split,
         Output_partial = T.alloc_global(part_shape, dtype)
         # split
         with T.Kernel(batch, heads // valid_block_H, num_split, threads=threads) as (bx, by, bz):
-            Q_shared = T.alloc_shared([block_H, dim], dtype)
+            Q_shared = T.alloc_shared([split_block_H, dim], dtype)
             K_shared = T.alloc_shared([block_N, dim], dtype)
             V_shared = T.alloc_shared([block_N, dim], dtype)
             O_shared = T.alloc_shared([valid_block_H, dim], dtype)
-            acc_s = T.alloc_fragment([block_H, block_N], accum_dtype)
-            acc_s_cast = T.alloc_fragment([block_H, block_N], dtype)
+            acc_s = T.alloc_fragment([split_block_H, block_N], accum_dtype)
+            if compact:
+                acc_s_cast = T.alloc_shared([split_block_H, block_N], dtype)
+            else:
+                acc_s_cast = T.alloc_fragment([split_block_H, block_N], dtype)
             mask_local = T.alloc_fragment([block_N], "uint8")
-            acc_o = T.alloc_fragment([block_H, dim], accum_dtype)
-            scores_max = T.alloc_fragment([block_H], accum_dtype)
-            scores_max_prev = T.alloc_fragment([block_H], accum_dtype)
-            scores_scale = T.alloc_fragment([block_H], accum_dtype)
-            scores_sum = T.alloc_fragment([block_H], accum_dtype)
-            logsum = T.alloc_fragment([block_H], accum_dtype)
+            acc_o = T.alloc_fragment([split_block_H, dim], accum_dtype)
+            scores_max = T.alloc_fragment([split_block_H], accum_dtype)
+            scores_max_prev = T.alloc_fragment([split_block_H], accum_dtype)
+            scores_scale = T.alloc_fragment([split_block_H], accum_dtype)
+            scores_sum = T.alloc_fragment([split_block_H], accum_dtype)
+            logsum = T.alloc_fragment([split_block_H], accum_dtype)
 
             bid = bx
             hid = by
             sid = bz
             cur_kv_head = hid // (kv_group_num // valid_block_H)
 
-            T.copy(Q[bid, hid * valid_block_H : hid * valid_block_H + block_H, :], Q_shared)
+            T.copy(Q[bid, hid * valid_block_H : hid * valid_block_H + split_block_H, :], Q_shared)
             T.fill(acc_o, 0)
             T.fill(logsum, 0)
+            # Keep the running maximum finite until the first unmasked key.
+            # Masked logits stay at -inf, so an empty tile contributes zero.
             T.fill(scores_max, initial_max)
 
-            # Assign whole tiles to avoid overlapping adjacent splits.
+            # Partition complete tiles and keep the pipeline trip count static.
+            # The mask excludes the partial tail and any empty splits.
             for k in T.Pipelined(tiles_per_split, num_stages=num_stages):
                 start = (sid * tiles_per_split + k) * block_N
                 T.copy(K[bid, start : start + block_N, cur_kv_head, :], K_shared)
                 T.copy(mask[bid, start : start + block_N, cur_kv_head], mask_local)
                 T.clear(acc_s)
-                T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
-                for i, j in T.Parallel(block_H, block_N):
+                T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=split_policy)
+                for i, j in T.Parallel(split_block_H, block_N):
                     acc_s[i, j] = T.if_then_else((mask_local[j] != 0) & (start + j < seqlen_kv), acc_s[i, j], -T.infinity(accum_dtype))
                 T.copy(scores_max, scores_max_prev)
                 T.fill(scores_max, -T.infinity(accum_dtype))
                 T.reduce_max(acc_s, scores_max, dim=1, clear=False)
-                for i in T.Parallel(block_H):
+                for i in T.Parallel(split_block_H):
                     scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
-                for i in T.Parallel(block_H):
+                for i in T.Parallel(split_block_H):
                     scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
-                for i, j in T.Parallel(block_H, block_N):
+                for i, j in T.Parallel(split_block_H, block_N):
                     acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
                 T.reduce_sum(acc_s, scores_sum, dim=1)
-                for i in T.Parallel(block_H):
+                for i in T.Parallel(split_block_H):
                     logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
                 T.copy(acc_s, acc_s_cast)
-                for i, j in T.Parallel(block_H, dim):
+                for i, j in T.Parallel(split_block_H, dim):
                     acc_o[i, j] *= scores_scale[i]
                 T.copy(V[bid, start : start + block_N, cur_kv_head, :], V_shared)
-                T.gemm(acc_s_cast, V_shared, acc_o, policy=T.GemmWarpPolicy.FullRow)
-            for i, j in T.Parallel(block_H, dim):
+                T.gemm(acc_s_cast, V_shared, acc_o, policy=split_policy)
+            for i, j in T.Parallel(split_block_H, dim):
                 acc_o[i, j] /= T.max(logsum[i], 1.0)
-            for i in T.Parallel(block_H):
+            for i in T.Parallel(split_block_H):
                 logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
 
-            for i in T.Parallel(block_H):
+            for i in T.Parallel(split_block_H):
                 if i < valid_block_H:
                     glse[bid, hid * valid_block_H + i, sid] = logsum[i]
             T.copy(acc_o[:valid_block_H, :], O_shared)
@@ -159,7 +172,8 @@ def flashattn(batch, heads, groups, seqlen_kv, dim, block_N, block_H, num_split,
             for k, j in T.Parallel(num_split, 128):
                 lse_local[k, j] = glse[bz, by, k]
             T.reduce_max(lse_local, lse_max_local, dim=0, clear=True)
-            # Use a finite shift when all splits have log-sum-exp of -inf.
+            # A fully masked row has only -inf split LSEs. Use a finite shift
+            # and a unit denominator so every split still has zero weight.
             for j in T.Parallel(128):
                 lse_max_local[j] = T.max(lse_max_local[j], T.min_value(dtype))
             for k in T.serial(num_split):
