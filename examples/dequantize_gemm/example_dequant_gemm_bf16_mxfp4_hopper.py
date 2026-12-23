@@ -241,7 +241,7 @@ def matmul(
                 si = index_scale // (block_K // scale_size)
                 sj = index_scale % (block_K // scale_size)
                 Scale_local_thread[0] = Scale[bx * block_N + si, k * block_K // scale_size + sj]
-                Scale_local_thread_exponent[0] = T.shift_left(1, (Scale_local_thread[0]))
+                Scale_local_thread_exponent[0] = T.exp2(Scale_local_thread[0].astype(T.float32) - 127.0)
 
                 # Then, dequant.
                 T.call_extern(
@@ -309,7 +309,7 @@ def matmul(
                         bx * block_N + i, k * block_K // scale_size + j // scale_size
                     ],  # Scale is the exponential part, within the representation of uint8
                     dtype=out_dtype,
-                ) * T.shift_left(1, (Scale[bx * block_N + i, k * block_K // scale_size + j // scale_size]))
+                ) * T.exp2(Scale[bx * block_N + i, k * block_K // scale_size + j // scale_size].astype(T.float32) - 127.0)
             T.copy(B_dequantize_local, B_dequantize_shared)
 
         return simple_dequant_bf16_fp4
@@ -394,7 +394,7 @@ def ref_program_twiddling(A, qB, Scale, Bias=None):
     """
     dtypeC = T.bfloat16
     B = torch_convert_bit_twiddling(qB)
-    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)])
+    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)].float() - 127)
     C = torch.matmul(A.to(torch.float), B.T.to(torch.float))
     C = C.to(torch.__getattribute__(dtypeC))
     return C
@@ -417,7 +417,7 @@ def ref_program_twiddling_with_bias(A, qB, Scale, Bias):
     """
     dtypeC = T.bfloat16
     B = torch_convert_bit_twiddling(qB)
-    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)])
+    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)].float() - 127)
     C = torch.matmul(A.to(torch.float), B.T.to(torch.float)) + Bias
     C = C.to(torch.__getattribute__(dtypeC))
     return C
@@ -441,7 +441,7 @@ def ref_program_simple(A, qB, Scale, Bias=None):
     """
     dtypeC = T.bfloat16
     B = torch_convert(qB)
-    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)])
+    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)].float() - 127)
     C = torch.matmul(A.to(torch.float), B.T.to(torch.float))
     C = C.to(torch.__getattribute__(dtypeC))
     return C
@@ -469,7 +469,7 @@ def ref_program_simple_with_bias(A, qB, Scale, Bias):
     """
     dtypeC = T.bfloat16
     B = torch_convert(qB)
-    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)])
+    B *= 2 ** (Scale[:, (torch.arange(B.shape[1], device=B.device) // 32)].float() - 127)
     C = torch.matmul(A.to(torch.float), B.T.to(torch.float)) + Bias
     C = C.to(torch.__getattribute__(dtypeC))
     return C
@@ -519,17 +519,19 @@ def main(m=256, n=256, k=256, scale_size=32, fast_dequant=True, with_bias=False,
         )
 
     profiler = kernel.get_profiler(tilelang.TensorSupplyType.Auto)
+    inputs = profiler._get_inputs()
+    inputs[2].add_(126)  # Map Auto's [0, 2] to E8M0 bytes [126, 128].
 
     if fast_dequant:
         if with_bias:
-            profiler.assert_allclose(ref_program_twiddling_with_bias, rtol=0.01, atol=0.01)
+            profiler.assert_allclose(ref_program_twiddling_with_bias, input_tensors=inputs, rtol=0.01, atol=0.01)
         else:
-            profiler.assert_allclose(ref_program_twiddling, rtol=0.01, atol=0.01)
+            profiler.assert_allclose(ref_program_twiddling, input_tensors=inputs, rtol=0.01, atol=0.01)
     else:
         if with_bias:
-            profiler.assert_allclose(ref_program_simple_with_bias, rtol=0.01, atol=0.01)
+            profiler.assert_allclose(ref_program_simple_with_bias, input_tensors=inputs, rtol=0.01, atol=0.01)
         else:
-            profiler.assert_allclose(ref_program_simple, rtol=0.01, atol=0.01)
+            profiler.assert_allclose(ref_program_simple, input_tensors=inputs, rtol=0.01, atol=0.01)
     print("All checks pass.")
     latency = profiler.do_bench(warmup=500)
     print("Tile-lang: {:.2f} ms".format(latency))
