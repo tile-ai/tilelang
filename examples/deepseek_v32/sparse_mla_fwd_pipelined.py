@@ -167,9 +167,10 @@ def sparse_mla_fwd(
                 sum_exp_shared[h_i] = sumexp[h_i]
             T.barrier_arrive(bar_sum_exp_ready)
             for h_i, d_i in T.Parallel(H_per_block, D // 2):
-                acc_o_l[h_i, d_i] /= sumexp[h_i]
+                acc_o_l[h_i, d_i] = T.if_then_else(sumexp[h_i] > 0, acc_o_l[h_i, d_i] / sumexp[h_i], 0)
             for h_i in T.Parallel(H_per_block):
-                sumexp[h_i] = T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale
+                sumexp[h_i] = T.if_then_else(sumexp[h_i] > 0, T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale, -T.infinity(accum_dtype))
+            T.copy(sumexp, Lse[b_i, s_i, H0:H1])
             T.copy(acc_o_l, O_shared[:, : D // 2])
             T.copy(O_shared[:, : D // 2], Output[b_i, s_i, H0:H1, 0 : D // 2])
 
@@ -190,7 +191,7 @@ def sparse_mla_fwd(
             # Rescale: wait until the left warpgroup has written sum_exp_shared.
             T.barrier_wait(bar_sum_exp_ready, 0)
             for h_i, d_i in T.Parallel(H_per_block, D // 2):
-                acc_o_r[h_i, d_i] /= sum_exp_shared[h_i]
+                acc_o_r[h_i, d_i] = T.if_then_else(sum_exp_shared[h_i] > 0, acc_o_r[h_i, d_i] / sum_exp_shared[h_i], 0)
 
             T.copy(acc_o_r, O_shared[:, D // 2 : D])
             T.copy(O_shared[:, D // 2 : D], Output[b_i, s_i, H0:H1, D // 2 : D])
@@ -207,7 +208,9 @@ def sparse_mla_fwd(
                             g_i,
                             (i_i * num_stages + stage) * BI + r * 16 + (tx - 256) // 8,
                         ]
-                        is_kv_valid[stage, r * 16 + (tx - 256) // 8] = indices_local <= max_kv_i
+                        is_kv_valid[stage, r * 16 + (tx - 256) // 8] = (
+                            (indices_local >= 0) and (indices_local < seq_len_kv) and (indices_local <= max_kv_i)
+                        )
                         if is_kv_valid[stage, r * 16 + (tx - 256) // 8]:
                             for u in T.serial((D + D_tail) // 64):
                                 T.ptx_cp_async(
@@ -249,6 +252,11 @@ def sparse_mla_fwd_interface(
             "If it is because each cp has too short length, you should fix the logic involving CP0 (cp_rank == 0), to make sure q with pos < KV_Stride - 1 is masked (or you may just ignore how this is handled if nan in these q's Out would not effect others, which is reported to be likely to happen by wangding)"
         )
     CP0 = q_start_index_s == 0
+
+    if CP0 and seq_len < kv_stride and not return_kernel:
+        out = torch.zeros((batch, seq_len, heads, dim), dtype=q.dtype, device=q.device)
+        lse = torch.full((batch, seq_len, heads), float("-inf"), dtype=torch.float32, device=q.device)
+        return out, lse
 
     if print_kernel:
         print(
@@ -301,6 +309,7 @@ def sparse_mla_fwd_interface(
         )
     if q_start_index_s == 0 and kv_stride > 1:
         out[:, : kv_stride - 1, :, :] = 0
+        lse[:, : kv_stride - 1, :] = float("-inf")
     return out, lse
 
 
@@ -369,6 +378,7 @@ def test_sparse_mla_fwd_pipelined(
         out, lse = kernel(q, kv, indices, q_start_s_index_t)
         if q_start_s_index == 0 and KV_stride > 1:
             out[:, : KV_stride - 1, :, :] = 0
+            lse[:, : KV_stride - 1, :] = float("-inf")
         return out, lse
 
     if check_correctness:
