@@ -2218,6 +2218,69 @@ def test_warp_group_read_before_partial_sync_keeps_loop_back_barrier():
     )
 
 
+def test_warp_group_read_between_partial_syncs_keeps_full_barrier():
+    """A guarded branch with two partial barriers still exposes the reads between them.
+
+    All 256 threads write ``s``. The first 128 then exchange data through ``t``,
+    read the other group's half of ``s``, and exchange the result through ``u``,
+    so the branch gets a partial barrier before and after the read of ``s``.
+    Only a full barrier after the shared write orders that read.
+    """
+
+    @T.prim_func(private=True)
+    def func(Out: T.Buffer((128,), "float32")):
+        s = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        t = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        u = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 256)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        s[tx] = T.cast(tx, "float32")
+        if tx < 128:
+            t[tx] = T.cast(tx, "float32")
+            u[tx] = s[tx + 128] + t[(tx + 32) % 128]
+            Out[tx] = u[(tx + 32) % 128]
+
+    lowered = _device_func(run_passes(func))
+    syncs = _storage_syncs(lowered)
+    assert len(syncs) == 1, "expected one full barrier between the shared write and the guarded reads"
+    guard = _guard(lowered, _thread_var(lowered) < 128)
+    shared_write = next(store for store in collect_nodes(lowered, tirx.BufferStore) if store.buffer.name == "s")
+    _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), guard)
+    partial_syncs = _storage_syncs(guard.then_case, arg_count=3)
+    assert len(partial_syncs) == 2
+    _assert_partial_sync_params(partial_syncs, 128)
+
+
+def test_warp_group_loop_read_between_partial_syncs_keeps_full_barrier():
+    """As above, with the partial barriers in a loop inside the guarded branch."""
+
+    @T.prim_func(private=True)
+    def func(Out: T.Buffer((128,), "float32")):
+        s = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        t = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        u = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 256)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        s[tx] = T.cast(tx, "float32")
+        if tx < 128:
+            for k in T.serial(2):
+                t[tx] = T.cast(tx + k, "float32")
+                u[tx] = s[tx + 128] + t[(tx + 32) % 128]
+                Out[tx] = Out[tx] + u[(tx + 32) % 128]
+
+    lowered = _device_func(run_passes(func))
+    syncs = _storage_syncs(lowered)
+    assert len(syncs) == 1, "expected one full barrier between the shared write and the guarded loop"
+    guard = _guard(lowered, _thread_var(lowered) < 128)
+    shared_write = next(store for store in collect_nodes(lowered, tirx.BufferStore) if store.buffer.name == "s")
+    _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), guard)
+    _assert_partial_sync_params(_storage_syncs(guard.then_case, arg_count=3), 128)
+
+
 def _precedes(root, first, second):
     try:
         _assert_stmt_order(root, first, second)
