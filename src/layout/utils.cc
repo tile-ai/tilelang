@@ -49,7 +49,9 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
 
 Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
                                              const Array<PrimExpr> &src_shape,
-                                             int reduce_dim) {
+                                             int reduce_dim,
+                                             DataType src_dtype,
+                                             int64_t max_vector_bits) {
   ICHECK_GE(reduce_dim, 0) << "ReduceOp: reduction axis must be non-negative";
   ICHECK_LT(reduce_dim, src_shape.size())
       << "ReduceOp: reduction axis exceeds the source shape rank";
@@ -99,7 +101,26 @@ Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
   }
 
   Var reduce_var = src_vars[reduce_dim];
-  PrimExpr rep = FloorDiv(reduce_var, make_const(reduce_var.dtype(), chunk));
+  DataType index_dtype = reduce_var.dtype();
+
+  bool is_innermost = true;
+  for (size_t i = static_cast<size_t>(reduce_dim) + 1; i < src_shape.size();
+       ++i) {
+    is_innermost &= is_one(src_shape[i]);
+  }
+
+  int64_t vec = 1;
+  int64_t elem_bits =
+      (src_dtype.is_bool() ? 8 : static_cast<int64_t>(src_dtype.bits())) *
+      src_dtype.lanes();
+  if (is_innermost && elem_bits > 0) {
+    while (vec * 2 * elem_bits <= max_vector_bits && chunk % (vec * 2) == 0) {
+      vec *= 2;
+    }
+  }
+
+  PrimExpr rep = FloorMod(FloorDiv(reduce_var, make_const(index_dtype, vec)),
+                          make_const(index_dtype, r));
   PrimExpr thread = dst_layout->ForwardThread(dst_args, rep);
 
   try {

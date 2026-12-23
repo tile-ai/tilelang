@@ -17,6 +17,7 @@
 #include "../layout/utils.h"
 #include "../op/parallel.h"
 #include "../transform/loop_partition.h"
+#include "../transform/loop_vectorize.h"
 #include "builtin.h"
 #include "tir/transforms/ir_utils.h"
 #include "tvm/ir/expr.h"
@@ -264,8 +265,10 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
     }
     auto orig_dst_layout =
         layout_args.layout_map.Get(dst).value().as<Fragment>().value();
-    auto src_layout_opt =
-        TryComputeReduceSrcLayout(orig_dst_layout, src->shape, this->dim);
+    int64_t max_vector_bits =
+        MaxVectorLoadBits(layout_args.target, /*global_only_access=*/false);
+    auto src_layout_opt = TryComputeReduceSrcLayout(
+        orig_dst_layout, src->shape, this->dim, src->dtype, max_vector_bits);
     if (!src_layout_opt.has_value()) {
       return {};
     }
