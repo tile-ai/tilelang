@@ -4832,6 +4832,9 @@ void CodeGenTileLangPTO::EmitAscendNd2NzScatter(const CallNode *op) {
   std::string src_dtype = Downcast<StringImm>(op->args[5])->value;
   std::string dst_dtype = Downcast<StringImm>(op->args[6])->value;
 
+  if (src_dtype == "fp8_e4_t" || dst_dtype == "fp8_e4_t")
+    TVM_FFI_THROW(ValueError) << "PTO ND->NZ scatter does not support E4M3";
+
   ICHECK(rows % 16 == 0) << "PTO nd2nz_scatter requires ROWS % 16 == 0, got "
                          << rows;
 
@@ -4846,7 +4849,7 @@ void CodeGenTileLangPTO::EmitAscendNd2NzScatter(const CallNode *op) {
       << "PTO nd2nz_scatter currently only supports same-type scatter; got "
       << "src=" << src_dtype << " dst=" << dst_dtype;
 
-  int elem_bytes = (src_dtype == "float") ? 4 : 2;
+  int elem_bytes = geometry.src_bytes;
   int vl_elems = 256 / elem_bytes;       // 64 for float, 128 for half/bfloat16
   int elems_per_block = 32 / elem_bytes; // 8 for float, 16 for half/bfloat16
 
