@@ -49,8 +49,7 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
 
 Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
                                              const Array<PrimExpr> &src_shape,
-                                             int reduce_dim,
-                                             DataType src_dtype,
+                                             int reduce_dim, DataType src_dtype,
                                              int64_t max_vector_bits) {
   ICHECK_GE(reduce_dim, 0) << "ReduceOp: reduction axis must be non-negative";
   ICHECK_LT(reduce_dim, src_shape.size())

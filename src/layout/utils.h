@@ -95,8 +95,7 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim);
  */
 Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
                                              const Array<PrimExpr> &src_shape,
-                                             int reduce_dim,
-                                             DataType src_dtype,
+                                             int reduce_dim, DataType src_dtype,
                                              int64_t max_vector_bits);
 
 /*!
