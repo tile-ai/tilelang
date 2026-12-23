@@ -77,15 +77,22 @@ def native_sparse_attention(Q, K, V, BlockIndices, dim, is_causal, scale=None, b
 
         for i in T.Pipelined(NS, num_stages=num_stages):
             i_s = BlockIndices[i_b, i_t, i_h, i] * BS
-            if i_s <= i_t and i_s >= 0:
+            if i_s >= 0 and (i_s <= i_t if is_causal else i_s < seq_len):
                 # [BS, BK]
                 T.copy(K[i_b, i_s : i_s + BS, i_h, :], K_shared)
 
                 if is_causal:
-                    for i, j in T.Parallel(G, BS):
-                        acc_s[i, j] = T.if_then_else(i_t >= (i_s + j), 0, -T.infinity(acc_s.dtype))
+                    if i_s + BS > i_t + 1:
+                        for i, j in T.Parallel(G, BS):
+                            acc_s[i, j] = T.if_then_else(i_t >= (i_s + j), 0, -T.infinity(acc_s.dtype))
+                    else:
+                        T.clear(acc_s)
                 else:
-                    T.clear(acc_s)
+                    if i_s + BS > seq_len:
+                        for i, j in T.Parallel(G, BS):
+                            acc_s[i, j] = T.if_then_else(i_s + j < seq_len, 0, -T.infinity(acc_s.dtype))
+                    else:
+                        T.clear(acc_s)
 
                 T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
 
@@ -94,9 +101,11 @@ def native_sparse_attention(Q, K, V, BlockIndices, dim, is_causal, scale=None, b
                 T.fill(scores_max, -T.infinity(accum_dtype))
                 T.reduce_max(acc_s, scores_max, dim=1, clear=True)
                 for i in T.Parallel(G):
-                    scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                for i in T.Parallel(G):
+                    scores_scale[i] = T.exp2((scores_max_prev[i] - scores_max[i]) * scale)
                 for i, j in T.Parallel(G, BS):
-                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                    acc_s[i, j] = T.exp2((acc_s[i, j] - scores_max[i]) * scale)
                 T.reduce_sum(acc_s, scores_sum, dim=1)
                 for i in T.Parallel(G):
                     logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
@@ -111,7 +120,7 @@ def native_sparse_attention(Q, K, V, BlockIndices, dim, is_causal, scale=None, b
                 T.gemm(acc_s_cast, V_shared, acc_o, policy=T.GemmWarpPolicy.FullRow)
 
         for i, j in T.Parallel(G, BV):
-            acc_o[i, j] /= logsum[i]
+            acc_o[i, j] = T.if_then_else(logsum[i] > 0, acc_o[i, j] / logsum[i], 0)
         T.copy(acc_o, O_shared)
         T.copy(O_shared, Output[i_b, i_t, i_h * G : (i_h + 1) * G, i_v * BV : (i_v + 1) * BV])
 
