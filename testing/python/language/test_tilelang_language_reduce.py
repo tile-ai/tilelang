@@ -402,6 +402,22 @@ def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
 )
 @tilelang.testing.requires_cuda
 def test_reverse_reduce_barrier(arch, threads, excluded, group_stride, expected):
+    if expected is None:
+        with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+            _lower_reverse_reduce(arch, threads, excluded, group_stride)
+    else:
+        assert expected in _lower_reverse_reduce(arch, threads, excluded, group_stride)
+
+
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_warp_participation():
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (16, 32), replicate=32)
+    assert "tl::AllReduce<tl::SumOp, 32," in _lower_reverse_reduce("sm_80", 128, (0, 0), replicate=32)
+    assert "tl::AllReduce<" not in _lower_reverse_reduce("sm_80", 128, (16, 32), replicate=1)
+
+
+def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64):
     # Annotate only dst to force reverse inference. A zero stride uses one group.
     groups = 2 if group_stride else 1
     begin, end = excluded
@@ -411,7 +427,7 @@ def test_reverse_reduce_barrier(arch, threads, excluded, group_stride, expected)
         with T.Kernel(1, threads=threads):
             src = T.alloc_fragment((4, 64), "float32")
             dst = T.alloc_fragment((4,), "float32")
-            layout = T.Fragment(dst.shape, forward_fn=lambda i, rep: (i % groups * group_stride + rep, i // groups), replicate=64)
+            layout = T.Fragment(dst.shape, forward_fn=lambda i, rep=0: (i % groups * group_stride + rep, i // groups), replicate=replicate)
             T.annotate_layout({dst: layout})
             tx = T.get_thread_binding()
             if tx < begin or tx >= end:
@@ -422,11 +438,7 @@ def test_reverse_reduce_barrier(arch, threads, excluded, group_stride, expected)
 
     target = {"kind": "cuda", "arch": arch}
     with tvm.transform.PassContext(), tvm.target.Target(target):
-        if expected is None:
-            with pytest.raises(tvm.error.InternalError, match="no available layout found"):
-                tilelang.lower(main, target=target)
-        else:
-            assert expected in tilelang.lower(main, target=target).kernel_source
+        return tilelang.lower(main, target=target).kernel_source
 
 
 @tilelang.testing.requires_cuda_compute_version_ge(8, 0)
