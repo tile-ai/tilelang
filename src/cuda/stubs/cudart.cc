@@ -18,9 +18,9 @@
 #include "dynlib.h"
 #include <cuda_runtime_api.h>
 
+#include <atomic>
+#include <mutex>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include <string>
@@ -91,68 +91,28 @@ using CudaGraphInstantiateLegacy = cudaError_t (*)(cudaGraphExec_t *pGraphExec,
 using CudaGraphInstantiateWithFlags = cudaError_t (*)(
     cudaGraphExec_t *pGraphExec, cudaGraph_t graph, unsigned long long flags);
 
-void *TryLoadLibCudart() {
-  void *handle = nullptr;
-#if defined(_WIN32) && !defined(__CYGWIN__)
-  // Prefer a real CUDA runtime DLL on Windows. Some already-loaded modules may
-  // re-export a subset of cudart symbols, which is not enough for TVM.
-  handle = tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix(
-      "cudart64_", "cudaGetErrorString",
-      reinterpret_cast<void *>(&cudaGetErrorString));
-  if (handle != nullptr) {
-    return handle;
-  }
+// Internal-linkage anchor used to identify this stub's own loaded module
+// without taking addresses of GOT-interposable extern "C" symbols.
+const int kStubModuleAnchor = 0;
 
-  handle = tvm::tl::stubs::dynlib_open_first({CurrentCudartLibraryName()},
-                                             "cudaGetErrorString");
-  if (handle != nullptr) {
-    return handle;
+bool IsSelfSymbol(const void *sym) {
+  if (sym == nullptr) {
+    return false;
   }
-
-  handle = tvm::tl::stubs::dynlib_open_matching("cudart64_*.dll",
-                                                "cudaGetErrorString");
-  if (handle != nullptr) {
-    return handle;
+  static void *self_base =
+      tvm::tl::stubs::dynlib_module_base_from_address(&kStubModuleAnchor);
+  if (self_base == nullptr) {
+    return false;
   }
-#else
-  handle = tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix(
-      "libcudart.so", "cudaGetErrorString",
-      reinterpret_cast<void *>(&cudaGetErrorString));
-  if (handle != nullptr) {
-    return handle;
-  }
-#endif
-
-  // Check if symbols are already available (e.g. loaded by PyTorch).
-  handle = tvm::tl::stubs::dynlib_find_loaded(
-      "cudaGetErrorString", reinterpret_cast<void *>(&cudaGetErrorString));
-  if (handle != nullptr) {
-    return handle;
-  }
-
-#if !defined(_WIN32) || defined(__CYGWIN__)
-  // Otherwise, attempt to load the library directly.
-  handle = tvm::tl::stubs::dynlib_open_first(
-      {CurrentCudartLibraryName(), "libcudart.so"}, "cudaGetErrorString");
-  if (handle != nullptr) {
-    return handle;
-  }
-
-  handle = tvm::tl::stubs::dynlib_open_matching("libcudart.so*",
-                                                "cudaGetErrorString");
-  if (handle != nullptr) {
-    return handle;
-  }
-#endif
-
-  fprintf(stderr,
-          "TileLang Error: cudart symbols not found. "
-          "Make sure PyTorch with CUDA is installed before using TileLang.\n");
-  abort();
+  return tvm::tl::stubs::dynlib_module_base_from_address(sym) == self_base;
 }
 
 template <typename T> T GetSymbol(void *handle, const char *name) {
-  return reinterpret_cast<T>(tvm::tl::stubs::dynlib_sym(handle, name));
+  void *sym = tvm::tl::stubs::dynlib_sym(handle, name);
+  if (IsSelfSymbol(sym)) {
+    return nullptr;
+  }
+  return reinterpret_cast<T>(sym);
 }
 
 struct CUDARuntimeAPI {
@@ -211,16 +171,14 @@ struct CUDARuntimeAPI {
   decltype(&::cudaFuncSetAttribute) cudaFuncSetAttribute_{nullptr};
 };
 
-void *GetLibCudartHandle() {
-  static void *handle = TryLoadLibCudart();
-  return handle;
-}
-
 cudaError_t MissingLibraryError() { return cudaErrorUnknown; }
 
 const char *FallbackCudaErrorString(cudaError_t error) {
   if (error == cudaSuccess) {
     return "cudaSuccess";
+  }
+  if (error == cudaErrorNoDevice) {
+    return "cudaErrorNoDevice (CUDA runtime stub: libcudart not found)";
   }
   if (error == cudaErrorUnknown) {
     return "cudaErrorUnknown (CUDA runtime stub: libcudart not found)";
@@ -228,13 +186,12 @@ const char *FallbackCudaErrorString(cudaError_t error) {
   return "cudaError (CUDA runtime stub: libcudart not found)";
 }
 
-CUDARuntimeAPI CreateCUDARuntimeAPI() {
+bool TryPopulateCUDARuntimeAPI(void *handle, CUDARuntimeAPI *out_api) {
   CUDARuntimeAPI api{};
-  void *handle = GetLibCudartHandle();
 #define LOOKUP_REQUIRED(name)                                                  \
   api.name##_ = GetSymbol<decltype(api.name##_)>(handle, #name);               \
   if (api.name##_ == nullptr) {                                                \
-    return CUDARuntimeAPI{};                                                   \
+    return false;                                                              \
   }
 
   // NOTE: cudaGetErrorString is optional in the sense that we can provide a
@@ -288,12 +245,95 @@ CUDARuntimeAPI CreateCUDARuntimeAPI() {
 
 #undef LOOKUP_REQUIRED
 
-  return api;
+  *out_api = api;
+  return true;
 }
 
-CUDARuntimeAPI *GetCUDARuntimeAPI() {
-  static CUDARuntimeAPI singleton = CreateCUDARuntimeAPI();
-  return &singleton;
+bool TryLoadCUDARuntimeAPI(void **out_handle, CUDARuntimeAPI *out_api) {
+  auto validate = [out_api](void *candidate) {
+    return TryPopulateCUDARuntimeAPI(candidate, out_api);
+  };
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+  // Prefer a real CUDA runtime DLL on Windows. Some already-loaded modules may
+  // re-export a subset of cudart symbols, which is not enough for TVM.
+  if (tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix_if(
+          "cudart64_", "cudaGetErrorString", nullptr, validate, out_handle)) {
+    return true;
+  }
+
+  if (tvm::tl::stubs::dynlib_open_first_if({CurrentCudartLibraryName()},
+                                           "cudaGetErrorString", validate,
+                                           out_handle)) {
+    return true;
+  }
+
+  if (tvm::tl::stubs::dynlib_open_matching_if(
+          "cudart64_*.dll", "cudaGetErrorString", validate, out_handle)) {
+    return true;
+  }
+#else
+  if (tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix_if(
+          "libcudart.so", "cudaGetErrorString", nullptr, validate,
+          out_handle)) {
+    return true;
+  }
+#endif
+
+  // Check if symbols are already available (e.g. loaded by PyTorch).
+  if (tvm::tl::stubs::dynlib_find_loaded_if("cudaGetErrorString", nullptr,
+                                            validate, out_handle)) {
+    return true;
+  }
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+  // Otherwise, attempt to load the library directly.
+  if (tvm::tl::stubs::dynlib_open_first_if(
+          {CurrentCudartLibraryName(), "libcudart.so"}, "cudaGetErrorString",
+          validate, out_handle)) {
+    return true;
+  }
+
+  if (tvm::tl::stubs::dynlib_open_matching_if(
+          "libcudart.so*", "cudaGetErrorString", validate, out_handle)) {
+    return true;
+  }
+#endif
+
+  return false;
+}
+
+struct CUDARuntimeState {
+  std::atomic<bool> loaded{false};
+  std::mutex mu;
+  void *handle{nullptr};
+  CUDARuntimeAPI api{};
+};
+
+const CUDARuntimeAPI *GetCUDARuntimeAPI() {
+  // Intentionally leaked process-lifetime singleton so static destructors
+  // calling into the stub during process exit never lock a destroyed mutex.
+  static auto &state = *new CUDARuntimeState();
+  if (state.loaded.load(std::memory_order_acquire)) {
+    return &state.api;
+  }
+  std::lock_guard<std::mutex> lock(state.mu);
+  // Retry loading until libcudart is resolved so an early probe (e.g.
+  // Target("cuda") / tvm.cuda(0).exist before importing PyTorch) does not
+  // permanently poison the stub.
+  if (!state.loaded.load(std::memory_order_relaxed)) {
+    void *handle = nullptr;
+    CUDARuntimeAPI api{};
+    if (TryLoadCUDARuntimeAPI(&handle, &api)) {
+      state.handle = handle;
+      state.api = api;
+      state.loaded.store(true, std::memory_order_release);
+      return &state.api;
+    }
+    static const CUDARuntimeAPI kEmptyApi{};
+    return &kEmptyApi;
+  }
+  return &state.api;
 }
 
 cudaError_t GraphInstantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph,
@@ -365,12 +405,15 @@ TILELANG_CUDART_STUB_API cudaError_t cudaGetDevice(int *device) {
 }
 
 TILELANG_CUDART_STUB_API cudaError_t cudaGetDeviceCount(int *count) {
+  // Device-existence probes (e.g. TVM's CUDADeviceAPI kExist check) call
+  // cudaGetDeviceCount and expect a non-cudaSuccess status rather than a
+  // process abort when no CUDA runtime is installed.
   auto *api = GetCUDARuntimeAPI();
   if (api->cudaGetDeviceCount_ == nullptr) {
     if (count != nullptr) {
       *count = 0;
     }
-    return MissingLibraryError();
+    return cudaErrorNoDevice;
   }
   return api->cudaGetDeviceCount_(count);
 }

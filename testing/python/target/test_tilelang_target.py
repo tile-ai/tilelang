@@ -135,3 +135,9 @@ def test_execution_backend_registry_rejects_removed_dlpack_backend():
 
     with pytest.raises(ValueError, match="Invalid execution backend 'dlpack'"):
         backend.resolve_execution_backend("dlpack", target)
+
+
+@pytest.mark.parametrize("spec", ["cuda", {"kind": "cuda"}], ids=["str", "dict"])
+def test_bare_tvm_cuda_target_does_not_abort(spec):
+    target = Target(spec)
+    assert target.kind.name == "cuda"

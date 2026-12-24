@@ -45,6 +45,7 @@ Ascend stubs in `src/ascend/stubs/` implement a lazy-loading mechanism:
 
 - **Lazy Loading**: Libraries are loaded via `dlopen` only upon the first API call.
 - **Global Symbol Reuse**: For `cudart` and `nvrtc`, the stubs first check the global namespace (`RTLD_DEFAULT`) to use any already loaded symbols (e.g., from PyTorch).
+- **CUDA Notes**: When `libcudart` or `libnvrtc` cannot be found (e.g., on CPU-only, Ascend, or ROCm hosts), `cudart_stub` and `nvrtc_stub` return error codes instead of aborting (`cudaGetDeviceCount` returns `cudaErrorNoDevice` with `*count = 0` so `tvm.cuda(0).exist` evaluates to `False`, while other entrypoints return `cudaErrorUnknown` / `NVRTC_ERROR_INTERNAL_ERROR` with fallback error strings). Resolution retries until the real library is loaded so an early probe before importing a CUDA framework does not poison subsequent calls.
 - **ROCm Notes**: `hip_stub` checks `RTLD_DEFAULT` / `RTLD_NEXT` first, then
   probes already-mapped `libamdhip64` SONAMEs with `RTLD_NOLOAD` before falling
   back to `dlopen("libamdhip64.so")`. Device-existence and error-string probes

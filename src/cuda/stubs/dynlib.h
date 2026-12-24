@@ -184,12 +184,23 @@ inline std::string dynlib_module_path(HMODULE module) {
 
 inline std::string dynlib_exe_path() { return dynlib_module_path(nullptr); }
 
-inline std::string dynlib_module_path_from_address(const void *address) {
+inline void *dynlib_module_base_from_address(const void *address) {
+  if (address == nullptr) {
+    return nullptr;
+  }
   HMODULE module = nullptr;
   if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                          reinterpret_cast<LPCSTR>(address), &module)) {
-    return dynlib_module_path(module);
+    return reinterpret_cast<void *>(module);
+  }
+  return nullptr;
+}
+
+inline std::string dynlib_module_path_from_address(const void *address) {
+  void *module = dynlib_module_base_from_address(address);
+  if (module != nullptr) {
+    return dynlib_module_path(reinterpret_cast<HMODULE>(module));
   }
   return std::string();
 }
@@ -266,22 +277,39 @@ inline bool dynlib_enum_process_modules(std::vector<HMODULE> *modules) {
 }
 
 // Search all loaded modules for a symbol (equivalent to dlsym(RTLD_DEFAULT,
+// name)) that also satisfies |validator|. Returns true and writes the matched
+// handle to |out_handle| on success. Borrows module handles without calling
+// FreeLibrary. |exclude| is the address of the caller's own stub function to
+// avoid self-matches.
+template <typename Validator>
+inline bool dynlib_find_loaded_if(const char *symbol_name, void *exclude,
+                                  Validator &&validator, void **out_handle) {
+  std::vector<HMODULE> modules;
+  if (!dynlib_enum_process_modules(&modules)) {
+    return false;
+  }
+  for (HMODULE mod : modules) {
+    void *handle = dynlib_loaded_module_with_symbol(mod, symbol_name, exclude);
+    if (handle != nullptr && validator(handle)) {
+      if (out_handle != nullptr) {
+        *out_handle = handle;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// Search all loaded modules for a symbol (equivalent to dlsym(RTLD_DEFAULT,
 // name)). Returns the module handle containing the symbol, or nullptr.
 // |exclude| is the address of the caller's own stub function to avoid
 // self-matches.
 inline void *dynlib_find_loaded(const char *symbol_name,
                                 void *exclude = nullptr) {
-  std::vector<HMODULE> modules;
-  if (!dynlib_enum_process_modules(&modules)) {
-    return nullptr;
-  }
-  for (HMODULE mod : modules) {
-    void *handle = dynlib_loaded_module_with_symbol(mod, symbol_name, exclude);
-    if (handle != nullptr) {
-      return handle;
-    }
-  }
-  return nullptr;
+  void *handle = nullptr;
+  dynlib_find_loaded_if(
+      symbol_name, exclude, [](void *) { return true; }, &handle);
+  return handle;
 }
 
 inline std::vector<std::pair<std::string, void *>>
@@ -307,7 +335,7 @@ dynlib_loaded_modules_with_symbol_prefix(const char *prefix,
   return matches;
 }
 
-inline void dynlib_release_loaded_probe_handle(void *, void *) {}
+inline void dynlib_release_loaded_probe_handle(void *) {}
 
 inline void
 dynlib_append_program_files_cuda_dirs(std::vector<std::string> *dirs);
@@ -353,6 +381,17 @@ inline std::string dynlib_exe_path() {
 #endif
 }
 
+inline void *dynlib_module_base_from_address(const void *address) {
+  if (address == nullptr) {
+    return nullptr;
+  }
+  Dl_info info;
+  if (dladdr(address, &info) != 0) {
+    return info.dli_fbase;
+  }
+  return nullptr;
+}
+
 inline std::string dynlib_module_path_from_address(const void *address) {
   Dl_info info;
   if (dladdr(address, &info) != 0 && info.dli_fname != nullptr) {
@@ -373,6 +412,31 @@ inline void *dynlib_sym(void *handle, const char *name) {
 }
 
 inline const char *dynlib_error() { return dlerror(); }
+
+// Search globally for a symbol already loaded by another library (e.g.
+// PyTorch) whose scope satisfies |validator|. Tries RTLD_DEFAULT first, then
+// RTLD_NEXT. Returns true on match (necessary because RTLD_DEFAULT is NULL on
+// glibc). Never closes pseudo-handles. |exclude| is the address of the caller's
+// own stub function to avoid self-matches.
+template <typename Validator>
+inline bool dynlib_find_loaded_if(const char *symbol_name, void *exclude,
+                                  Validator &&validator, void **out_handle) {
+  void *sym = dlsym(RTLD_DEFAULT, symbol_name);
+  if (sym != nullptr && sym != exclude && validator(RTLD_DEFAULT)) {
+    if (out_handle != nullptr) {
+      *out_handle = RTLD_DEFAULT;
+    }
+    return true;
+  }
+  sym = dlsym(RTLD_NEXT, symbol_name);
+  if (sym != nullptr && sym != exclude && validator(RTLD_NEXT)) {
+    if (out_handle != nullptr) {
+      *out_handle = RTLD_NEXT;
+    }
+    return true;
+  }
+  return false;
+}
 
 // Search globally for a symbol already loaded by another library (e.g.
 // PyTorch). Tries RTLD_DEFAULT first, then RTLD_NEXT. |exclude| is the address
@@ -450,14 +514,13 @@ dynlib_loaded_modules_with_symbol_prefix(const char *prefix,
 #endif
 }
 
-inline void dynlib_release_loaded_probe_handle(void *handle, void *selected) {
+inline void dynlib_release_loaded_probe_handle(void *handle) {
 #if defined(__linux__)
-  if (handle != nullptr && handle != selected) {
+  if (handle != nullptr) {
     dlclose(handle);
   }
 #else
   (void)handle;
-  (void)selected;
 #endif
 }
 
@@ -742,9 +805,12 @@ inline std::string dynlib_pattern_prefix(const char *filename_pattern) {
   return wildcard == std::string::npos ? pattern : pattern.substr(0, wildcard);
 }
 
-inline void *dynlib_find_loaded_by_basename_prefix(const char *library_prefix,
-                                                   const char *symbol_name,
-                                                   void *exclude = nullptr) {
+template <typename Validator>
+inline bool dynlib_find_loaded_by_basename_prefix_if(const char *library_prefix,
+                                                     const char *symbol_name,
+                                                     void *exclude,
+                                                     Validator &&validator,
+                                                     void **out_handle) {
   std::vector<std::pair<std::string, void *>> matches =
       dynlib_loaded_modules_with_symbol_prefix(library_prefix, symbol_name,
                                                exclude);
@@ -763,45 +829,91 @@ inline void *dynlib_find_loaded_by_basename_prefix(const char *library_prefix,
               return lhs.first > rhs.first;
 #endif
             });
-  if (matches.empty()) {
-    return dynlib_find_loaded(symbol_name, exclude);
-  }
 
-  void *selected = matches.front().second;
-  for (size_t i = 1; i < matches.size(); ++i) {
-    dynlib_release_loaded_probe_handle(matches[i].second, selected);
+  size_t selected_index = matches.size();
+  for (size_t i = 0; i < matches.size(); ++i) {
+    if (validator(matches[i].second)) {
+      selected_index = i;
+      break;
+    }
   }
-  return selected;
+  for (size_t i = 0; i < matches.size(); ++i) {
+    if (i != selected_index) {
+      dynlib_release_loaded_probe_handle(matches[i].second);
+    }
+  }
+  if (selected_index < matches.size()) {
+    if (out_handle != nullptr) {
+      *out_handle = matches[selected_index].second;
+    }
+    return true;
+  }
+  return false;
 }
 
-inline void *dynlib_open_first(const std::vector<std::string> &paths,
-                               const char *symbol_name = nullptr) {
+inline void *dynlib_find_loaded_by_basename_prefix(const char *library_prefix,
+                                                   const char *symbol_name,
+                                                   void *exclude = nullptr) {
+  void *selected = nullptr;
+  if (dynlib_find_loaded_by_basename_prefix_if(
+          library_prefix, symbol_name, exclude, [](void *) { return true; },
+          &selected)) {
+    return selected;
+  }
+  return dynlib_find_loaded(symbol_name, exclude);
+}
+
+template <typename Validator>
+inline bool dynlib_open_first_if(const std::vector<std::string> &paths,
+                                 const char *symbol_name, Validator &&validator,
+                                 void **out_handle) {
   for (const std::string &path : paths) {
     if (path.empty()) {
       continue;
     }
     void *handle = dynlib_open(path.c_str());
-    if (handle == nullptr || symbol_name == nullptr) {
-      if (handle != nullptr) {
-        return handle;
-      }
+    if (handle == nullptr) {
       continue;
     }
-    if (dynlib_sym(handle, symbol_name) != nullptr) {
-      return handle;
+    if ((symbol_name == nullptr ||
+         dynlib_sym(handle, symbol_name) != nullptr) &&
+        validator(handle)) {
+      if (out_handle != nullptr) {
+        *out_handle = handle;
+      }
+      return true;
     }
     dynlib_close(handle);
   }
-  return nullptr;
+  return false;
 }
 
-inline void *dynlib_open_matching(const char *filename_pattern,
-                                  const char *symbol_name = nullptr) {
+inline void *dynlib_open_first(const std::vector<std::string> &paths,
+                               const char *symbol_name = nullptr) {
+  void *handle = nullptr;
+  dynlib_open_first_if(
+      paths, symbol_name, [](void *) { return true; }, &handle);
+  return handle;
+}
+
+template <typename Validator>
+inline bool dynlib_open_matching_if(const char *filename_pattern,
+                                    const char *symbol_name,
+                                    Validator &&validator, void **out_handle) {
   std::vector<std::string> paths =
       dynlib_find_files_in_dirs(dynlib_cuda_search_dirs(), filename_pattern);
   std::string prefix = dynlib_pattern_prefix(filename_pattern);
   dynlib_sort_library_candidates(&paths, prefix.c_str());
-  return dynlib_open_first(paths, symbol_name);
+  return dynlib_open_first_if(paths, symbol_name,
+                              std::forward<Validator>(validator), out_handle);
+}
+
+inline void *dynlib_open_matching(const char *filename_pattern,
+                                  const char *symbol_name = nullptr) {
+  void *handle = nullptr;
+  dynlib_open_matching_if(
+      filename_pattern, symbol_name, [](void *) { return true; }, &handle);
+  return handle;
 }
 
 } // namespace tvm::tl::stubs
