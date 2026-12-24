@@ -32,6 +32,7 @@ from contextlib import nullcontext
 
 from tilelang.jit.kernel import JITKernel
 from tilelang.cache import cached
+from tilelang.env import CacheState
 from tilelang.utils.device import get_available_cpu_count
 from os import path, makedirs
 from logging import getLogger
@@ -48,7 +49,7 @@ _KP = ParamSpec("_KP")
 _T = TypeVar("_T")
 _Ret = TypeVar("_Ret")
 TargetLike = str | dict[str, object] | Target
-_CallFormKey = tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]]
+_CallFormKey = tuple[tuple[Any, ...], tuple[tuple[str, Any], ...], int]
 _CALL_FORM_CACHE_MISS = object()
 _DEBUG_COMPILE_LOCK = threading.RLock()
 
@@ -65,16 +66,11 @@ class _CallFormCache:
     def __len__(self) -> int:
         return len(self.entries)
 
-    def lookup(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Kernel | object, _CallFormKey | None]:
-        # Let dict.get() hash the call-form key once; on TypeError, validate
-        # hashability so unhashable arguments report the standard error while
-        # preserving TypeErrors raised by a hashable key's __eq__.
-        call_form_key = (args, tuple(kwargs.items())) if kwargs else (args, ())
-        try:
-            kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
-        except TypeError:
-            _make_jit_key(call_form_key)
-            raise
+    def lookup(self, args: tuple[Any, ...], kwargs: dict[str, Any], salt: int = 0) -> tuple[Kernel | object, _CallFormKey | None]:
+        # Hash and validate the call form even when the raw arguments are
+        # unhashable; unhashable values must report the standard TypeError.
+        call_form_key = _make_jit_key((args, tuple(kwargs.items()), salt))
+        kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
         if kernel is not _CALL_FORM_CACHE_MISS:
             return kernel, None
         return _CALL_FORM_CACHE_MISS, call_form_key
@@ -748,9 +744,15 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             self.mode = self._infer_jit_mode(*args, **kwargs)
             self.func.set_mode(self.mode)
 
+        # `without_kernel_cache()` opens a fresh scope. Salt the wrapper keys
+        # with its id so the first call inside the block compiles, while a plain
+        # disable_cache() (Metal, env var) leaves these in-process caches alone.
+        scope = CacheState.current_scope()
+        scope_salt = scope if scope is not None else 0
+
         call_form_key = None
         if self.is_lazy_mode() and self._can_use_call_form_cache(has_tune_params):
-            kernel, call_form_key = self._call_form_cache.lookup(args, kwargs)
+            kernel, call_form_key = self._call_form_cache.lookup(args, kwargs, scope_salt)
             if kernel is not _CALL_FORM_CACHE_MISS:
                 return kernel
 
@@ -760,10 +762,11 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             key, kernel_args = self.func.parse_args(*args, **kwargs)
             runtime_args = tuple(kernel_args.values())
 
-        kernel = self._kernel_cache.get(key)
+        kernel_key = (scope, key) if scope is not None else key
+        kernel = self._kernel_cache.get(kernel_key)
         if kernel is None:
             kernel = self.compile(*args, **kwargs)
-            self._kernel_cache[key] = kernel
+            self._kernel_cache[kernel_key] = kernel
 
         if call_form_key is not None and self.is_lazy_mode() and not runtime_args:
             self._call_form_cache.store(call_form_key, kernel)
