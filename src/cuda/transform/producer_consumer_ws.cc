@@ -37,6 +37,7 @@
 #include "backend/common/target_utils.h"
 #include "cuda/op/builtin.h"
 #include "cuda/op/copy.h"
+#include "cuda/transform/ptx_async_copy_injector.h"
 #include "layout/cute_layout.h"
 #include "multi_version_buffer_rewriter.h"
 #include "op/copy.h"
@@ -1195,14 +1196,28 @@ private:
     PrimExpr producer_extent = IntImm(DataType::Int(32), 128);
     common_prelude_rewrites_.clear();
 
+    bool enable_async_copy = tvm::transform::PassContext::Current()
+                                 ->GetConfig<Bool>(kEnableAsyncCopy, Bool(true))
+                                 .value();
     bool has_simt_producer = false;
+    bool has_async_simt_producer = false;
+    bool has_sync_simt_producer = false;
     bool has_cp_async_producer = false;
+    std::vector<bool> simt_may_use_cp_async(flat_stmts.size(), false);
     int num_producer_groups = 0;
-    for (auto k : kinds) {
+    for (size_t i = 0; i < kinds.size(); ++i) {
+      auto k = kinds[i];
       if (k == TileStmtKind::kTmaProducer)
         ++num_producer_groups;
-      if (k == TileStmtKind::kSimtProducer)
+      if (k == TileStmtKind::kSimtProducer) {
         has_simt_producer = true;
+        auto candidate =
+            AnalyzeAsyncCopyCandidates(flat_stmts[i], enable_async_copy);
+        simt_may_use_cp_async[i] = candidate.may_use_cp_async;
+        has_async_simt_producer |= candidate.may_use_cp_async;
+        has_sync_simt_producer |=
+            candidate.has_sync_shared_write || !candidate.may_use_cp_async;
+      }
       if (k == TileStmtKind::kCpAsyncProducer || k == TileStmtKind::kCpAsyncRaw)
         has_cp_async_producer = true;
     }
@@ -1450,13 +1465,13 @@ private:
     }
 
     // --- Compute arrive_counts (after producer_extent is finalized) ---
-    bool has_async_producer = has_simt_producer || has_cp_async_producer;
+    bool has_async_producer = has_async_simt_producer || has_cp_async_producer;
     bool has_producer_prefix =
         !outer_leading_bindings.empty() || !inner_leading_bindings.empty();
     for (const auto &prefix : producer_loop_prefix_stmts)
       has_producer_prefix |= !prefix.empty();
-    bool producer_is_single_warp = !has_async_producer &&
-                                   !has_producer_prefix &&
+    bool has_sync_producer = has_sync_simt_producer || has_producer_prefix;
+    bool producer_is_single_warp = !has_async_producer && !has_sync_producer &&
                                    !loop_body_condition.defined();
     PrimExpr fwd_arrive_count = producer_is_single_warp
                                     ? IntImm(DataType::Int(32), 1)
@@ -1507,11 +1522,15 @@ private:
     Array<Stmt> simt_producer_stmts;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (kinds[i] == TileStmtKind::kSimtProducer) {
-        // Annotate ForNodes with kParallelAsyncWithoutAsyncCommitWait so
-        // InjectPTXAsyncCopy (called from LowerTileOp) does not insert
-        // commit+wait — the WS pass will emit its own commit+barrier_noinc.
-        simt_producer_stmts.push_back(
-            SimtProducerAnnotator::Annotate(flat_stmts[i], target_));
+        if (simt_may_use_cp_async[i]) {
+          // Annotate ForNodes with kParallelAsyncWithoutAsyncCommitWait so
+          // InjectPTXAsyncCopy (called from LowerTileOp) does not insert
+          // commit+wait — the WS pass will emit its own commit+barrier arrival.
+          simt_producer_stmts.push_back(
+              SimtProducerAnnotator::Annotate(flat_stmts[i], target_));
+        } else {
+          simt_producer_stmts.push_back(flat_stmts[i]);
+        }
       } else if (kinds[i] == TileStmtKind::kCpAsyncProducer ||
                  kinds[i] == TileStmtKind::kCpAsyncRaw) {
         simt_producer_stmts.push_back(flat_stmts[i]);
@@ -1547,7 +1566,7 @@ private:
           }
           // Commit cp.async group right after issuing — the earlier the
           // commit, the more overlap with subsequent TMA loads.
-          if (has_simt_producer || has_cp_async_producer) {
+          if (has_async_producer) {
             producer_stmts.push_back(Evaluate(
                 Call(DataType::Handle(), builtin::ptx_commit_group(), {})));
           }
@@ -1599,20 +1618,22 @@ private:
       }
     }
     // Async-only producers already contribute one completion per thread.
-    // With a prefix, also publish any synchronous writes by a regular release.
+    // Synchronous producer writes (prefix copies or non-cp.async SIMT stores)
+    // require a regular CTA release arrival to order generic shared stores.
     if (!producer_is_single_warp) {
       for (int fwd_base = 0; fwd_base < num_fwd; fwd_base += num_stages) {
         PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + p_stage_expr;
         if (!has_async_producer) {
           // No async copy: each thread publishes its writes and arrives.
           producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
-        } else if (!has_producer_prefix) {
+        } else if (!has_sync_producer) {
           // Async copy only: completion consumes the thread's arrival credit.
           producer_stmts.push_back(Evaluate(
               Call(DataType::Handle(), tl::ptx_cp_async_barrier_noinc(),
                    {MakeBarrierRef(barrier_buf, fwd_id)})));
         } else {
-          // Async copy with prefix: reserve completion, then publish writes.
+          // Async copy + synchronous writes: reserve async completion, then
+          // publish generic shared writes via regular release arrival.
           producer_stmts.push_back(
               Evaluate(Call(DataType::Handle(), builtin::ptx_cp_async_barrier(),
                             {MakeBarrierRef(barrier_buf, fwd_id)})));

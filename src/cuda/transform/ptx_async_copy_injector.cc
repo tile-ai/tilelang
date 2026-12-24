@@ -19,6 +19,7 @@
 
 #include "cuda/op/builtin.h"
 #include "cuda/transform/ptx_async_copy_injector.h"
+#include "cuda/transform/shared_memory_proxy_utils.h"
 #include "op/utils.h"
 #include "tir/ir/buffer_common.h"
 
@@ -34,6 +35,16 @@ public:
       : async_without_async_commit_wait_(async_without_async_commit_wait) {}
 
   bool InjectedPTXAsyncCopy() const { return injected_ptx_async_copy_; }
+
+  static const BufferLoadNode *MatchZeroFillGlobalLoad(const PrimExpr &value,
+                                                       DataType store_dtype) {
+    const BufferLoadNode *load = MatchZeroFillBufferLoad(value, nullptr);
+    if (load == nullptr || !IsGlobalBuffer(load->buffer) ||
+        load->buffer->dtype != store_dtype) {
+      return nullptr;
+    }
+    return load;
+  }
 
   Stmt Finalize(Stmt body) {
     if (!pending_sync_copies_ || UseExplicitAsyncSemantics()) {
@@ -313,10 +324,12 @@ private:
       return nullptr;
     }
 
-    *predicate =
-        predicate->defined()
-            ? Optional<PrimExpr>(And(call->args[0], predicate->value()))
-            : Optional<PrimExpr>(call->args[0]);
+    if (predicate != nullptr) {
+      *predicate =
+          predicate->defined()
+              ? Optional<PrimExpr>(And(call->args[0], predicate->value()))
+              : Optional<PrimExpr>(call->args[0]);
+    }
     return load;
   }
 
@@ -669,6 +682,32 @@ InjectPTXAsyncCopy(const Stmt &body, bool async_without_async_commit_wait) {
   PTXAsyncCopyInjector injector(async_without_async_commit_wait);
   Stmt injected = injector(body);
   return {injector.Finalize(injected), injector.InjectedPTXAsyncCopy()};
+}
+
+AsyncCopyCandidateSummary AnalyzeAsyncCopyCandidates(const Stmt &stmt,
+                                                     bool enable_async_copy) {
+  AsyncCopyCandidateSummary summary;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (const auto *store = node.as<BufferStoreNode>()) {
+      if (!IsSharedDataStorageScope(GetPtrStorageScope(store->buffer->data))) {
+        return;
+      }
+      if (enable_async_copy &&
+          PTXAsyncCopyInjector::MatchZeroFillGlobalLoad(
+              store->value, store->buffer->dtype) != nullptr) {
+        summary.may_use_cp_async = true;
+      } else {
+        summary.has_sync_shared_write = true;
+      }
+    } else if (const auto *call = node.as<CallNode>()) {
+      if (IsPtxCpAsyncCall(call)) {
+        summary.may_use_cp_async = true;
+      } else if (CallMayWriteGenericShared(call)) {
+        summary.has_sync_shared_write = true;
+      }
+    }
+  });
+  return summary;
 }
 
 } // namespace tl
