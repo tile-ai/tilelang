@@ -2466,6 +2466,9 @@ private:
       ICHECK(rewritten_loop.defined())
           << "ProducerConsumerWS: failed to replace pipeline loop child";
       bool across_control_flow = crossed_control_flow_;
+      if (last_prelude_barrier_idx >= 0) {
+        crossed_control_flow_ = true;
+      }
 
       // Keep standalone full-CTA/grid barriers (e.g. T.sync_grid()) unguarded
       // so every warp in the CTA participates uniformly. Decline WS when a
@@ -2970,17 +2973,10 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
           auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
           const auto *for_node = stmt.as<tirx::ForNode>();
           ICHECK(for_node);
-          static constexpr const char *kPipelineAnnos[] = {
-              "num_stages", "tl_pipeline_order", "tl_pipeline_stage",
-              "software_pipeline_order", "software_pipeline_stage"};
-          bool has_any = false;
-          for (const char *key : kPipelineAnnos) {
-            if (for_node->annotations.count(key)) {
-              has_any = true;
-              break;
-            }
-          }
-          if (has_any) {
+          if (for_node->annotations.count("num_stages")) {
+            static constexpr const char *kPipelineAnnos[] = {
+                "num_stages", "tl_pipeline_order", "tl_pipeline_stage",
+                "software_pipeline_order", "software_pipeline_stage"};
             tirx::For new_for = Downcast<tirx::For>(stmt);
             auto *n = new_for.CopyOnWrite();
             for (const char *key : kPipelineAnnos) {
