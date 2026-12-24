@@ -1,5 +1,6 @@
 #include "codegen_ascend.h"
 #include "ascend/op/nd2nz.h"
+#include "ascend/replicated_args.h"
 
 #include <algorithm>
 #include <cmath>
@@ -557,7 +558,8 @@ void CodeGenTileLangAscend::PrintType(DataType t, std::ostream &os) {
   LOG(FATAL) << "Cannot convert scalar type " << t << " to Ascend type";
 }
 
-void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
+void CodeGenTileLangAscend::AddFunction(const PrimFunc &f,
+                                        bool replicate_args) {
   ICHECK(IsOutsideVF())
       << "Ascend VF mode leaked across PrimFunc code generation";
   this->InitFuncState(f);
@@ -697,6 +699,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
                            "global_symbol attribute";
   current_function_name_ = global_symbol.value();
   bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
+  std::vector<std::string> abi_names;
 
   this->PrintFuncPrefix(stream);
   CodeGenC::PrintType(f->ret_type, stream);
@@ -712,6 +715,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     if (v.dtype().is_handle()) {
       if (auto *ptr = v->type_annotation.as<PointerTypeNode>()) {
         if (ptr->storage_scope == "grid_constant") {
+          ICHECK(!replicate_args)
+              << "Grid constants cannot use the replicated ACL argument layout";
           stream << "__grid_constant__ const ";
           CodeGenC::PrintType(ptr->element_type, stream);
           stream << ' ' << vid;
@@ -737,10 +742,46 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     } else {
       CodeGenC::PrintType(GetType(v), stream);
     }
+    if (replicate_args) {
+      vid = name_supply_->FreshName("tl_abi_arg");
+      abi_names.push_back(vid);
+    }
     stream << ' ' << vid;
   }
   stream << ") {\n";
   this->PreFunctionBody(f);
+  if (replicate_args && !f->params.empty()) {
+    // Keep the typed entry signature for ACL metadata. Load the same fields
+    // from a block-selected copy instead of using the original formals.
+    const std::string layout = name_supply_->FreshName("tl_arg_layout");
+    const std::string copy = name_supply_->FreshName("tl_arg_copy");
+    const std::string args = name_supply_->FreshName("tl_args");
+    stream << "  struct " << layout << " {\n";
+    for (size_t i = 0; i < f->params.size(); ++i) {
+      // ACL host-argument packing aligns small scalars on 4-byte boundaries.
+      const auto dtype = f->params[i].dtype();
+      stream << "    ";
+      if (!dtype.is_handle() && dtype.bits() < 32) {
+        stream << "alignas(4) ";
+      }
+      stream << "decltype(" << abi_names[i] << ") p" << i << ";\n";
+    }
+    stream << "  };\n"
+           << "  static_assert(sizeof(" << layout
+           << ") <= " << tl::ascend_abi::kSlotBytes << ");\n"
+           << "  uint32_t " << copy << " = asc_get_block_idx();\n"
+           << "  if ASC_IS_AIV { " << copy << " = " << copy
+           << " * 2u + asc_get_sub_block_id(); }\n"
+           << "  const auto &" << args << " = *reinterpret_cast<const "
+           << layout << " *>(static_cast<uintptr_t>(get_para_base()) + ("
+           << copy << " & " << (tl::ascend_abi::kArgCopies - 1) << "u) * "
+           << tl::ascend_abi::kSlotBytes << "u);\n";
+    for (size_t i = 0; i < f->params.size(); ++i) {
+      stream << "  decltype(" << abi_names[i] << ") const "
+             << GetVarID(f->params[i].get()) << " = " << args << ".p" << i
+             << ";\n";
+    }
+  }
   int func_scope = this->BeginScope();
   this->PrintStmt(f->body);
   this->EndScope(func_scope);

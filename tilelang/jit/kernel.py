@@ -124,6 +124,11 @@ class JITKernel(Generic[_P, _T]):
 
             validate_host_mapped_params(func, self.target, self.execution_backend, out_idx)
 
+        if self.pass_configs.get(PassConfigKey.TL_ENABLE_ASCEND_REPLICATE_ARGS, False) and (
+            self.backend.name != "ascend" or self.execution_backend != "tvm_ffi"
+        ):
+            raise ValueError("tl.enable_ascend_replicate_args requires target='ascend' and execution_backend='tvm_ffi'")
+
         if self.execution_backend == "cython":
             from tilelang.contrib.cc import get_cplus_compiler
 
