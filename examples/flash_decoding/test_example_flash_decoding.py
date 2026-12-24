@@ -51,7 +51,11 @@ def test_example_gqa_decode_varlen_logits_sink_short_and_large_sink():
     q = torch.randn(batch_size, q_heads, head_size, device="cuda", dtype=torch.float16)
     k_var = torch.randn(total_k, kv_heads, head_size, device="cuda", dtype=torch.float16)
     v_var = torch.randn(total_k, kv_heads, head_size, device="cuda", dtype=torch.float16)
-    k_var[:10] *= 5.0
+    # Create an early-to-late raw-logit gap > 1200 so non-monotonic scores_max
+    # would overflow exp2((m_prev - m_cur) * scale) in fp32 without the running-max fix.
+    q[0] = 4.0
+    k_var[0] = 4.0  # raw dot = 128 * 16 = 2048 in block 0
+    k_var[block_size:200] = 0.0  # raw dot = 0 in block 1 (gap = 2048)
 
     ker = example_gqa_decode_varlen_logits.flashattn(batch_size, q_heads, kv_heads, max_k_seqlen, total_k, head_size, True)
     k_pad = torch.zeros(2, kv_heads, 200, head_size, device="cuda", dtype=torch.float16)
