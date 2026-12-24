@@ -165,7 +165,7 @@ private:
     PrimExpr extent = this->VisitExpr(op->extent);
     bool is_unit_loop = is_one(extent) &&
                         IsEffectivelyEmptyAnnotation(op->annotations) &&
-                        !ContainsLoopBreak(op->body);
+                        !ContainsLoopExit(op->body);
     if (is_unit_loop) {
       // handling unit loop
       unit_loop_vars_[op->loop_var] = min;
@@ -214,15 +214,17 @@ private:
     return false;
   }
 
-  // Whether `stmt` contains a `tl.loop_break` call. Used to prevent unit-loop
-  // flattening from orphaning a `break;`.
-  static bool ContainsLoopBreak(const Stmt &stmt) {
+  // Whether `stmt` contains a `break` or `continue`. Used to prevent unit-loop
+  // flattening from orphaning it or retargeting it to the enclosing loop.
+  static bool ContainsLoopExit(const Stmt &stmt) {
     bool found = false;
     PostOrderVisit(stmt, [&found](const ObjectRef &node) {
       if (found)
         return;
       if (const auto *call = node.as<CallNode>()) {
-        if (call->op.same_as(tl::loop_break())) {
+        if (call->op.same_as(tl::loop_break()) ||
+            call->op.same_as(builtin::break_loop()) ||
+            call->op.same_as(builtin::continue_loop())) {
           found = true;
         }
       }
