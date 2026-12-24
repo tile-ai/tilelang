@@ -194,11 +194,6 @@ class KernelCache:
         return cls._instance
 
     @staticmethod
-    def _makedirs_shared(path: str, mode: int | None) -> None:
-        """Create ``path`` and missing parents, chmodding only newly created dirs."""
-        makedirs_shared(path, mode)
-
-    @staticmethod
     def _create_dirs():
         write_root = env.get_cache_write_dir()
         os.makedirs(write_root, exist_ok=True)
@@ -208,7 +203,7 @@ class KernelCache:
             KernelCache._get_write_cache_root(),
             KernelCache._get_staging_root(),
         ):
-            KernelCache._makedirs_shared(subdir, shared_dir_mode)
+            makedirs_shared(subdir, shared_dir_mode)
 
         staging_root = KernelCache._get_staging_root()
         with KernelCache._staging_cleanup_lock:
@@ -228,11 +223,6 @@ class KernelCache:
     @staticmethod
     def _get_staging_root() -> str:
         return os.path.join(KernelCache._get_namespace_root(env.get_cache_write_dir()), KernelCache.staging_root_dir)
-
-    @staticmethod
-    def _legalize_staged_entry(staging_path: str) -> None:
-        """Make a staged entry group/other readable before it is published."""
-        legalize_staged_entry(staging_path)
 
     @staticmethod
     def _cleanup_stale_staging_dirs(max_age_seconds: int = 3600):
@@ -741,7 +731,7 @@ class KernelCache:
 
             # Shared caches: give the staged entry group-readable permissions
             # before it is published via rename.
-            KernelCache._legalize_staged_entry(staging_path)
+            legalize_staged_entry(staging_path)
 
             # Durability barrier: a node or filesystem-client crash may otherwise
             # persist the rename below before the staged file data, publishing a

@@ -24,6 +24,7 @@ from tilelang.autotuner.param import (
 from tilelang.cache.ascend_binary_cache import AscendBinaryCache, PTOBinaryCache
 from tilelang.cache.cuda_binary_cache import CUDABinaryCache
 from tilelang.cache.kernel_cache import KernelCache
+from tilelang.cache.permissions import legalize_staged_entry
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.cutedsl.adapter import CuTeDSLKernelAdapter
 from tilelang.language.eager.utils import disk_compile
@@ -147,7 +148,7 @@ def test_shared_root_publishes_group_accessible_entry(cache_root, tmp_path, monk
     with _umask(0o077):
         exec_file.write_bytes(b"fake-exec")
         exec_file.chmod(0o700)
-        KernelCache._legalize_staged_entry(str(staged_exec))
+        legalize_staged_entry(str(staged_exec))
     assert _mode(exec_file) == 0o755
 
 
