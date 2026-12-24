@@ -396,6 +396,7 @@ def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
         pytest.param("sm_75", 128, (64, 96), 64, None, id="skipped_warp"),
         pytest.param("sm_75", 192, (0, 0), 128, None, id="missing_middle_group"),
         pytest.param("sm_75", 128, (0, 0), 64, "tl::AllReduce<tl::SumOp, 64, 1, 0>::run", id="full_block"),
+        pytest.param("sm_80", 128, (64, 96), 64, None, id="named_barrier_skipped_warp"),
         pytest.param("sm_80", 128, (0, 0), 0, "tl::NamedBarrier<64>", id="named_barrier"),
     ],
 )

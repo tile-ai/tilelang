@@ -746,15 +746,17 @@ template <typename Impl> struct ReduceLowerer {
     if (!has_cross_warp_step) {
       return true;
     }
+    // An enclosing branch can skip warps inside the layout's thread range.
+    // Even a named barrier needs every thread in its range to reach it.
+    if (!layout_args.full_block) {
+      return false;
+    }
     if (TargetSupportsNamedBarrier(target)) {
       return reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
                                                     target);
     }
     // __syncthreads() needs the whole CTA. Only the scalar collective
     // is additionally guarded by PartitionLoop's inverse layout.
-    if (!layout_args.full_block) {
-      return false;
-    }
     if (op.batch > 1) {
       return true;
     }
