@@ -67,59 +67,28 @@ std::string CurrentNvrtcLibraryName() {
 }
 #endif
 
-void *TryLoadLibNvrtc() {
-  void *handle = nullptr;
-#if defined(_WIN32) && !defined(__CYGWIN__)
-  handle = tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix(
-      "nvrtc64_", "nvrtcVersion", reinterpret_cast<void *>(&nvrtcVersion));
-  if (handle != nullptr) {
-    return handle;
-  }
+// Internal-linkage anchor used to identify this stub's own loaded module
+// without taking addresses of GOT-interposable extern "C" symbols.
+const int kStubModuleAnchor = 0;
 
-  handle = tvm::tl::stubs::dynlib_open_first({CurrentNvrtcLibraryName()},
-                                             "nvrtcVersion");
-  if (handle != nullptr) {
-    return handle;
+bool IsSelfSymbol(const void *sym) {
+  if (sym == nullptr) {
+    return false;
   }
-
-  handle =
-      tvm::tl::stubs::dynlib_open_matching("nvrtc64_*.dll", "nvrtcVersion");
-  if (handle != nullptr) {
-    return handle;
+  static void *self_base =
+      tvm::tl::stubs::dynlib_module_base_from_address(&kStubModuleAnchor);
+  if (self_base == nullptr) {
+    return false;
   }
-#else
-  handle = tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix(
-      "libnvrtc.so", "nvrtcVersion", reinterpret_cast<void *>(&nvrtcVersion));
-  if (handle != nullptr) {
-    return handle;
-  }
-#endif
-
-  // Check if symbols are already available (e.g. loaded by PyTorch).
-  handle = tvm::tl::stubs::dynlib_find_loaded(
-      "nvrtcVersion", reinterpret_cast<void *>(&nvrtcVersion));
-  if (handle != nullptr) {
-    return handle;
-  }
-
-#if !defined(_WIN32) || defined(__CYGWIN__)
-  handle = tvm::tl::stubs::dynlib_open_first(
-      {CurrentNvrtcLibraryName(), "libnvrtc.so"}, "nvrtcVersion");
-  if (handle != nullptr) {
-    return handle;
-  }
-
-  handle = tvm::tl::stubs::dynlib_open_matching("libnvrtc.so*", "nvrtcVersion");
-  if (handle != nullptr) {
-    return handle;
-  }
-#endif
-
-  return nullptr;
+  return tvm::tl::stubs::dynlib_module_base_from_address(sym) == self_base;
 }
 
 template <typename T> T GetSymbol(void *handle, const char *name) {
-  return reinterpret_cast<T>(tvm::tl::stubs::dynlib_sym(handle, name));
+  void *sym = tvm::tl::stubs::dynlib_sym(handle, name);
+  if (IsSelfSymbol(sym)) {
+    return nullptr;
+  }
+  return reinterpret_cast<T>(sym);
 }
 
 struct NVRTCAPI {
@@ -134,15 +103,12 @@ struct NVRTCAPI {
   decltype(&::nvrtcGetProgramLog) nvrtcGetProgramLog_{nullptr};
 };
 
-NVRTCAPI CreateNVRTCAPI(void *handle) {
+bool TryPopulateNVRTCAPI(void *handle, NVRTCAPI *out_api) {
   NVRTCAPI api{};
-  if (handle == nullptr) {
-    return api;
-  }
 #define LOOKUP_REQUIRED(name)                                                  \
   api.name##_ = GetSymbol<decltype(api.name##_)>(handle, #name);               \
   if (api.name##_ == nullptr) {                                                \
-    return NVRTCAPI{};                                                         \
+    return false;                                                              \
   }
 
   LOOKUP_REQUIRED(nvrtcGetErrorString)
@@ -157,7 +123,57 @@ NVRTCAPI CreateNVRTCAPI(void *handle) {
 
 #undef LOOKUP_REQUIRED
 
-  return api;
+  *out_api = api;
+  return true;
+}
+
+bool TryLoadNVRTCAPI(void **out_handle, NVRTCAPI *out_api) {
+  auto validate = [out_api](void *candidate) {
+    return TryPopulateNVRTCAPI(candidate, out_api);
+  };
+
+#if defined(_WIN32) && !defined(__CYGWIN__)
+  if (tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix_if(
+          "nvrtc64_", "nvrtcVersion", nullptr, validate, out_handle)) {
+    return true;
+  }
+
+  if (tvm::tl::stubs::dynlib_open_first_if(
+          {CurrentNvrtcLibraryName()}, "nvrtcVersion", validate, out_handle)) {
+    return true;
+  }
+
+  if (tvm::tl::stubs::dynlib_open_matching_if("nvrtc64_*.dll", "nvrtcVersion",
+                                              validate, out_handle)) {
+    return true;
+  }
+#else
+  if (tvm::tl::stubs::dynlib_find_loaded_by_basename_prefix_if(
+          "libnvrtc.so", "nvrtcVersion", nullptr, validate, out_handle)) {
+    return true;
+  }
+#endif
+
+  // Check if symbols are already available (e.g. loaded by PyTorch).
+  if (tvm::tl::stubs::dynlib_find_loaded_if("nvrtcVersion", nullptr, validate,
+                                            out_handle)) {
+    return true;
+  }
+
+#if !defined(_WIN32) || defined(__CYGWIN__)
+  if (tvm::tl::stubs::dynlib_open_first_if(
+          {CurrentNvrtcLibraryName(), "libnvrtc.so"}, "nvrtcVersion", validate,
+          out_handle)) {
+    return true;
+  }
+
+  if (tvm::tl::stubs::dynlib_open_matching_if("libnvrtc.so*", "nvrtcVersion",
+                                              validate, out_handle)) {
+    return true;
+  }
+#endif
+
+  return false;
 }
 
 struct NVRTCState {
@@ -168,7 +184,9 @@ struct NVRTCState {
 };
 
 const NVRTCAPI *GetNVRTCAPI() {
-  static NVRTCState state;
+  // Intentionally leaked process-lifetime singleton so static destructors
+  // calling into the stub during process exit never lock a destroyed mutex.
+  static auto &state = *new NVRTCState();
   if (state.loaded.load(std::memory_order_acquire)) {
     return &state.api;
   }
@@ -176,15 +194,13 @@ const NVRTCAPI *GetNVRTCAPI() {
   // Retry loading until libnvrtc is resolved so an early probe before a
   // framework loads NVRTC does not permanently poison the stub.
   if (!state.loaded.load(std::memory_order_relaxed)) {
-    void *handle = TryLoadLibNvrtc();
-    if (handle != nullptr) {
-      NVRTCAPI api = CreateNVRTCAPI(handle);
-      if (api.nvrtcVersion_ != nullptr) {
-        state.handle = handle;
-        state.api = api;
-        state.loaded.store(true, std::memory_order_release);
-        return &state.api;
-      }
+    void *handle = nullptr;
+    NVRTCAPI api{};
+    if (TryLoadNVRTCAPI(&handle, &api)) {
+      state.handle = handle;
+      state.api = api;
+      state.loaded.store(true, std::memory_order_release);
+      return &state.api;
     }
     static const NVRTCAPI kEmptyApi{};
     return &kEmptyApi;
