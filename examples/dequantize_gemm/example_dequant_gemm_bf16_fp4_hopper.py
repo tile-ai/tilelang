@@ -251,7 +251,7 @@ def matmul(
             e_bf16 = e_f4 + tirx.const(126, T.uint16)
             # Scale is the exponential part, within the representation of uint8
             # To handle the overflow, we use the max function to limit the exponential part to 8 bits
-            e_bf16 = T.min(e_bf16 + scale, tirx.const((1 << 8) - 1, T.uint16))
+            e_bf16 = T.min(e_bf16 + T.cast(scale, T.uint16), tirx.const((1 << 8) - 1, T.uint16))
             e_bf16 = tirx.Select(is_zero, zero_u16, e_bf16)
             m_f4 = tirx.Select(e_f4 == zero_u16, zero_u16, f4 & tirx.const(1, T.uint16))
             val_bf16 = tirx.reinterpret(
