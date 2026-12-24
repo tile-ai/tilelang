@@ -429,3 +429,11 @@ def test_manual_scalar_buffers_keep_logical_dependencies():
     # storage retains its logical WAW and reuse dependencies.
     with pytest.raises(RuntimeError, match="Manual schedule constraints are infeasible"):
         transform.AutoSchedule()(before)
+
+
+def test_schedulers_report_missing_z3(monkeypatch):
+    monkeypatch.setattr(z3_scheduler, "Z3_AVAILABLE", False)
+    with pytest.raises(ImportError, match="z3-solver package is required"):
+        z3_scheduler.z3_schedule_python([1], [1], [1], [], [])
+    with pytest.raises(ImportError, match="z3-solver package is required"):
+        z3_scheduler.z3_schedule_loop_python(1, [1], [1], [1], [], [], [], [], [], [])
