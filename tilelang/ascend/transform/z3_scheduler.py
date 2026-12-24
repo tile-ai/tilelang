@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import tvm_ffi
 import json
+import logging
 import time
 from itertools import count
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Try to import z3, but handle missing installation gracefully
 try:
@@ -600,7 +603,7 @@ def z3_schedule_loop_python(
         buffer_versions = [1] * len(buffer_sizes)
     else:
         if verbose:
-            print(f"[Python Z3 Loop] Minimal feasible II = {best_ii}")
+            print(f"[Python Z3 Loop] {'Best II found' if undecided_iis else 'Minimal feasible II'} = {best_ii}")
 
         # Extract start times from best model. Normalize by the smallest k so the
         # earliest iteration starts at 0.
@@ -629,12 +632,17 @@ def z3_schedule_loop_python(
                 buffer_var = best_model.eval(best_buffer_vars[i]).as_long()
                 buffer_versions.append(buffer_var)
 
+    # The search only moves up from an undecided II, so a smaller one may be feasible.
+    if undecided_iis:
+        logger.warning(f"Z3 loop scheduling: II = {best_ii} may not be minimal; solver returned unknown for II {undecided_iis}")
+
     # Sort tasks by start time (and by index as tie-breaker)
     task_indices = list(range(n))
     task_indices.sort(key=lambda idx: (start_times[idx], idx))
 
+    ii_label = "Best II found" if undecided_iis else "Minimal II"
     if verbose:
-        print(f"[Python Z3 Loop] Scheduling completed. Minimal II = {best_ii}.")
+        print(f"[Python Z3 Loop] Scheduling completed. {ii_label} = {best_ii}.")
     for i in range(n):
         idx = task_indices[i]
         if verbose:
@@ -775,7 +783,7 @@ def z3_schedule_loop_python(
                 ax.set_ylim(-1, n)
                 ax.set_xlabel("Time (cycles)")
                 ax.set_ylabel("Task Index")
-                ax.set_title(f"Z3 Schedule Timeline (Minimal II={best_ii})")
+                ax.set_title(f"Z3 Schedule Timeline ({ii_label}={best_ii})")
                 ax.grid(True, alpha=0.3)
 
                 # Add legend for resource types and phases (outside the plot)

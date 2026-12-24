@@ -1,6 +1,7 @@
 """Schedule units contracts."""
 
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 import tilelang.ascend.transform as ascend_transform
@@ -304,3 +305,27 @@ def test_z3_unknown_is_not_reported_as_infeasible(monkeypatch, mode, decided):
         message = "solver returned unknown .*canceled.*may still be feasible"
     with pytest.raises(RuntimeError, match=message):
         solve(*args)
+
+
+@pytest.mark.parametrize("undecided", ["first", "all"])
+def test_auto_loop_warns_when_unknown_leaves_the_ii_unproven(monkeypatch, undecided):
+    z3 = z3_scheduler.z3
+    warn = Mock()
+    monkeypatch.setattr(z3_scheduler.logger, "warning", warn)
+    args = (2, [4, 4], [1, 1], [1, 2], [(0, 1, 0, 4)], [], [], [], [], [])
+    minimal = z3_scheduler.z3_schedule_loop_python(*args)[2]
+    warn.assert_not_called()
+
+    check, calls = z3.Solver.check, []
+
+    def limited_check(self):
+        calls.append(self)
+        return z3.unknown if undecided == "all" or len(calls) == 1 else check(self)
+
+    monkeypatch.setattr(z3.Solver, "check", limited_check)
+    monkeypatch.setattr(z3.Solver, "reason_unknown", lambda self: "canceled")
+    ii = z3_scheduler.z3_schedule_loop_python(*args)[2]
+    assert ii > minimal
+    warn.assert_called_once()
+    assert f"II = {ii} may not be minimal" in warn.call_args.args[0]
+    assert "canceled" in warn.call_args.args[0]
