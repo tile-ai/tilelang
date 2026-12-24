@@ -187,6 +187,33 @@ def test_fp4_vector_access_with_unaligned_groups():
         tilelang.compile(store, target=_hip_target())
 
 
+@tilelang.testing.requires_gfx950
+@pytest.mark.parametrize("with_assume", [True, False])
+def test_fp4_vector_copy_with_dynamic_k(with_assume):
+    """A dynamic-K FP4 copy, rows K apart. With T.assume(K % 128 == 0) the
+    copy runs as 32-lane vectors: the codegen proves their alignment from the
+    assume (a fresh analyzer cannot, and rejected the store). Without it the
+    vectorizer only knows K is even and copies byte-wide. Both copy exactly."""
+    K = T.dynamic("K")
+
+    @T.prim_func
+    def copy(A: T.Tensor((64, K), T.float4_e2m1fn), B: T.Tensor((64, K), T.float4_e2m1fn)):
+        if with_assume:
+            T.assume(K % 128 == 0)
+        with T.Kernel(T.ceildiv(K, 128), threads=64) as bx:
+            s = T.alloc_shared((64, 128), T.float4_e2m1fn)
+            T.copy(A[0, bx * 128], s)
+            T.copy(s, B[0, bx * 128])
+
+    kernel = tilelang.compile(copy, target=_hip_target())
+    assert ("fp4_e2_32_t" in kernel.get_kernel_source()) is with_assume
+    k = 512
+    a = torch.randint(0, 256, (64, k // 2), dtype=torch.uint8, device="cuda")
+    b = torch.zeros_like(a)
+    kernel(a.view(torch.float4_e2m1fn_x2), b.view(torch.float4_e2m1fn_x2))
+    torch.testing.assert_close(b, a, rtol=0, atol=0)
+
+
 # ---------------------------------------------------------------------------
 # Test 2: FP4 -> float16 vectorized cast
 # ---------------------------------------------------------------------------

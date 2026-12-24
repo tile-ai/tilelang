@@ -43,6 +43,21 @@ TVM_DLL const Op &ds_read_tr8_b64();
 TVM_DLL const Op &tvm_mfma();
 
 /*!
+ * \brief tvm intrinsic for gfx950 scaled AMD matrix-core instructions.
+ *
+ * void tvm_mfma_scale(StringImm shape, StringImm A_layout,
+ *                     StringImm B_layout, StringImm A_dtype,
+ *                     StringImm B_dtype, StringImm C_dtype,
+ *                     IntImm A_format, IntImm B_format,
+ *                     Var multiplicand_a, Expr a_index,
+ *                     Var multiplicand_b, Expr b_index,
+ *                     Var accumulator, Expr c_index,
+ *                     IntImm A_scale_selector, Expr A_scale,
+ *                     IntImm B_scale_selector, Expr B_scale);
+ */
+TVM_DLL const Op &tvm_mfma_scale();
+
+/*!
  * \brief tvm intrinsic for storing the result of AMD MFMA into a destination
  * pointer.
  *
