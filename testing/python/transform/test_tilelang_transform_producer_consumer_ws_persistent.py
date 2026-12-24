@@ -1345,6 +1345,17 @@ def _make_unsafe_collective_case(case: str):
                     T.copy(B[0, k * 32], B_s)
                     T.gemm(A_s, B_s, C_l, transpose_B=True)
                 T.copy(C_l, Out[0, 0])
+            if case == "preloop_thread_bind_before_barrier":
+                snap = T.bind(T.cast(A[0, T.get_thread_binding()], T.float32))
+                T.sync_threads()
+                T.clear(C_l)
+                for k in T.Pipelined(4, num_stages=2):
+                    T.copy(A[0, k * 32], A_s)
+                    T.copy(B[0, k * 32], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                    for i, j in T.Parallel(64, 64):
+                        C_l[i, j] += snap
+                T.copy(C_l, Out[0, 0])
             if case == "in_loop_sync_grid":
                 T.clear(C_l)
                 for k in T.Pipelined(4, num_stages=2):
@@ -1398,6 +1409,7 @@ def _make_unsafe_collective_case(case: str):
     [
         "nested_postloop_sync_grid",
         "compound_preloop_sync_grid",
+        "preloop_thread_bind_before_barrier",
         "in_loop_sync_grid",
         "postloop_continue",
         "preloop_continue",
@@ -1414,6 +1426,48 @@ def test_ws_declines_unsafe_collectives_and_strips_pipeline_annos(case):
     info = _analyze_ws_ir(_apply_ws_pass(_make_unsafe_collective_case(case))["main"])
     assert not info["ws_applied"]
     assert not info["pipeline_annos"]
+
+
+@tilelang.testing.requires_cuda
+def test_ws_fallback_preserves_unrelated_explicit_pipeline_schedule():
+    """Declined WS fallback strips ``num_stages`` loops without dropping unrelated explicit schedules."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((64, 128), T.float16),
+        B: T.Tensor((64, 128), T.float16),
+        Partial: T.Tensor((2, 64, 64), T.float32),
+        Out: T.Tensor((64, 64), T.float32),
+        do_sync: T.int32,
+    ):
+        with T.Kernel(2, threads=128) as (block_id,):
+            A_s = T.alloc_shared((64, 32), T.float16)
+            B_s = T.alloc_shared((64, 32), T.float16)
+            C_l = T.alloc_fragment((64, 64), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(4, num_stages=2, order=[0, 1, 2], stage=[0, 0, 1]):
+                T.copy(A[0, k * 32], A_s)
+                T.copy(B[0, k * 32], B_s)
+                T.gemm(A_s, B_s, C_l, transpose_B=True)
+            if do_sync > 0:
+                T.copy(C_l, Partial[block_id, 0, 0])
+                T.sync_grid()
+                if block_id == 0:
+                    for s in T.serial(2, annotations={"tl_pipeline_order": [0], "tl_pipeline_stage": [0]}):
+                        for i, j in T.Parallel(64, 64):
+                            Out[i, j] = Partial[s, i, j]
+
+    res = _apply_ws_pass(main)["main"]
+    assert not bool(res.attrs.get("tl_tiled_ws_applied", 0))
+    loop_annos = {}
+
+    def _collect(node):
+        if isinstance(node, tvm.tirx.For):
+            loop_annos[node.loop_var.name] = set(node.annotations.keys())
+
+    tvm.tirx.stmt_functor.post_order_visit(res.body, _collect)
+    assert not (loop_annos["k"] & _PIPELINE_ANNO_KEYS), loop_annos
+    assert {"tl_pipeline_order", "tl_pipeline_stage"}.issubset(loop_annos["s"]), loop_annos
 
 
 @tilelang.testing.requires_cuda

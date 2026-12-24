@@ -1134,6 +1134,40 @@ IsStandaloneCollectiveBarrierStmt(const Stmt &stmt, const Var &thread_var,
          access.def_vars.empty();
 }
 
+static bool IsUnsafeBarrierFencedBindExpr(const PrimExpr &expr,
+                                          const Var &thread_var) {
+  bool unsafe = false;
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    if (unsafe) {
+      return;
+    }
+    if (const auto *v = node.as<VarNode>()) {
+      if (ffi::GetRef<Var>(v).same_as(thread_var)) {
+        unsafe = true;
+      }
+      return;
+    }
+    if (const auto *ld = node.as<BufferLoadNode>()) {
+      if (IsFragmentBuffer(ld->buffer) || IsLocalBuffer(ld->buffer, true)) {
+        unsafe = true;
+      }
+      return;
+    }
+    if (const auto *call = node.as<CallNode>()) {
+      if (!(call->op.same_as(builtin::if_then_else()) ||
+            call->op.same_as(builtin::shift_left()) ||
+            call->op.same_as(builtin::shift_right()) ||
+            call->op.same_as(builtin::bitwise_and()) ||
+            call->op.same_as(builtin::bitwise_or()) ||
+            call->op.same_as(builtin::bitwise_xor()) ||
+            call->op.same_as(builtin::bitwise_not()))) {
+        unsafe = true;
+      }
+    }
+  });
+  return unsafe;
+}
+
 // ---------------------------------------------------------------------------
 // Main rewriter
 // ---------------------------------------------------------------------------
@@ -2466,8 +2500,22 @@ private:
       ICHECK(rewritten_loop.defined())
           << "ProducerConsumerWS: failed to replace pipeline loop child";
       bool across_control_flow = crossed_control_flow_;
+      int prelude_fence_idx =
+          crossed_prelude_barrier_ ? loop_idx : last_prelude_barrier_idx;
       if (last_prelude_barrier_idx >= 0) {
-        crossed_control_flow_ = true;
+        crossed_prelude_barrier_ = true;
+      }
+      // A BindNode fenced in the shared prelude before a barrier bypasses
+      // consumer thread-index remapping; decline WS if it depends on thread
+      // identity or a branch-private buffer.
+      for (int i = 0; i < prelude_fence_idx; ++i) {
+        if (const auto *bind = op->seq[i].as<BindNode>()) {
+          if (IsUnsafeBarrierFencedBindExpr(bind->value,
+                                            rewriter_->thread_iv_->var)) {
+            failed_ = true;
+            return Optional<Stmt>();
+          }
+        }
       }
 
       // Keep standalone full-CTA/grid barriers (e.g. T.sync_grid()) unguarded
@@ -2532,9 +2580,9 @@ private:
       // order to stay shared when they feed both pre-loop shared work and the
       // producer/consumer branches.
       PropagatePreludeLiveness(op, loop_idx, across_control_flow,
-                               last_prelude_barrier_idx);
+                               prelude_fence_idx);
       AppendClassifiedPrelude(op, loop_idx, across_control_flow,
-                              last_prelude_barrier_idx, &new_seq);
+                              prelude_fence_idx, &new_seq);
 
       new_seq.push_back(rewritten_loop.value());
 
@@ -2775,6 +2823,7 @@ private:
     // Set once the pipeline loop was found under a For or IfThenElse below
     // the statement being visited.
     bool crossed_control_flow_{false};
+    bool crossed_prelude_barrier_{false};
     bool failed_{false};
   };
 
