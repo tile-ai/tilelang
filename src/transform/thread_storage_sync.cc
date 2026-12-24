@@ -1510,6 +1510,61 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     buffer_data_to_buffer_.Set(buffer_var, buffer);
   }
 
+  /*!
+   * \brief Whether \p sync is a partial barrier relative to the scope being
+   * summarized.
+   *
+   * A sync summarized out of a thread-guarded branch (e.g. the named barrier
+   * of one `T.ws` warp group) carries a guard predicate on a thread index
+   * that the current scope does not. It orders its own threads' accesses only
+   * against their later ones, not against other threads', so in this scope
+   * it retires no pending access. Only `threadIdx` counts as a thread index:
+   * binds and guards that are uniform across the block (e.g. on `blockIdx`,
+   * such as a loop's `extent > 0`) do not make a sync partial.
+   */
+  bool IsPartialSync(const AccessEntry &sync) const {
+    return IsPartialSync(sync, constr_stack_);
+  }
+
+  /*!
+   * \brief Whether \p sync is a partial barrier in a scope whose constraints
+   * are \p scope_constrs. With none, whether any enclosing scope may treat it
+   * as partial.
+   */
+  bool IsPartialSync(const AccessEntry &sync,
+                     const std::vector<Constr> &scope_constrs) const {
+    std::unordered_set<const VarNode *> thread_dependent;
+    for (const IterVar &iv : sync.threads) {
+      if (runtime::ThreadScope::Create(iv->thread_tag).rank == 1) {
+        thread_dependent.insert(iv->var.get());
+      }
+    }
+    auto depends_on_thread = [&](const PrimExpr &expr) {
+      return UsesVar(expr, [&](const VarNode *var) {
+        return thread_dependent.count(var) != 0;
+      });
+    };
+    for (const Constr &c : sync.cset.constrs_) {
+      if (c.kind == Constr::kBindValue && depends_on_thread(c.value)) {
+        thread_dependent.insert(c.var.get());
+      }
+    }
+    for (const Constr &c : sync.cset.constrs_) {
+      if (c.kind != Constr::kConstr || !depends_on_thread(c.value)) {
+        continue;
+      }
+      bool in_scope = std::any_of(scope_constrs.begin(), scope_constrs.end(),
+                                  [&](const Constr &s) {
+                                    return s.kind == Constr::kConstr &&
+                                           ExprDeepEqual()(s.value, c.value);
+                                  });
+      if (!in_scope) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   std::vector<AccessEntry> Summarize(std::vector<StmtEntry> seq,
                                      const ForNode *loop) {
     // Redirect all "shared.dyn" buffer access to the same buffer var
@@ -1559,8 +1614,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
             break;
           }
         } else if (acc.type == kSync) {
-          reads.clear();
-          writes.clear();
+          if (!IsPartialSync(acc)) {
+            reads.clear();
+            writes.clear();
+          }
         }
       }
       // If sync is inserted. remove the irrelevant things.
@@ -1575,8 +1632,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         } else if (acc.type == kWrite) {
           writes.push_back(acc);
         } else if (acc.type == kSync) {
-          reads.clear();
-          writes.clear();
+          if (!IsPartialSync(acc)) {
+            reads.clear();
+            writes.clear();
+          }
         }
       }
 
@@ -1639,8 +1698,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
               break;
             }
           } else if (acc.type == kSync) {
-            reads.clear();
-            writes.clear();
+            if (!IsPartialSync(acc)) {
+              reads.clear();
+              writes.clear();
+            }
           }
         }
         if (need_loop_sync) {
@@ -1666,30 +1727,35 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     esync.threads = this->env_threads();
     esync.type = kSync;
     esync.scope = sync_scope_;
+    // A scope that treats this scope's syncs as full drops the accesses
+    // before each of them anyway. One that treats them as partial (they are
+    // guarded by a thread condition it does not have) needs every access, so
+    // keep the accesses between syncs, each sync marked, in that case.
+    bool keep_between_syncs = IsPartialSync(esync, {});
+    auto next_sync = [&]() {
+      if (sync_count == 0) {
+        head.push_back(esync);
+      } else if (keep_between_syncs) {
+        tail.push_back(esync);
+      } else {
+        tail.clear();
+      }
+      ++sync_count;
+    };
 
     for (const StmtEntry &s : seq) {
       if (syncs_inserted_.count(s.stmt)) {
-        if (sync_count != 0) {
-          tail.clear();
-        } else {
-          head.push_back(esync);
-        }
-        ++sync_count;
+        next_sync();
       }
       for (const AccessEntry &acc : s.access) {
-        if (acc.type == kSync) {
-          if (sync_count != 0) {
-            tail.clear();
-          } else {
-            head.push_back(esync);
-          }
-          ++sync_count;
+        // A partial sync stays an ordinary entry rather than becoming this
+        // scope's sync, so it does not order other threads' accesses.
+        if (acc.type == kSync && !IsPartialSync(acc)) {
+          next_sync();
+        } else if (sync_count != 0) {
+          tail.push_back(acc);
         } else {
-          if (sync_count != 0) {
-            tail.push_back(acc);
-          } else {
-            head.push_back(acc);
-          }
+          head.push_back(acc);
         }
       }
     }
