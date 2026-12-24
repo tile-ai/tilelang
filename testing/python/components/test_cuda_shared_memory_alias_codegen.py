@@ -2,6 +2,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang import tvm
 
 
 def _get_dynamic_shared_memory_bytes(artifact):
@@ -36,6 +37,37 @@ def test_dynamic_shared_memory_merge_emits_named_aliases():
     assert "B_shared" in source
     assert "((half_t*)buf_dyn_shmem)" not in source
     assert _get_dynamic_shared_memory_bytes(artifact) == 128
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    "store,expected_bytes",
+    [("conditional", 32), ("partial", 32), ("overwrite", 16)],
+)
+def test_aggressive_shared_memory_reuse_across_iterations(store, expected_bytes):
+    @T.prim_func
+    def kernel(X: T.Tensor((2,), T.int32), Y: T.Tensor((2, 2), T.int32)):
+        with T.Kernel(1, threads=1):
+            Q = T.alloc_shared((4,), T.int32)
+            O = T.alloc_shared((4,), T.int32)
+            for t in T.serial(2):
+                if store == "conditional":
+                    if t == 0:
+                        Q[0] = X[0]
+                elif store == "partial":
+                    Q[t] = X[t]
+                else:
+                    Q[0] = X[t]
+                Y[t, 0] = Q[0]
+                O[0] = X[t] + 100
+                Y[t, 1] = O[0]
+
+    config = {tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: True}
+    with tvm.transform.PassContext(config=config):
+        artifact = tilelang.lower(kernel, target="cuda")
+
+    # Q and O can share storage only if every iteration overwrites Q[0].
+    assert _get_dynamic_shared_memory_bytes(artifact) == expected_bytes
 
 
 @tilelang.testing.requires_cuda

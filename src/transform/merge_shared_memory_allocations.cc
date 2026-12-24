@@ -9,6 +9,7 @@
 #include <tvm/runtime/logging.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/target/target.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -171,6 +172,14 @@ public:
         auto enable_aggressive_merge = enable_aggressive_merge_;
         if (enable_aggressive_merge) {
           scope_[scope_.size() - 1].touched.push_back(buf);
+          // A nested branch or loop may skip the store. Only direct,
+          // unpredicated stores definitely initialize a slot this iteration.
+          if (!loops_.empty() &&
+              scope_.size() - 1 == loops_.back().body_depth &&
+              !op->predicate.defined() && op->indices.size() == 1 &&
+              SideEffect(op->indices[0]) <= CallEffectKind::kPure) {
+            loops_.back().written[op->buffer].push_back(op->indices[0]);
+          }
         } else {
           scope_[it->second.level].touched.push_back(buf);
         }
@@ -200,7 +209,6 @@ public:
   }
 
   void VisitExpr_(const BufferLoadNode *op) final {
-    // Add write access.
     StmtExprVisitor::VisitExpr_(op);
     const VarNode *buf = op->buffer->data.get();
     auto it = alloc_info_.find(buf);
@@ -218,6 +226,18 @@ public:
         auto enable_aggressive_merge = enable_aggressive_merge_;
         if (enable_aggressive_merge) {
           scope_[scope_.size() - 1].touched.push_back(buf);
+          // A read without a preceding write to the same slot may need the
+          // previous iteration's value. Keep the allocation live across the
+          // back edge by recording a touch on the enclosing loop itself.
+          for (const auto &loop : loops_) {
+            if (loop.body_depth <= it->second.level) {
+              continue;
+            }
+            if (!loop.HasWrite(op->buffer, op->indices)) {
+              scope_[loop.body_depth - 1].touched.push_back(buf);
+              break;
+            }
+          }
         } else {
           // When the access happens in the same scope frame as the allocation
           // we attribute it to that frame instead of the outer parent.  This
@@ -252,7 +272,7 @@ public:
     }
   }
 
-  template <typename T> void VisitNewScope(const T *op) {
+  template <typename T> void VisitNewScope(const T *op, bool is_loop = false) {
     scope_.push_back(StmtEntry());
     StmtEntry e;
     e.stmt = op;
@@ -260,7 +280,13 @@ public:
     int64_t begin_index = static_cast<int64_t>(linear_seq_.size());
     // before scope.
     linear_seq_.push_back(e);
+    if (is_loop && enable_aggressive_merge_) {
+      loops_.push_back({scope_.size(), {}});
+    }
     StmtExprVisitor::VisitStmt_(op);
+    if (is_loop && enable_aggressive_merge_) {
+      loops_.pop_back();
+    }
     // after scope.
     e.touched = std::move(scope_.back().touched);
     scope_.pop_back();
@@ -309,14 +335,16 @@ public:
   void VisitStmt_(const ForNode *op) final {
     if (ContainsSeqStmt(op->body)) {
       scope_level_++;
-      VisitNewScope(op);
+      VisitNewScope(op, /*is_loop=*/true);
       scope_level_--;
     } else {
-      VisitNewScope(op);
+      VisitNewScope(op, /*is_loop=*/true);
     }
   }
 
-  void VisitStmt_(const WhileNode *op) final { VisitNewScope(op); }
+  void VisitStmt_(const WhileNode *op) final {
+    VisitNewScope(op, /*is_loop=*/true);
+  }
 
   void VisitStmt_(const AssertStmtNode *op) final { VisitNewScope(op); }
 
@@ -328,6 +356,25 @@ public:
   std::unordered_map<const Object *, StmtAttr> stmt_attrs_;
 
 private:
+  struct LoopScope {
+    size_t body_depth;
+    std::unordered_map<Buffer, std::vector<PrimExpr>, ObjectPtrHash,
+                       ObjectPtrEqual>
+        written;
+
+    bool HasWrite(const Buffer &buffer, const Array<PrimExpr> &indices) const {
+      auto it = written.find(buffer);
+      if (it == written.end() || indices.size() != 1) {
+        return false;
+      }
+      return std::any_of(it->second.begin(), it->second.end(),
+                         [&](const PrimExpr &index) {
+                           return ExprDeepEqual()(index, indices[0]);
+                         });
+    }
+  };
+  std::vector<LoopScope> loops_;
+
   void VisitWarpSpecializationBody(const Stmt &stmt) {
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
       for (const auto &sub_stmt : seq->seq) {
