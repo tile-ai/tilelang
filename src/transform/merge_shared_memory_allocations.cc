@@ -226,18 +226,9 @@ public:
         auto enable_aggressive_merge = enable_aggressive_merge_;
         if (enable_aggressive_merge) {
           scope_[scope_.size() - 1].touched.push_back(buf);
-          // A read without a preceding write to the same slot may need the
-          // previous iteration's value. Keep the allocation live across the
-          // back edge by recording a touch on the enclosing loop itself.
-          for (const auto &loop : loops_) {
-            if (loop.body_depth <= it->second.level) {
-              continue;
-            }
-            if (!loop.HasWrite(op->buffer, op->indices)) {
-              scope_[loop.body_depth - 1].touched.push_back(buf);
-              break;
-            }
-          }
+          TouchLoopCarriedRead_(buf, it->second.level, [&](const auto &loop) {
+            return loop.HasWrite(op->buffer, op->indices);
+          });
         } else {
           // When the access happens in the same scope frame as the allocation
           // we attribute it to that frame instead of the outer parent.  This
@@ -247,6 +238,31 @@ public:
           scope_[access_level].touched.push_back(buf);
         }
       }
+    }
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    StmtExprVisitor::VisitExpr_(op);
+    if (!enable_aggressive_merge_ || loops_.empty() ||
+        !op->op.same_as(tl::atomic_load_elem_op())) {
+      return;
+    }
+    // LowerAccessPtr has replaced the scalar BufferLoad with a data pointer.
+    const auto *ptr = op->args[0].as<CallNode>();
+    if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr())) {
+      return;
+    }
+    auto it = alloc_info_.find(ptr->args[1].as<VarNode>());
+    if (it == alloc_info_.end() || !it->second.alloc) {
+      return;
+    }
+    const Buffer &buffer = it->second.alloc->buffer;
+    if (IsAppropriateSharedMemory(buffer->data)) {
+      TouchLoopCarriedRead_(
+          buffer->data.get(), it->second.level, [&](const auto &loop) {
+            return loop.HasScalarPointerWrite(
+                buffer->data, ptr->args[0].dtype(), ptr->args[2]);
+          });
     }
   }
 
@@ -372,8 +388,34 @@ private:
                            return ExprDeepEqual()(index, indices[0]);
                          });
     }
+
+    bool HasScalarPointerWrite(const Var &data, DataType dtype,
+                               const PrimExpr &offset) const {
+      for (const auto &[view, indices] : written) {
+        if (view->data.same_as(data) && view->dtype == dtype &&
+            view->shape.size() == 1 && view->strides.empty() &&
+            is_zero(view->elem_offset)) {
+          for (const auto &index : indices) {
+            if (ExprDeepEqual()(index, offset)) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
   };
   std::vector<LoopScope> loops_;
+
+  template <typename F>
+  void TouchLoopCarriedRead_(const VarNode *data, size_t level, F has_write) {
+    for (const auto &loop : loops_) {
+      if (loop.body_depth > level && !has_write(loop)) {
+        scope_[loop.body_depth - 1].touched.push_back(data);
+        break;
+      }
+    }
+  }
 
   void VisitWarpSpecializationBody(const Stmt &stmt) {
     if (const auto *seq = stmt.as<SeqStmtNode>()) {

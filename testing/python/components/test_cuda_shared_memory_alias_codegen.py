@@ -41,10 +41,17 @@ def test_dynamic_shared_memory_merge_emits_named_aliases():
 
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize(
-    "store,expected_bytes",
-    [("conditional", 32), ("partial", 32), ("overwrite", 16)],
+    "store,atomic,expected_bytes",
+    [
+        ("conditional", False, 32),
+        ("partial", False, 32),
+        ("overwrite", False, 16),
+        ("conditional", True, 32),
+        ("partial", True, 32),
+        ("overwrite", True, 16),
+    ],
 )
-def test_aggressive_shared_memory_reuse_across_iterations(store, expected_bytes):
+def test_aggressive_shared_memory_reuse_across_iterations(store, atomic, expected_bytes):
     @T.prim_func
     def kernel(X: T.Tensor((2,), T.int32), Y: T.Tensor((2, 2), T.int32)):
         with T.Kernel(1, threads=1):
@@ -58,7 +65,10 @@ def test_aggressive_shared_memory_reuse_across_iterations(store, expected_bytes)
                     Q[t] = X[t]
                 else:
                     Q[0] = X[t]
-                Y[t, 0] = Q[0]
+                if atomic:
+                    Y[t, 0] = T.atomic_load(Q[0], memory_order="relaxed")
+                else:
+                    Y[t, 0] = Q[0]
                 O[0] = X[t] + 100
                 Y[t, 1] = O[0]
 
