@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import tvm_ffi
 import json
+import logging
 import time
 from itertools import count
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Try to import z3, but handle missing installation gracefully
 try:
@@ -183,7 +186,8 @@ def z3_schedule_python(
     # Check satisfiability
     if verbose:
         print("[Python Z3] Checking satisfiability...")
-    if solver.check() == z3.sat:
+    result = solver.check()
+    if result == z3.sat:
         model = solver.model()
 
         # Extract start times
@@ -211,8 +215,12 @@ def z3_schedule_python(
                 )
 
         return start_times, task_indices
-    else:
+    elif result == z3.unsat:
         raise RuntimeError("Z3 scheduling failed: solver returned unsat")
+    else:
+        raise RuntimeError(
+            f"Z3 scheduling failed: solver returned unknown ({solver.reason_unknown()}); the constraints may still be feasible"
+        )
 
 
 # FFI-exposed function that matches C++ interface
@@ -424,6 +432,9 @@ def z3_schedule_loop_python(
     best_ii = ii_upper
     best_model = None
     best_start_vars = None
+    # IIs the solver gave up on (z3.unknown), mapped to its reason. They are
+    # skipped like infeasible ones, but nothing was proven about them.
+    undecided_iis = {}
 
     if verbose:
         print(f"[Python Z3 Loop] Binary search range: [{ii_lower}, {ii_upper})")
@@ -547,7 +558,8 @@ def z3_schedule_loop_python(
         # Check feasibility
         if verbose:
             print(f"[Python Z3 Loop] Checking feasibility for II = {ii_mid}...")
-        if solver.check() == z3.sat:
+        result = solver.check()
+        if result == z3.sat:
             if verbose:
                 print(f"[Python Z3 Loop] II = {ii_mid} is feasible")
             best_ii = ii_mid
@@ -558,13 +570,22 @@ def z3_schedule_loop_python(
             # Try smaller II
             ii_upper = ii_mid
         else:
+            if result == z3.unknown:
+                undecided_iis[ii_mid] = solver.reason_unknown()
             if verbose:
-                print(f"[Python Z3 Loop] II = {ii_mid} is infeasible")
+                if ii_mid in undecided_iis:
+                    print(f"[Python Z3 Loop] II = {ii_mid} is undecided: solver returned unknown ({undecided_iis[ii_mid]})")
+                else:
+                    print(f"[Python Z3 Loop] II = {ii_mid} is infeasible")
             # Need larger II
             ii_lower = ii_mid + 1
 
     if best_model is None:
         if manual_schedule:
+            if undecided_iis:
+                raise RuntimeError(
+                    f"Manual schedule could not be decided: solver returned unknown for II {undecided_iis}; the constraints may still be feasible"
+                )
             raise RuntimeError(
                 "Manual schedule constraints are infeasible; check per-pipe source order, T.Stage values, dependencies, and resource usage"
             )
@@ -582,7 +603,7 @@ def z3_schedule_loop_python(
         buffer_versions = [1] * len(buffer_sizes)
     else:
         if verbose:
-            print(f"[Python Z3 Loop] Minimal feasible II = {best_ii}")
+            print(f"[Python Z3 Loop] {'Best II found' if undecided_iis else 'Minimal feasible II'} = {best_ii}")
 
         # Extract start times from best model. Normalize by the smallest k so the
         # earliest iteration starts at 0.
@@ -611,12 +632,17 @@ def z3_schedule_loop_python(
                 buffer_var = best_model.eval(best_buffer_vars[i]).as_long()
                 buffer_versions.append(buffer_var)
 
+    # The search only moves up from an undecided II, so a smaller one may be feasible.
+    if undecided_iis:
+        logger.warning(f"Z3 loop scheduling: II = {best_ii} may not be minimal; solver returned unknown for II {undecided_iis}")
+
     # Sort tasks by start time (and by index as tie-breaker)
     task_indices = list(range(n))
     task_indices.sort(key=lambda idx: (start_times[idx], idx))
 
+    ii_label = "Best II found" if undecided_iis else "Minimal II"
     if verbose:
-        print(f"[Python Z3 Loop] Scheduling completed. Minimal II = {best_ii}.")
+        print(f"[Python Z3 Loop] Scheduling completed. {ii_label} = {best_ii}.")
     for i in range(n):
         idx = task_indices[i]
         if verbose:
@@ -757,7 +783,7 @@ def z3_schedule_loop_python(
                 ax.set_ylim(-1, n)
                 ax.set_xlabel("Time (cycles)")
                 ax.set_ylabel("Task Index")
-                ax.set_title(f"Z3 Schedule Timeline (Minimal II={best_ii})")
+                ax.set_title(f"Z3 Schedule Timeline ({ii_label}={best_ii})")
                 ax.grid(True, alpha=0.3)
 
                 # Add legend for resource types and phases (outside the plot)
