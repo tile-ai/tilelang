@@ -18,9 +18,9 @@
 #include "dynlib.h"
 #include <cuda_runtime_api.h>
 
+#include <atomic>
+#include <mutex>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include <string>
@@ -145,10 +145,7 @@ void *TryLoadLibCudart() {
   }
 #endif
 
-  fprintf(stderr,
-          "TileLang Error: cudart symbols not found. "
-          "Make sure PyTorch with CUDA is installed before using TileLang.\n");
-  abort();
+  return nullptr;
 }
 
 template <typename T> T GetSymbol(void *handle, const char *name) {
@@ -211,16 +208,14 @@ struct CUDARuntimeAPI {
   decltype(&::cudaFuncSetAttribute) cudaFuncSetAttribute_{nullptr};
 };
 
-void *GetLibCudartHandle() {
-  static void *handle = TryLoadLibCudart();
-  return handle;
-}
-
 cudaError_t MissingLibraryError() { return cudaErrorUnknown; }
 
 const char *FallbackCudaErrorString(cudaError_t error) {
   if (error == cudaSuccess) {
     return "cudaSuccess";
+  }
+  if (error == cudaErrorNoDevice) {
+    return "cudaErrorNoDevice (CUDA runtime stub: libcudart not found)";
   }
   if (error == cudaErrorUnknown) {
     return "cudaErrorUnknown (CUDA runtime stub: libcudart not found)";
@@ -228,9 +223,11 @@ const char *FallbackCudaErrorString(cudaError_t error) {
   return "cudaError (CUDA runtime stub: libcudart not found)";
 }
 
-CUDARuntimeAPI CreateCUDARuntimeAPI() {
+CUDARuntimeAPI CreateCUDARuntimeAPI(void *handle) {
   CUDARuntimeAPI api{};
-  void *handle = GetLibCudartHandle();
+  if (handle == nullptr) {
+    return api;
+  }
 #define LOOKUP_REQUIRED(name)                                                  \
   api.name##_ = GetSymbol<decltype(api.name##_)>(handle, #name);               \
   if (api.name##_ == nullptr) {                                                \
@@ -291,9 +288,37 @@ CUDARuntimeAPI CreateCUDARuntimeAPI() {
   return api;
 }
 
-CUDARuntimeAPI *GetCUDARuntimeAPI() {
-  static CUDARuntimeAPI singleton = CreateCUDARuntimeAPI();
-  return &singleton;
+struct CUDARuntimeState {
+  std::atomic<bool> loaded{false};
+  std::mutex mu;
+  void *handle{nullptr};
+  CUDARuntimeAPI api{};
+};
+
+const CUDARuntimeAPI *GetCUDARuntimeAPI() {
+  static CUDARuntimeState state;
+  if (state.loaded.load(std::memory_order_acquire)) {
+    return &state.api;
+  }
+  std::lock_guard<std::mutex> lock(state.mu);
+  // Retry loading until libcudart is resolved so an early probe (e.g.
+  // Target("cuda") / tvm.cuda(0).exist before importing PyTorch) does not
+  // permanently poison the stub.
+  if (!state.loaded.load(std::memory_order_relaxed)) {
+    void *handle = TryLoadLibCudart();
+    if (handle != nullptr) {
+      CUDARuntimeAPI api = CreateCUDARuntimeAPI(handle);
+      if (api.cudaGetDeviceCount_ != nullptr) {
+        state.handle = handle;
+        state.api = api;
+        state.loaded.store(true, std::memory_order_release);
+        return &state.api;
+      }
+    }
+    static const CUDARuntimeAPI kEmptyApi{};
+    return &kEmptyApi;
+  }
+  return &state.api;
 }
 
 cudaError_t GraphInstantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph,
@@ -365,12 +390,15 @@ TILELANG_CUDART_STUB_API cudaError_t cudaGetDevice(int *device) {
 }
 
 TILELANG_CUDART_STUB_API cudaError_t cudaGetDeviceCount(int *count) {
+  // Device-existence probes (e.g. TVM's CUDADeviceAPI kExist check) call
+  // cudaGetDeviceCount and expect a non-cudaSuccess status rather than a
+  // process abort when no CUDA runtime is installed.
   auto *api = GetCUDARuntimeAPI();
   if (api->cudaGetDeviceCount_ == nullptr) {
     if (count != nullptr) {
       *count = 0;
     }
-    return MissingLibraryError();
+    return cudaErrorNoDevice;
   }
   return api->cudaGetDeviceCount_(count);
 }

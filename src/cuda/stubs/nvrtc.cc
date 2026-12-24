@@ -17,9 +17,9 @@
 #include "dynlib.h"
 #include <nvrtc.h>
 
+#include <atomic>
+#include <mutex>
 #include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 #include <string>
 
@@ -115,10 +115,7 @@ void *TryLoadLibNvrtc() {
   }
 #endif
 
-  fprintf(stderr,
-          "TileLang Error: nvrtc symbols not found. "
-          "Make sure PyTorch with CUDA is installed before using TileLang.\n");
-  abort();
+  return nullptr;
 }
 
 template <typename T> T GetSymbol(void *handle, const char *name) {
@@ -137,14 +134,11 @@ struct NVRTCAPI {
   decltype(&::nvrtcGetProgramLog) nvrtcGetProgramLog_{nullptr};
 };
 
-void *GetLibNvrtcHandle() {
-  static void *handle = TryLoadLibNvrtc();
-  return handle;
-}
-
-NVRTCAPI CreateNVRTCAPI() {
+NVRTCAPI CreateNVRTCAPI(void *handle) {
   NVRTCAPI api{};
-  void *handle = GetLibNvrtcHandle();
+  if (handle == nullptr) {
+    return api;
+  }
 #define LOOKUP_REQUIRED(name)                                                  \
   api.name##_ = GetSymbol<decltype(api.name##_)>(handle, #name);               \
   if (api.name##_ == nullptr) {                                                \
@@ -166,9 +160,36 @@ NVRTCAPI CreateNVRTCAPI() {
   return api;
 }
 
-NVRTCAPI *GetNVRTCAPI() {
-  static NVRTCAPI singleton = CreateNVRTCAPI();
-  return &singleton;
+struct NVRTCState {
+  std::atomic<bool> loaded{false};
+  std::mutex mu;
+  void *handle{nullptr};
+  NVRTCAPI api{};
+};
+
+const NVRTCAPI *GetNVRTCAPI() {
+  static NVRTCState state;
+  if (state.loaded.load(std::memory_order_acquire)) {
+    return &state.api;
+  }
+  std::lock_guard<std::mutex> lock(state.mu);
+  // Retry loading until libnvrtc is resolved so an early probe before a
+  // framework loads NVRTC does not permanently poison the stub.
+  if (!state.loaded.load(std::memory_order_relaxed)) {
+    void *handle = TryLoadLibNvrtc();
+    if (handle != nullptr) {
+      NVRTCAPI api = CreateNVRTCAPI(handle);
+      if (api.nvrtcVersion_ != nullptr) {
+        state.handle = handle;
+        state.api = api;
+        state.loaded.store(true, std::memory_order_release);
+        return &state.api;
+      }
+    }
+    static const NVRTCAPI kEmptyApi{};
+    return &kEmptyApi;
+  }
+  return &state.api;
 }
 
 // Provide a stable error string even if libnvrtc cannot be loaded.
@@ -200,6 +221,12 @@ TILELANG_NVRTC_STUB_API const char *nvrtcGetErrorString(nvrtcResult result) {
 TILELANG_NVRTC_STUB_API nvrtcResult nvrtcVersion(int *major, int *minor) {
   auto *api = GetNVRTCAPI();
   if (api->nvrtcVersion_ == nullptr) {
+    if (major != nullptr) {
+      *major = 0;
+    }
+    if (minor != nullptr) {
+      *minor = 0;
+    }
     return MissingLibraryError();
   }
   return api->nvrtcVersion_(major, minor);
@@ -210,6 +237,9 @@ TILELANG_NVRTC_STUB_API nvrtcResult nvrtcCreateProgram(
     const char *const *headers, const char *const *includeNames) {
   auto *api = GetNVRTCAPI();
   if (api->nvrtcCreateProgram_ == nullptr) {
+    if (prog != nullptr) {
+      *prog = nullptr;
+    }
     return MissingLibraryError();
   }
   return api->nvrtcCreateProgram_(prog, src, name, numHeaders, headers,
@@ -237,6 +267,9 @@ TILELANG_NVRTC_STUB_API nvrtcResult nvrtcGetPTXSize(nvrtcProgram prog,
                                                     size_t *ptxSizeRet) {
   auto *api = GetNVRTCAPI();
   if (api->nvrtcGetPTXSize_ == nullptr) {
+    if (ptxSizeRet != nullptr) {
+      *ptxSizeRet = 0;
+    }
     return MissingLibraryError();
   }
   return api->nvrtcGetPTXSize_(prog, ptxSizeRet);
@@ -254,6 +287,9 @@ TILELANG_NVRTC_STUB_API nvrtcResult nvrtcGetProgramLogSize(nvrtcProgram prog,
                                                            size_t *logSizeRet) {
   auto *api = GetNVRTCAPI();
   if (api->nvrtcGetProgramLogSize_ == nullptr) {
+    if (logSizeRet != nullptr) {
+      *logSizeRet = 0;
+    }
     return MissingLibraryError();
   }
   return api->nvrtcGetProgramLogSize_(prog, logSizeRet);

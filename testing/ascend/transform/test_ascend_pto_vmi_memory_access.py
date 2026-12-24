@@ -1327,7 +1327,7 @@ def test_passes_through_non_target_and_non_vmi():
     work = _buffer((64,))
     body = _evaluate(_vload(_load(work, [_int(0)]), size=64))
 
-    for target in (None, Target({"kind": "cuda"})):
+    for target in (None, Target({"kind": "cuda", "arch": "sm_80"})):
         mod = _module(body, target=target)
         after = ascend.LegalizePTOVMIMemoryAccess()(mod)
         assert after["main"].body.same_as(mod["main"].body)
