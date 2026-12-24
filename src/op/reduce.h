@@ -151,7 +151,7 @@ void RegisterReduceImpl(ReduceImpl impl);
 using ReduceFragmentCheck = bool (*)(const ReduceOpNode &op,
                                      const Fragment &src_layout,
                                      const Fragment &red_layout,
-                                     const Range &thread_bounds, Target target);
+                                     const LayoutInferArgs &layout_args);
 
 /// Enable dst-to-src inference for the ReduceImpl with this exact predicate.
 bool RegisterReduceFragmentCheck(ReduceTargetPredicate match_target,

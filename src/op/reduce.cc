@@ -304,8 +304,7 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
     const auto &checks = ReduceFragmentCheckRegistry();
     auto check = checks.find(impl->match_target);
     if (check == checks.end() ||
-        !check->second(*this, src_layout, reducer_layout,
-                       layout_args.thread_bounds, layout_args.target)) {
+        !check->second(*this, src_layout, reducer_layout, layout_args)) {
       return {};
     }
     Array<PrimExpr> expected_shape = reducer_layout->InputShape();

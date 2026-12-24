@@ -679,7 +679,9 @@ template <typename Impl> struct ReduceLowerer {
   static bool CanLowerFragment(const ReduceOpNode &op,
                                const Fragment &src_layout,
                                const Fragment &red_layout,
-                               const Range &thread_bounds, Target target) {
+                               const LayoutInferArgs &layout_args) {
+    const auto &thread_bounds = layout_args.thread_bounds;
+    const auto &target = layout_args.target;
     const int64_t *block_threads = as_const_int(thread_bounds->extent);
     if (block_threads == nullptr || *block_threads <= 0) {
       return false;
@@ -741,12 +743,23 @@ template <typename Impl> struct ReduceLowerer {
       }
     }
 
-    if (has_cross_warp_step && TargetSupportsNamedBarrier(target) &&
-        !reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
-                                                target)) {
+    if (!has_cross_warp_step) {
+      return true;
+    }
+    if (TargetSupportsNamedBarrier(target)) {
+      return reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
+                                                    target);
+    }
+    // __syncthreads() needs the whole CTA. Only the scalar collective
+    // is additionally guarded by PartitionLoop's inverse layout.
+    if (!layout_args.full_block) {
       return false;
     }
-    return true;
+    if (op.batch > 1) {
+      return true;
+    }
+    const auto bound = reduce::ComputeAllReduceThreadBounds(red_layout).first;
+    return bound->min_value == 0 && bound->max_value == *block_threads - 1;
   }
 
   static Stmt LowerLocal(const ReduceOpNode &op, const Buffer &src_buffer,

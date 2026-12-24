@@ -388,6 +388,46 @@ def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
     )
 
 
+@pytest.mark.parametrize(
+    "arch, threads, excluded, group_stride, expected",
+    [
+        pytest.param("sm_75", 128, (0, 0), 0, None, id="partial_fragment"),
+        pytest.param("sm_75", 128, (64, 128), 0, None, id="partial_block"),
+        pytest.param("sm_75", 128, (64, 96), 64, None, id="skipped_warp"),
+        pytest.param("sm_75", 192, (0, 0), 128, None, id="missing_middle_group"),
+        pytest.param("sm_75", 128, (0, 0), 64, "tl::AllReduce<tl::SumOp, 64, 1, 0>::run", id="full_block"),
+        pytest.param("sm_80", 128, (0, 0), 0, "tl::NamedBarrier<64>", id="named_barrier"),
+    ],
+)
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_barrier(arch, threads, excluded, group_stride, expected):
+    # Annotate only dst to force reverse inference. A zero stride uses one group.
+    groups = 2 if group_stride else 1
+    begin, end = excluded
+
+    @T.prim_func
+    def main(x: T.Tensor((4, 64), "float32"), out: T.Tensor((4,), "float32")):
+        with T.Kernel(1, threads=threads):
+            src = T.alloc_fragment((4, 64), "float32")
+            dst = T.alloc_fragment((4,), "float32")
+            layout = T.Fragment(dst.shape, forward_fn=lambda i, rep: (i % groups * group_stride + rep, i // groups), replicate=64)
+            T.annotate_layout({dst: layout})
+            tx = T.get_thread_binding()
+            if tx < begin or tx >= end:
+                for i, j in T.Parallel(4, 64):
+                    src[i, j] = x[i, j]
+                T.reduce_sum(src, dst, dim=1)
+                T.copy(dst, out)
+
+    target = {"kind": "cuda", "arch": arch}
+    with tvm.transform.PassContext(), tvm.target.Target(target):
+        if expected is None:
+            with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+                tilelang.lower(main, target=target)
+        else:
+            assert expected in tilelang.lower(main, target=target).kernel_source
+
+
 @tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_reduce_partial_thread_barrier_ignores_large_unused_layout_dimension():
     """Barrier resolution enumerates CTA threads, not layout coordinates."""

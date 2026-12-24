@@ -178,6 +178,8 @@ struct LayoutInferArgs {
   int candidate_vector_size_limit = 0;
 
   bool is_fallback = false;
+  // Whether a fallback collective can rely on block-wide participation.
+  bool full_block = false;
 };
 
 class TileOperator;

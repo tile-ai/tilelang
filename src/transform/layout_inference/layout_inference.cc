@@ -273,6 +273,12 @@ public:
         << "thread_bounds->extent is not a constant integer, which is "
            "required for layout inference.";
 
+    // Only the per-op snapshot includes enclosing branch predicates.
+    bool full_block =
+        is_fallback_ && !guarded_ops_.count(cur_infer_id) &&
+        is_zero(thread_bounds->min) &&
+        analyzer_.const_int_bound(thread_index + 1)->max_value == *extent_ptr;
+
     // Run InferLayout
     LayoutMap updates;
     try {
@@ -285,7 +291,8 @@ public:
                                                   false,
                                                   strict_layout_map,
                                                   candidate_vector_size_limit,
-                                                  is_fallback_},
+                                                  is_fallback_,
+                                                  full_block},
                                   level);
     } catch (const std::bad_optional_access &e) {
       LOG(FATAL) << "bad_optional_access while inferring layout for op "
@@ -875,6 +882,27 @@ private:
     }
   }
 
+  void VisitStmt_(const IfThenElseNode *op) final {
+    size_t first = infer_list_.size();
+    IRVisitorWithAnalyzer::VisitStmt_(op);
+    if (first == infer_list_.size() || !thread_binding_.defined()) {
+      return;
+    }
+    // A branch may skip interior warps without narrowing the thread bounds.
+    // Check outside the branch so the analyzer cannot assume its predicate.
+    auto cond = analyzer_.Simplify(ExtractRealCondition(op->condition));
+    bool varying = false;
+    PostOrderVisit(cond, [&](const ObjectRef &node) {
+      varying |= node.same_as(thread_binding_->var) ||
+                 node.as<BufferLoadNode>() || node.as<CallNode>();
+    });
+    if (varying) {
+      for (size_t i = first; i < infer_list_.size(); ++i) {
+        guarded_ops_.insert(i);
+      }
+    }
+  }
+
   void VisitStmt_(const ForNode *op) final {
     if (op->kind == ForKind::kParallel) {
       auto infer = ParallelOp(GetRef<For>(op));
@@ -1316,6 +1344,7 @@ private:
   Target target_;
   LayoutMap annotated_layout_map_;
   bool is_fallback_ = false;
+  std::unordered_set<size_t> guarded_ops_;
 
   struct ScopedBoolGuard {
     bool &flag;
