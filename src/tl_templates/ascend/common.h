@@ -19,6 +19,18 @@ typedef unsigned int uint;
 typedef unsigned char uchar;
 typedef unsigned short ushort;
 
+namespace tl {
+
+// Native SIMT sqrt may flush subnormal inputs. As in SIMD vsqrt, scaling by
+// 2^24 makes even the smallest subnormal normal before taking the root.
+__simt_callee__ inline float simt_sqrtf(float x) {
+  const bool scale = x > 0.0f && x < 0x1p-126f;
+  const float root = sqrtf(scale ? x * 0x1p24f : x);
+  return scale ? root * 0x1p-12f : root;
+}
+
+} // namespace tl
+
 #define TILELANG_CHECK(stmt)                                                   \
   do {                                                                         \
     aclError __err = (stmt);                                                   \
