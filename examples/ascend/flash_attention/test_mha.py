@@ -3,6 +3,7 @@
 import pytest
 import torch
 import tilelang
+import tilelang.testing
 
 from core import max_relative_error
 from example_mha import mha, ref_program
@@ -20,6 +21,7 @@ def test_max_relative_error(actual, expected, error):
     assert max_relative_error(torch.tensor(actual), torch.tensor(expected)) == error
 
 
+@tilelang.testing.requires_ascend
 def test_mha():
     D = 128
     SEQ_LEN = 4096
