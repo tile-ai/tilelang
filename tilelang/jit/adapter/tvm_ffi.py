@@ -91,9 +91,13 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         with host-mapped parameters execute on the current device by contract,
         so callers pass ``device=None`` for them.
         """
-        if device is not None and device.type == "cuda" and device.index != torch.cuda.current_device():
-            with torch.cuda.device(device):
-                return executable(*args)
+        if device is not None and device.index is not None:
+            if device.type == "cuda" and device.index != torch.cuda.current_device():
+                with torch.cuda.device(device):
+                    return executable(*args)
+            if device.type == "npu" and device.index != torch.npu.current_device():
+                with torch.npu.device(device):
+                    return executable(*args)
         return executable(*args)
 
     # Stream/device functors are inherited from BaseKernelAdapter

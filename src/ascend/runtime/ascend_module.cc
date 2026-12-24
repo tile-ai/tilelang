@@ -466,15 +466,40 @@ public:
     if (device_modules_.empty()) {
       return;
     }
+    int32_t original_device = -1;
+    bool has_original_device =
+        (aclrtGetDevice(&original_device) == kAclSuccess);
+    bool has_current_device = has_original_device;
+    int32_t current_device = original_device;
     for (const auto &[device_id, device_module] : device_modules_) {
-      if (device_module.binary != nullptr) {
-        // binary != nullptr implies a prior successful stub call, so the
-        // lazy-loaded library is guaranteed to be present here.
-        AclError result = aclrtBinaryUnLoad(device_module.binary);
-        if (result != kAclSuccess) {
-          LOG(WARNING) << "aclrtBinaryUnLoad failed for Ascend device "
-                       << device_id << " with error " << result;
+      if (device_module.binary == nullptr) {
+        continue;
+      }
+      // binary != nullptr implies a prior successful stub call, so the
+      // lazy-loaded library is guaranteed to be present here.
+      if (!has_current_device || current_device != device_id) {
+        AclError set_err = aclrtSetDevice(device_id);
+        if (set_err != kAclSuccess) {
+          LOG(WARNING) << "aclrtSetDevice failed for Ascend device "
+                       << device_id << " during unload with error " << set_err;
+          continue;
         }
+        current_device = device_id;
+        has_current_device = true;
+      }
+      AclError result = aclrtBinaryUnLoad(device_module.binary);
+      if (result != kAclSuccess) {
+        LOG(WARNING) << "aclrtBinaryUnLoad failed for Ascend device "
+                     << device_id << " with error " << result;
+      }
+    }
+    if (has_original_device && has_current_device &&
+        current_device != original_device) {
+      AclError restore_err = aclrtSetDevice(original_device);
+      if (restore_err != kAclSuccess) {
+        LOG(WARNING) << "aclrtSetDevice failed to restore Ascend device "
+                     << original_device << " after unload with error "
+                     << restore_err;
       }
     }
   }

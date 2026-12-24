@@ -345,5 +345,24 @@ def test_pto_tvm_ffi_kernel_call_in_host_loop(tmp_path, monkeypatch):
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
+@tilelang.testing.requires_ascend
+def test_pto_tvm_ffi_switches_and_restores_npu_device():
+    if torch.npu.device_count() < 2:
+        pytest.skip("requires at least two Ascend NPUs")
+
+    n, tile = 64, 32
+    kernel = tilelang.compile(vector_add(n, tile), target="pto", out_idx=-1, execution_backend="tvm_ffi")
+
+    for caller, device in ((0, "npu:1"), (1, "npu:0")):
+        a = torch.randn(n, device=device)
+        b = torch.randn(n, device=device)
+        with torch.npu.device(caller):
+            out = kernel(a, b)
+            assert torch.npu.current_device() == caller
+        torch.npu.synchronize(a.device)
+        assert out.device == a.device
+        torch.testing.assert_close(out.cpu(), a.cpu() + b.cpu(), rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
