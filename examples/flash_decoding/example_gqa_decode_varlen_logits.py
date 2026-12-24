@@ -38,7 +38,8 @@ def get_configs():
 def flashattn(
     batch, heads, k_heads, max_seqlen_kv, total_seqlen_k, dim, has_sink, block_N=128, block_H=64, num_split=1, num_stages=1, threads=128
 ):
-    scale = (1.0 / dim) ** 0.5 * 1.44269504  # log2(e)
+    log2e = 1.44269504  # log2(e)
+    scale = (1.0 / dim) ** 0.5 * log2e
     shape_q = [batch, heads, dim]
     shape_k = [total_seqlen_k, k_heads, dim]
     shape_v = [total_seqlen_k, k_heads, dim]
@@ -100,6 +101,8 @@ def flashattn(
                 T.reduce_max(acc_s, scores_max, dim=1, clear=False)
                 T.copy(scores_max, S_shared[:, k])
                 for i in T.Parallel(block_H):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                for i in T.Parallel(block_H):
                     scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
                 for i, j in T.Parallel(block_H, block_N):
                     acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
@@ -112,16 +115,23 @@ def flashattn(
                 T.copy(V[cur_start_k + k * block_N : cur_start_k + (k + 1) * block_N, cur_kv_head, :], V_shared)
                 T.gemm(acc_s_cast, V_shared, acc_o, policy=T.GemmWarpPolicy.FullRow)
 
+            for i in T.Parallel(block_H):
+                scores_max[i] = scores_max[i] * scale
             if has_sink:
                 T.copy(s_aux[hid * valid_block_H : hid * valid_block_H + block_H], s_aux_shared)
                 for i in T.Parallel(block_H):
-                    logsum[i] += s_aux_shared[i]
+                    scores_max_prev[i] = scores_max[i]
+                    scores_max[i] = T.max(scores_max_prev[i], s_aux_shared[i] * log2e)
+                    scores_scale[i] = T.exp2(scores_max_prev[i] - scores_max[i])
+                    logsum[i] = logsum[i] * scores_scale[i] + T.exp2(s_aux_shared[i] * log2e - scores_max[i])
+                for i, j in T.Parallel(block_H, dim):
+                    acc_o[i, j] *= scores_scale[i]
             for i, j in T.Parallel(block_H, dim):
-                acc_o[i, j] /= logsum[i]
+                acc_o[i, j] = T.if_then_else(logsum[i] > 0, acc_o[i, j] / logsum[i], 0.0)
             for h, k in T.Parallel(block_H, math.ceil(max_seqlen_kv / block_N)):
-                S_shared[h, k] = T.exp2((S_shared[h, k] - scores_max[h]) * scale) / logsum[h]
+                S_shared[h, k] = T.if_then_else(k < loop_range, T.exp2(S_shared[h, k] * scale - scores_max[h]) / logsum[h], 0.0)
             for i in T.Parallel(block_H):
-                logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
+                logsum[i] = T.log2(logsum[i]) + scores_max[i]
             T.copy(acc_o[:valid_block_H, :], O_shared)
             T.copy(O_shared, Output[bid, hid * valid_block_H : (hid + 1) * valid_block_H, :])
             T.copy(S_shared, S_shared_cast)
