@@ -424,6 +424,13 @@ def test_histogram_rejects_invalid_bin(operation, value, error):
         operation(dst, src, mask, bin=value)
 
 
+@pytest.mark.parametrize("dtype, extent", [("uint8", 32), ("bfloat16", 16), ("float32", 8)])
+def test_ascend_simd_vld_blk_extent(dtype, extent):
+    src = tirx.decl_buffer((256,), dtype, scope="shared")
+    load = T.simd.vld(src[0], dist="BLK")
+    assert int(load.args[0].args[1]) == extent
+
+
 def test_ascend_simd_vld_e2b_b16_extent():
     """E2B_B16 loads use access_ptr extent=8 (8 dense values → 8×16-lane blocks)."""
 
