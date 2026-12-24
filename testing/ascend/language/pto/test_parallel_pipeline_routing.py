@@ -3,12 +3,13 @@
 Scope: this file proves routing only.
 
 * a PTO ``SimdVF + Parallel`` kernel is routed through
-  ``VerifyParallelToPTO -> LegalizeParallelToPTO -> VectorizeParallelToPTO``
-  in that order, and never through ``AscendSimdVFLowerParallel``;
+  ``VerifyParallelToPTO -> VectorizeParallelToPTO`` in that order, and never
+  through ``AscendSimdVFLowerParallel``;
+* the removed ``LegalizeParallelToPTO`` stage no longer runs or is exported;
 * the AscendC SIMD_VF route keeps ``AscendSimdVFLowerParallel`` and never sees
-  the three PTO Parallel passes;
+  the PTO Parallel passes;
 * PTO ``SimtVF`` and hand-written PTO VMI modules without a ``T.Parallel``
-  unit enter the same three PTO pass entry points, but are bypassed inside
+  unit enter the same PTO pass entry points, but are bypassed inside
   those passes and accepted without conversion.
 
 This file deliberately asserts routing only: no PTO Parallel semantics, no
@@ -28,6 +29,7 @@ import os
 import pytest
 
 import tilelang.ascend.language as T
+from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import (
     normalize_ascend_target,
     normalize_asc_target,
@@ -45,9 +47,9 @@ import tvm
 
 _PTO_PARALLEL_PASSES = (
     "tl.VerifyParallelToPTO",
-    "tl.LegalizeParallelToPTO",
     "tl.VectorizeParallelToPTO",
 )
+_REMOVED_LEGALIZE_PASS = "tl.LegalizeParallelToPTO"
 _ASCENDC_SIMDVF_PASS = "tl.AscendSimdVFLowerParallel"
 
 
@@ -189,18 +191,22 @@ def _simt_kernel(n: int = 2):
 
 
 @pytest.mark.pto
-def test_pto_simdvf_parallel_routes_verify_legalize_vectorize_in_order():
+def test_pto_simdvf_parallel_routes_verify_vectorize_in_order():
     artifact, names = _lower_with_trace(_simdvf_parallel_kernel(), "pto")
     _assert_ordered(names, _PTO_PARALLEL_PASSES)
     assert "tl.InsertSync" in names, f"InsertSync was not executed; trace tail: {names[-12:]}"
     assert _ASCENDC_SIMDVF_PASS not in names, "the PTO route must not run the AscendC SIMD_VF lowering"
+    assert _REMOVED_LEGALIZE_PASS not in names, "the removed Legalize stage must not run"
+    # The removed stage is also gone from the Python transform surface; this
+    # replaces the former standalone `test_legalize_pass_is_gone` entry.
+    assert not hasattr(ascend_transform, "LegalizeParallelToPTO"), "the Legalize stage must be removed from the Python transform surface"
     _maybe_dump_artifacts("pto-simdvf-parallel", names, artifact)
 
 
 @pytest.mark.pto
 def test_ascendc_simdvf_keeps_ascend_simdvf_lower_parallel():
     artifact, names = _lower_with_trace(_simdvf_parallel_kernel(), "ascend")
-    assert _ASCENDC_SIMDVF_PASS in names, f"the AscendC route must keep AscendSimdVFLowerParallel; trace tail: {names[-12:]}"
+    assert _ASCENDC_SIMDVF_PASS in names, f"the AscendC route must keep AscendSimDVFLowerParallel; trace tail: {names[-12:]}"
     for pass_name in _PTO_PARALLEL_PASSES:
         assert pass_name not in names, f"the AscendC route must not run {pass_name}"
     _maybe_dump_artifacts("ascendc-simdvf-parallel", names, artifact)

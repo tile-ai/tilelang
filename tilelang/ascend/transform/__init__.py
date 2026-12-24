@@ -211,17 +211,6 @@ def VerifyParallelToPTO():
     return _ffi_api.VerifyParallelToPTO()  # type: ignore
 
 
-def LegalizeParallelToPTO():
-    """Placeholder for the PTO Parallel legalization stage.
-
-    Only the registration exists for now, so that the formal PTO pipeline
-    order is fixed; the safe scalar If/Select/Min/Max rewrites are left to
-    a later change. The placeholder preserves the input IR and rejects
-    nothing.
-    """
-    return _ffi_api.LegalizeParallelToPTO()  # type: ignore
-
-
 def VerifyPTOCodegenLegality():
     """Verify PTO requirements before code generation without modifying IR.
 
@@ -356,7 +345,6 @@ __all__ = [
     "NormalizeBufferVersion",
     "NormalizeControlFlowForSchedule",
     "NormalizeConflictHints",
-    "LegalizeParallelToPTO",
     "LegalizePTOVMIMemoryAccess",
     "PrepareMultiBuffer",
     "ResolveCore",
