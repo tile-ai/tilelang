@@ -18,14 +18,15 @@ def _tir_u8_to_f4_to_f16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, dtyp
     f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
     s = f4 >> tirx.const(3, T.uint16)
     e_f4 = (f4 & tirx.const(6, T.uint16)) >> tirx.const(1, T.uint16)
-    e_f16 = e_f4 + tirx.const(14, T.uint16)
     m_f4 = f4 & tirx.const(1, T.uint16)
-    m_f16 = m_f4
+    zero_u16 = tirx.const(0, T.uint16)
+    is_zero = (f4 & tirx.const(7, T.uint16)) == zero_u16
+    e_f16 = tirx.Select(is_zero, zero_u16, e_f4 + tirx.const(14, T.uint16))
+    m_f16 = tirx.Select(e_f4 == zero_u16, zero_u16, m_f4)
     val_f16 = tirx.reinterpret(
         T.float16,
         ((e_f16 | (s << tirx.const(5, T.uint16))) << tirx.const(10, T.uint16) | m_f16 << tirx.const(9, T.uint16)).astype(T.uint16),
     )
-    # return tirx.Select(e_f4 == tirx.const(0, "uint32"), tirx.const(0, T.float16), val_f16)
     return val_f16
 
 
@@ -36,8 +37,10 @@ def torch_convert(tensor):
     f4 = torch.stack((tensor & 0x0F, tensor >> 4), dim=-1)
     f4 = f4.reshape(N, K * 2).to(torch.int16)
     sign = (f4 >> 3) * -32768
-    exponent = (((f4 & 6) >> 1) + 14) << 10
-    mantissa = (f4 & 1) << 9
+    e_f4 = (f4 & 6) >> 1
+    is_zero = (f4 & 7) == 0
+    exponent = torch.where(is_zero, torch.zeros_like(e_f4), e_f4 + 14) << 10
+    mantissa = torch.where(e_f4 == 0, torch.zeros_like(e_f4), f4 & 1) << 9
     return (sign + exponent + mantissa).view(torch.float16)
 
 
