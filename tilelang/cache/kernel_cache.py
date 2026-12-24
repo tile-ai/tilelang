@@ -10,7 +10,6 @@ import errno
 import os
 import platform
 import shutil
-import stat
 import threading
 import uuid
 import sys
@@ -22,6 +21,7 @@ from tvm.target import Target
 from tvm.tirx import PrimFunc
 from tvm.runtime import Executable
 from tilelang.backend.module import BackendContext, create_backend_context
+from tilelang.cache.permissions import legalize_staged_entry, makedirs_shared, shared_cache_dir_mode
 from tilelang.engine.param import KernelParam, dump_kernel_params, load_kernel_params
 from tilelang.utils.language import get_prim_func_name
 from tilelang import env
@@ -194,37 +194,16 @@ class KernelCache:
         return cls._instance
 
     @staticmethod
-    def _makedirs_shared(path: str, mode: int | None) -> None:
-        """Create ``path`` and missing parents, chmodding only newly created dirs."""
-        if mode is None:
-            os.makedirs(path, exist_ok=True)
-            return
-        path = os.path.abspath(path)
-        if os.path.isdir(path):
-            return
-        parent = os.path.dirname(path)
-        if parent and parent != path:
-            KernelCache._makedirs_shared(parent, mode)
-        try:
-            os.mkdir(path)
-        except FileExistsError:
-            if not os.path.isdir(path):
-                raise
-        else:
-            os.chmod(path, mode)
-
-    @staticmethod
     def _create_dirs():
         write_root = env.get_cache_write_dir()
         os.makedirs(write_root, exist_ok=True)
-        root_mode = os.stat(write_root).st_mode
-        shared_dir_mode = (0o2755 | (root_mode & stat.S_IWGRP)) if (root_mode & stat.S_ISGID) else None
+        shared_dir_mode = shared_cache_dir_mode(write_root)
         for subdir in (
             KernelCache._get_namespace_root(write_root),
             KernelCache._get_write_cache_root(),
             KernelCache._get_staging_root(),
         ):
-            KernelCache._makedirs_shared(subdir, shared_dir_mode)
+            makedirs_shared(subdir, shared_dir_mode)
 
         staging_root = KernelCache._get_staging_root()
         with KernelCache._staging_cleanup_lock:
@@ -244,24 +223,6 @@ class KernelCache:
     @staticmethod
     def _get_staging_root() -> str:
         return os.path.join(KernelCache._get_namespace_root(env.get_cache_write_dir()), KernelCache.staging_root_dir)
-
-    @staticmethod
-    def _legalize_staged_entry(staging_path: str) -> None:
-        """Make a staged entry group/other readable before it is published.
-
-        Only a group-shared cache (SGID on the writable cache root) is adjusted.
-        Cache roots without SGID, including filesystems that do not support the
-        bit (e.g. Windows), are left untouched and keep the normal umask-derived
-        permissions. Only the entry directory carries the SGID bit: files get
-        0o644 (or 0o755 when executable).
-        """
-        if not os.stat(env.get_cache_write_dir()).st_mode & stat.S_ISGID:
-            return
-        os.chmod(staging_path, 0o2755)
-        for entry in os.scandir(staging_path):
-            if entry.is_file(follow_symlinks=False):
-                mode = 0o755 if entry.stat(follow_symlinks=False).st_mode & 0o111 else 0o644
-                os.chmod(entry.path, mode)
 
     @staticmethod
     def _cleanup_stale_staging_dirs(max_age_seconds: int = 3600):
@@ -770,7 +731,7 @@ class KernelCache:
 
             # Shared caches: give the staged entry group-readable permissions
             # before it is published via rename.
-            KernelCache._legalize_staged_entry(staging_path)
+            legalize_staged_entry(staging_path)
 
             # Durability barrier: a node or filesystem-client crash may otherwise
             # persist the rename below before the staged file data, publishing a

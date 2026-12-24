@@ -401,12 +401,18 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         # Copy cubin to cache through a fsynced temporary sibling: this writes
         # into an already-published cache directory, so a partial copy must
         # never become visible under the final name.
+        from tilelang.cache.permissions import is_within_dir, legalize_shared_file
+        from tilelang.env import env
+
         temp_cubin_path = os.path.join(cache_path, f".kernel.{os.getpid()}_{uuid.uuid4().hex}.tmp.cubin")
         try:
             with open(src_cubin_path, "rb") as src, open(temp_cubin_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
                 dst.flush()
                 os.fsync(dst.fileno())
+            write_root = env.get_cache_write_dir()
+            if is_within_dir(cache_path, write_root):
+                legalize_shared_file(temp_cubin_path, write_root=write_root)
             os.replace(temp_cubin_path, dst_cubin_path)
             logger.debug(f"Saved CuTeDSL cubin to cache: {dst_cubin_path}")
         except Exception as e:
