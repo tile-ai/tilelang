@@ -245,8 +245,16 @@ def wgmma_gemm(
     """
 
     ann = _normalize_annotations(annotations)
+    if "wg_wait" in ann:
+        wg_wait = ann["wg_wait"]
+        wg_wait_val = int(wg_wait.value) if isinstance(wg_wait, tirx.IntImm) else wg_wait
+        if isinstance(wg_wait, bool) or not isinstance(wg_wait_val, int) or wg_wait_val != -1:
+            raise ValueError(
+                f"T.wgmma_gemm never auto-emits a warpgroup wait and does not accept 'wg_wait={wg_wait!r}' in annotations; "
+                "call T.wait_wgmma(...) explicitly instead."
+            )
     # Explicit async WGMMA: never auto-emit the warpgroup wait.
-    ann.setdefault("wg_wait", -1)
+    ann["wg_wait"] = -1
     return _gemm_impl(
         "tl.tileop.wgmma_gemm",
         A,

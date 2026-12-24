@@ -122,6 +122,24 @@ def _gemm_dense_slots(
     ]
 
 
+def _reject_nonzero_wg_wait(api_name: str, annotations: dict) -> None:
+    """Reject non-zero or non-integer ``wg_wait`` on synchronous GEMM ops."""
+    if "wg_wait" not in annotations:
+        return
+    wg_wait = annotations["wg_wait"]
+    if isinstance(wg_wait, tirx.IntImm):
+        wg_wait_val = int(wg_wait.value)
+    elif isinstance(wg_wait, int) and not isinstance(wg_wait, bool):
+        wg_wait_val = wg_wait
+    else:
+        raise ValueError(f"{api_name} is synchronous and does not accept 'wg_wait={wg_wait!r}' in annotations.")
+    if wg_wait_val != 0:
+        raise ValueError(
+            f"{api_name} is synchronous and does not accept non-zero 'wg_wait' in annotations (got {wg_wait_val}); "
+            "use T.wgmma_gemm(...) with explicit T.wait_wgmma(...) for asynchronous Hopper WGMMA scheduling."
+        )
+
+
 def _gemm_impl(
     op_key: str,
     A: BufferLikeType,
@@ -142,6 +160,8 @@ def _gemm_impl(
     """
 
     annotations = _normalize_annotations(annotations)
+    if op_key == "tl.tileop.gemm":
+        _reject_nonzero_wg_wait("T.gemm", annotations)
     slots = _gemm_dense_slots(
         "T.gemm",
         A,
@@ -238,6 +258,8 @@ def _gemm_blockscaled_impl(
     """
 
     ann = _normalize_annotations(annotations)
+    if op_key == "tl.tileop.gemm_blockscaled":
+        _reject_nonzero_wg_wait("T.gemm_blockscaled", ann)
     ann["sf_a_granularity_k"] = int(sf_a_granularity_k)
     ann["sf_b_granularity_k"] = int(sf_b_granularity_k)
 
