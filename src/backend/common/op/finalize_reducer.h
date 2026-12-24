@@ -105,7 +105,8 @@ template <typename Impl> struct FinalizeReducerLowerer {
             lower_args.thread_bounds->extent, static_cast<int>(effective_batch),
             workspace_stride, lower_args.target);
         int ws_size = workspace_stride * static_cast<int>(effective_batch);
-        PrimExpr workspace = lower_args.add_workspace(ws_size, buffer->dtype);
+        PrimExpr workspace = reduce::AllocAllReduceWorkspace(
+            lower_args, PrimExpr(ws_size), buffer->dtype);
 
         // The remapped buffer has compact physical storage.
         Buffer flat_buffer = buffer.GetFlattenedBuffer();
@@ -126,8 +127,8 @@ template <typename Impl> struct FinalizeReducerLowerer {
       Array<PrimExpr> thread_reduce_args = {StringImm(allreduce),
                                             BufferLoad(buffer, indices_0)};
       if (reducing_threads > Impl::WarpSize(lower_args.target)) {
-        PrimExpr workspace = lower_args.add_workspace(
-            *as_const_int(lower_args.thread_bounds->extent), buffer->dtype);
+        PrimExpr workspace = reduce::AllocAllReduceWorkspace(
+            lower_args, lower_args.thread_bounds->extent, buffer->dtype);
         thread_reduce_args.push_back(workspace);
       }
       auto call =
