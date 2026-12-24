@@ -10,6 +10,7 @@
  * The Ascend backend is Linux-only.
  */
 #include "ascend/stubs/ascendcl.h"
+#include "ascend_exception_dump.h"
 
 #include <tvm/ffi/extra/c_env_api.h>
 #include <tvm/ffi/extra/module.h>
@@ -23,10 +24,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -85,6 +84,8 @@ struct AclArgLayout {
 struct AclArgPackPlan {
   std::vector<AclArgLayout> args;
   size_t buffer_size{0};
+  size_t expected_arity{0};
+  ExceptionDumpPlan exception_dump;
 };
 
 AclArgKind GetAclArgKind(DLDataType dtype, size_t index,
@@ -209,8 +210,11 @@ size_t GetAclArgAlignment(AclArgKind kind) {
 }
 
 AclArgPackPlan MakeAclArgPackPlan(const ffi::Array<DLDataType> &arg_types,
-                                  const std::string &function_name) {
+                                  const std::string &function_name,
+                                  const ffi::Array<ffi::String> &extra_tags,
+                                  size_t launch_arg_count) {
   AclArgPackPlan plan;
+  plan.expected_arity = arg_types.size() + launch_arg_count;
   plan.args.reserve(arg_types.size());
   size_t offset = 0;
   for (size_t i = 0; i < arg_types.size(); ++i) {
@@ -220,6 +224,11 @@ AclArgPackPlan MakeAclArgPackPlan(const ffi::Array<DLDataType> &arg_types,
     offset += GetAclArgSize(kind);
   }
   plan.buffer_size = AlignUp(offset, kAclArgBufferAlignment);
+  if (!extra_tags.empty()) {
+    plan.exception_dump = MakeExceptionDumpPlan(
+        {arg_types.begin(), arg_types.end()}, function_name,
+        {extra_tags.begin(), extra_tags.end()}, &plan.buffer_size);
+  }
   return plan;
 }
 
@@ -286,12 +295,21 @@ ffi::Function PackFuncAclHostArgs_(F function, AclArgPackPlan plan) {
   size_t num_words = plan.buffer_size / sizeof(uint64_t);
   auto wrapped = [function = std::move(function), plan = std::move(plan),
                   num_words](ffi::PackedArgs args, ffi::Any *return_value) {
+    // Check before reading device or launch arguments from the raw FFI array.
+    TVM_FFI_CHECK(args.size() == plan.expected_arity, ValueError)
+        << "Ascend kernel expects " << plan.expected_arity
+        << " arguments, received " << args.size();
     AclArgBuffer<kNumWords> buffer(num_words);
     const TVMFFIAny *raw_args =
         reinterpret_cast<const TVMFFIAny *>(args.data());
     for (size_t i = 0; i < plan.args.size(); ++i) {
       const AclArgLayout &layout = plan.args[i];
       PackAclArg(raw_args[i], layout.kind, buffer.data() + layout.offset);
+    }
+    if (plan.exception_dump.enabled) {
+      EnsureExceptionDumpCallback();
+      PackExceptionDumpInfo(plan.exception_dump, raw_args,
+                            buffer.data() + plan.exception_dump.offset);
     }
     function(args, return_value, buffer.data(), plan.buffer_size);
   };
@@ -301,8 +319,11 @@ ffi::Function PackFuncAclHostArgs_(F function, AclArgPackPlan plan) {
 template <typename F>
 ffi::Function PackFuncAclHostArgs(F function,
                                   const ffi::Array<DLDataType> &arg_types,
-                                  const std::string &function_name) {
-  AclArgPackPlan plan = MakeAclArgPackPlan(arg_types, function_name);
+                                  const std::string &function_name,
+                                  const ffi::Array<ffi::String> &extra_tags,
+                                  size_t launch_arg_count) {
+  AclArgPackPlan plan = MakeAclArgPackPlan(arg_types, function_name, extra_tags,
+                                           launch_arg_count);
   size_t num_words = plan.buffer_size / sizeof(uint64_t);
   if (num_words <= 4) {
     return PackFuncAclHostArgs_<4>(std::move(function), std::move(plan));
@@ -716,19 +737,37 @@ AscendModuleNode::GetFunction(const ffi::String &name) {
   FunctionInfo info = function_info.value();
   TVM_FFI_CHECK(info->arg_extra_tags.empty(), RuntimeError)
       << "Ascend runtime does not support extra kernel argument tags";
+  // The Ascend-specific suffix is module launch metadata, not positional
+  // launch arguments. Strip it before LaunchParamConfig extracts the grid.
+  // FunctionInfo already serializes these strings, including on cache reload.
+  ffi::Array<ffi::String> launch_param_tags;
+  ffi::Array<ffi::String> dump_tags;
+  bool in_dump_metadata = false;
+  for (const auto &tag : info->launch_param_tags) {
+    if (tag == "tl.ascend_exception_dump.v1") {
+      in_dump_metadata = true;
+    }
+    if (in_dump_metadata) {
+      dump_tags.push_back(tag);
+    } else {
+      launch_param_tags.push_back(tag);
+    }
+  }
 #if TILELANG_ASCEND_PROFILER
   if (auto *profiler = AscendProfiler::GetIfEnabled()) {
     AscendWrappedFunc<ProfiledLaunchPolicy> function{
         ProfiledLaunchPolicy(profiler)};
     function.Init(this, std::move(module_ref), name, info->arg_types.size(),
-                  info->launch_param_tags);
-    return PackFuncAclHostArgs(std::move(function), info->arg_types, name);
+                  launch_param_tags);
+    return PackFuncAclHostArgs(std::move(function), info->arg_types, name,
+                               dump_tags, launch_param_tags.size());
   }
 #endif
   AscendWrappedFunc<DirectLaunchPolicy> function{DirectLaunchPolicy()};
   function.Init(this, std::move(module_ref), name, info->arg_types.size(),
-                info->launch_param_tags);
-  return PackFuncAclHostArgs(std::move(function), info->arg_types, name);
+                launch_param_tags);
+  return PackFuncAclHostArgs(std::move(function), info->arg_types, name,
+                             dump_tags, launch_param_tags.size());
 }
 
 ffi::Module AscendModuleCreate(ffi::Bytes code, ffi::String fmt,

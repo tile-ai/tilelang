@@ -76,7 +76,17 @@ void *TryLoadLibAscendCL() {
   // We use a representative symbol and ensure we don't just find ourselves.
   void *sym = dlsym(RTLD_DEFAULT, "aclrtGetDevice");
   if (sym != nullptr && sym != reinterpret_cast<void *>(&aclrtGetDevice)) {
-    return RTLD_DEFAULT;
+    // RTLD_DEFAULT is nullptr on glibc, whereas get_handle() uses nullptr for
+    // an unavailable runtime. Acquire a real handle to the existing DSO only;
+    // RTLD_NOLOAD prevents loading or initializing another library here.
+    Dl_info origin{};
+    if (dladdr(sym, &origin) != 0 && origin.dli_fname != nullptr) {
+      void *handle =
+          dlopen(origin.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+      if (handle != nullptr) {
+        return handle;
+      }
+    }
   }
   sym = dlsym(RTLD_NEXT, "aclrtGetDevice");
   if (sym != nullptr && sym != reinterpret_cast<void *>(&aclrtGetDevice)) {
