@@ -271,3 +271,53 @@ def test_manual_out_idx_is_exposed_to_tvm_ffi_lowering_without_mutating_source()
 
     with pytest.raises(ValueError, match="does not match"):
         prepare_tvm_ffi_callee_allocated_outputs(attributed, [0])
+
+
+def test_call_on_device_switches_and_restores_npu_device(monkeypatch):
+    state = {"current": 0}
+    observed_during_call = []
+
+    class FakeNpuDeviceGuard:
+        def __init__(self, target):
+            self._target = target.index if hasattr(target, "index") else int(target)
+            self._prev = None
+
+        def __enter__(self):
+            self._prev = state["current"]
+            state["current"] = self._target
+            return self
+
+        def __exit__(self, *exc):
+            state["current"] = self._prev
+            return False
+
+    fake_npu = SimpleNamespace(
+        current_device=lambda: state["current"],
+        device=FakeNpuDeviceGuard,
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    def run(value):
+        observed_during_call.append(state["current"])
+        return value + 1
+
+    # Different NPU device switches before launch and restores caller device afterwards.
+    assert TVMFFIKernelAdapter._call_on_device(run, SimpleNamespace(type="npu", index=1), 41) == 42
+    assert observed_during_call == [1]
+    assert state["current"] == 0
+
+    # Same device or unindexed device runs without changing the active device.
+    assert TVMFFIKernelAdapter._call_on_device(run, SimpleNamespace(type="npu", index=0), 10) == 11
+    assert TVMFFIKernelAdapter._call_on_device(run, SimpleNamespace(type="npu", index=None), 20) == 21
+    assert observed_during_call == [1, 0, 0]
+    assert state["current"] == 0
+
+    # Caller device is also restored when the executable raises.
+    def boom():
+        observed_during_call.append(state["current"])
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        TVMFFIKernelAdapter._call_on_device(boom, SimpleNamespace(type="npu", index=1))
+    assert observed_during_call == [1, 0, 0, 1]
+    assert state["current"] == 0

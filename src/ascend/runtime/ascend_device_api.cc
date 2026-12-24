@@ -9,23 +9,44 @@
  * stub (see DeviceAPI::NeedSetDevice). That call resolves the DeviceAPI factory
  * "device_api." + DLDeviceType2Str(kDLExtDev) == "device_api.ext_dev".
  *
- * On the tvm_ffi execution path the actual device context, allocation and
- * stream are owned by PyTorch (torch_npu), exactly as in the legacy cython
- * path. So this DeviceAPI only needs to exist and answer kExist; SetDevice and
- * StreamSync are no-ops. Allocation / copy are not used on this path and throw
- * if reached, to surface accidental misuse rather than silently corrupt state.
+ * On the tvm_ffi execution path memory allocation and streams are owned by
+ * PyTorch (torch_npu). `SetDevice` switches the active ACL device via
+ * `aclrtSetDevice` whenever the caller's current device differs from
+ * `dev.device_id` (matching CUDA/ROCm `__tvm_set_device` semantics for direct
+ * TVM-FFI invocations while avoiding redundant ACL refcount bumps on the
+ * common same-device path). Allocation / copy are not used on this path and
+ * throw if reached, to surface accidental misuse rather than silently corrupt
+ * state.
  */
+#include "ascend/stubs/ascendcl.h"
+
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/device_api.h>
+
+#include <cstdint>
+#include <string>
 
 namespace tvm {
 namespace runtime {
 
 class AscendDeviceAPI final : public DeviceAPI {
 public:
-  void SetDevice(Device dev) final {}
+  void SetDevice(Device dev) final {
+    int32_t current_device = -1;
+    if (aclrtGetDevice(&current_device) == 0 &&
+        current_device == dev.device_id) {
+      return;
+    }
+    int32_t result = aclrtSetDevice(dev.device_id);
+    if (result != 0) {
+      const char *message = aclGetRecentErrMsg();
+      TVM_FFI_THROW(RuntimeError)
+          << "aclrtSetDevice(" << dev.device_id << ") failed with ACL error "
+          << result << (message == nullptr ? "" : std::string(": ") + message);
+    }
+  }
 
   void GetAttr(Device dev, DeviceAttrKind kind, ffi::Any *rv) final {
     if (kind == kExist) {

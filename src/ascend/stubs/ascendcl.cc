@@ -118,6 +118,7 @@ AscendCLAPI CreateAscendCLAPI() {
   LOOKUP(aclrtBinaryGetFunction)
   LOOKUP(aclrtBinaryUnLoad)
   LOOKUP(aclrtGetDevice)
+  LOOKUP(aclrtSetDevice)
   LOOKUP(aclrtLaunchKernelWithHostArgs)
 #undef LOOKUP
 
@@ -197,6 +198,10 @@ int32_t aclrtBinaryUnLoad(void *binHandle) {
 
 int32_t aclrtGetDevice(int32_t *deviceId) {
   return AscendCLAPI::get()->aclrtGetDevice_(deviceId);
+}
+
+int32_t aclrtSetDevice(int32_t deviceId) {
+  return AscendCLAPI::get()->aclrtSetDevice_(deviceId);
 }
 
 int32_t aclrtLaunchKernelWithHostArgs(void *func, uint32_t numBlocks,
