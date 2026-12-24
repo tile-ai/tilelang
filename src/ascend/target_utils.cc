@@ -11,6 +11,7 @@
 #include <string>
 
 #include "../op/builtin.h"
+#include "ascend/op/builtin.h"
 
 namespace {
 
@@ -38,6 +39,9 @@ namespace tvm {
 namespace tl {
 
 using ffi::String;
+
+// Accept an explicit false in shared pass configs even with USE_ASCEND=OFF.
+TVM_REGISTER_PASS_CONFIG_OPTION(kEnableAscendReplicateArgs, Bool);
 
 bool TargetIsAscend(Target target) {
   return target.defined() && target->kind->name == "ascend";
