@@ -62,9 +62,11 @@ struct TILELANG_ASCENDCL_STUB_API AscendCLAPI {
   int32_t (*aclrtHostGetDevicePointer_)(void *, void **, uint32_t);
   int32_t (*aclrtGetLastError_)(int32_t);
   // Optional: absent on CANN versions that predate the API. Used only by
-  // Ascend native profiling (TILELANG_ASCEND_PROFILER).
+  // Ascend native profiling and ACLGraph op-info caching.
   int32_t (*aclrtGetFunctionAttribute_)(void *, int32_t, int64_t *);
   int32_t (*aclrtGetLogicDevIdByUserDevId_)(int32_t, int32_t *);
+  int32_t (*aclrtGetStreamAttribute_)(void *, int32_t, void *);
+  int32_t (*aclrtCacheLastTaskOpInfo_)(const void *, size_t);
 
   /// Throws std::runtime_error when libascendcl.so (or a required symbol
   /// within it) is unavailable.
@@ -113,5 +115,10 @@ TILELANG_ASCENDCL_STUB_API int32_t
 aclrtGetFunctionAttribute(void *func, int32_t attrType, int64_t *attrValue);
 TILELANG_ASCENDCL_STUB_API int32_t
 aclrtGetLogicDevIdByUserDevId(int32_t userDeviceId, int32_t *logicDeviceId);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtGetStreamAttribute(void *stream,
+                                                           int32_t attrType,
+                                                           void *value);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtCacheLastTaskOpInfo(const void *infoPtr,
+                                                            size_t infoSize);
 
 } // extern "C"
