@@ -24,6 +24,7 @@ Two idiomatic TileLang patterns trigger this:
                ...
 """
 
+import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -389,12 +390,15 @@ def persistent_matmul_guarded_deep_pipeline(
     return main
 
 
-def _apply_ws_pass(func):
+def _apply_ws_pass(func, config=None):
     func = func.with_attr("global_symbol", "main")
     mod = tvm.IRModule.from_expr(func)
     target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
     mod = tvm.tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    if config:
+        with tvm.transform.PassContext(config=config):
+            return tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
     return tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
 
 
@@ -1019,6 +1023,464 @@ def test_ws_producer_prelude_before_outer_loop():
     A, B, _ = _prelude_inputs(K=160)
     ref = A[:, 32:].float() @ B[:, 32:].float().T
     torch.testing.assert_close(kernel(A, B), ref.repeat(2, 1), rtol=1e-2, atol=1e-2)
+
+
+_PIPELINE_ANNO_KEYS = {
+    "num_stages",
+    "tl_pipeline_order",
+    "tl_pipeline_stage",
+    "software_pipeline_order",
+    "software_pipeline_stage",
+}
+
+
+def _make_splitk_sync_grid_kernel(
+    *,
+    persistent: bool = True,
+    num_ctas: int = 2,
+    waves: int = 2,
+    M: int = 64,
+    N: int = 64,
+    split_k: int = 64,
+    block_K: int = 32,
+    num_stages: int = 2,
+    threads: int = 128,
+):
+    """Split-K GEMM with a post-loop ``T.sync_grid()`` and CTA-0 combine (#5412)."""
+    num_splits = num_ctas * waves if persistent else num_ctas
+    K = num_splits * split_k
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.float16),
+        B: T.Tensor((N, K), T.float16),
+        Partial: T.Tensor((num_splits, M, N), T.float32),
+        Out: T.Tensor((M, N), T.float32),
+    ):
+        with T.Kernel(num_ctas, threads=threads) as (block_id,):
+            A_s = T.alloc_shared((M, block_K), T.float16)
+            B_s = T.alloc_shared((N, block_K), T.float16)
+            C_l = T.alloc_fragment((M, N), T.float32)
+
+            if persistent:
+                for w in T.serial(waves):
+                    sid = block_id + w * num_ctas
+                    if sid < num_splits:
+                        T.clear(C_l)
+                        for k in T.Pipelined(split_k // block_K, num_stages=num_stages):
+                            k_off = sid * split_k + k * block_K
+                            T.copy(A[0, k_off], A_s)
+                            T.copy(B[0, k_off], B_s)
+                            T.gemm(A_s, B_s, C_l, transpose_B=True)
+                        T.copy(C_l, Partial[sid, 0, 0])
+            else:
+                T.clear(C_l)
+                for k in T.Pipelined(split_k // block_K, num_stages=num_stages):
+                    k_off = block_id * split_k + k * block_K
+                    T.copy(A[0, k_off], A_s)
+                    T.copy(B[0, k_off], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                T.copy(C_l, Partial[block_id, 0, 0])
+
+            T.sync_grid()
+
+            if block_id == 0:
+                T.clear(C_l)
+                for s in T.serial(num_splits):
+                    for i, j in T.Parallel(M, N):
+                        C_l[i, j] += Partial[s, i, j]
+                T.copy(C_l, Out[0, 0])
+
+    return main
+
+
+def _analyze_ws_ir(prim_func):
+    """Walk ``prim_func`` to record WS partition scope (none/producer/consumer) for ops."""
+    tir = tvm.tirx
+    events = []
+    thread_var = None
+    thread_extent = None
+    pipeline_annos = set()
+
+    def _walk(stmt, partition: str):
+        nonlocal thread_var, thread_extent
+        if stmt is None:
+            return
+        if isinstance(stmt, tir.AttrStmt):
+            if stmt.attr_key == "thread_extent" and stmt.node.thread_tag == "threadIdx.x":
+                thread_var = stmt.node.var
+                thread_extent = int(stmt.value)
+            _walk(stmt.body, partition)
+        elif isinstance(stmt, tir.SBlockRealize):
+            _walk(stmt.block, partition)
+        elif isinstance(stmt, tir.SBlock):
+            _walk(stmt.init, partition)
+            _walk(stmt.body, partition)
+        elif isinstance(stmt, tir.SeqStmt):
+            for s in stmt.seq:
+                _walk(s, partition)
+        elif isinstance(stmt, tir.For):
+            pipeline_annos.update(k for k in _PIPELINE_ANNO_KEYS if k in stmt.annotations)
+            _walk(stmt.body, partition)
+        elif isinstance(stmt, tir.While):
+            _walk(stmt.body, partition)
+        elif isinstance(stmt, tir.IfThenElse):
+            then_part = else_part = partition
+            if partition == "none" and thread_var is not None:
+                c = stmt.condition
+                if (isinstance(c, tir.GE) and c.a.same_as(thread_var)) or (isinstance(c, tir.LE) and c.b.same_as(thread_var)):
+                    then_part, else_part = "consumer", "producer"
+                elif (isinstance(c, tir.LT) and c.a.same_as(thread_var)) or (isinstance(c, tir.GT) and c.b.same_as(thread_var)):
+                    then_part, else_part = "producer", "consumer"
+            _walk(stmt.then_case, then_part)
+            _walk(stmt.else_case, else_part)
+        elif isinstance(stmt, tir.Bind):
+            events.append(("bind", stmt.var.name, partition))
+        elif isinstance(stmt, tir.BufferStore):
+            events.append(("store", stmt.buffer.name, partition))
+        elif isinstance(stmt, tir.Evaluate):
+            val = stmt.value
+            if isinstance(val, tir.Call) and hasattr(val.op, "name"):
+                name = val.op.name
+                if name == "tl.sync_grid":
+                    events.append(("sync_grid", "", partition))
+                elif name == "tirx.tvm_storage_sync" and len(val.args) == 1:
+                    if isinstance(val.args[0], tir.StringImm) and val.args[0].value in ("shared", "shared.dyn"):
+                        events.append(("sync_shared", "", partition))
+                elif name == "tl.tileop.copy" and len(val.args) >= 2:
+                    dst = val.args[1]
+                    if isinstance(dst, tir.Call) and dst.op.name == "tl.region" and len(dst.args) >= 1:
+                        events.append(("copy_dst", dst.args[0].buffer.name, partition))
+
+    _walk(prim_func.body, "none")
+    return {
+        "ws_applied": bool(prim_func.attrs.get("tl_tiled_ws_applied", 0)),
+        "thread_extent": thread_extent,
+        "pipeline_annos": pipeline_annos,
+        "events": events,
+    }
+
+
+def _assert_cuda_sync_grid_unguarded_with_ws(src: str):
+    """Assert WS survived CUDA codegen and ``this_grid().sync()`` sits at kernel top level."""
+    import re
+
+    clean = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.S)
+    assert "tl::tma_load(" in clean, f"Expected TMA/WS lowering in CUDA source:\n{src}"
+    norm = re.sub(r"\(\s*(?:unsigned\s+)?int(?:32_t)?\s*\)", "", clean)
+    assert re.search(r"(?:\(*\s*threadIdx\.x\s*\)*\s*<\s*\d+|\d+\s*<=\s*\(*\s*threadIdx\.x\s*\)*)", norm), (
+        f"Expected WS partition predicate in CUDA source:\n{src}"
+    )
+
+    needle = "cooperative_groups::this_grid().sync();"
+    depth, kernel_depth, wait_brace, sync_found, i, n = 0, None, False, 0, 0, len(clean)
+    while i < n:
+        if clean.startswith("__global__", i) and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == "_")):
+            end_kw = i + 10
+            if end_kw == n or not (clean[end_kw].isalnum() or clean[end_kw] == "_"):
+                wait_brace = True
+                i = end_kw
+                continue
+        if clean.startswith(needle, i):
+            sync_found += 1
+            assert kernel_depth is not None and depth == kernel_depth, (
+                f"sync_grid() not at kernel top-level scope (depth={depth}, kernel_depth={kernel_depth}):\n{src}"
+            )
+            prev = clean[:i].rstrip()
+            assert prev and prev[-1] in ";{}", f"sync_grid() has a braceless control-flow prefix:\n{src}"
+            i += len(needle)
+            continue
+        if clean[i] == "{":
+            depth += 1
+            if wait_brace:
+                kernel_depth, wait_brace = depth, False
+        elif clean[i] == "}":
+            if kernel_depth is not None and depth == kernel_depth:
+                kernel_depth = None
+            depth -= 1
+        i += 1
+    assert sync_found == 1, f"Expected 1 sync_grid(), found {sync_found} in:\n{src}"
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("persistent", [True, False])
+def test_ws_keeps_postloop_sync_grid_unguarded(persistent):
+    """Post-loop ``T.sync_grid()`` stays unguarded in persistent and non-persistent WS."""
+    info = _analyze_ws_ir(_apply_ws_pass(_make_splitk_sync_grid_kernel(persistent=persistent))["main"])
+    assert info["ws_applied"]
+    assert info["thread_extent"] == 256
+    assert not info["pipeline_annos"]
+
+    events = info["events"]
+    sync_indices = [i for i, e in enumerate(events) if e[0] == "sync_grid"]
+    assert len(sync_indices) == 1, events
+    sync_idx = sync_indices[0]
+    assert events[sync_idx][2] == "none", events
+
+    partial_stores = [i for i, e in enumerate(events) if e[0] in ("copy_dst", "store") and e[1] == "Partial"]
+    out_stores = [i for i, e in enumerate(events) if e[0] in ("copy_dst", "store") and e[1] == "Out"]
+    assert partial_stores and all(i < sync_idx and events[i][2] == "consumer" for i in partial_stores), events
+    assert out_stores and all(i > sync_idx and events[i][2] == "consumer" for i in out_stores), events
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("barrier", ["sync_threads", "sync_grid"])
+def test_ws_preserves_preloop_barrier_ordering(barrier):
+    """Standalone pre-loop barriers preserve WS without moving earlier snapshots past them."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((64, 128), T.float16),
+        B: T.Tensor((64, 128), T.float16),
+        Out: T.Tensor((64, 64), T.float32),
+    ):
+        with T.Kernel(1, threads=128) as _:
+            A_s = T.alloc_shared((64, 32), T.float16)
+            B_s = T.alloc_shared((64, 32), T.float16)
+            shared_flag = T.alloc_shared((1,), T.int32)
+            C_l = T.alloc_fragment((64, 64), T.float32)
+
+            shared_flag[0] = 0
+            if barrier == "sync_grid":
+                T.sync_grid()
+            else:
+                T.sync_threads()
+            snap = T.bind(shared_flag[0])
+            if barrier == "sync_grid":
+                T.sync_grid()
+            else:
+                T.sync_threads()
+            if T.get_thread_binding() == 0:
+                shared_flag[0] = 1
+            if barrier == "sync_grid":
+                T.sync_grid()
+            else:
+                T.sync_threads()
+
+            T.clear(C_l)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[0, k * 32], A_s)
+                T.copy(B[0, k * 32], B_s)
+                T.gemm(A_s, B_s, C_l, transpose_B=True)
+                for i, j in T.Parallel(64, 64):
+                    C_l[i, j] += T.cast(snap, T.float32)
+            T.copy(C_l, Out[0, 0])
+
+    info = _analyze_ws_ir(_apply_ws_pass(main)["main"])
+    assert info["ws_applied"]
+    assert info["thread_extent"] == 256
+    events = info["events"]
+    kind = "sync_grid" if barrier == "sync_grid" else "sync_shared"
+    snap_idx = events.index(("bind", "snap", "none"))
+    barrier_indices = [i for i, e in enumerate(events) if e == (kind, "", "none")]
+    assert len(barrier_indices) == 3, events
+    assert barrier_indices[0] < snap_idx < barrier_indices[1], events
+
+
+def _make_unsafe_collective_case(case: str):
+    if case in ("syncthreads_count", "syncthreads_and", "syncthreads_or", "named_bar_2arg", "named_bar_zero"):
+
+        @T.prim_func
+        def main(
+            A: T.Tensor((64, 128), T.float16),
+            B: T.Tensor((64, 128), T.float16),
+            Out: T.Tensor((64, 64), T.float32),
+            out_i32: T.Tensor((1,), T.int32),
+        ):
+            with T.Kernel(1, threads=128) as _:
+                A_s = T.alloc_shared((64, 32), T.float16)
+                B_s = T.alloc_shared((64, 32), T.float16)
+                C_l = T.alloc_fragment((64, 64), T.float32)
+                T.clear(C_l)
+                for k in T.Pipelined(4, num_stages=2):
+                    T.copy(A[0, k * 32], A_s)
+                    T.copy(B[0, k * 32], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                T.copy(C_l, Out[0, 0])
+                if case == "syncthreads_count":
+                    out_i32[0] = T.syncthreads_count(1)
+                if case == "syncthreads_and":
+                    out_i32[0] = T.syncthreads_and(1)
+                if case == "syncthreads_or":
+                    out_i32[0] = T.syncthreads_or(1)
+                if case == "named_bar_2arg":
+                    T.sync_threads(1)
+                if case == "named_bar_zero":
+                    T.sync_threads(1, 0)
+
+        return main
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((64, 128), T.float16),
+        B: T.Tensor((64, 128), T.float16),
+        Partial: T.Tensor((2, 64, 64), T.float32),
+        Out: T.Tensor((64, 64), T.float32),
+        param: T.int32,
+    ):
+        with T.Kernel(2, threads=128) as (block_id,):
+            A_s = T.alloc_shared((64, 32), T.float16)
+            B_s = T.alloc_shared((64, 32), T.float16)
+            C_l = T.alloc_fragment((64, 64), T.float32)
+
+            if case == "nested_postloop_sync_grid":
+                T.clear(C_l)
+                for k in T.Pipelined(4, num_stages=2, order=[0, 1, 2], stage=[0, 0, 1]):
+                    T.copy(A[0, k * 32], A_s)
+                    T.copy(B[0, k * 32], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                if param > 0:
+                    T.copy(C_l, Partial[block_id, 0, 0])
+                    T.sync_grid()
+                    if block_id == 0:
+                        for i, j in T.Parallel(64, 64):
+                            Out[i, j] = Partial[0, i, j] + Partial[1, i, j]
+            if case == "compound_preloop_sync_grid":
+                if param > 0:
+                    T.clear(C_l)
+                    T.sync_grid()
+                T.clear(C_l)
+                for k in T.Pipelined(4, num_stages=2):
+                    T.copy(A[0, k * 32], A_s)
+                    T.copy(B[0, k * 32], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                T.copy(C_l, Out[0, 0])
+            if case == "in_loop_sync_grid":
+                T.clear(C_l)
+                for k in T.Pipelined(4, num_stages=2):
+                    T.copy(A[0, k * 32], A_s)
+                    T.copy(B[0, k * 32], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                    T.sync_grid()
+                T.copy(C_l, Out[0, 0])
+            if case == "preloop_continue":
+                for w in T.serial(2):
+                    if w == param:
+                        T.clear(C_l)
+                        continue
+                    T.clear(C_l)
+                    for k in T.Pipelined(4, num_stages=2):
+                        T.copy(A[0, k * 32], A_s)
+                        T.copy(B[0, k * 32], B_s)
+                        T.gemm(A_s, B_s, C_l, transpose_B=True)
+                    T.sync_grid()
+                T.copy(C_l, Out[0, 0])
+            if case == "postloop_continue":
+                for w in T.serial(2):
+                    T.clear(C_l)
+                    for k in T.Pipelined(4, num_stages=2):
+                        T.copy(A[0, k * 32], A_s)
+                        T.copy(B[0, k * 32], B_s)
+                        T.gemm(A_s, B_s, C_l, transpose_B=True)
+                    if w == param:
+                        continue
+                    T.sync_grid()
+                T.copy(C_l, Out[0, 0])
+            if case == "crossing_bind":
+                T.clear(C_l)
+                for k in T.Pipelined(4, num_stages=2):
+                    T.copy(A[0, k * 32], A_s)
+                    T.copy(B[0, k * 32], B_s)
+                    T.gemm(A_s, B_s, C_l, transpose_B=True)
+                T.copy(C_l, Partial[block_id, 0, 0])
+                saved = T.bind(C_l[0, 0])
+                T.sync_grid()
+                if block_id == 0:
+                    for i, j in T.Parallel(64, 64):
+                        Out[i, j] = Partial[0, i, j] + Partial[1, i, j] + saved
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nested_postloop_sync_grid",
+        "compound_preloop_sync_grid",
+        "in_loop_sync_grid",
+        "postloop_continue",
+        "preloop_continue",
+        "crossing_bind",
+        "syncthreads_count",
+        "syncthreads_and",
+        "syncthreads_or",
+        "named_bar_2arg",
+        "named_bar_zero",
+    ],
+)
+def test_ws_declines_unsafe_collectives_and_strips_pipeline_annos(case):
+    """Unsplittable or unsafe collective placements decline WS and strip all pipeline annos."""
+    info = _analyze_ws_ir(_apply_ws_pass(_make_unsafe_collective_case(case))["main"])
+    assert not info["ws_applied"]
+    assert not info["pipeline_annos"]
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("disable_sync", [False, True])
+def test_ws_postloop_sync_threads_thread_storage_sync_config(disable_sync):
+    """Post-loop 1-arg ``T.sync_threads()`` stays unguarded only when ThreadSync is disabled."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((64, 128), T.float16),
+        B: T.Tensor((64, 128), T.float16),
+        C: T.Tensor((64, 64), T.float32),
+    ):
+        with T.Kernel(1, threads=128) as _:
+            A_s = T.alloc_shared((64, 32), T.float16)
+            B_s = T.alloc_shared((64, 32), T.float16)
+            C_s = T.alloc_shared((64, 64), T.float32)
+            C_l = T.alloc_fragment((64, 64), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[0, k * 32], A_s)
+                T.copy(B[0, k * 32], B_s)
+                T.gemm(A_s, B_s, C_l, transpose_B=True)
+            T.copy(C_l, C_s)
+            T.sync_threads()
+            T.copy(C_s, C[0, 0])
+
+    config = {tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: disable_sync}
+    info = _analyze_ws_ir(_apply_ws_pass(main, config=config)["main"])
+    assert info["ws_applied"]
+    sync_events = [e for e in info["events"] if e[0] == "sync_shared"]
+    assert len(sync_events) == 1, info["events"]
+    assert sync_events[0][2] == ("none" if disable_sync else "consumer"), info["events"]
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+@pytest.mark.parametrize("persistent", [True, False])
+def test_ws_end_to_end_persistent_sync_grid_correctness(persistent):
+    """End-to-end SM90+ verification for persistent and non-persistent ``T.sync_grid()``."""
+    import torch
+
+    num_ctas, waves = 2, 2
+    num_splits = num_ctas * waves if persistent else num_ctas
+    K = num_splits * 64
+
+    func = _make_splitk_sync_grid_kernel(persistent=persistent, num_ctas=num_ctas, waves=waves)
+    kernel = tilelang.compile(
+        func,
+        target=determine_target(),
+        out_idx=[3],
+        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False},
+    )
+    _assert_cuda_sync_grid_unguarded_with_ws(kernel.get_kernel_source())
+
+    torch.manual_seed(0)
+    A = torch.randn(64, K, dtype=torch.float16, device="cuda") * 0.25
+    B = torch.randn(64, K, dtype=torch.float16, device="cuda") * 0.25
+    ref = A.float() @ B.float().T
+    for trial in range(5):
+        partial = torch.full((num_splits, 64, 64), 1e4, dtype=torch.float32, device="cuda")
+        out = kernel(A, B, partial)
+        if trial == 0:
+            for s in range(num_splits):
+                ref_s = A[:, s * 64 : (s + 1) * 64].float() @ B[:, s * 64 : (s + 1) * 64].float().T
+                torch.testing.assert_close(partial[s], ref_s, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":
