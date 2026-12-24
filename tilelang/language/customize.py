@@ -3,8 +3,9 @@
 from __future__ import annotations
 from tilelang._typing import ShapeType, DType, BufferLikeType
 import tilelang.language as T
-from tvm import arith
+from tvm import arith, tirx
 from tvm.tirx import PrimExpr, Buffer, op
+from tvm.tirx.script.builder import buffer as _tir_buffer
 from tilelang.utils.language import bits_product, prim_expr_equal, retrieve_buffer_and_offset
 from .atomic import atomic_max, atomic_min, atomic_add, atomic_addx2, atomic_addx4, atomic_load, atomic_or, atomic_store  # noqa: F401
 
@@ -60,21 +61,172 @@ def clamp(dst: PrimExpr, min_val: PrimExpr, max_val: PrimExpr) -> PrimExpr:
     return dst
 
 
+def _is_expr_equal(lhs: PrimExpr | int, rhs: PrimExpr | int, analyzer: arith.Analyzer) -> bool:
+    """Compare integer or PrimExpr values using structural equality and arithmetic proving."""
+    if isinstance(lhs, int) and isinstance(rhs, int):
+        return lhs == rhs
+    if isinstance(lhs, int) and not (-(1 << 31) <= lhs < (1 << 31)):
+        lhs = tirx.IntImm("int64", lhs)
+    if isinstance(rhs, int) and not (-(1 << 31) <= rhs < (1 << 31)):
+        rhs = tirx.IntImm("int64", rhs)
+    return prim_expr_equal(lhs, rhs) or bool(analyzer.can_prove_equal(lhs, rhs))
+
+
+def _simplify_stride(expr: PrimExpr | int, analyzer: arith.Analyzer) -> PrimExpr | int:
+    """Simplify a computed stride expression while preserving int and int64 literals."""
+    if isinstance(expr, int):
+        return expr
+    simplified = analyzer.simplify(expr)
+    if isinstance(simplified, tirx.IntImm) and simplified.dtype == "int32":
+        return int(simplified.value)
+    return simplified
+
+
+def _is_negative_expr(expr: PrimExpr | int, analyzer: arith.Analyzer) -> bool:
+    """Return True when an integer or PrimExpr is provably negative."""
+    if isinstance(expr, int):
+        return expr < 0
+    return bool(analyzer.can_prove(expr < 0))
+
+
+def _compute_reshape_strides(
+    src: Buffer,
+    target_shape: tuple[PrimExpr | int, ...],
+    analyzer: arith.Analyzer,
+) -> tuple[PrimExpr | int, ...]:
+    """Compute zero-copy view strides for ``T.reshape`` or raise ``ValueError``."""
+    from tilelang.language.eager.utils import construct_strides
+
+    for dim, extent in enumerate(target_shape):
+        if _is_negative_expr(extent, analyzer):
+            raise ValueError(f"T.reshape shape at dim {dim} must be non-negative, but got {extent}.")
+
+    if len(src.strides) == 0:
+        return construct_strides(target_shape)
+
+    if len(src.strides) != len(src.shape):
+        raise ValueError(f"T.reshape expected {len(src.shape)} strides on source buffer '{src.name}', but got {len(src.strides)}.")
+
+    if any(_is_expr_equal(dim, 0, analyzer) for dim in src.shape):
+        return construct_strides(target_shape)
+
+    # Collapse contiguous non-singleton source axes (inner-to-outer) into
+    # (block_numel, base_stride) chunks; singleton axes impose no stride constraint.
+    blocks: list[tuple[PrimExpr | int, PrimExpr | int]] = []
+    cur_size: PrimExpr | int | None = None
+    cur_base_stride: PrimExpr | int | None = None
+    next_contiguous_stride: PrimExpr | int | None = None
+
+    for extent, stride in zip(reversed(list(src.shape)), reversed(list(src.strides))):
+        if _is_expr_equal(extent, 1, analyzer):
+            continue
+        if cur_size is not None and _is_expr_equal(stride, next_contiguous_stride, analyzer):
+            cur_size = cur_size * extent
+        else:
+            if cur_size is not None:
+                blocks.append((cur_size, cur_base_stride))
+            cur_size = extent
+            cur_base_stride = stride
+        next_contiguous_stride = stride * extent
+
+    if cur_size is not None:
+        blocks.append((cur_size, cur_base_stride))
+
+    if not blocks:
+        # All source dimensions are 1 (or rank-0); any unit-volume target shape is compact.
+        return construct_strides(target_shape)
+
+    dst_strides: list[PrimExpr | int | None] = [None] * len(target_shape)
+    block_idx = 0
+    in_block = False
+    block_size: PrimExpr | int = 1
+    chunk_prod: PrimExpr | int = 1
+    cur_stride: PrimExpr | int = 1
+
+    for j in range(len(target_shape) - 1, -1, -1):
+        extent = target_shape[j]
+        if _is_expr_equal(extent, 1, analyzer):
+            dst_strides[j] = _simplify_stride(cur_stride, analyzer)
+            continue
+
+        if not in_block:
+            if block_idx >= len(blocks):
+                raise ValueError(
+                    f"T.reshape cannot reshape buffer '{src.name}' with shape {tuple(src.shape)} "
+                    f"and strides {tuple(src.strides)} to {target_shape} without copying."
+                )
+            block_size, block_stride = blocks[block_idx]
+            cur_stride = block_stride
+            chunk_prod = 1
+            in_block = True
+
+        dst_strides[j] = _simplify_stride(cur_stride, analyzer)
+        chunk_prod = chunk_prod * extent
+        cur_stride = cur_stride * extent
+
+        if _is_expr_equal(chunk_prod, block_size, analyzer):
+            block_idx += 1
+            in_block = False
+
+    if in_block or block_idx != len(blocks):
+        raise ValueError(
+            f"T.reshape cannot reshape buffer '{src.name}' with shape {tuple(src.shape)} "
+            f"and strides {tuple(src.strides)} to {target_shape} without copying: "
+            "target shape crosses a non-contiguous stride boundary."
+        )
+
+    return tuple(dst_strides)  # type: ignore[return-value]
+
+
 def reshape(src: Buffer, shape: ShapeType) -> Buffer:
-    """Reshapes the input buffer to the specified shape.
+    """Reshapes the input buffer to the specified shape as a zero-copy view.
 
     Args:
         src (Buffer): Input buffer to be reshaped
         shape (ShapeType): New shape for the buffer
 
     Returns:
-        Buffer: A new buffer view with the specified shape
+        Buffer: A new buffer view with the specified shape and compatible strides
+
+    Raises:
+        AssertionError: If the target shape does not preserve the source bit count
+        ValueError: If ``src`` cannot be reshaped to ``shape`` without copying
+            (e.g., crosses a non-contiguous stride boundary) or has unsupported
+            ``axis_separators`` / negative ``elem_offset``
     """
-    bits, src_bits = bits_product(shape, src.dtype), bits_product(src.shape, src.dtype)
-    assert prim_expr_equal(bits, src_bits) or arith.Analyzer().can_prove_equal(bits, src_bits), (
-        f"T.reshape/view shape check failed. {bits_product(shape, src.dtype)}, {bits_product(src.shape, src.dtype)}"
+    from tilelang.language.eager.utils import construct_strides
+
+    analyzer = arith.Analyzer()
+    target_shape = tuple(shape)
+    bits, src_bits = bits_product(target_shape, src.dtype), bits_product(src.shape, src.dtype)
+    assert _is_expr_equal(bits, src_bits, analyzer), f"T.reshape/view shape check failed. {bits}, {src_bits}"
+
+    if len(src.axis_separators) != 0:
+        raise ValueError(f"T.reshape does not support buffer '{src.name}' with non-empty axis_separators.")
+
+    elem_offset = 0 if src.elem_offset is None else src.elem_offset
+    if _is_negative_expr(elem_offset, analyzer):
+        raise ValueError(f"T.reshape source buffer '{src.name}' must have non-negative elem_offset, got {elem_offset}.")
+
+    dst_strides = _compute_reshape_strides(src, target_shape, analyzer)
+    default_strides = construct_strides(target_shape)
+    is_zero_offset = _is_expr_equal(elem_offset, 0, analyzer)
+    is_dense = len(dst_strides) == len(default_strides) and all(
+        _is_expr_equal(a, b, analyzer) for a, b in zip(dst_strides, default_strides)
     )
-    return T.Tensor(shape, src.dtype, src.data)
+
+    if is_zero_offset and is_dense:
+        return T.Tensor(target_shape, src.dtype, src.data)
+    if is_zero_offset:
+        return T.StridedTensor(target_shape, dst_strides, src.dtype, scope=src.scope(), data=src.data)
+    return _tir_buffer(
+        target_shape,
+        dtype=src.dtype,
+        data=src.data,
+        strides=dst_strides,
+        elem_offset=elem_offset,
+        scope=src.scope(),
+    )
 
 
 def view(
