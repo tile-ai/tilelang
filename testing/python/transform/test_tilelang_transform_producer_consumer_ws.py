@@ -838,6 +838,363 @@ def test_tiled_ws_does_not_clone_local_var_into_producer_branch():
     _run_grouped_gemm_ws(kernel, batch_sizes)
 
 
+def _page_table_gather_ws(store_first, guarded=True, conflict=None):
+    """Build the #5349 page-table case and its two conflict variants.
+
+    ``conflict`` deliberately makes the local store alias a value used by the
+    page-table binding. Warp specialization may move that binding only when
+    the store is independent of both the producer body and the moved prefix;
+    otherwise it must decline the loop entirely.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = None
+            scratch_alias = None
+            if conflict is not None:
+                scratch = T.alloc_local((1,), T.int32)
+                if conflict == "data_alias":
+                    scratch_alias = T.decl_buffer(
+                        (1,), T.int32, data=scratch.data, scope="local"
+                    )
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if guarded:
+                    if idx >= 0:
+                        if conflict == "data_alias":
+                            scratch_alias[0] = 0
+                        elif conflict == "local_read":
+                            scratch[0] = 0
+                        if store_first:
+                            valid = 1
+                            if conflict is None:
+                                page = table[idx]
+                            else:
+                                page = table[idx + scratch[0]]
+                        else:
+                            if conflict is None:
+                                page = table[idx]
+                            else:
+                                page = table[idx + scratch[0]]
+                            valid = 1
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                else:
+                    if conflict == "data_alias":
+                        scratch_alias[0] = 0
+                    elif conflict == "local_read":
+                        scratch[0] = 0
+                    if store_first:
+                        valid = 1
+                    if conflict is None:
+                        page = table[idx]
+                    else:
+                        page = table[idx + scratch[0]]
+                    if not store_first:
+                        valid = 1
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+def _lower_page_table_gather(kernel, arch="sm_100a"):
+    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    with target:
+        return tilelang.lower(kernel, target=target)
+
+
+def _lower_page_table_gather_script(kernel, arch="sm_100a"):
+    target = determine_target({"kind": "cuda", "arch": arch}, return_object=True)
+    func = kernel.with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    return mod["main"].script()
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_guarded_page_table_binding_after_local_store():
+    """The guarded reproduction lowers when the flag store comes first."""
+
+    artifact = _lower_page_table_gather(_page_table_gather_ws(True, True))
+    source = artifact.kernel_source
+    assert "tl::tma_load(" in source
+    assert "table[" in source
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_unguarded_page_table_binding_after_local_store():
+    """The same local store is safe when the page lookup has no guard."""
+
+    artifact = _lower_page_table_gather(_page_table_gather_ws(True, False))
+    source = artifact.kernel_source
+    assert "tl::tma_load(" in source
+    assert "table[" in source
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_guarded_page_table_binding_before_local_store():
+    """The reversed statement order remains a lowering control case.
+
+    Regression test for #5349: with ``valid = 1`` before ``page = table[idx]``
+    inside the guard, warp specialization must keep the page binding available
+    to the producer. The reversed order checks that this is not an accidental
+    special case of the original statement sequence.
+    """
+
+    artifact = _lower_page_table_gather(_page_table_gather_ws(False, True))
+    source = artifact.kernel_source
+    assert "tl::tma_load(" in source
+    assert "table[" in source
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_rejects_local_store_conflicting_with_moved_index():
+    """A kept local store conflicting with the moved index declines WS.
+
+    ``scratch[0]`` stays in the consumer, so moving its dependent page
+    binding to the producer would race, while not moving it would leave
+    ``page`` unbound in the producer copy. The transform must therefore
+    decline warp specialization for this loop and keep the original loop,
+    where the page binding dominates the copy that reads it.
+    """
+
+    script = _lower_page_table_gather_script(
+        _page_table_gather_ws(True, True, conflict="local_read")
+    )
+    assert "tl_tiled_ws_applied" not in script
+    assert "kWarpSpecializationScope" not in script
+    assert "T.tma_copy" not in script
+    page_bind = _find_after(script, "table[")
+    page_use = _find_after(script, "pages[page")
+    assert page_bind < page_use
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_rejects_data_var_alias_conflict():
+    """A distinct Buffer wrapper sharing ``scratch.data`` still declines WS.
+
+    This is the narrow regression for the data-Var alias gate: comparing only
+    Buffer object identity would miss the store through ``scratch_alias`` and
+    either race it against the producer or leave ``page`` unbound there.
+    """
+
+    script = _lower_page_table_gather_script(
+        _page_table_gather_ws(True, True, conflict="data_alias")
+    )
+    assert "tl_tiled_ws_applied" not in script
+    assert "kWarpSpecializationScope" not in script
+    assert "T.tma_copy" not in script
+    page_bind = _find_after(script, "table[")
+    page_use = _find_after(script, "pages[page")
+    assert page_bind < page_use
+
+
+def _leading_binding_local_conflict_ws(guarded):
+    """Page binding peeled as a leading bind, local store kept in consumer.
+
+    ``page = table[idx + scratch[0]]`` is the first statement of the loop
+    body (or of its guard), so it is peeled into the leading bindings and
+    prepended to both WS branches. The ``scratch[0]`` store behind it stays
+    in the consumer, which would race the producer's copy of the binding.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if guarded:
+                    if idx >= 0:
+                        page = table[idx + scratch[0]]
+                        scratch[0] = 0
+                        valid = 1
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                else:
+                    page = table[idx + scratch[0]]
+                    scratch[0] = 0
+                    valid = 1
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+def _two_kernel_ws(conflict_first):
+    """Two kernel blocks, one clean pipelined loop and one conflicting loop."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if conflict_first:
+                        scratch[0] = 0
+                        valid = 1
+                        page = table[idx + scratch[0]]
+                    else:
+                        valid = 1
+                        page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+        with T.Kernel(1, threads=128):
+            tile2 = T.alloc_shared((64, 64), T.float16)
+            valid2 = T.alloc_var(T.int32)
+            valid2 = 0
+            scratch2 = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if conflict_first:
+                        valid2 = 1
+                        page = table[idx]
+                    else:
+                        scratch2[0] = 0
+                        valid2 = 1
+                        page = table[idx + scratch2[0]]
+                    T.copy(pages[page, :, :], tile2)
+                    T.copy(tile2, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid2
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_rejects_leading_binding_reading_kept_local():
+    """A leading binding reading a kept local declines WS, guarded or not.
+
+    The binding is duplicated into the producer branch, so the consumer-kept
+    ``scratch[0]`` store conflicts with the producer even though no producer
+    statement in the flattened loop body touches ``scratch``.
+    """
+
+    for guarded in (True, False):
+        script = _lower_page_table_gather_script(
+            _leading_binding_local_conflict_ws(guarded)
+        )
+        assert "tl_tiled_ws_applied" not in script
+        assert "kWarpSpecializationScope" not in script
+        assert "T.tma_copy" not in script
+        page_bind = _find_after(script, "table[")
+        page_use = _find_after(script, "pages[page")
+        assert page_bind < page_use
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_declined_loop_rolls_back_whole_function():
+    """One declined loop vetoes WS for the whole function.
+
+    When the other loop transforms, the declined loop must not be left with
+    its multi-version-buffer rewrite and pipeline annotation but no warp
+    specialization; the pass falls back to the original function with every
+    pipeline annotation stripped, in either loop order.
+    """
+
+    for conflict_first in (True, False):
+        script = _lower_page_table_gather_script(_two_kernel_ws(conflict_first))
+        assert "tl_tiled_ws_applied" not in script
+        assert "kWarpSpecializationScope" not in script
+        assert "T.tma_copy" not in script
+        assert "num_stages" not in script
+
+
+def _guard_local_conflict_ws():
+    """Guard reads a local buffer that a kept store writes in the loop.
+
+    The guard is evaluated by both WS branches, so the producer reads its
+    own clone of ``scratch`` while the consumer-kept ``scratch[0] = 0``
+    updates only the original. The two guards can then diverge, with the
+    producer issuing copies the consumer skips.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            scratch = T.alloc_local((1,), T.int32)
+            scratch[0] = 1
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if scratch[0] > 0:
+                    scratch[0] = 0
+                    valid = 1
+                    page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_rejects_guard_reading_kept_local():
+    """A kept store writing the guard's buffer declines WS.
+
+    ``loop_body_condition`` reads ``scratch``, so folding its reads into
+    the producer summary must make the kept-store check decline the split
+    through the existing fallback instead of letting the producer guard
+    read a stale clone.
+    """
+
+    script = _lower_page_table_gather_script(_guard_local_conflict_ws())
+    assert "tl_tiled_ws_applied" not in script
+    assert "kWarpSpecializationScope" not in script
+    assert "T.tma_copy" not in script
+    page_bind = _find_after(script, "table[")
+    page_use = _find_after(script, "pages[page")
+    assert page_bind < page_use
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a
