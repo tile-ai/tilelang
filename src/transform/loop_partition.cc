@@ -180,10 +180,9 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
         analyzer->Simplify(index < loop_mins[i] + loop_extents[i]);
     guard = And(guard, And(lower_bound, upper_bound));
   }
-  auto inv_output_shape = inv_loop->OutputShape();
-  if (inv_output_shape.size() > static_cast<size_t>(old_loop_depth)) {
+  if (indices.size() > static_cast<size_t>(old_loop_depth)) {
     PrimExpr replicate_index = indices[old_loop_depth];
-    PrimExpr replicate_extent = inv_output_shape[old_loop_depth];
+    PrimExpr replicate_extent = loop_layout->ReplicateExtent();
     PrimExpr lower_bound = analyzer->Simplify(
         replicate_index >= make_zero(replicate_index.dtype()));
     PrimExpr upper_bound =

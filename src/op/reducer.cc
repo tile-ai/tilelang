@@ -238,6 +238,9 @@ AnalyzeReducerUpdateSite(const ReducerUpdateSiteHint &site,
       return reject("induced layout shape mismatch");
     }
   }
+  if (IsPaddedFragment(induced)) {
+    return reject("induced partial layout has padded register slots");
+  }
   analysis.induced = induced;
   analysis.is_output_dim = is_output_dim;
 
