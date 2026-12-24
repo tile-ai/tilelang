@@ -270,12 +270,17 @@ compiler regressions belong in [testing/ascend](../../testing/ascend/README.md).
 Set `TILELANG_ASCEND_PROFILE=1` before importing TileLang and creating kernels
 to enable profiling for Ascend TVM-FFI calls. The Ascend host wrapper adds
 `tilelang::<global_symbol>` ranges to Torch profiling for both newly compiled
-kernels and kernels restored from disk cache. The switch is resolved when the
-callable is created; changing it does not update existing in-memory kernels.
+kernels and kernels restored from disk cache, reports native CANN launch and
+tensor-shape metadata during eager profiling, and caches operator and
+input/output tensor metadata via `aclrtCacheLastTaskOpInfo` during ACLGraph
+(`torch.npu.NPUGraph`) capture when the capture stream enables
+`ACL_STREAM_ATTR_CACHE_OP_INFO` (`report_shape=True`). The switch is resolved
+when the callable is created; changing it does not update existing in-memory
+kernels, and leaving it unset (`0`) keeps zero profiling overhead on both eager
+and ACLGraph-captured inference paths.
 
-The same switch enables optional native CANN launch reporting when available.
-It does not start a profiling session: use the Torch NPU profiler or CANN
-profiling tools to collect events.
+These hooks do not start a profiling session: use the Torch NPU profiler or
+CANN profiling tools to collect events.
 
 ## Benchmark
 
