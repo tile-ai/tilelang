@@ -11,11 +11,6 @@ conversion mode, and torch has no toward-zero mode to compare against. NaN
 encoding is deliberately not asserted in this batch; the overflow cases assert
 either the documented saturation result (SAT) or nothing but the attribute and
 successful execution (NOSAT).
-
-The FP8 conversion instructions the target exposes are FP32 <-> FP8, so a
-half source is rejected by Verify and the supported way to convert one is the
-explicit two-step cast written in the kernel (half -> float32 -> FP8), which
-carries the numeric coverage here.
 """
 
 import math
@@ -249,10 +244,7 @@ def test_narrow_toward_zero(npu):
     assert _bytes(out) == _encode_mask(values, F8_E4M3, "Z")
 
 
-def _f16_to_f8_two_step(f8, n, lanes):
-    """Explicit two-step half -> float32 -> FP8: both conversions are
-    supported directions, so this is the accepted way from a half source."""
-
+def _f16_to_f8(f8, n, lanes):
     @T.prim_func
     def main(A: T.Buffer((n,), "float16"), C: T.Buffer((n,), f8)):
         with T.Kernel(1):
@@ -261,19 +253,17 @@ def _f16_to_f8_two_step(f8, n, lanes):
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    c[i] = T.cast(T.cast(a[i], "float32"), f8)
+                    c[i] = T.cast(a[i], f8)
             T.copy(c, C)
 
     return main
 
 
 @pytest.mark.pto
-def test_half_source_two_step_numeric(npu):
-    """half -> float32 -> FP8 (written explicitly) matches the ties-to-even
-    reference."""
+def test_half_source_numeric(npu):
     values = _pad(_midpoints(F8_E4M3))
     x = torch.tensor(values, dtype=torch.float32).half()
-    out = tilelang.compile(_f16_to_f8_two_step(F8_E4M3, len(values), LANES), target="pto", out_idx=-1)(x.to(npu))
+    out = tilelang.compile(_f16_to_f8(F8_E4M3, len(values), LANES), target="pto", out_idx=-1)(x.to(npu))
     torch.npu.synchronize()
     assert _bytes(out) == _encode_mask([float(v) for v in x.tolist()], F8_E4M3, "R")
 
