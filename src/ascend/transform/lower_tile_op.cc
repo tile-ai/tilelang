@@ -1329,6 +1329,22 @@ private:
     // rewrites; remap the keys so the multi-buffer passes downstream keep
     // finding their storages. The map deliberately keys by Var identity:
     // distinct versioned storages may share one name within a function.
+    if (op->attr_key == kManualMultiBufferSlotBits) {
+      ManualBufferSlotBitsMap remapped;
+      for (const auto &[storage, slot_bits] :
+           op->node.cast<ManualBufferSlotBitsMap>()) {
+        Var data = var_remap_.Get(storage).value_or(storage);
+        PrimExpr bits = VisitExpr(slot_bits);
+        if (auto existing = remapped.Get(data)) {
+          ICHECK(analyzer_->CanProveEqual(existing.value(), bits))
+              << "Conflicting manual slot sizes for " << data;
+        }
+        remapped.Set(data, bits);
+      }
+      AttrStmt attr = Downcast<AttrStmt>(std::move(stmt));
+      attr.CopyOnWrite()->node = remapped;
+      return attr;
+    }
     if (op->attr_key == tl::attr::kBufferVersion) {
       auto versions = op->node.try_cast<BufferVersionMap>();
       ICHECK(versions.has_value())
