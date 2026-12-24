@@ -980,22 +980,216 @@ static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
   return rewriter.Rewrite(stmt);
 }
 
+// Collectives that aggregate per-thread predicates across the CTA or rely on
+// full-CTA / non-constant-count named barriers. Because warp specialization
+// changes the CTA thread count, neither guarding nor unguarding preserves them.
+static bool IsUnsplittableFullCtaCollectiveCall(const CallNode *call) {
+  if (call->op.same_as(tl::syncthreads_count()) ||
+      call->op.same_as(tl::syncthreads_and()) ||
+      call->op.same_as(tl::syncthreads_or())) {
+    return true;
+  }
+  if (call->op.same_as(builtin::tvm_storage_sync()) && call->args.size() >= 2) {
+    if (const auto *scope = call->args[0].as<StringImmNode>()) {
+      if (scope->value == "shared" || scope->value == "shared.dyn") {
+        if (call->args.size() == 2) {
+          return true;
+        }
+        if (call->args.size() == 3) {
+          const auto *count = call->args[2].as<IntImmNode>();
+          return !count || count->value <= 0;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Uniform-participation barriers that must execute unguarded across both
+// producer and consumer warps (grid sync, plus 1-arg shared sync when
+// ThreadPartialSyncRewriter is disabled).
+static bool IsFullCtaCollectiveBarrierCall(const CallNode *call,
+                                           bool disable_thread_storage_sync) {
+  if (call->op.same_as(tl::sync_grid())) {
+    return true;
+  }
+  if (disable_thread_storage_sync &&
+      call->op.same_as(builtin::tvm_storage_sync()) && call->args.size() == 1) {
+    if (const auto *scope = call->args[0].as<StringImmNode>()) {
+      return scope->value == "shared" || scope->value == "shared.dyn";
+    }
+  }
+  return false;
+}
+
+// Any explicit barrier in the prelude acts as a statement-motion boundary
+// regardless of TL_DISABLE_THREAD_STORAGE_SYNC.
+static bool IsPreludeSyncBarrierCall(const CallNode *call) {
+  if (call->op.same_as(tl::sync_grid())) {
+    return true;
+  }
+  if (call->op.same_as(builtin::tvm_storage_sync()) && !call->args.empty()) {
+    if (const auto *scope = call->args[0].as<StringImmNode>()) {
+      return scope->value == "shared" || scope->value == "shared.dyn" ||
+             scope->value == "global";
+    }
+  }
+  return false;
+}
+
+template <typename Pred>
+static bool ContainsCallMatching(const Stmt &stmt, Pred &&pred) {
+  bool found = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (!found) {
+      if (const auto *call = node.as<CallNode>()) {
+        if (pred(call)) {
+          found = true;
+        }
+      }
+    }
+  });
+  return found;
+}
+
+// Detects control-flow exits escaping `stmt` into an enclosing loop or kernel
+// return; guarding such an exit under one partition can diverge from the other.
+static bool ContainsEscapingControlFlowExit(const Stmt &stmt) {
+  class Finder : public StmtExprVisitor {
+  public:
+    bool found{false};
+
+  private:
+    void VisitStmt_(const ForNode *op) final {
+      ++depth_;
+      StmtExprVisitor::VisitStmt_(op);
+      --depth_;
+    }
+    void VisitStmt_(const WhileNode *op) final {
+      ++depth_;
+      StmtExprVisitor::VisitStmt_(op);
+      --depth_;
+    }
+    void VisitExpr_(const CallNode *op) final {
+      if (found) {
+        return;
+      }
+      if (op->op.same_as(builtin::ret()) ||
+          op->op.same_as(builtin::thread_return()) ||
+          (depth_ == 0 && (op->op.same_as(builtin::continue_loop()) ||
+                           op->op.same_as(builtin::break_loop()) ||
+                           op->op.same_as(tl::loop_break())))) {
+        found = true;
+        return;
+      }
+      StmtExprVisitor::VisitExpr_(op);
+    }
+    int depth_{0};
+  };
+  Finder finder;
+  finder(stmt);
+  return finder.found;
+}
+
+template <typename Pred>
+static bool
+IsStandaloneCollectiveBarrierStmt(const Stmt &stmt, const Var &thread_var,
+                                  const BufferDataToBufferMap &buffer_map,
+                                  Pred &&pred) {
+  Stmt cur = stmt;
+  while (true) {
+    if (const auto *block = cur.as<SBlockNode>()) {
+      if (!block->alloc_buffers.empty() || block->init.defined() ||
+          !block->reads.empty() || !block->writes.empty()) {
+        return false;
+      }
+      cur = block->body;
+    } else if (const auto *realize = cur.as<SBlockRealizeNode>()) {
+      if (!is_one(realize->predicate) || !realize->iter_values.empty()) {
+        return false;
+      }
+      cur = realize->block;
+    } else {
+      break;
+    }
+  }
+  const auto *eval = cur.as<EvaluateNode>();
+  const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+  if (!call || !pred(call)) {
+    return false;
+  }
+  bool uses_thread_var = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (const auto *v = node.as<VarNode>()) {
+      if (ffi::GetRef<Var>(v).same_as(thread_var)) {
+        uses_thread_var = true;
+      }
+    }
+  });
+  if (uses_thread_var) {
+    return false;
+  }
+  LocalAccessSummary access = LocalAccessCollector::Collect(stmt, buffer_map);
+  return access.read_buffers.empty() && access.write_buffers.empty() &&
+         access.def_vars.empty();
+}
+
+static bool IsUnsafeBarrierFencedBindExpr(const PrimExpr &expr,
+                                          const Var &thread_var) {
+  bool unsafe = false;
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    if (unsafe) {
+      return;
+    }
+    if (const auto *v = node.as<VarNode>()) {
+      if (ffi::GetRef<Var>(v).same_as(thread_var)) {
+        unsafe = true;
+      }
+      return;
+    }
+    if (const auto *ld = node.as<BufferLoadNode>()) {
+      if (IsFragmentBuffer(ld->buffer) || IsLocalBuffer(ld->buffer, true)) {
+        unsafe = true;
+      }
+      return;
+    }
+    if (const auto *call = node.as<CallNode>()) {
+      if (!(call->op.same_as(builtin::if_then_else()) ||
+            call->op.same_as(builtin::shift_left()) ||
+            call->op.same_as(builtin::shift_right()) ||
+            call->op.same_as(builtin::bitwise_and()) ||
+            call->op.same_as(builtin::bitwise_or()) ||
+            call->op.same_as(builtin::bitwise_xor()) ||
+            call->op.same_as(builtin::bitwise_not()))) {
+        unsafe = true;
+      }
+    }
+  });
+  return unsafe;
+}
+
 // ---------------------------------------------------------------------------
 // Main rewriter
 // ---------------------------------------------------------------------------
 
 class ProducerConsumerWSRewriter : public StmtExprMutator {
 public:
-  static PrimFunc Substitute(PrimFunc f) {
+  static PrimFunc Substitute(PrimFunc f,
+                             bool disable_thread_storage_sync = false) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined())
         << "ProducerConsumerWS: target attribute is required";
 
+    if (ContainsCallMatching(f->body, IsUnsplittableFullCtaCollectiveCall)) {
+      return f;
+    }
+
     ProducerConsumerWSRewriter T;
     T.target_ = target.value();
+    T.disable_thread_storage_sync_ = disable_thread_storage_sync;
     f.CopyOnWrite()->body = T(f->body);
 
-    if (T.ws_transformed_) {
+    if (T.ws_transformed_ && !T.ws_declined_) {
       f = WithAttr(std::move(f), kTiledWSApplied, IntImm(DataType::Int(32), 1));
     }
     return f;
@@ -1053,6 +1247,14 @@ private:
     if (!PipelineLoopContainmentChecker::Contains(orig_block->body,
                                                   pipeline_loop))
       return StmtExprMutator::VisitStmt_(op);
+
+    if (ContainsCallMatching(pipeline_loop, [&](const CallNode *call) {
+          return IsFullCtaCollectiveBarrierCall(call,
+                                                disable_thread_storage_sync_);
+        })) {
+      ws_declined_ = true;
+      return GetRef<SBlockRealize>(op);
+    }
 
     // Flatten the loop body.
     Array<Stmt> flat_stmts;
@@ -1791,12 +1993,19 @@ private:
                                dummy_producer, dummy_consumer);
     dummy_ws =
         AttrStmt(ws_partition, attr::kWarpSpecializationScope, 0, dummy_ws);
-    Optional<Stmt> replaced =
+    ReplacementResult replaced =
         ReplacePipelineLoopInStmt(orig_block->body, pipeline_loop, dummy_ws,
                                   producer_extent, consumer_extent);
-    ICHECK(replaced.defined())
+    if (replaced.failed) {
+      extracted_producer_init_.clear();
+      extracted_consumer_init_.clear();
+      guarded_producer_prelude_.clear();
+      ws_declined_ = true;
+      return GetRef<SBlockRealize>(orig_realize);
+    }
+    ICHECK(replaced.stmt.defined())
         << "ProducerConsumerWS: failed to replace pipeline loop";
-    Stmt replaced_stmt = replaced.value();
+    Stmt replaced_stmt = replaced.stmt.value();
 
     // Producer and consumer partitions cannot safely share the same block-level
     // local/fragment buffers after tiled WS is introduced before
@@ -2089,6 +2298,16 @@ private:
       return true;
     }
 
+    static void AppendFlattenedStmt(const Stmt &stmt, Array<Stmt> *out) {
+      if (const auto *s_seq = stmt.as<SeqStmtNode>()) {
+        for (const auto &sub : s_seq->seq) {
+          AppendFlattenedStmt(sub, out);
+        }
+      } else {
+        out->push_back(stmt);
+      }
+    }
+
     static Stmt AppendToStmt(const Stmt &stmt, const Array<Stmt> &suffix) {
       if (suffix.empty()) {
         return stmt;
@@ -2102,7 +2321,7 @@ private:
         seq.push_back(stmt);
       }
       for (const auto &s : suffix) {
-        seq.push_back(s);
+        AppendFlattenedStmt(s, &seq);
       }
       return seq.size() == 1 ? seq[0] : SeqStmt(seq);
     }
@@ -2252,24 +2471,140 @@ private:
         return Optional<Stmt>();
       }
 
+      // Standalone prelude barriers (e.g. T.sync_threads() after shared init)
+      // stay unguarded in the shared prelude and act as a motion fence so
+      // earlier prelude statements are not extracted past them. Decline WS if
+      // a prelude barrier sits inside compound control flow or if a prelude
+      // sibling can escape the enclosing loop/kernel.
+      int last_prelude_barrier_idx = -1;
+      for (int i = 0; i < loop_idx; ++i) {
+        const Stmt &stmt = op->seq[i];
+        if (ContainsEscapingControlFlowExit(stmt)) {
+          failed_ = true;
+          return Optional<Stmt>();
+        }
+        if (IsStandaloneCollectiveBarrierStmt(stmt, rewriter_->thread_iv_->var,
+                                              rewriter_->buffer_data_to_buffer_,
+                                              IsPreludeSyncBarrierCall)) {
+          last_prelude_barrier_idx = i;
+        } else if (ContainsCallMatching(stmt, IsPreludeSyncBarrierCall)) {
+          failed_ = true;
+          return Optional<Stmt>();
+        }
+      }
+
       Optional<Stmt> rewritten_loop = VisitStmt(op->seq[loop_idx]);
+      if (failed_) {
+        return Optional<Stmt>();
+      }
       ICHECK(rewritten_loop.defined())
           << "ProducerConsumerWS: failed to replace pipeline loop child";
       bool across_control_flow = crossed_control_flow_;
+      int prelude_fence_idx =
+          crossed_prelude_barrier_ ? loop_idx : last_prelude_barrier_idx;
+      if (last_prelude_barrier_idx >= 0) {
+        crossed_prelude_barrier_ = true;
+      }
+      // A BindNode fenced in the shared prelude before a barrier bypasses
+      // consumer thread-index remapping; decline WS if it depends on thread
+      // identity or a branch-private buffer.
+      for (int i = 0; i < prelude_fence_idx; ++i) {
+        if (const auto *bind = op->seq[i].as<BindNode>()) {
+          if (IsUnsafeBarrierFencedBindExpr(bind->value,
+                                            rewriter_->thread_iv_->var)) {
+            failed_ = true;
+            return Optional<Stmt>();
+          }
+        }
+      }
+
+      // Keep standalone full-CTA/grid barriers (e.g. T.sync_grid()) unguarded
+      // so every warp in the CTA participates uniformly. Decline WS when a
+      // barrier is nested inside compound post-loop control flow, when a
+      // guarded post-loop sibling can escape via continue/break/return, or
+      // when a local binding/allocation crosses a post-loop collective.
+      const int n = static_cast<int>(op->seq.size());
+      std::vector<bool> is_unguarded(n, false);
+      int last_collective_idx = -1;
+      auto has_collective_barrier = [&](const CallNode *call) {
+        return IsFullCtaCollectiveBarrierCall(
+            call, rewriter_->disable_thread_storage_sync_);
+      };
+      for (int i = loop_idx + 1; i < n; ++i) {
+        const Stmt &stmt = op->seq[i];
+        if (IsStandaloneCollectiveBarrierStmt(stmt, rewriter_->thread_iv_->var,
+                                              rewriter_->buffer_data_to_buffer_,
+                                              has_collective_barrier)) {
+          is_unguarded[i] = true;
+          last_collective_idx = i;
+        } else if (ContainsCallMatching(stmt, has_collective_barrier) ||
+                   ContainsEscapingControlFlowExit(stmt)) {
+          failed_ = true;
+          return Optional<Stmt>();
+        }
+      }
+
+      if (last_collective_idx >= 0) {
+        VarSet used_after_collective;
+        VarSet used_in_segment;
+        for (int i = n - 1; i > loop_idx; --i) {
+          const Stmt &stmt = op->seq[i];
+          if (is_unguarded[i]) {
+            used_after_collective.insert(used_in_segment.begin(),
+                                         used_in_segment.end());
+            used_in_segment.clear();
+            continue;
+          }
+          if (i < last_collective_idx) {
+            if (stmt.as<AllocBufferNode>() || stmt.as<DeclBufferNode>()) {
+              failed_ = true;
+              return Optional<Stmt>();
+            }
+            if (const auto *bind = stmt.as<BindNode>()) {
+              if (used_after_collective.count(bind->var)) {
+                failed_ = true;
+                return Optional<Stmt>();
+              }
+            }
+          }
+          LocalAccessSummary summary = LocalAccessCollector::Collect(
+              stmt, rewriter_->buffer_data_to_buffer_);
+          used_in_segment.insert(summary.read_vars.begin(),
+                                 summary.read_vars.end());
+        }
+      }
 
       // Rewrite the child containing the pipeline loop before classifying this
       // level's prelude.  The recursive rewrite propagates liveness from
       // nested post-loop consumers, which outer prelude BindNodes need in
       // order to stay shared when they feed both pre-loop shared work and the
       // producer/consumer branches.
-      PropagatePreludeLiveness(op, loop_idx, across_control_flow);
-      AppendClassifiedPrelude(op, loop_idx, across_control_flow, &new_seq);
+      PropagatePreludeLiveness(op, loop_idx, across_control_flow,
+                               prelude_fence_idx);
+      AppendClassifiedPrelude(op, loop_idx, across_control_flow,
+                              prelude_fence_idx, &new_seq);
 
       new_seq.push_back(rewritten_loop.value());
 
-      for (int i = loop_idx + 1; i < static_cast<int>(op->seq.size()); ++i) {
-        new_seq.push_back(GuardConsumerOnly(op->seq[i]));
+      Array<Stmt> consumer_chunk;
+      auto flush_consumer_chunk = [&]() {
+        if (consumer_chunk.empty()) {
+          return;
+        }
+        Stmt chunk = consumer_chunk.size() == 1 ? consumer_chunk[0]
+                                                : SeqStmt(consumer_chunk);
+        new_seq.push_back(GuardConsumerOnly(chunk));
+        consumer_chunk.clear();
+      };
+      for (int i = loop_idx + 1; i < n; ++i) {
+        if (is_unguarded[i]) {
+          flush_consumer_chunk();
+          new_seq.push_back(op->seq[i]);
+        } else {
+          consumer_chunk.push_back(op->seq[i]);
+        }
       }
+      flush_consumer_chunk();
       return new_seq.size() == 1 ? new_seq[0] : SeqStmt(new_seq);
     }
 
@@ -2307,10 +2642,16 @@ private:
 
     Optional<Stmt> VisitStmt_(const IfThenElseNode *op) final {
       Optional<Stmt> then_result = VisitStmt(op->then_case);
+      if (failed_) {
+        return Optional<Stmt>();
+      }
       Optional<Stmt> new_else = op->else_case;
       bool found = then_result.defined();
       if (!found && op->else_case.defined()) {
         Optional<Stmt> else_result = VisitStmt(op->else_case.value());
+        if (failed_) {
+          return Optional<Stmt>();
+        }
         if (else_result.defined()) {
           new_else = else_result.value();
           found = true;
@@ -2351,7 +2692,8 @@ private:
     }
 
     void PropagatePreludeLiveness(const SeqStmtNode *op, int loop_idx,
-                                  bool across_control_flow) {
+                                  bool across_control_flow,
+                                  int last_prelude_barrier_idx) {
       LocalLiveSet shared_live = rewriter_->shared_prelude_live_seed_;
       LocalLiveSet producer_live = rewriter_->producer_prelude_live_seed_;
       LocalLiveSet consumer_live = rewriter_->consumer_prelude_live_seed_;
@@ -2371,10 +2713,12 @@ private:
       for (int i = loop_idx - 1; i >= 0; --i) {
         LocalAccessSummary summary = LocalAccessCollector::Collect(
             op->seq[i], rewriter_->buffer_data_to_buffer_);
-        // Across control flow, bindings stay in place for every thread (see
-        // AppendClassifiedPrelude), so whatever they read is shared too.
+        bool cannot_move = across_control_flow || i < last_prelude_barrier_idx;
+        // Across control flow or before a prelude barrier, bindings stay in
+        // place for every thread (see AppendClassifiedPrelude), so whatever
+        // they read is shared too.
         if (!summary.HasTrackedDefs() ||
-            (across_control_flow && op->seq[i].as<BindNode>())) {
+            (cannot_move && op->seq[i].as<BindNode>())) {
           shared_live.AddUses(summary);
           continue;
         }
@@ -2398,25 +2742,27 @@ private:
 
     void AppendClassifiedPrelude(const SeqStmtNode *op, int loop_idx,
                                  bool across_control_flow,
+                                 int last_prelude_barrier_idx,
                                  Array<Stmt> *new_seq) {
       // Classify pre-loop statements using branch-private def/use sets.
       // Shared-prelude statements stay in place; branch-private definitions
       // move next to the branch that consumes them, or are duplicated when
       // both producer and consumer need the same definition.
       //
-      // Moving a statement into the WS branches is only valid when no loop or
-      // condition separates it from the pipeline loop: otherwise it would run
-      // once per outer iteration (after that iteration's own prelude) or be
-      // skipped together with the loop.  Such statements stay in place and
-      // are guarded to the partition that needs them instead.
+      // Moving a statement into the WS branches is only valid when no loop,
+      // condition, or prelude barrier separates it from the pipeline loop:
+      // otherwise it would run once per outer iteration, be skipped together
+      // with the loop, or cross a synchronization boundary.  Such statements
+      // stay in place and are guarded to the partition that needs them instead.
       for (int i = 0; i < loop_idx; ++i) {
         const Stmt &stmt = op->seq[i];
+        bool cannot_move = across_control_flow || i < last_prelude_barrier_idx;
         PreludeStmtPlacement placement =
             ClassifyPreludeStmt(stmt, rewriter_->buffer_data_to_buffer_,
                                 rewriter_->shared_prelude_live_seed_,
                                 rewriter_->producer_prelude_live_seed_,
                                 rewriter_->consumer_prelude_live_seed_);
-        if (across_control_flow && stmt.as<BindNode>()) {
+        if (cannot_move && stmt.as<BindNode>()) {
           placement = PreludeStmtPlacement::kKeepSharedPrelude;
         }
         bool to_producer = placement == PreludeStmtPlacement::kProducerOnly ||
@@ -2442,7 +2788,7 @@ private:
           new_seq->push_back(kept);
           continue;
         }
-        if (!across_control_flow) {
+        if (!cannot_move) {
           if (to_producer) {
             rewriter_->extracted_producer_init_.push_back(stmt);
           }
@@ -2465,6 +2811,10 @@ private:
       }
     }
 
+  public:
+    bool Failed() const { return failed_; }
+
+  private:
     ProducerConsumerWSRewriter *rewriter_;
     For pipeline_loop_;
     Stmt ws_body_;
@@ -2473,17 +2823,25 @@ private:
     // Set once the pipeline loop was found under a For or IfThenElse below
     // the statement being visited.
     bool crossed_control_flow_{false};
+    bool crossed_prelude_barrier_{false};
+    bool failed_{false};
   };
 
-  Optional<Stmt> ReplacePipelineLoopInStmt(const Stmt &stmt,
-                                           const For &pipeline_loop,
-                                           const Stmt &ws_body,
-                                           PrimExpr producer_extent,
-                                           PrimExpr consumer_extent) {
+  struct ReplacementResult {
+    Optional<Stmt> stmt;
+    bool failed{false};
+  };
+
+  ReplacementResult ReplacePipelineLoopInStmt(const Stmt &stmt,
+                                              const For &pipeline_loop,
+                                              const Stmt &ws_body,
+                                              PrimExpr producer_extent,
+                                              PrimExpr consumer_extent) {
     PipelineLoopInStmtReplacer replacer(this, pipeline_loop, ws_body,
                                         std::move(producer_extent),
                                         std::move(consumer_extent));
-    return replacer(stmt);
+    Optional<Stmt> result = replacer(stmt);
+    return {std::move(result), replacer.Failed()};
   }
 
   // --- PCThreadIdxRewriter (simplified for tile-op level) ---
@@ -2516,9 +2874,11 @@ private:
 
   // State
   Target target_;
+  bool disable_thread_storage_sync_{false};
   IterVar thread_iv_;
   Optional<PrimExpr> num_threads_; // total (consumer + producer)
   bool ws_transformed_{false};
+  bool ws_declined_{false};
   BufferDataToBufferMap buffer_data_to_buffer_;
   StmtRewriteMap common_prelude_rewrites_;
   LocalLiveSet shared_prelude_live_seed_;
@@ -2642,14 +3002,18 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
     // Expand shared buffers for pipelining before the WS split.
     // Keep the original so we can fall back if the WS rewriter doesn't fire
     // (e.g. non-tile-op consumers in the loop body).
+    bool disable_thread_storage_sync =
+        ctx->GetConfig(kDisableThreadStorageSync, Optional<Bool>())
+            .value_or(false);
     PrimFunc original_f = f;
     f = ApplyMultiVersionBufferRewriter(std::move(f));
-    PrimFunc result = ProducerConsumerWSRewriter::Substitute(std::move(f));
+    PrimFunc result = ProducerConsumerWSRewriter::Substitute(
+        std::move(f), disable_thread_storage_sync);
     if (!result->HasNonzeroAttr(kTiledWSApplied)) {
       DLOG(WARNING) << "[WS] rewriter did not fire, falling back";
       // The TMA kernel needs warp specialization for correct pipelined
       // execution.  Since the tiled rewriter could not apply WS (e.g.
-      // conditional loop body), strip pipeline annotations so that
+      // conditional loop body), strip all pipeline annotations so that
       // PipelinePlanning / InjectSoftwarePipeline do not generate
       // broken non-WS TMA pipeline code.
       class StripPipelineAnnotation : public tirx::StmtExprMutator {
@@ -2659,9 +3023,14 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
           const auto *for_node = stmt.as<tirx::ForNode>();
           ICHECK(for_node);
           if (for_node->annotations.count("num_stages")) {
+            static constexpr const char *kPipelineAnnos[] = {
+                "num_stages", "tl_pipeline_order", "tl_pipeline_stage",
+                "software_pipeline_order", "software_pipeline_stage"};
             tirx::For new_for = Downcast<tirx::For>(stmt);
             auto *n = new_for.CopyOnWrite();
-            n->annotations.erase("num_stages");
+            for (const char *key : kPipelineAnnos) {
+              n->annotations.erase(key);
+            }
             return std::move(new_for);
           }
           return stmt;
