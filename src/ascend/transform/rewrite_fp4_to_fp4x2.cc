@@ -44,6 +44,19 @@ inline bool IsFp4Scalar(const DataType &dt) {
   return dt.is_float4_e2m1fn() && dt.lanes() == 1;
 }
 
+// The dtype of the storage a buffer's data Var actually points at. T.view may
+// declare an fp4-typed buffer over non-fp4 (e.g. int8) storage without
+// changing the data Var; only the storage dtype says whether the var was
+// genuinely allocated as fp4 (same logic as GetBufferStorageDType in
+// src/ascend/op/copy.cc).
+static DataType BufferStorageDType(const Buffer &buf) {
+  const auto *ptr_type = buf->data->type_annotation.as<PointerTypeNode>();
+  if (!ptr_type)
+    return buf->dtype;
+  const auto *prim_type = ptr_type->element_type.as<PrimTypeNode>();
+  return prim_type ? prim_type->dtype : buf->dtype;
+}
+
 // The 1-byte packed-pair form: same type_code, bits=4, lanes=2.
 inline DataType Fp4x2() { return DataType::Float4E2M1FN(2); }
 
@@ -53,32 +66,61 @@ inline DataType Fp4x2() { return DataType::Float4E2M1FN(2); }
 class Fp4StorageCollector : public StmtExprVisitor {
 public:
   std::unordered_set<const VarNode *> fp4_vars;
+  // Whether any buffer with an fp4 dtype exists at all, even a byte-backed
+  // T.view over non-fp4 storage: those still need their accesses retyped.
+  bool saw_fp4_dtype = false;
 
   void Collect(const PrimFunc &f) {
     for (const Var &p : f->params) {
       if (const auto *ptr = p->type_annotation.as<PointerTypeNode>()) {
         if (const auto *prim = ptr->element_type.as<PrimTypeNode>()) {
-          if (IsFp4Scalar(prim->dtype))
+          if (IsFp4Scalar(prim->dtype)) {
+            saw_fp4_dtype = true;
             fp4_vars.insert(p.get());
+          }
         }
       }
     }
     for (const auto &kv : f->buffer_map) {
-      if (IsFp4Scalar(kv.second->dtype))
+      if (IsFp4Scalar(kv.second->dtype)) {
+        saw_fp4_dtype = true;
         fp4_vars.insert(kv.second->data.get());
+      }
     }
     VisitStmt(f->body);
   }
 
 private:
   void VisitStmt_(const AllocBufferNode *op) final {
-    if (IsFp4Scalar(op->buffer->dtype))
+    if (IsFp4Scalar(op->buffer->dtype)) {
+      saw_fp4_dtype = true;
       fp4_vars.insert(op->buffer->data.get());
+    }
     StmtExprVisitor::VisitStmt_(op);
   }
   void VisitStmt_(const DeclBufferNode *op) final {
-    if (IsFp4Scalar(op->buffer->dtype))
-      fp4_vars.insert(op->buffer->data.get());
+    // A DeclBuffer with an fp4 dtype may be a T.view layered over non-fp4
+    // (e.g. int8) storage: its data Var keeps byte-based addressing and must
+    // not be collected (see the file-header contract), but its accesses
+    // still need the packed-pair retyping.
+    if (IsFp4Scalar(op->buffer->dtype)) {
+      saw_fp4_dtype = true;
+      if (IsFp4Scalar(BufferStorageDType(op->buffer)))
+        fp4_vars.insert(op->buffer->data.get());
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitStmt_(const BindNode *op) final {
+    // T.make_tensor materializes fp4 tensors from raw addresses through a
+    // Bind whose Var carries the fp4 pointer type: that is genuine fp4
+    // storage, not a byte-backed view.
+    const auto *ptr = op->var->type_annotation.as<PointerTypeNode>();
+    if (ptr) {
+      if (const auto *prim = ptr->element_type.as<PrimTypeNode>()) {
+        if (IsFp4Scalar(prim->dtype))
+          fp4_vars.insert(op->var.get());
+      }
+    }
     StmtExprVisitor::VisitStmt_(op);
   }
 };
@@ -106,8 +148,9 @@ private:
 
   // Retype an fp4-scalar buffer to fp4x2, halving the innermost dim, strides,
   // and elem_offset so the buffer now counts in packed-pair (byte) units.
+  // Only for data vars genuinely allocated / typed as fp4.
   Buffer RemapBuffer(const Buffer &buffer) {
-    if (!IsFp4Scalar(buffer->dtype))
+    if (!IsFp4Scalar(buffer->dtype) || !IsFp4Var(buffer->data.get()))
       return buffer;
     Buffer buf = buffer;
     auto *w = buf.CopyOnWrite();
@@ -128,6 +171,17 @@ private:
     }
     if (w->elem_offset.defined() && !is_zero(w->elem_offset))
       w->elem_offset = HalveEven(w->elem_offset, "fp4 buffer elem_offset");
+    return buf;
+  }
+
+  // A byte-backed fp4 T.view keeps its byte-based indices, but its accesses
+  // must still present the 1-byte fp4x2 element the codegen works with:
+  // retyping only the dtype (leaving shape/strides/offset/indices alone)
+  // keeps every index a byte offset while the loaded/stored value is a
+  // packed pair, matching the solo-kernel emission.
+  Buffer RetypeViewBuffer(const Buffer &buffer) {
+    Buffer buf = buffer;
+    buf.CopyOnWrite()->dtype = Fp4x2();
     return buf;
   }
 
@@ -154,8 +208,15 @@ private:
           << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
              "FlattenBuffer";
       auto *w = node.CopyOnWrite();
-      w->buffer = RemapBuffer(node->buffer);
-      w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      if (IsFp4Var(node->buffer->data.get())) {
+        w->buffer = RemapBuffer(node->buffer);
+        w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      } else {
+        w->buffer = RetypeViewBuffer(node->buffer);
+      }
+      // Keep the load's value type in sync with the packed-pair buffer:
+      // later passes re-check BufferStore(buffer, value) lane consistency.
+      w->dtype = Fp4x2();
     }
     return std::move(node);
   }
@@ -167,8 +228,12 @@ private:
           << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
              "FlattenBuffer";
       auto *w = node.CopyOnWrite();
-      w->buffer = RemapBuffer(node->buffer);
-      w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      if (IsFp4Var(node->buffer->data.get())) {
+        w->buffer = RemapBuffer(node->buffer);
+        w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      } else {
+        w->buffer = RetypeViewBuffer(node->buffer);
+      }
     }
     return std::move(node);
   }
@@ -201,7 +266,9 @@ PrimFunc RewriteFp4ToFp4x2PrimFunc(PrimFunc f) {
 
   Fp4StorageCollector collector;
   collector.Collect(f);
-  if (collector.fp4_vars.empty())
+  // Run for genuine fp4 storage (halve its addressing) and for byte-backed
+  // fp4 views (retype their accesses to the packed pair).
+  if (collector.fp4_vars.empty() && !collector.saw_fp4_dtype)
     return f;
 
   Fp4ToFp4x2Mutator mutator(collector.fp4_vars);
