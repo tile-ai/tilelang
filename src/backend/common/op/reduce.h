@@ -743,15 +743,15 @@ template <typename Impl> struct ReduceLowerer {
       }
     }
 
-    // A branch can skip lanes required by a warp shuffle or entire warps
-    // required by a barrier. Thread-local reductions need neither.
-    if (!steps.empty() && !layout_args.full_block) {
-      return false;
-    }
-    if (!has_cross_warp_step) {
+    if (steps.empty()) {
       return true;
     }
-    if (TargetSupportsNamedBarrier(target)) {
+    // A branch or loop can skip lanes required by a shuffle or barrier.
+    if (!layout_args.full_block) {
+      return false;
+    }
+    // Full-mask shuffles require whole warps even for smaller groups.
+    if (!has_cross_warp_step || TargetSupportsNamedBarrier(target)) {
       return reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
                                                     target);
     }

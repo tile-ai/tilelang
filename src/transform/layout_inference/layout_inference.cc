@@ -882,17 +882,14 @@ private:
     }
   }
 
-  void VisitStmt_(const IfThenElseNode *op) final {
-    size_t first = infer_list_.size();
-    IRVisitorWithAnalyzer::VisitStmt_(op);
-    if (first == infer_list_.size() || !thread_binding_.defined()) {
+  // Control flow can skip threads without narrowing the thread bounds.
+  void MarkGuardedOps(size_t first, const PrimExpr &control) {
+    if (first == infer_list_.size() || !thread_binding_.defined() ||
+        control.as<IntImmNode>()) {
       return;
     }
-    // A branch may skip interior warps without narrowing the thread bounds.
-    // Check outside the branch so the analyzer cannot assume its predicate.
-    auto cond = analyzer_.Simplify(ExtractRealCondition(op->condition));
     bool varying = false;
-    PostOrderVisit(cond, [&](const ObjectRef &node) {
+    PostOrderVisit(analyzer_.Simplify(control), [&](const ObjectRef &node) {
       varying |= node.same_as(thread_binding_->var) ||
                  node.as<BufferLoadNode>() || node.as<CallNode>();
     });
@@ -901,6 +898,13 @@ private:
         guarded_ops_.insert(i);
       }
     }
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    size_t first = infer_list_.size();
+    IRVisitorWithAnalyzer::VisitStmt_(op);
+    // Check outside the branch so the analyzer cannot assume its predicate.
+    MarkGuardedOps(first, ExtractRealCondition(op->condition));
   }
 
   void VisitStmt_(const ForNode *op) final {
@@ -993,7 +997,10 @@ private:
       thread_bounds_vec_.push_back(CurrentThreadBounds());
       analyzer_vec_.push_back(analyzer_.Clone());
     } else {
+      size_t first = infer_list_.size();
       IRVisitorWithAnalyzer::VisitStmt(op->body);
+      MarkGuardedOps(first, op->min);
+      MarkGuardedOps(first, op->extent);
     }
   }
 

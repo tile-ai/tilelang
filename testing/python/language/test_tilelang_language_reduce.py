@@ -413,11 +413,23 @@ def test_reverse_reduce_barrier(arch, threads, excluded, group_stride, expected)
 def test_reverse_reduce_warp_participation():
     with pytest.raises(tvm.error.InternalError, match="no available layout found"):
         _lower_reverse_reduce("sm_80", 128, (16, 32), replicate=32)
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (0, 0), replicate=16)
+    # Two adjacent 16-thread groups cover a full warp.
+    assert "tl::AllReduce<tl::SumOp, 16," in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=16, replicate=16)
     assert "tl::AllReduce<tl::SumOp, 32," in _lower_reverse_reduce("sm_80", 128, (0, 0), replicate=32)
     assert "tl::AllReduce<" not in _lower_reverse_reduce("sm_80", 128, (16, 32), replicate=1)
 
 
-def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64):
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_serial_loop_participation():
+    # Only the first 64 threads reach the second barrier.
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2 - tx // 64)
+    assert "tl::NamedBarrier<128>" in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2)
+
+
+def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64, loop_extent=lambda tx: 1):
     # Annotate only dst to force reverse inference. A zero stride uses one group.
     groups = 2 if group_stride else 1
     begin, end = excluded
@@ -431,10 +443,11 @@ def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64)
             T.annotate_layout({dst: layout})
             tx = T.get_thread_binding()
             if tx < begin or tx >= end:
-                for i, j in T.Parallel(4, 64):
-                    src[i, j] = x[i, j]
-                T.reduce_sum(src, dst, dim=1)
-                T.copy(dst, out)
+                for k in T.serial(loop_extent(tx)):
+                    for i, j in T.Parallel(4, 64):
+                        src[i, j] = x[i, j] + k
+                    T.reduce_sum(src, dst, dim=1)
+                    T.copy(dst, out)
 
     target = {"kind": "cuda", "arch": arch}
     with tvm.transform.PassContext(), tvm.target.Target(target):
