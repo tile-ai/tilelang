@@ -553,6 +553,91 @@ bool IsSupportedFloat8(DataType dtype) {
   return dtype.is_float8_e4m3fn() || dtype.is_float8_e5m2();
 }
 
+static bool IsPtoIntegerDType(DataType dtype) {
+  return (dtype.is_int() || dtype.is_uint()) && dtype.is_scalar() &&
+         (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
+}
+
+PtoBitOp GetPtoBitOp(const Call &call) {
+  if (!call->dtype.is_bool() && call->op.same_as(builtin::bitwise_and())) {
+    return PtoBitOp::kAnd;
+  }
+  if (!call->dtype.is_bool() && call->op.same_as(builtin::bitwise_or())) {
+    return PtoBitOp::kOr;
+  }
+  if (!call->dtype.is_bool() && call->op.same_as(builtin::bitwise_xor())) {
+    return PtoBitOp::kXor;
+  }
+  if (!call->dtype.is_bool() && call->op.same_as(builtin::bitwise_not())) {
+    return PtoBitOp::kNot;
+  }
+  if (call->op.same_as(builtin::shift_left())) {
+    return PtoBitOp::kShiftLeft;
+  }
+  if (call->op.same_as(builtin::shift_right())) {
+    return PtoBitOp::kShiftRight;
+  }
+  if (call->op.same_as(builtin::reinterpret())) {
+    return PtoBitOp::kReinterpret;
+  }
+  return PtoBitOp::kNone;
+}
+
+static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
+  ICHECK(op != PtoBitOp::kNone);
+  const bool unary = op == PtoBitOp::kNot || op == PtoBitOp::kReinterpret;
+  const std::string name = Downcast<Op>(call->op)->name;
+  if (call->args.size() != (unary ? 1U : 2U) || !call->annotations.empty()) {
+    throw PtoAnalysisError(name + " expects " +
+                           (unary ? "one operand" : "two operands") +
+                           " and no annotations");
+  }
+
+  const DataType from = call->args[0].dtype();
+  const DataType to = call->dtype;
+  if (op == PtoBitOp::kReinterpret) {
+    const DataType u32 = DataType::UInt(32);
+    const DataType f32 = DataType::Float(32);
+    const bool supported = (IsPtoIntegerDType(from) && IsPtoIntegerDType(to) &&
+                            from.bits() == to.bits()) ||
+                           (from == f32 && (to == f32 || to == u32)) ||
+                           (from == u32 && to == f32);
+    if (!supported) {
+      std::ostringstream oss;
+      oss << name << " does not support " << from << " -> " << to
+          << "; expected same-width signed/unsigned 8-, 16- or 32-bit "
+             "integers, uint32 <-> float32, or a supported identity";
+      throw PtoAnalysisError(oss.str());
+    }
+    return;
+  }
+
+  const DataType rhs = unary ? from : call->args[1].dtype();
+  const bool shift = op == PtoBitOp::kShiftLeft || op == PtoBitOp::kShiftRight;
+  const int64_t *count =
+      shift && rhs.is_scalar() && (rhs.is_int() || rhs.is_uint())
+          ? as_const_int(call->args[1])
+          : nullptr;
+  if (!IsPtoIntegerDType(to) || from != to || (rhs != to && !count)) {
+    std::ostringstream oss;
+    oss << name
+        << " requires scalar 8-, 16- or 32-bit integer data operands "
+           "and result of the same dtype, got "
+        << from;
+    if (!unary) {
+      oss << ", " << rhs;
+    }
+    oss << " -> " << to;
+    throw PtoAnalysisError(oss.str());
+  }
+  if (count && (*count < 0 || *count >= to.bits())) {
+    std::ostringstream oss;
+    oss << name << " on " << to << " requires a shift count in [0, "
+        << to.bits() << "), got " << call->args[1];
+    throw PtoAnalysisError(oss.str());
+  }
+}
+
 namespace {
 
 // Whitelist check for *value* expressions. A
@@ -602,8 +687,8 @@ public:
     }
   }
   void VisitExpr_(const ModNode *) final { MarkUnsupported("Mod"); }
-  void VisitExpr_(const FloorDivNode *) final { MarkUnsupported("FloorDiv"); }
-  void VisitExpr_(const FloorModNode *) final { MarkUnsupported("FloorMod"); }
+  void VisitExpr_(const FloorDivNode *op) final { ExprVisitor::VisitExpr_(op); }
+  void VisitExpr_(const FloorModNode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const MinNode *) final { MarkUnsupported("Min"); }
   void VisitExpr_(const MaxNode *) final { MarkUnsupported("Max"); }
   void VisitExpr_(const EQNode *) final { MarkUnsupported("EQ"); }
@@ -627,6 +712,20 @@ public:
   void VisitExpr_(const ShuffleNode *) final { MarkUnsupported("Shuffle"); }
   void VisitExpr_(const ReduceNode *) final { MarkUnsupported("Reduce"); }
   void VisitExpr_(const CallNode *op) final {
+    Call call = GetRef<Call>(op);
+    PtoBitOp bit_op = GetPtoBitOp(call);
+    if (bit_op != PtoBitOp::kNone) {
+      try {
+        CheckPtoBitOp(call, bit_op);
+      } catch (const PtoAnalysisError &err) {
+        if (!unsupported) {
+          unsupported = err.what();
+        }
+        return;
+      }
+      ExprVisitor::VisitExpr_(op);
+      return;
+    }
     if (auto call_op = op->op.as<Op>()) {
       const std::string &name = call_op.value()->name;
       // Hardware-backed unary math. fabs/exp/log/sqrt map to the VMI
@@ -994,6 +1093,19 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
   // Hardware-backed unary math shares the whitelist's contract (float32
   // tirx.fabs/exp/log/sqrt): recurse into the single operand.
   if (const auto *call = expr.as<CallNode>()) {
+    if (GetPtoBitOp(GetRef<Call>(call)) != PtoBitOp::kNone) {
+      LaneUse use = LaneUse::kUniform;
+      for (const PrimExpr &arg : call->args) {
+        LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
+        if (arg_use == LaneUse::kUnknown) {
+          return arg_use;
+        }
+        if (arg_use == LaneUse::kVarying) {
+          use = arg_use;
+        }
+      }
+      return use;
+    }
     if (auto call_op = call->op.as<Op>()) {
       const std::string &name = call_op.value()->name;
       if (name == "tirx.fabs" || name == "tirx.exp" || name == "tirx.log" ||
@@ -1031,11 +1143,11 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
   } else if (const auto *fdiv = expr.as<FloorDivNode>()) {
     a = &fdiv->a;
     b = &fdiv->b;
-    known_op = metadata_mode;
+    known_op = true;
   } else if (const auto *fmod = expr.as<FloorModNode>()) {
     a = &fmod->a;
     b = &fmod->b;
-    known_op = metadata_mode;
+    known_op = true;
   } else if (const auto *minn = expr.as<MinNode>()) {
     a = &minn->a;
     b = &minn->b;
@@ -1185,6 +1297,9 @@ bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype) {
   }
   if (vmi_op == "vdiv") {
     return dtype.is_float() && (bits == 16 || bits == 32);
+  }
+  if (vmi_op == "vfloordiv" || vmi_op == "vfloormod") {
+    return IsPtoIntegerDType(dtype);
   }
   return false;
 }
