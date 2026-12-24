@@ -183,7 +183,8 @@ def z3_schedule_python(
     # Check satisfiability
     if verbose:
         print("[Python Z3] Checking satisfiability...")
-    if solver.check() == z3.sat:
+    result = solver.check()
+    if result == z3.sat:
         model = solver.model()
 
         # Extract start times
@@ -211,8 +212,12 @@ def z3_schedule_python(
                 )
 
         return start_times, task_indices
-    else:
+    elif result == z3.unsat:
         raise RuntimeError("Z3 scheduling failed: solver returned unsat")
+    else:
+        raise RuntimeError(
+            f"Z3 scheduling failed: solver returned unknown ({solver.reason_unknown()}); the constraints may still be feasible"
+        )
 
 
 # FFI-exposed function that matches C++ interface
@@ -424,6 +429,9 @@ def z3_schedule_loop_python(
     best_ii = ii_upper
     best_model = None
     best_start_vars = None
+    # IIs the solver gave up on (z3.unknown), mapped to its reason. They are
+    # skipped like infeasible ones, but nothing was proven about them.
+    undecided_iis = {}
 
     if verbose:
         print(f"[Python Z3 Loop] Binary search range: [{ii_lower}, {ii_upper})")
@@ -547,7 +555,8 @@ def z3_schedule_loop_python(
         # Check feasibility
         if verbose:
             print(f"[Python Z3 Loop] Checking feasibility for II = {ii_mid}...")
-        if solver.check() == z3.sat:
+        result = solver.check()
+        if result == z3.sat:
             if verbose:
                 print(f"[Python Z3 Loop] II = {ii_mid} is feasible")
             best_ii = ii_mid
@@ -558,13 +567,22 @@ def z3_schedule_loop_python(
             # Try smaller II
             ii_upper = ii_mid
         else:
+            if result == z3.unknown:
+                undecided_iis[ii_mid] = solver.reason_unknown()
             if verbose:
-                print(f"[Python Z3 Loop] II = {ii_mid} is infeasible")
+                if ii_mid in undecided_iis:
+                    print(f"[Python Z3 Loop] II = {ii_mid} is undecided: solver returned unknown ({undecided_iis[ii_mid]})")
+                else:
+                    print(f"[Python Z3 Loop] II = {ii_mid} is infeasible")
             # Need larger II
             ii_lower = ii_mid + 1
 
     if best_model is None:
         if manual_schedule:
+            if undecided_iis:
+                raise RuntimeError(
+                    f"Manual schedule could not be decided: solver returned unknown for II {undecided_iis}; the constraints may still be feasible"
+                )
             raise RuntimeError(
                 "Manual schedule constraints are infeasible; check per-pipe source order, T.Stage values, dependencies, and resource usage"
             )

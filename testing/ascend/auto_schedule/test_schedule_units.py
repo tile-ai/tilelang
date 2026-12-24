@@ -1,5 +1,7 @@
 """Schedule units contracts."""
 
+from functools import partial
+
 import pytest
 import tilelang.ascend.transform as ascend_transform
 import tilelang.ascend.transform.z3_scheduler as z3_scheduler
@@ -279,3 +281,26 @@ def test_sf_hazard_uses_the_data_ring_variable_in_the_solver():
     root = next(block for block in nodes(after, tirx.SBlock) if block.name_hint == "tilelang_root")
     versions = root.annotations["tl.buffer_versions_map"]
     assert int(versions[data.data]) == int(versions[sf.data]) == 3
+
+
+@pytest.mark.parametrize("mode", ["straight-line", "manual-loop"])
+@pytest.mark.parametrize("decided", [True, False], ids=["unsat", "unknown"])
+def test_z3_unknown_is_not_reported_as_infeasible(monkeypatch, mode, decided):
+    z3 = z3_scheduler.z3
+    if not decided:
+        # What the solver returns once it runs out of its rlimit.
+        for solver in (z3.Optimize, z3.Solver):
+            monkeypatch.setattr(solver, "check", lambda self: z3.unknown)
+            monkeypatch.setattr(solver, "reason_unknown", lambda self: "canceled")
+    if mode == "straight-line":
+        message = "solver returned unsat"
+        args = ([1, 1], [1, 1], [1, 1], [(0, 1, 1), (1, 0, 1)], [])
+        solve = z3_scheduler.z3_schedule_python
+    else:
+        message = "Manual schedule constraints are infeasible"
+        args = (1, [1, 1], [1, 1], [1, 1], [(0, 1, 0, 1), (1, 0, 0, 1)], [], [], [], [], [])
+        solve = partial(z3_scheduler.z3_schedule_loop_python, manual_stages=[0, 0], manual_schedule=True)
+    if not decided:
+        message = "solver returned unknown .*canceled.*may still be feasible"
+    with pytest.raises(RuntimeError, match=message):
+        solve(*args)
