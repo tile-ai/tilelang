@@ -29,7 +29,6 @@
 #include "../../op/builtin.h"
 #include "../../op/copy.h"
 #include "../../op/parallel.h"
-#include "../../op/reduce.h"
 #include "../../op/reducer.h"
 #include "../../op/utils.h"
 #include "../../span_utils.h"
@@ -41,6 +40,7 @@
 #include "backend/common/target_utils.h"
 #include "layout_cost_model.h"
 #include "parallel_loop_layout_validator.h"
+#include "reduce_layout_validator.h"
 #include "tir/transforms/ir_utils.h"
 
 namespace tvm {
@@ -729,6 +729,7 @@ public:
     ICHECK(target.defined())
         << "Layout_Inference: Require the target attribute";
     target_ = target.value();
+    body_ = f->body;
     this->operator()(f->body);
     // Compute floating fragment buffers after collection
     ComputeFloatingFragmentBuffers(f->body);
@@ -876,41 +877,6 @@ private:
     }
   }
 
-  void MarkGuardedOps(size_t first) {
-    for (size_t i = first; i < infer_list_.size(); ++i) {
-      guarded_ops_.insert(i);
-    }
-  }
-
-  // Control flow can skip threads without narrowing the thread bounds.
-  void MarkGuardedOps(size_t first, const PrimExpr &control) {
-    if (first == infer_list_.size() || !thread_binding_.defined() ||
-        control.as<IntImmNode>()) {
-      return;
-    }
-    bool varying = false;
-    PostOrderVisit(analyzer_.Simplify(control), [&](const ObjectRef &node) {
-      varying |= node.same_as(thread_binding_->var) ||
-                 node.as<BufferLoadNode>() || node.as<CallNode>();
-    });
-    if (varying) {
-      MarkGuardedOps(first);
-    }
-  }
-
-  void VisitStmt_(const WhileNode *op) final {
-    size_t first = infer_list_.size();
-    IRVisitorWithAnalyzer::VisitStmt_(op);
-    MarkGuardedOps(first, op->condition);
-  }
-
-  void VisitStmt_(const IfThenElseNode *op) final {
-    size_t first = infer_list_.size();
-    IRVisitorWithAnalyzer::VisitStmt_(op);
-    // Check outside the branch so the analyzer cannot assume its predicate.
-    MarkGuardedOps(first, ExtractRealCondition(op->condition));
-  }
-
   void VisitStmt_(const ForNode *op) final {
     if (op->kind == ForKind::kParallel) {
       auto infer = ParallelOp(GetRef<For>(op));
@@ -1001,10 +967,7 @@ private:
       thread_bounds_vec_.push_back(CurrentThreadBounds());
       analyzer_vec_.push_back(analyzer_.Clone());
     } else {
-      size_t first = infer_list_.size();
       IRVisitorWithAnalyzer::VisitStmt(op->body);
-      MarkGuardedOps(first, op->min);
-      MarkGuardedOps(first, op->extent);
     }
   }
 
@@ -1104,23 +1067,14 @@ private:
   }
 
   void VisitStmt_(const AttrStmtNode *op) final {
-    size_t first = infer_list_.size();
-    bool multi_dim = false;
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       if (iv->thread_tag == "threadIdx.x") {
         ICHECK(iv->dom->extent.as<IntImmNode>());
         thread_binding_ = iv;
-      } else if (iv->thread_tag == "threadIdx.y" ||
-                 iv->thread_tag == "threadIdx.z") {
-        multi_dim = !is_one(op->value);
       }
     }
     IRVisitorWithAnalyzer::VisitStmt_(op);
-    // The reduction workspace is indexed by threadIdx.x alone.
-    if (multi_dim) {
-      MarkGuardedOps(first);
-    }
   }
 
   void VisitStmt_(const BindNode *op) final {
@@ -1362,9 +1316,9 @@ private:
   std::vector<Range> thread_bounds_vec_;
   std::vector<std::unique_ptr<arith::Analyzer>> analyzer_vec_;
   Target target_;
+  Stmt body_;
   LayoutMap annotated_layout_map_;
   bool is_fallback_ = false;
-  std::unordered_set<size_t> guarded_ops_;
 
   struct ScopedBoolGuard {
     bool &flag;
@@ -1386,32 +1340,6 @@ private:
     return back_infer_list;
   }
 
-  // A reverse-inferred source can also feed other reductions, each with
-  // its own participation constraints. Check the final layouts together.
-  bool CanLowerReductions(const std::vector<int> &members,
-                          const LayoutMap &layouts, ReduceFragmentCheck check) {
-    for (int i : members) {
-      const auto *op = infer_list_[i].as<ReduceOpNode>();
-      if (!op || !IsFragmentBuffer(op->src) || !IsFragmentBuffer(op->dst)) {
-        continue;
-      }
-      const auto &bounds = thread_bounds_vec_[i];
-      const auto *extent = as_const_int(bounds->extent);
-      bool full_block =
-          !guarded_ops_.count(i) && is_zero(bounds->min) && extent &&
-          analyzer_.const_int_bound(thread_index_vec_[i] + 1)->max_value ==
-              *extent;
-      if (!layouts.count(op->src) || !layouts.count(op->dst)) {
-        return false;
-      }
-      auto src = layouts[op->src].as<Fragment>();
-      if (!src || !check(*op, src.value(), bounds, target_, full_block)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   // One complete free-mode attempt over `members`: seed pre-owned layouts
   // (used by the wide fallback), solve `attempt_root` first, propagate
   // breadth-first, then run the remaining members in the supplied order. A
@@ -1430,9 +1358,7 @@ private:
       int attempt_root, const std::vector<int> &members,
       const LayoutMap &base_layout_map, const LayoutMap &strict_layout_map,
       const std::vector<std::pair<Buffer, Fragment>> &seed_layouts,
-      const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0,
-      ReduceFragmentCheck check = nullptr) {
-    ScopedBoolGuard fallback_guard(is_fallback_, check != nullptr);
+      const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0) {
     auto back_infer_list = BackupInferList();
     LayoutMap tmp_layout_map = base_layout_map;
     // A failed attempt can leave pending propagation work. Keep both the
@@ -1460,10 +1386,6 @@ private:
           FinishInferQueue(InferLevel::kFree, tmp_layout_map, strict_layout_map,
                            q, in_queue);
         }
-      }
-      if (check && !CanLowerReductions(members, tmp_layout_map, check)) {
-        ok = false;
-        failure = "Cannot lower fallback reduction";
       }
     } catch (const LayoutConflictException &e) {
       ok = false;
@@ -1556,6 +1478,7 @@ private:
     std::unique_ptr<LayoutCostModel> cost_model =
         LayoutCostModel::Create(tl_config::LayoutCostModelName(), target_);
     DLOG(INFO) << "[InferInFreeMode] cost model: " << cost_model->Name();
+    std::optional<ReduceLayoutValidator> reductions;
     for (auto &&[root, members] : components) {
       DLOG(INFO) << "======================= processing component " << root
                  << '\n';
@@ -1632,20 +1555,25 @@ private:
           }
         }
       }
-      if (auto check = has_best ? nullptr : FindReduceFragmentCheck(target_)) {
+      if (!has_best) {
         DLOG(INFO) << "[InferInFreeMode] all standard attempts failed; "
                    << "retrying with fallback inference enabled";
+        ScopedBoolGuard fallback_guard(is_fallback_, true);
+        if (!reductions) {
+          reductions.emplace(body_, target_);
+        }
         // Visit known layouts first so reductions can infer their inputs
         // before producers choose a layout.
         std::stable_partition(members.begin(), members.end(), [&](int idx) {
           return HasKnownLayoutAnchor(idx, layout_map);
         });
         for (int attempt_infer_root : members) {
-          auto outcome = RunOneAttempt(
-              attempt_infer_root, members, layout_map, strict_layout_map,
-              /*seed_layouts=*/{}, *cost_model,
-              /*candidate_vector_size_limit=*/0, check);
-          if (!outcome) {
+          auto outcome = RunOneAttempt(attempt_infer_root, members, layout_map,
+                                       strict_layout_map, /*seed_layouts=*/{},
+                                       *cost_model);
+          if (!outcome || !reductions->CanLower(
+                              members, outcome->infer_list, infer_list_stmt_,
+                              thread_bounds_vec_, outcome->layout_map)) {
             continue;
           }
           if (!has_best || outcome->cost.BetterThan(best_cost) ||
