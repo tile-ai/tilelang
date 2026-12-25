@@ -36,6 +36,38 @@ def get_configs():
     return [{k: v for k, v in zip(iter_params, values)} for values in itertools.product(*iter_params.values())]
 
 
+def tir_u8_to_f4_to_bf16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, scale: tirx.PrimExpr, dtype: str):
+    """
+    Convert a 4-bit FP4 value packed in a uint8 byte into a bfloat16 value.
+
+    This helper extracts the 4-bit field located at the bit position `pos` within the
+    byte `val`, interprets it as an OCP FP4 E2M1 value (including signed zero and subnormals),
+    applies an exponent `scale` offset to align it with bfloat16 exponent bias, clamps the
+    resulting exponent to 8 bits, and returns the assembled bfloat16 bit pattern.
+    """
+    assert nbit == 4
+    assert dtype == T.bfloat16
+    assert val.dtype == T.uint8
+    mask = tirx.const((1 << nbit) - 1, T.uint16)
+    f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
+    s = f4 >> tirx.const(3, T.uint16)
+    e_f4 = (f4 & tirx.const(6, T.uint16)) >> tirx.const(1, T.uint16)
+    zero_u16 = tirx.const(0, T.uint16)
+    is_zero = (f4 & tirx.const(7, T.uint16)) == zero_u16
+    # Exponential bias between f4 and bf16 is 2^(8-1) - 2^(2-1) = 126
+    e_bf16 = e_f4 + tirx.const(126, T.uint16)
+    # Scale is the exponential part, within the representation of uint8
+    # To handle the overflow, we use the max function to limit the exponential part to 8 bits
+    e_bf16 = T.min(e_bf16 + T.cast(scale, T.uint16), tirx.const((1 << 8) - 1, T.uint16))
+    e_bf16 = tirx.Select(is_zero, zero_u16, e_bf16)
+    m_f4 = tirx.Select(e_f4 == zero_u16, zero_u16, f4 & tirx.const(1, T.uint16))
+    val_bf16 = tirx.reinterpret(
+        T.bfloat16,
+        ((((s << tirx.const(8, T.uint16)) | e_bf16) << tirx.const(7, T.uint16)) | (m_f4 << tirx.const(6, T.uint16))).astype(T.uint16),
+    )
+    return val_bf16
+
+
 @tilelang.autotune(
     configs=get_configs(),
 )
@@ -238,29 +270,7 @@ def matmul(
                 - The conversion uses a fixed mapping from FP4 exponent/mantissa layout into bfloat16
                 bit fields and clamps the computed exponent to fit into 8 bits.
             """
-            assert nbit == 4
-            assert dtype == T.bfloat16
-            assert val.dtype == T.uint8
-            mask = tirx.const((1 << nbit) - 1, T.uint16)
-            f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
-            s = f4 >> tirx.const(3, T.uint16)
-            e_f4 = (f4 & tirx.const(6, T.uint16)) >> tirx.const(1, T.uint16)
-            zero_u16 = tirx.const(0, T.uint16)
-            is_zero = (f4 & tirx.const(7, T.uint16)) == zero_u16
-            # Exponential bias between f4 and bf16 is 2^(8-1) - 2^(2-1) = 126
-            e_bf16 = e_f4 + tirx.const(126, T.uint16)
-            # Scale is the exponential part, within the representation of uint8
-            # To handle the overflow, we use the max function to limit the exponential part to 8 bits
-            e_bf16 = T.min(e_bf16 + T.cast(scale, T.uint16), tirx.const((1 << 8) - 1, T.uint16))
-            e_bf16 = tirx.Select(is_zero, zero_u16, e_bf16)
-            m_f4 = tirx.Select(e_f4 == zero_u16, zero_u16, f4 & tirx.const(1, T.uint16))
-            val_bf16 = tirx.reinterpret(
-                T.bfloat16,
-                ((((s << tirx.const(8, T.uint16)) | e_bf16) << tirx.const(7, T.uint16)) | (m_f4 << tirx.const(6, T.uint16))).astype(
-                    T.uint16
-                ),
-            )
-            return val_bf16
+            return tir_u8_to_f4_to_bf16(nbit, val, pos, scale, dtype)
 
         @T.macro
         def simple_dequant_bf16_fp4(B_shared, B_dequantize_shared):
