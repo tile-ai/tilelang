@@ -15,7 +15,9 @@ from tilelang import tvm
 from tvm.target import Target
 
 FP4 = "float4_e2m1fn"
-_ACCESS = re.compile(r"float4_e2m1x2_t\*\)(?:V|W)\b")
+_STORE = re.compile(r"^tl::write_gm_bypass_dcache\(\(\(__gm__ float4_e2m1x2_t\*\)\w+ \+ (\d+)\), (.+)\);$")
+_BYPASS_READ = re.compile(r"^tl::read_gm_bypass_dcache\(\(\(__gm__ float4_e2m1x2_t\*\)\w+ \+ (\d+)\)\)$")
+_PLAIN_READ = re.compile(r"^\(\(__gm__ float4_e2m1x2_t\*\)\w+\)\[(\d+)\]$")
 _PTO = Target({"kind": "ascend", "keys": ["pto", "ascend"]})
 
 
@@ -33,15 +35,25 @@ def _copy_views(with_fp4_storage, index):
     return main
 
 
-def _accesses(kernel, target="ascend"):
-    """The generated lines that read V or write W."""
-    source = tilelang.lower(kernel, target=target).kernel_source
-    return [ln.strip() for ln in source.splitlines() if _ACCESS.search(ln)]
+def _view_store(kernel):
+    """The byte written, the byte read, and whether the read bypasses the dcache.
+
+    Each kernel holds one store through an fp4 view. A writable view goes
+    through the dcache bypass, like any other writable GM scalar.
+    """
+    source = tilelang.lower(kernel, target="ascend").kernel_source
+    (line,) = [ln.strip() for ln in source.splitlines() if "(__gm__ float4_e2m1x2_t*)" in ln]
+    store = _STORE.match(line)
+    assert store, line
+    bypassed, plain = _BYPASS_READ.match(store[2]), _PLAIN_READ.match(store[2])
+    assert bypassed or plain, line
+    return int(store[1]), int((bypassed or plain)[1]), bool(bypassed)
 
 
 @pytest.mark.parametrize("index", [2, 1], ids=["even", "odd"])
 def test_view_access_does_not_depend_on_fp4_storage(index):
-    assert _accesses(_copy_views(True, index)) == _accesses(_copy_views(False, index))
+    assert _view_store(_copy_views(True, index)) == (index, index, False)
+    assert _view_store(_copy_views(False, index)) == (index, index, False)
 
 
 def test_writable_view_keeps_dcache_bypass_next_to_fp4_storage():
@@ -57,7 +69,8 @@ def test_writable_view_keeps_dcache_bypass_next_to_fp4_storage():
 
         return main
 
-    assert _accesses(kernel(True)) == _accesses(kernel(False))
+    assert _view_store(kernel(True)) == (2, 1, True)
+    assert _view_store(kernel(False)) == (2, 1, True)
 
 
 @pytest.mark.pto
