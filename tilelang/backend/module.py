@@ -19,7 +19,11 @@ if TYPE_CHECKING:
 
 BackendCallback = Callable[..., object]
 TargetPredicate = Callable[[Target], bool]
-ToolchainStamp = Callable[[], dict[str, str]] | Callable[[str, Mapping[str, object]], dict[str, str]]
+ToolchainStamp = (
+    Callable[[], dict[str, str]]
+    | Callable[[str, Mapping[str, object]], dict[str, str]]
+    | Callable[[str, Mapping[str, object], Target], dict[str, str] | None]
+)
 _T = TypeVar("_T")
 
 
@@ -29,13 +33,13 @@ def _freeze_components(components: Mapping[str, tuple[_T, ...]]) -> Mapping[str,
 
 def _toolchain_stamp_arity(name: str, fn: ToolchainStamp) -> int:
     sig = inspect.signature(fn)
-    for arity in (2, 0):
+    for arity in (3, 2, 0):
         try:
             sig.bind(*(None,) * arity)
             return arity
         except TypeError:
             continue
-    raise ValueError(f"BackendModule {name!r} toolchain_stamp must accept 0 or 2 positional arguments")
+    raise ValueError(f"BackendModule {name!r} toolchain_stamp must accept 0, 2 or 3 positional arguments")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +55,8 @@ class BackendModule:
     host_codegens: Mapping[str, HostCodegen] = field(default_factory=dict)
     host_codegen_hooks: Mapping[str, tuple[HostCodegenHook, ...]] = field(default_factory=dict)
     callbacks: Mapping[str, BackendCallback] = field(default_factory=dict)
-    # Identity of the toolchain used by this backend (0-arg or (execution_backend, pass_configs)).
+    # Identity of the toolchain used by this backend (0-arg, (execution_backend, pass_configs), or
+    # additionally target-aware with a third positional argument).
     toolchain_stamp: ToolchainStamp | None = None
     _toolchain_stamp_arity: int = field(init=False, repr=False, compare=False, default=0)
 
@@ -165,13 +170,22 @@ class BackendModule:
             mod = hook.lower(mod, target_host, target)
         return mod
 
-    def get_toolchain_stamp(self, execution_backend: str, pass_configs: Mapping[str, object]) -> dict[str, str] | None:
-        """Return the active toolchain identity for cache keys, when declared."""
+    def get_toolchain_stamp(
+        self, execution_backend: str, pass_configs: Mapping[str, object], target: Target | None = None
+    ) -> dict[str, str] | None:
+        """Return the active toolchain identity for cache keys, when declared.
+
+        A target-aware stamp needs a concrete target. Legacy callers may omit it.
+        """
 
         if self.toolchain_stamp is None:
             return None
         if self._toolchain_stamp_arity == 0:
             return self.toolchain_stamp()  # type: ignore[call-arg]
+        if self._toolchain_stamp_arity == 3:
+            if target is None:
+                return None
+            return self.toolchain_stamp(execution_backend, pass_configs, target)  # type: ignore[call-arg]
         return self.toolchain_stamp(execution_backend, pass_configs)  # type: ignore[call-arg]
 
     def allowed_execution_backends(self, target: Target, *, include_unavailable: bool = True) -> tuple[str, ...]:
@@ -261,7 +275,7 @@ class BackendContext:
     def toolchain_stamp(self, pass_configs: Mapping[str, object] | None = None) -> dict[str, str] | None:
         """Return the active toolchain identity for cache keys, when declared."""
 
-        return self.module.get_toolchain_stamp(self.execution_backend.name, pass_configs or {})
+        return self.module.get_toolchain_stamp(self.execution_backend.name, pass_configs or {}, self.target)
 
 
 _BACKENDS: dict[str, BackendModule] = {}
