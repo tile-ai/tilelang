@@ -40,3 +40,20 @@ def test_vf_memory_operations_keep_their_own_access_path(kind):
     before = tvm.IRModule({"main": tirx.PrimFunc([buffer.data], tirx.SBlock([], [], [], kind, body))})
     after = transform.MarkScalarDcacheBypass()(before)
     tvm.ir.assert_structural_equal(after, before)
+
+
+def test_packed_fp4x2_access_on_writable_storage_bypasses_dcache():
+    # RewriteFp4ToFp4x2 runs before this pass and retypes scalar fp4 accesses
+    # to the packed pair (lanes 2). That pair is one byte, so a writable
+    # global fp4 buffer must keep the bypass intrinsics, not fall back to
+    # cached GM reads that can observe a stale line after an MTE3 write.
+    writable = tirx.decl_buffer((32,), "float4_e2m1fnx2", name="writable")
+    local = tirx.decl_buffer((32,), "float4_e2m1fnx2", name="local", scope="shared.dyn")
+    read = tirx.BufferStore(local, writable[2], [2])
+    write = tirx.BufferStore(writable, local[2], [2])
+    before = tvm.IRModule({"main": tirx.PrimFunc([writable.data], tirx.SeqStmt([read, write]))})
+    after = transform.MarkScalarDcacheBypass()(before)
+    (bypass_read,) = calls(after, "tl.ascend_read_gm_bypass_dcache")
+    assert bypass_read.args[0].args[0].buffer.same_as(writable)
+    (bypass_write,) = calls(after, "tl.ascend_write_gm_bypass_dcache")
+    assert bypass_write.args[0].args[0].buffer.same_as(writable)

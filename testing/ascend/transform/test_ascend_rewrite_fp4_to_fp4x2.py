@@ -68,8 +68,10 @@ def test_view_over_int8_keeps_byte_addressing_beside_genuine_fp4():
             W[2] = V[2]
 
     src = _lower(kernel)
-    assert _load_indices(src) == [2, 2]
-    assert _store_offsets(src) == []
+    # The writable view's store goes through the byte-wide dcache bypass, so
+    # only the read-side load stays a bracket access.
+    assert _load_indices(src) == [2]
+    assert _store_offsets(src) == [2]
 
 
 def test_odd_view_indices_beside_genuine_fp4_do_not_crash():
@@ -85,8 +87,8 @@ def test_odd_view_indices_beside_genuine_fp4_do_not_crash():
             W[1] = V[1]
 
     src = _lower(kernel)
-    assert _load_indices(src) == [1, 1]
-    assert _store_offsets(src) == []
+    assert _load_indices(src) == [1]
+    assert _store_offsets(src) == [1]
 
 
 def test_genuine_fp4_storage_is_still_halved():
@@ -100,11 +102,13 @@ def test_genuine_fp4_storage_is_still_halved():
             W[2] = VB[4]
 
     src = _lower(kernel)
-    # The byte-backed view keeps byte addressing (store at byte 2); the
-    # genuine fp4 view is rewritten to packed-pair units, halving its
-    # index 4 to 2.
-    assert _load_indices(src) == [2]
-    assert _store_offsets(src) == []
+    # The byte-backed view keeps byte addressing (bypass store at byte 2);
+    # the genuine fp4 view is rewritten to packed-pair units, halving its
+    # index 4 to 2 on the load. That load is a bare pointer access on the
+    # bypass call's right-hand side.
+    assert _load_indices(src) == []
+    assert _store_offsets(src) == [2]
+    assert re.search(r"\), \w+\[2\]\)", src)
 
 
 def test_view_over_int8_keeps_byte_base_in_merged_ub():
@@ -125,3 +129,23 @@ def test_view_over_int8_keeps_byte_base_in_merged_ub():
     # fp4-element units instead (256 with this alignment).
     assert _load_indices(src) == [128]
     assert _store_offsets(src) == [0]
+
+
+def test_writable_fp4_access_keeps_bypass_under_pto_codegen():
+    # The packed fp4 pair is one byte; the PTO codegen's dcache-bypass
+    # contract must accept it (pto.f4e2m1x2 payload) rather than trip the
+    # scalar-only checks when the retyped accesses reach target=pto.
+    from tvm.target import Target
+
+    @T.prim_func
+    def kernel(A: T.Tensor((64,), "int8"), Out: T.Tensor((64,), "int8")):
+        with T.Kernel(1):
+            V = T.view(A, shape=(128,), dtype="float4_e2m1fn")
+            W = T.view(Out, shape=(128,), dtype="float4_e2m1fn")
+            W[2] = V[2] + W[1]
+
+    src = tilelang.lower(kernel, target=Target({"kind": "ascend", "keys": ["pto", "ascend"]})).kernel_source
+    bypass_lines = [ln.strip() for ln in src.splitlines() if "gm_bypass_dcache" in ln]
+    assert any("read_gm_bypass_dcache" in ln for ln in bypass_lines), src
+    assert any("write_gm_bypass_dcache" in ln for ln in bypass_lines), src
+    assert all("pto.f4e2m1x2" in ln for ln in bypass_lines), bypass_lines

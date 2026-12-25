@@ -34,6 +34,15 @@ bool IsGlobalBufferVar(const Var &var) {
 }
 
 /*!
+ * \brief A scalar, or the packed fp4 pair RewriteFp4ToFp4x2 retypes scalar
+ * fp4 accesses to. The pair is still one byte on the wire, so the bypass
+ * intrinsic reads or writes it exactly like a scalar byte.
+ */
+inline bool IsScalarOrPackedFp4(const DataType &dt) {
+  return dt.is_scalar() || (dt.is_float4_e2m1fn() && dt.lanes() == 2);
+}
+
+/*!
  * \brief Collect the set of global-buffer data Vars that have writes.
  *
  * Walks the PrimFunc body and records:
@@ -123,7 +132,7 @@ private:
   }
 
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    if (op->indices.size() == 1 && op->dtype.is_scalar() &&
+    if (op->indices.size() == 1 && IsScalarOrPackedFp4(op->dtype) &&
         ShouldBypass(op->buffer)) {
       ICHECK(!op->predicate.defined())
           << "ScalarDcacheBypass: predicated buffer load not implemented";
@@ -135,11 +144,11 @@ private:
   }
 
   Stmt VisitStmt_(const BufferStoreNode *op) final {
-    if (op->indices.size() == 1 && op->buffer->dtype.is_scalar() &&
+    if (op->indices.size() == 1 && IsScalarOrPackedFp4(op->buffer->dtype) &&
         ShouldBypass(op->buffer)) {
       ICHECK(!op->predicate.defined())
           << "ScalarDcacheBypass: predicated buffer store not implemented";
-      ICHECK(op->value.dtype().is_scalar())
+      ICHECK(IsScalarOrPackedFp4(op->value.dtype()))
           << "ScalarDcacheBypass: vector-valued buffer store not implemented";
       // Replace with:
       //   Evaluate(ascend_write_gm_bypass_dcache(address_of(BufferLoad),
