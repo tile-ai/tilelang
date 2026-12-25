@@ -40,7 +40,6 @@
 #include "backend/common/target_utils.h"
 #include "layout_cost_model.h"
 #include "parallel_loop_layout_validator.h"
-#include "reduce_layout_validator.h"
 #include "tir/transforms/ir_utils.h"
 
 namespace tvm {
@@ -729,7 +728,6 @@ public:
     ICHECK(target.defined())
         << "Layout_Inference: Require the target attribute";
     target_ = target.value();
-    body_ = f->body;
     this->operator()(f->body);
     // Compute floating fragment buffers after collection
     ComputeFloatingFragmentBuffers(f->body);
@@ -1316,7 +1314,6 @@ private:
   std::vector<Range> thread_bounds_vec_;
   std::vector<std::unique_ptr<arith::Analyzer>> analyzer_vec_;
   Target target_;
-  Stmt body_;
   LayoutMap annotated_layout_map_;
   bool is_fallback_ = false;
 
@@ -1478,7 +1475,6 @@ private:
     std::unique_ptr<LayoutCostModel> cost_model =
         LayoutCostModel::Create(tl_config::LayoutCostModelName(), target_);
     DLOG(INFO) << "[InferInFreeMode] cost model: " << cost_model->Name();
-    std::optional<ReduceLayoutValidator> reductions;
     for (auto &&[root, members] : components) {
       DLOG(INFO) << "======================= processing component " << root
                  << '\n';
@@ -1559,9 +1555,6 @@ private:
         DLOG(INFO) << "[InferInFreeMode] all standard attempts failed; "
                    << "retrying with fallback inference enabled";
         ScopedBoolGuard fallback_guard(is_fallback_, true);
-        if (!reductions) {
-          reductions.emplace(body_, target_);
-        }
         // Visit known layouts first so reductions can infer their inputs
         // before producers choose a layout.
         std::stable_partition(members.begin(), members.end(), [&](int idx) {
@@ -1571,9 +1564,7 @@ private:
           auto outcome = RunOneAttempt(attempt_infer_root, members, layout_map,
                                        strict_layout_map, /*seed_layouts=*/{},
                                        *cost_model);
-          if (!outcome || !reductions->CanLower(
-                              members, outcome->infer_list, infer_list_stmt_,
-                              thread_bounds_vec_, outcome->layout_map)) {
+          if (!outcome) {
             continue;
           }
           if (!has_best || outcome->cost.BetterThan(best_cost) ||

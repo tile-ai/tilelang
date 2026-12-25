@@ -89,13 +89,6 @@ bool RegisterReduceFragmentCheck(ReduceTargetPredicate match_target,
   return true;
 }
 
-ReduceFragmentCheck FindReduceFragmentCheck(Target target) {
-  const ReduceImpl *impl = FindReduceImpl(target);
-  const auto &checks = ReduceFragmentCheckRegistry();
-  auto it = impl ? checks.find(impl->match_target) : checks.end();
-  return it == checks.end() ? nullptr : it->second;
-}
-
 void CheckReductionDType(DataType dtype, const char *op) {
   CHECK(dtype.bits() >= 8 || dtype.is_bool(), ValueError)
       << op << " does not support sub-byte accumulator dtype " << dtype
@@ -209,10 +202,23 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
   if (level >= InferLevel::kStrict)
     return {};
 
+  auto can_lower = [&](const Fragment &src_layout, const Fragment &red_layout) {
+    const ReduceImpl *impl = FindReduceImpl(layout_args.target);
+    const auto &checks = ReduceFragmentCheckRegistry();
+    auto check = impl ? checks.find(impl->match_target) : checks.end();
+    return check != checks.end() &&
+           check->second(*this, src_layout, red_layout,
+                         layout_args.thread_bounds, layout_args.target);
+  };
+
   if (IsFragmentBuffer(src) && IsFragmentBuffer(dst) &&
       layout_args.layout_map.count(src)) {
     auto src_layout = layout_args.layout_map[src].as<Fragment>().value();
     auto reducer_layout = ComputeReducerLayout(src_layout, this->dim);
+    // Another reduction may have inferred this input in the same attempt.
+    if (layout_args.is_fallback && !can_lower(src_layout, reducer_layout)) {
+      throw LayoutConflictException("Unsafe fallback layout for tl.reduce");
+    }
 
     // Match the frontend's reduction shape contract before Reshape, which
     // only checks the total element count.
@@ -302,8 +308,11 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
       return {};
     }
 
-    // Recover the destination. Backend checks run on the completed attempt.
+    // Check that the backend can lower this layout and recover the destination.
     Fragment reducer_layout = ComputeReducerLayout(src_layout, this->dim);
+    if (!can_lower(src_layout, reducer_layout)) {
+      return {};
+    }
     Array<PrimExpr> expected_shape = reducer_layout->InputShape();
     if (dst->shape.size() == src_layout->InputShape().size()) {
       expected_shape = src_layout->InputShape();

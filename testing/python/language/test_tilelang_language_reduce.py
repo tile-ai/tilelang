@@ -426,16 +426,20 @@ def test_reverse_reduce_serial_loop_participation():
     # Only the first 64 threads reach the second barrier.
     with pytest.raises(tvm.error.InternalError, match="no available layout found"):
         _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2 - tx // 64)
-    assert "tl::NamedBarrier<128>" in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2)
+    # The Reduce call cannot see a possible early exit later in the loop.
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2)
+    assert "tl::NamedBarrier<128>" in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64)
 
 
-@pytest.mark.parametrize("case", ["partial_batch", "full_batch", "shared_src", "while", "multi_dim"])
+@pytest.mark.parametrize("case", ["partial_batch", "partial_warp_batch", "full_batch", "shared_src", "while", "break", "multi_dim"])
 @tilelang.testing.requires_cuda
 def test_reverse_reduce_collective_participation(case):
-    nx = 96 if case == "partial_batch" else 128
+    nx = {"partial_batch": 96, "partial_warp_batch": 48}.get(case, 128)
     ny = 2 if case == "multi_dim" else 1
-    groups = 1 if case == "partial_batch" else 2
-    batch = 2 if case in ("partial_batch", "full_batch") else 1
+    replicate = 32 if case == "partial_warp_batch" else 64
+    groups = nx // replicate
+    batch = 2 if case.endswith("_batch") else 1
 
     @T.prim_func
     def main(x: T.Tensor((ny, 4, 64), "float32"), out: T.Tensor((ny, 4), "float32"), other: T.Tensor((4,), "float32")):
@@ -443,7 +447,9 @@ def test_reverse_reduce_collective_participation(case):
             tx, ty = T.get_thread_binding(), T.get_thread_binding(1)
             src = T.alloc_fragment((4, 64), "float32")
             dst = T.alloc_fragment((4,), "float32")
-            T.annotate_layout({dst: T.Fragment(dst.shape, forward_fn=lambda i, rep: (i % groups * 64 + rep, i // groups), replicate=64)})
+            T.annotate_layout(
+                {dst: T.Fragment(dst.shape, forward_fn=lambda i, rep: (i % groups * replicate + rep, i // groups), replicate=replicate)}
+            )
             for i, j in T.Parallel(4, 64):
                 src[i, j] = x[ty, i, j]
             if case == "while":
@@ -452,6 +458,11 @@ def test_reverse_reduce_collective_participation(case):
                 while k[0] < 2 - tx // 64:
                     T.reduce_sum(src, dst, dim=1)
                     k[0] += 1
+            elif case == "break":
+                for _ in T.serial(2):
+                    T.reduce_sum(src, dst, dim=1)
+                    if tx >= 64:
+                        break
             else:
                 T.reduce_sum(src, dst, dim=1, batch=batch)
             T.copy(dst, out[ty, :])
@@ -462,7 +473,7 @@ def test_reverse_reduce_collective_participation(case):
                     T.reduce_max(src, dst2, dim=1)
                     T.copy(dst2, other)
 
-    target = {"kind": "cuda", "arch": "sm_75" if batch > 1 else "sm_80"}
+    target = {"kind": "cuda", "arch": "sm_75" if case in ("partial_batch", "full_batch") else "sm_80"}
     with tvm.transform.PassContext(), tvm.target.Target(target):
         if case == "full_batch":
             assert "::run_batch" in tilelang.lower(main, target=target).kernel_source
@@ -485,7 +496,9 @@ def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64,
             T.annotate_layout({dst: layout})
             tx = T.get_thread_binding()
             if tx < begin or tx >= end:
-                for k in T.serial(loop_extent(tx)):
+                # Keep the barrier and shuffle probes outside a device loop.
+                extent = loop_extent(tx)
+                for k in (0,) if isinstance(extent, int) and extent == 1 else T.serial(extent):
                     for i, j in T.Parallel(4, 64):
                         src[i, j] = x[i, j] + k
                     T.reduce_sum(src, dst, dim=1)

@@ -678,8 +678,8 @@ template <typename Impl> struct ReduceLowerer {
 
   static bool CanLowerFragment(const ReduceOpNode &op,
                                const Fragment &src_layout,
-                               const Range &thread_bounds, const Target &target,
-                               bool full_block) {
+                               const Fragment &red_layout,
+                               const Range &thread_bounds, Target target) {
     const int64_t *block_threads = as_const_int(thread_bounds->extent);
     if (block_threads == nullptr || *block_threads <= 0) {
       return false;
@@ -712,7 +712,7 @@ template <typename Impl> struct ReduceLowerer {
       return false;
     }
 
-    bool has_cross_warp_step = false;
+    bool needs_full_block = false;
     for (const auto &step : steps) {
       if (step.extent <= 0 || step.scale <= 0 ||
           step.extent > std::numeric_limits<int>::max() / step.scale) {
@@ -723,10 +723,13 @@ template <typename Impl> struct ReduceLowerer {
           !Impl::IsValidAllReduceWidth(reducing_threads, step.scale, target)) {
         return false;
       }
-      has_cross_warp_step |= reducing_threads > 32;
+      // Batched shuffles run outside PartitionLoop. Cross-warp steps can
+      // restrict participation only when they use a named barrier.
+      needs_full_block |= reducing_threads > 32
+                              ? !TargetSupportsNamedBarrier(target)
+                              : op.batch > 1;
     }
 
-    const auto red_layout = ComputeReducerLayout(src_layout, op.dim);
     if (op.batch > 1) {
       int64_t n_total = 1;
       for (const auto &s : red_layout->OutputShape()) {
@@ -745,19 +748,22 @@ template <typename Impl> struct ReduceLowerer {
     if (steps.empty()) {
       return true;
     }
-    // A branch or loop can skip lanes required by a shuffle or barrier.
-    if (!full_block) {
+    // Bounds alone miss holes in a branch and thread-dependent loop counts.
+    auto threads = op.annotations.Get("tl.reduce_uniform_threads");
+    const auto *width = threads ? threads.value().as<IntImmNode>() : nullptr;
+    if (!width || width->value != *block_threads ||
+        !is_zero(thread_bounds->min)) {
       return false;
     }
-    // Full-mask shuffles require whole warps even for smaller groups.
-    if (!has_cross_warp_step || TargetSupportsNamedBarrier(target)) {
-      return reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
-                                                    target);
+    if (needs_full_block) {
+      const auto bound = reduce::ComputeAllReduceThreadBounds(red_layout).first;
+      if (bound->min_value != 0 || bound->max_value != *block_threads - 1) {
+        return false;
+      }
     }
-    // Block-wide barriers and unguarded batch workspace reads need the
-    // complete CTA, including the last reduction group.
-    const auto bound = reduce::ComputeAllReduceThreadBounds(red_layout).first;
-    return bound->min_value == 0 && bound->max_value == *block_threads - 1;
+    // Full-mask shuffles require whole warps even for smaller groups.
+    return reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
+                                                  target);
   }
 
   static Stmt LowerLocal(const ReduceOpNode &op, const Buffer &src_buffer,
