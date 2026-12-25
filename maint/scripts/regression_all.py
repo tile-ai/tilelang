@@ -286,6 +286,10 @@ def regression_all(
 
         parsed = _parse_results(stdout_content, rel_path=bench_file.rel_path)
         num_tests = len(parsed.results)
+        # An explicitly requested case can exhaust its retries without a measurement.
+        # Include its empty result list so a refresh replaces the old cache entry.
+        for case in cases or ():
+            case_results.setdefault(case.id, [])
         for k, v in parsed.results.items():
             if k not in merged:
                 merged[k] = v
