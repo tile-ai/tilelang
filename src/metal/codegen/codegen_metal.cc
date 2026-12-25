@@ -113,6 +113,47 @@ void CodeGenTileLangMetal::EmitPreamble_(std::ostream &os) const {
   os << "#define TILELANG_PRAGMA_UNROLL _Pragma(\"clang loop "
         "unroll(full)\")\n";
   os << "using namespace metal;\n\n";
+  os << R"metal(
+struct __tilelang_packed_half2_add {
+  half2 operator()(half2 a, half2 b) const { return a + b; }
+};
+struct __tilelang_packed_half2_sub {
+  half2 operator()(half2 a, half2 b) const { return a - b; }
+};
+struct __tilelang_packed_half2_mul {
+  half2 operator()(half2 a, half2 b) const { return a * b; }
+};
+struct __tilelang_packed_half2_div {
+  half2 operator()(half2 a, half2 b) const { return a / b; }
+};
+struct __tilelang_packed_half2_min {
+  half2 operator()(half2 a, half2 b) const { return min(a, b); }
+};
+struct __tilelang_packed_half2_max {
+  half2 operator()(half2 a, half2 b) const { return max(a, b); }
+};
+
+template <typename F>
+inline uint __tilelang_packed_half2_word(uint a, uint b, F op) {
+  return as_type<uint>(op(as_type<half2>(a), as_type<half2>(b)));
+}
+
+template <typename F>
+inline uint3 __tilelang_packed_half2_binary(uint3 a, uint3 b, F op) {
+  return uint3(__tilelang_packed_half2_word(a.x, b.x, op),
+               __tilelang_packed_half2_word(a.y, b.y, op),
+               __tilelang_packed_half2_word(a.z, b.z, op));
+}
+
+template <typename F>
+inline uint4 __tilelang_packed_half2_binary(uint4 a, uint4 b, F op) {
+  return uint4(__tilelang_packed_half2_word(a.x, b.x, op),
+               __tilelang_packed_half2_word(a.y, b.y, op),
+               __tilelang_packed_half2_word(a.z, b.z, op),
+               __tilelang_packed_half2_word(a.w, b.w, op));
+}
+
+)metal";
 }
 
 void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
@@ -878,7 +919,66 @@ void CodeGenTileLangMetal::VisitExpr_(const AddNode *op,
   if (TryPrintMlxSwizzleExpr(ffi::GetRef<PrimExpr>(op), os)) {
     return;
   }
+  if (TryPrintPackedHalf2Binary(op->a, op->b, "add", os)) {
+    return;
+  }
   CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangMetal::VisitExpr_(const SubNode *op,
+                                      std::ostream &os) { // NOLINT(*)
+  if (TryPrintPackedHalf2Binary(op->a, op->b, "sub", os)) {
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangMetal::VisitExpr_(const MulNode *op,
+                                      std::ostream &os) { // NOLINT(*)
+  if (TryPrintPackedHalf2Binary(op->a, op->b, "mul", os)) {
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangMetal::VisitExpr_(const DivNode *op,
+                                      std::ostream &os) { // NOLINT(*)
+  if (TryPrintPackedHalf2Binary(op->a, op->b, "div", os)) {
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangMetal::VisitExpr_(const MinNode *op,
+                                      std::ostream &os) { // NOLINT(*)
+  if (TryPrintPackedHalf2Binary(op->a, op->b, "min", os)) {
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangMetal::VisitExpr_(const MaxNode *op,
+                                      std::ostream &os) { // NOLINT(*)
+  if (TryPrintPackedHalf2Binary(op->a, op->b, "max", os)) {
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+bool CodeGenTileLangMetal::TryPrintPackedHalf2Binary(const PrimExpr &a,
+                                                     const PrimExpr &b,
+                                                     const char *op_name,
+                                                     std::ostream &os) {
+  const DataType dtype = a.dtype();
+  const int lanes = dtype.lanes();
+  if (!dtype.is_float16() || lanes <= 4 || lanes > 8 || lanes % 2 != 0) {
+    return false;
+  }
+
+  // By-value helper arguments evaluate each packed operand exactly once.
+  os << "__tilelang_packed_half2_binary(" << PrintExpr(a) << ", "
+     << PrintExpr(b) << ", __tilelang_packed_half2_" << op_name << "())";
+  return true;
 }
 
 void CodeGenTileLangMetal::VisitExpr_(const CastNode *op,
