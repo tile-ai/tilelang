@@ -678,10 +678,8 @@ template <typename Impl> struct ReduceLowerer {
 
   static bool CanLowerFragment(const ReduceOpNode &op,
                                const Fragment &src_layout,
-                               const Fragment &red_layout,
-                               const LayoutInferArgs &layout_args) {
-    const auto &thread_bounds = layout_args.thread_bounds;
-    const auto &target = layout_args.target;
+                               const Range &thread_bounds, const Target &target,
+                               bool full_block) {
     const int64_t *block_threads = as_const_int(thread_bounds->extent);
     if (block_threads == nullptr || *block_threads <= 0) {
       return false;
@@ -728,6 +726,7 @@ template <typename Impl> struct ReduceLowerer {
       has_cross_warp_step |= reducing_threads > 32;
     }
 
+    const auto red_layout = ComputeReducerLayout(src_layout, op.dim);
     if (op.batch > 1) {
       int64_t n_total = 1;
       for (const auto &s : red_layout->OutputShape()) {
@@ -747,7 +746,7 @@ template <typename Impl> struct ReduceLowerer {
       return true;
     }
     // A branch or loop can skip lanes required by a shuffle or barrier.
-    if (!layout_args.full_block) {
+    if (!full_block) {
       return false;
     }
     // Full-mask shuffles require whole warps even for smaller groups.
@@ -755,11 +754,8 @@ template <typename Impl> struct ReduceLowerer {
       return reduce::CanResolveAllReduceThreadRange(red_layout, thread_bounds,
                                                     target);
     }
-    // __syncthreads() needs the whole CTA. Only the scalar collective
-    // is additionally guarded by PartitionLoop's inverse layout.
-    if (op.batch > 1) {
-      return true;
-    }
+    // Block-wide barriers and unguarded batch workspace reads need the
+    // complete CTA, including the last reduction group.
     const auto bound = reduce::ComputeAllReduceThreadBounds(red_layout).first;
     return bound->min_value == 0 && bound->max_value == *block_threads - 1;
   }

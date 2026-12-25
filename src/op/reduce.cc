@@ -89,6 +89,13 @@ bool RegisterReduceFragmentCheck(ReduceTargetPredicate match_target,
   return true;
 }
 
+ReduceFragmentCheck FindReduceFragmentCheck(Target target) {
+  const ReduceImpl *impl = FindReduceImpl(target);
+  const auto &checks = ReduceFragmentCheckRegistry();
+  auto it = impl ? checks.find(impl->match_target) : checks.end();
+  return it == checks.end() ? nullptr : it->second;
+}
+
 void CheckReductionDType(DataType dtype, const char *op) {
   CHECK(dtype.bits() >= 8 || dtype.is_bool(), ValueError)
       << op << " does not support sub-byte accumulator dtype " << dtype
@@ -295,18 +302,8 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
       return {};
     }
 
-    // Check that the backend can lower this layout and recover the destination.
+    // Recover the destination. Backend checks run on the completed attempt.
     Fragment reducer_layout = ComputeReducerLayout(src_layout, this->dim);
-    const ReduceImpl *impl = FindReduceImpl(layout_args.target);
-    if (!impl) {
-      return {};
-    }
-    const auto &checks = ReduceFragmentCheckRegistry();
-    auto check = checks.find(impl->match_target);
-    if (check == checks.end() ||
-        !check->second(*this, src_layout, reducer_layout, layout_args)) {
-      return {};
-    }
     Array<PrimExpr> expected_shape = reducer_layout->InputShape();
     if (dst->shape.size() == src_layout->InputShape().size()) {
       expected_shape = src_layout->InputShape();

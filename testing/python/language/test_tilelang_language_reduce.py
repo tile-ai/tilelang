@@ -429,6 +429,48 @@ def test_reverse_reduce_serial_loop_participation():
     assert "tl::NamedBarrier<128>" in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2)
 
 
+@pytest.mark.parametrize("case", ["partial_batch", "full_batch", "shared_src", "while", "multi_dim"])
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_collective_participation(case):
+    nx = 96 if case == "partial_batch" else 128
+    ny = 2 if case == "multi_dim" else 1
+    groups = 1 if case == "partial_batch" else 2
+    batch = 2 if case in ("partial_batch", "full_batch") else 1
+
+    @T.prim_func
+    def main(x: T.Tensor((ny, 4, 64), "float32"), out: T.Tensor((ny, 4), "float32"), other: T.Tensor((4,), "float32")):
+        with T.Kernel(1, threads=(nx, ny)):
+            tx, ty = T.get_thread_binding(), T.get_thread_binding(1)
+            src = T.alloc_fragment((4, 64), "float32")
+            dst = T.alloc_fragment((4,), "float32")
+            T.annotate_layout({dst: T.Fragment(dst.shape, forward_fn=lambda i, rep: (i % groups * 64 + rep, i // groups), replicate=64)})
+            for i, j in T.Parallel(4, 64):
+                src[i, j] = x[ty, i, j]
+            if case == "while":
+                k = T.alloc_local((1,), "int32")
+                k[0] = 0
+                while k[0] < 2 - tx // 64:
+                    T.reduce_sum(src, dst, dim=1)
+                    k[0] += 1
+            else:
+                T.reduce_sum(src, dst, dim=1, batch=batch)
+            T.copy(dst, out[ty, :])
+            if case == "shared_src":
+                # The first reduction has already inferred the shared input.
+                dst2 = T.alloc_fragment((4,), "float32")
+                if tx < 64 or tx >= 96:
+                    T.reduce_max(src, dst2, dim=1)
+                    T.copy(dst2, other)
+
+    target = {"kind": "cuda", "arch": "sm_75" if batch > 1 else "sm_80"}
+    with tvm.transform.PassContext(), tvm.target.Target(target):
+        if case == "full_batch":
+            assert "::run_batch" in tilelang.lower(main, target=target).kernel_source
+        else:
+            with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+                tilelang.lower(main, target=target)
+
+
 def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64, loop_extent=lambda tx: 1):
     # Annotate only dst to force reverse inference. A zero stride uses one group.
     groups = 2 if group_stride else 1

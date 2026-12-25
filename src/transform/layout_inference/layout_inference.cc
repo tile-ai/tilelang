@@ -29,6 +29,7 @@
 #include "../../op/builtin.h"
 #include "../../op/copy.h"
 #include "../../op/parallel.h"
+#include "../../op/reduce.h"
 #include "../../op/reducer.h"
 #include "../../op/utils.h"
 #include "../../span_utils.h"
@@ -273,12 +274,6 @@ public:
         << "thread_bounds->extent is not a constant integer, which is "
            "required for layout inference.";
 
-    // Only the per-op snapshot includes enclosing branch predicates.
-    bool full_block =
-        is_fallback_ && !guarded_ops_.count(cur_infer_id) &&
-        is_zero(thread_bounds->min) &&
-        analyzer_.const_int_bound(thread_index + 1)->max_value == *extent_ptr;
-
     // Run InferLayout
     LayoutMap updates;
     try {
@@ -291,8 +286,7 @@ public:
                                                   false,
                                                   strict_layout_map,
                                                   candidate_vector_size_limit,
-                                                  is_fallback_,
-                                                  full_block},
+                                                  is_fallback_},
                                   level);
     } catch (const std::bad_optional_access &e) {
       LOG(FATAL) << "bad_optional_access while inferring layout for op "
@@ -882,6 +876,12 @@ private:
     }
   }
 
+  void MarkGuardedOps(size_t first) {
+    for (size_t i = first; i < infer_list_.size(); ++i) {
+      guarded_ops_.insert(i);
+    }
+  }
+
   // Control flow can skip threads without narrowing the thread bounds.
   void MarkGuardedOps(size_t first, const PrimExpr &control) {
     if (first == infer_list_.size() || !thread_binding_.defined() ||
@@ -894,10 +894,14 @@ private:
                  node.as<BufferLoadNode>() || node.as<CallNode>();
     });
     if (varying) {
-      for (size_t i = first; i < infer_list_.size(); ++i) {
-        guarded_ops_.insert(i);
-      }
+      MarkGuardedOps(first);
     }
+  }
+
+  void VisitStmt_(const WhileNode *op) final {
+    size_t first = infer_list_.size();
+    IRVisitorWithAnalyzer::VisitStmt_(op);
+    MarkGuardedOps(first, op->condition);
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
@@ -1100,14 +1104,23 @@ private:
   }
 
   void VisitStmt_(const AttrStmtNode *op) final {
+    size_t first = infer_list_.size();
+    bool multi_dim = false;
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       if (iv->thread_tag == "threadIdx.x") {
         ICHECK(iv->dom->extent.as<IntImmNode>());
         thread_binding_ = iv;
+      } else if (iv->thread_tag == "threadIdx.y" ||
+                 iv->thread_tag == "threadIdx.z") {
+        multi_dim = !is_one(op->value);
       }
     }
     IRVisitorWithAnalyzer::VisitStmt_(op);
+    // The reduction workspace is indexed by threadIdx.x alone.
+    if (multi_dim) {
+      MarkGuardedOps(first);
+    }
   }
 
   void VisitStmt_(const BindNode *op) final {
@@ -1373,6 +1386,32 @@ private:
     return back_infer_list;
   }
 
+  // A reverse-inferred source can also feed other reductions, each with
+  // its own participation constraints. Check the final layouts together.
+  bool CanLowerReductions(const std::vector<int> &members,
+                          const LayoutMap &layouts, ReduceFragmentCheck check) {
+    for (int i : members) {
+      const auto *op = infer_list_[i].as<ReduceOpNode>();
+      if (!op || !IsFragmentBuffer(op->src) || !IsFragmentBuffer(op->dst)) {
+        continue;
+      }
+      const auto &bounds = thread_bounds_vec_[i];
+      const auto *extent = as_const_int(bounds->extent);
+      bool full_block =
+          !guarded_ops_.count(i) && is_zero(bounds->min) && extent &&
+          analyzer_.const_int_bound(thread_index_vec_[i] + 1)->max_value ==
+              *extent;
+      if (!layouts.count(op->src) || !layouts.count(op->dst)) {
+        return false;
+      }
+      auto src = layouts[op->src].as<Fragment>();
+      if (!src || !check(*op, src.value(), bounds, target_, full_block)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // One complete free-mode attempt over `members`: seed pre-owned layouts
   // (used by the wide fallback), solve `attempt_root` first, propagate
   // breadth-first, then run the remaining members in the supplied order. A
@@ -1391,7 +1430,9 @@ private:
       int attempt_root, const std::vector<int> &members,
       const LayoutMap &base_layout_map, const LayoutMap &strict_layout_map,
       const std::vector<std::pair<Buffer, Fragment>> &seed_layouts,
-      const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0) {
+      const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0,
+      ReduceFragmentCheck check = nullptr) {
+    ScopedBoolGuard fallback_guard(is_fallback_, check != nullptr);
     auto back_infer_list = BackupInferList();
     LayoutMap tmp_layout_map = base_layout_map;
     // A failed attempt can leave pending propagation work. Keep both the
@@ -1419,6 +1460,10 @@ private:
           FinishInferQueue(InferLevel::kFree, tmp_layout_map, strict_layout_map,
                            q, in_queue);
         }
+      }
+      if (check && !CanLowerReductions(members, tmp_layout_map, check)) {
+        ok = false;
+        failure = "Cannot lower fallback reduction";
       }
     } catch (const LayoutConflictException &e) {
       ok = false;
@@ -1587,19 +1632,19 @@ private:
           }
         }
       }
-      if (!has_best) {
+      if (auto check = has_best ? nullptr : FindReduceFragmentCheck(target_)) {
         DLOG(INFO) << "[InferInFreeMode] all standard attempts failed; "
                    << "retrying with fallback inference enabled";
-        ScopedBoolGuard fallback_guard(is_fallback_, true);
         // Visit known layouts first so reductions can infer their inputs
         // before producers choose a layout.
         std::stable_partition(members.begin(), members.end(), [&](int idx) {
           return HasKnownLayoutAnchor(idx, layout_map);
         });
         for (int attempt_infer_root : members) {
-          auto outcome = RunOneAttempt(attempt_infer_root, members, layout_map,
-                                       strict_layout_map, /*seed_layouts=*/{},
-                                       *cost_model);
+          auto outcome = RunOneAttempt(
+              attempt_infer_root, members, layout_map, strict_layout_map,
+              /*seed_layouts=*/{}, *cost_model,
+              /*candidate_vector_size_limit=*/0, check);
           if (!outcome) {
             continue;
           }
