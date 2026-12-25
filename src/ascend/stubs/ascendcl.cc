@@ -135,6 +135,12 @@ AscendCLAPI CreateAscendCLAPI() {
   api.aclrtGetLogicDevIdByUserDevId_ =
       GetSymbol<decltype(api.aclrtGetLogicDevIdByUserDevId_)>(
           handle, "aclrtGetLogicDevIdByUserDevId");
+  api.aclrtGetStreamAttribute_ =
+      GetSymbol<decltype(api.aclrtGetStreamAttribute_)>(
+          handle, "aclrtGetStreamAttribute");
+  api.aclrtCacheLastTaskOpInfo_ =
+      GetSymbol<decltype(api.aclrtCacheLastTaskOpInfo_)>(
+          handle, "aclrtCacheLastTaskOpInfo");
   return api;
 }
 
@@ -256,6 +262,28 @@ int32_t aclrtGetLogicDevIdByUserDevId(int32_t userDeviceId,
     return 1;
   }
   return api->aclrtGetLogicDevIdByUserDevId_(userDeviceId, logicDeviceId);
+}
+
+int32_t aclrtGetStreamAttribute(void *stream, int32_t attrType, void *value) {
+  // Best-effort profiling/graph-capture path: never throw, callers treat
+  // nonzero as the attribute being unavailable.
+  AscendCLAPI *api = AscendCLAPI::get_or_null();
+  if (!AscendCLAPI::is_available() ||
+      api->aclrtGetStreamAttribute_ == nullptr) {
+    return 1;
+  }
+  return api->aclrtGetStreamAttribute_(stream, attrType, value);
+}
+
+int32_t aclrtCacheLastTaskOpInfo(const void *infoPtr, size_t infoSize) {
+  // Best-effort ACLGraph shape-caching path: never throw, callers treat
+  // nonzero as the API being unavailable.
+  AscendCLAPI *api = AscendCLAPI::get_or_null();
+  if (!AscendCLAPI::is_available() ||
+      api->aclrtCacheLastTaskOpInfo_ == nullptr) {
+    return 1;
+  }
+  return api->aclrtCacheLastTaskOpInfo_(infoPtr, infoSize);
 }
 
 } // extern "C"
