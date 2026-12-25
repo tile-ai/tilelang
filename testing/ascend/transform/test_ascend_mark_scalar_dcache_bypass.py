@@ -42,18 +42,33 @@ def test_vf_memory_operations_keep_their_own_access_path(kind):
     tvm.ir.assert_structural_equal(after, before)
 
 
-def test_packed_fp4x2_access_on_writable_storage_bypasses_dcache():
-    # RewriteFp4ToFp4x2 runs before this pass and retypes scalar fp4 accesses
-    # to the packed pair (lanes 2). That pair is one byte, so a writable
-    # global fp4 buffer must keep the bypass intrinsics, not fall back to
-    # cached GM reads that can observe a stale line after an MTE3 write.
-    writable = tirx.decl_buffer((32,), "float4_e2m1fnx2", name="writable")
-    local = tirx.decl_buffer((32,), "float4_e2m1fnx2", name="local", scope="shared.dyn")
-    read = tirx.BufferStore(local, writable[2], [2])
-    write = tirx.BufferStore(writable, local[2], [2])
-    before = tvm.IRModule({"main": tirx.PrimFunc([writable.data], tirx.SeqStmt([read, write]))})
+def _byte_backed_fp4_view():
+    # After RewriteFp4ToFp4x2 a byte-backed fp4 T.view carries the packed pair
+    # dtype while its data Var still points at the int8 storage.
+    storage = tirx.decl_buffer((64,), "int8", name="storage")
+    view = tirx.decl_buffer((128,), "float4_e2m1fnx2", name="view", data=storage.data)
+    pair = tirx.decl_buffer((4,), "float4_e2m1fnx2", name="pair", scope="shared.dyn")
+    return view, pair
+
+
+def test_packed_fp4_pair_accesses_of_a_byte_backed_view_bypass_dcache():
+    view, pair = _byte_backed_fp4_view()
+    read = tirx.BufferStore(pair, view[0], [0])
+    write = tirx.BufferStore(view, pair[0], [2])
+    # Put the read first: writability is a property of the entire function.
+    before = tvm.IRModule({"main": tirx.PrimFunc([view.data, pair.data], tirx.SeqStmt([read, write]))})
     after = transform.MarkScalarDcacheBypass()(before)
     (bypass_read,) = calls(after, "tl.ascend_read_gm_bypass_dcache")
-    assert bypass_read.args[0].args[0].buffer.same_as(writable)
+    assert bypass_read.args[0].args[0].buffer.same_as(view)
     (bypass_write,) = calls(after, "tl.ascend_write_gm_bypass_dcache")
-    assert bypass_write.args[0].args[0].buffer.same_as(writable)
+    assert bypass_write.args[0].args[0].buffer.same_as(view)
+    assert bypass_write.args[1].buffer.same_as(pair)
+
+
+def test_vector_of_packed_fp4_pairs_keeps_the_plain_store():
+    view, pair = _byte_backed_fp4_view()
+    lanes = tirx.Ramp(0, 1, 4)
+    before = tvm.IRModule({"main": tirx.PrimFunc([view.data, pair.data], tirx.BufferStore(view, pair[lanes], [lanes]))})
+    after = transform.MarkScalarDcacheBypass()(before)
+    assert calls(after, "tl.ascend_write_gm_bypass_dcache") == []
+    assert any(store.buffer.same_as(view) for store in nodes(after, tirx.BufferStore))

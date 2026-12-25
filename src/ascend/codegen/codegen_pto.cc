@@ -588,13 +588,9 @@ int64_t PhysicalElementBits(DataType dtype) {
 }
 
 void ValidateGmBypassDtype(DataType dtype) {
-  ICHECK(dtype.is_scalar() || IsPackedFp4Pair(dtype))
+  ICHECK(dtype.is_scalar())
       << "PTO GM dcache bypass expects a scalar dtype, got " << dtype;
-  // Byte-addressed fp4 (a T.view over wider storage) rides the same
-  // one-byte f4e2m1x2 carrier as the packed pair.
-  const int64_t bits = (dtype.is_float4_e2m1fn() && dtype.lanes() <= 2)
-                           ? 8
-                           : PhysicalElementBits(dtype);
+  const int64_t bits = PhysicalElementBits(dtype);
   ICHECK(bits == 8 || bits == 16 || bits == 32 || bits == 64)
       << "PTO GM dcache bypass only supports 1/2/4/8-byte scalar types, got "
       << dtype;
@@ -6047,7 +6043,7 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     const auto *load = addr->args[0].as<BufferLoadNode>();
     ICHECK(load && load->indices.size() == 1U)
         << "tl.ascend_read_gm_bypass_dcache expects a flat BufferLoad";
-    ICHECK(load->dtype.is_scalar() || IsPackedFp4Pair(load->dtype))
+    ICHECK(load->dtype.is_scalar())
         << "PTO GM dcache bypass only supports scalar loads, got "
         << load->dtype;
     std::string scope = ScopeOfBuffer(load->buffer.get());
@@ -6074,8 +6070,7 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     const auto *load = addr->args[0].as<BufferLoadNode>();
     ICHECK(load && load->indices.size() == 1U)
         << "tl.ascend_write_gm_bypass_dcache expects a flat BufferLoad";
-    ICHECK(load->buffer->dtype.is_scalar() ||
-           IsPackedFp4Pair(load->buffer->dtype))
+    ICHECK(load->buffer->dtype.is_scalar())
         << "PTO GM dcache bypass only supports scalar stores, got "
         << load->buffer->dtype;
     std::string scope = ScopeOfBuffer(load->buffer.get());
