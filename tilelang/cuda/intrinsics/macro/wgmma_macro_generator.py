@@ -719,7 +719,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         @T.macro
         def _rs_atom(A_buf, desc_b, C_buf):
             tx, warp_n, warp_m = self.extract_thread_binding(thread_binding)
-            warp_j = warp_n * num_inst_n + inst_n_idx
+            warp_j = T.make_warp_uniform(warp_n) * num_inst_n + inst_n_idx
             scale_out = T.Select(ki != 0, 1, T.Select(clear_accum, 0, 1))
 
             B_offset = (
@@ -820,8 +820,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         def _ss_atom(desc_a, desc_b, C_buf):
             tx, warp_n, warp_m = self.extract_thread_binding(thread_binding)
             scale_out = T.Select(ki != 0, 1, T.Select(clear_accum, 0, 1))
-            warp_i = (warp_m // 4) * num_inst_m + inst_m_idx
-            warp_j = warp_n * num_inst_n + inst_n_idx
+            warp_i = T.make_warp_uniform(warp_m // 4) * num_inst_m + inst_m_idx
+            warp_j = T.make_warp_uniform(warp_n) * num_inst_n + inst_n_idx
 
             A_offset = (
                 (ki % ak_atom_size) * micro_size_k + warp_i * 64 * a_swizzle_atom_elems + (ki // ak_atom_size) * a_k_panel_elems
