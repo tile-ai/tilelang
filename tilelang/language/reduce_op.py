@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 from typing import Literal
-from tvm import tirx
-from tilelang.language.common import copy, macro, alloc_fragment, evaluate
+from tvm import arith, ir, tirx
+from tvm.tirx.script.builder import frame
+from tilelang.language.common import KernelLaunchFrame, copy, macro, alloc_fragment, evaluate
 from tilelang.utils.language import to_buffer_region, to_tile_region, retrieve_shape, _get_buffer
 from tilelang.utils.language import is_shared, is_fragment, is_local
 from tvm.script.ir_builder import IRBuilder
@@ -98,6 +99,29 @@ def reduce(
                 annotations=annotations,
             )
         )
+
+    # Fallback sees only thread bounds. Record the launch width only for a
+    # 1-D block and a path proven uniform up to the enclosing kernel block.
+    # Even a constant-trip loop may have a divergent break or continue.
+    annotations.pop("tl.reduce_uniform_threads", None)
+    launch = KernelLaunchFrame.Current()
+    extents = launch.thread_extents if launch is not None else None
+    if extents is not None and all(isinstance(n, tirx.IntImm) for n in extents) and launch.get_thread_extents()[1:] == [1, 1]:
+        block = launch.frames[-1]
+        for scope in reversed(IRBuilder.current().frames):
+            if scope.same_as(block):
+                if block.predicate is None:
+                    annotations["tl.reduce_uniform_threads"] = extents[0]
+                break
+            if isinstance(scope, (frame.ThenFrame, frame.ElseFrame)):
+                continue
+            if not isinstance(scope, frame.IfFrame):
+                break
+            analyzer = arith.Analyzer()
+            for var, extent in zip(launch.get_thread_bindings(), extents):
+                analyzer.bind(var, ir.Range(0, extent))
+            if not isinstance(analyzer.simplify(scope.condition), tirx.IntImm):
+                break
 
     @macro
     def reduce_macro(buffer: tirx.Buffer, out: tirx.Buffer, reduce_type: str, dim: int, clear: bool) -> None:
