@@ -1,45 +1,179 @@
 """CPU compile-flag policy consumed by the shared execution adapters."""
 
+import inspect
+import subprocess
 import sys
 
 import pytest
+import torch
 
 from tilelang.cpu import toolchain
-from tilelang import tvm
+from tilelang import env, tvm
+
+GCC = "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"
+FAKE_COMPILER = "cc-under-test"
+LINUX_GCC_FLAGS = ["-O3", "-fno-strict-aliasing", "-fno-semantic-interposition"]
+
+
+class _FakeCompiler:
+    def __init__(self, version=GCC):
+        self.version = version
+
+    def __call__(self, compiler, args):
+        assert args == ["--version"]
+        return f"{self.version}\nCopyright (C) 2026\n"
+
+
+def _clear_probe_caches():
+    """Compiler probes are cached per process; drop them to model a fresh process."""
+    toolchain._compiler_info.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_probes(monkeypatch):
+    monkeypatch.delenv("TILELANG_CPU_OPT_LEVEL", raising=False)
+    _clear_probe_caches()
+    yield
+    _clear_probe_caches()
+
+
+def _use_compiler(monkeypatch, fake, *, host="linux"):
+    monkeypatch.setattr(toolchain, "_compiler", lambda: FAKE_COMPILER)
+    monkeypatch.setattr(toolchain, "_probe", fake)
+    monkeypatch.setattr(toolchain.sys, "platform", host)
+
+
+def _c_flags(pass_configs=None, *, execution_backend="cython"):
+    return toolchain.get_compile_flags(tvm.target.Target("c"), pass_configs, execution_backend=execution_backend)
 
 
 @pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
 @pytest.mark.parametrize(
-    "target,pass_configs,expected",
+    "pass_configs,expected",
     [
-        ("c", None, []),
-        ("c", {}, []),
-        ("c", {"tl.disable_vectorize_256": True}, []),
-        ("c", {"tl.cpu_parallel": False}, []),
-        ("c", {"tl.cpu_parallel": True}, ["-O2", "-fopenmp"]),
-        ("llvm", {"tl.cpu_parallel": True}, []),
-        ("cuda", {"tl.cpu_parallel": True}, []),
+        (None, LINUX_GCC_FLAGS),
+        ({}, LINUX_GCC_FLAGS),
+        ({"tl.disable_vectorize_256": True}, LINUX_GCC_FLAGS),
+        ({"tl.cpu_parallel": False}, LINUX_GCC_FLAGS),
+        ({"tl.cpu_parallel": True}, [*LINUX_GCC_FLAGS, "-fopenmp"]),
     ],
 )
-def test_cpu_compile_flag_policy(monkeypatch, backend, target, pass_configs, expected):
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"} if target == "cuda" else target)
-    monkeypatch.setattr(toolchain.sys, "platform", "linux")
-    assert toolchain.get_compile_flags(target, pass_configs, execution_backend=backend) == expected
+def test_cpu_compile_flag_policy(monkeypatch, backend, pass_configs, expected):
+    _use_compiler(monkeypatch, _FakeCompiler())
+    assert toolchain.get_compile_flags(tvm.target.Target("c"), pass_configs, execution_backend=backend) == expected
+
+
+@pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
+@pytest.mark.parametrize("target", ["llvm", {"kind": "cuda", "arch": "sm_80"}])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_only_c_target_gets_cpu_compile_flags(monkeypatch, backend, target, parallel):
+    _use_compiler(monkeypatch, _FakeCompiler())
+    flags = toolchain.get_compile_flags(tvm.target.Target(target), {"tl.cpu_parallel": parallel}, execution_backend=backend)
+    assert flags == []
 
 
 def test_cpu_openmp_runtime_flags():
-    flags = toolchain.get_compile_flags(tvm.target.Target("c"), {"tl.cpu_parallel": True}, execution_backend="cython")
-    assert "-O2" in flags
-    if sys.platform != "win32" and (sys.platform != "darwin" or toolchain._find_libomp() is not None):
+    """Uses the real compiler and libomp lookup of the host."""
+    flags = _c_flags({"tl.cpu_parallel": True})
+    if sys.platform == "win32":
+        assert flags == ["-O2"]
+        return
+    assert flags[0] == "-O3"
+    if sys.platform != "darwin" or toolchain._find_libomp() is not None:
         assert "-fopenmp" in flags
+
+
+def test_cpu_missing_compiler_still_yields_buildable_flags(monkeypatch):
+    monkeypatch.setattr(toolchain, "_compiler", lambda: "")
+    monkeypatch.setattr(toolchain.sys, "platform", "linux")
+    assert _c_flags() == ["-O3", "-fno-strict-aliasing"]
+    assert toolchain.toolchain_stamp("cython", None, tvm.target.Target("c")) == {
+        "cxx": "",
+        "flags": "-O3 -fno-strict-aliasing",
+    }
+
+
+@pytest.mark.parametrize("level", ["0", "1", "2", "3"])
+def test_cpu_opt_level_setting(monkeypatch, level):
+    _use_compiler(monkeypatch, _FakeCompiler())
+    monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", level)
+    assert _c_flags()[0] == f"-O{level}"
+
+
+def test_cpu_opt_level_rejects_unknown_levels(monkeypatch):
+    _use_compiler(monkeypatch, _FakeCompiler())
+    monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "fast")
+    with pytest.raises(ValueError, match="TILELANG_CPU_OPT_LEVEL"):
+        _c_flags()
+
+
+def test_cpu_toolchain_stamp_covers_only_c_targets(monkeypatch):
+    _use_compiler(monkeypatch, _FakeCompiler())
+    stamp = toolchain.toolchain_stamp("cython", None, tvm.target.Target("c"))
+    assert stamp["cxx"] == GCC
+    assert stamp["flags"] == " ".join(LINUX_GCC_FLAGS)
+    assert toolchain.toolchain_stamp("cython", None, tvm.target.Target("llvm")) is None
+
+
+@pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])
+def test_full_kernel_cache_tracks_cpu_toolchain(monkeypatch, tmp_path, backend):
+    """Compiler and optimization level changes must invalidate cached libraries."""
+    from tilelang.cache import _resolve_cache_dispatch
+    from tvm import tirx
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("TILELANG_CACHE_DIR", str(cache_dir))
+    cache, context, _ = _resolve_cache_dispatch("c", None, backend, False)
+    func = tirx.PrimFunc([], tirx.Evaluate(0))
+
+    def lookup_key():
+        key, _ = cache.lookup(func=func, out_idx=None, backend_context=context, pass_configs={}, compile_flags=None)
+        return key
+
+    fake = _FakeCompiler()
+    _use_compiler(monkeypatch, fake)
+    first = lookup_key()
+    assert lookup_key() == first
+
+    # Compiled with another compiler.
+    fake.version = "g++ (GCC) 14.2.0"
+    _clear_probe_caches()
+    other_compiler = lookup_key()
+    assert other_compiler != first
+
+    monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "0")
+    assert lookup_key() != other_compiler
+
+
+def test_full_kernel_cache_ignores_cpu_toolchain_for_llvm(monkeypatch, tmp_path):
+    from tilelang.cache import _resolve_cache_dispatch
+    from tvm import tirx
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("TILELANG_CACHE_DIR", str(cache_dir))
+    cache, context, _ = _resolve_cache_dispatch("llvm", None, "tvm_ffi", False)
+    func = tirx.PrimFunc([], tirx.Evaluate(0))
+
+    def lookup_key():
+        key, _ = cache.lookup(func=func, out_idx=None, backend_context=context, pass_configs={}, compile_flags=None)
+        return key
+
+    fake = _FakeCompiler()
+    _use_compiler(monkeypatch, fake)
+    first = lookup_key()
+    fake.version = "g++ (GCC) 14.2.0"
+    monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "0")
+    assert lookup_key() == first
 
 
 @pytest.mark.parametrize("backend,expected", [("cython", ["-O2"]), ("tvm_ffi", [])])
 def test_cpu_windows_serial_fallback(monkeypatch, backend, expected):
-    target = tvm.target.Target("c")
-    monkeypatch.setattr(toolchain.sys, "platform", "win32")
+    _use_compiler(monkeypatch, _FakeCompiler(), host="win32")
     with pytest.warns(UserWarning, match="compiling serially"):
-        assert toolchain.get_compile_flags(target, {"tl.cpu_parallel": True}, execution_backend=backend) == expected
+        assert _c_flags({"tl.cpu_parallel": True}, execution_backend=backend) == expected
+    assert _c_flags(execution_backend=backend) == []
 
 
 def test_tvm_ffi_uses_cpu_toolchain_flags(monkeypatch):
@@ -58,7 +192,7 @@ def test_tvm_ffi_uses_cpu_toolchain_flags(monkeypatch):
         assert target.same_as(adapter.target)
         assert pass_configs == {"tl.cpu_parallel": True}
         assert execution_backend == "tvm_ffi"
-        return ["-O2", "-fopenmp"]
+        return ["-O3", "-fno-strict-aliasing", "-fopenmp"]
 
     adapter = tvm_ffi.TVMFFIKernelAdapter.__new__(tvm_ffi.TVMFFIKernelAdapter)
     adapter.rt_mod = object()
@@ -68,4 +202,83 @@ def test_tvm_ffi_uses_cpu_toolchain_flags(monkeypatch):
     monkeypatch.setattr(tvm_ffi, "COMPILE_ARGS", {"options": ["-existing"]})
     monkeypatch.setattr(toolchain, "get_compile_flags", flags)
     adapter._make_executable()
-    assert seen["options"] == ["-existing", "-O2", "-fopenmp"]
+    assert seen["options"] == ["-existing", "-O3", "-fno-strict-aliasing", "-fopenmp"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses the serial fallback tested separately")
+def test_cpu_kernel_is_compiled_with_toolchain_flags(monkeypatch):
+    """The flags reach the real compile command of a cython kernel, which stays correct."""
+    import tilelang
+    import tilelang.cpu.language as T
+
+    compile_commands = []
+    run = subprocess.run
+
+    def recording_run(command, *args, **kwargs):
+        if isinstance(command, (list, tuple)) and "-shared" in command:
+            compile_commands.append(list(command))
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(toolchain.subprocess, "run", recording_run)
+    monkeypatch.setattr(env, "is_cache_enabled", lambda: False)
+    N = 128
+
+    @T.prim_func
+    def add(
+        A: T.Tensor((N,), "float32"),
+        B: T.Tensor((N,), "float32"),
+        C: T.Tensor((N,), "float32"),
+    ):
+        T.annotate_compile_flags(["-O0"])
+        for i in T.Parallel(N):
+            C[i] = A[i] + B[i]
+
+    kernel = tilelang.compile(add, target="c", out_idx=-1, execution_backend="cython", compile_flags=["-O3"])
+
+    a, b = torch.randn(N), torch.randn(N)
+    torch.testing.assert_close(kernel(a, b), a + b)
+
+    [command] = compile_commands
+    flags = _c_flags()
+    assert flags[0] == "-O3"
+    start = command.index(flags[0])
+    assert command[start : start + len(flags)] == flags
+    assert [arg for arg in command if arg.startswith("-O")] == ["-O3", "-O0", "-O3"]
+
+
+def test_cpu_view_write_visible_after_optimization():
+    import tilelang
+    import tilelang.cpu.language as T
+
+    @T.prim_func
+    def update(idx: T.Tensor((1,), T.int32), buf: T.Tensor((4,), T.float32), out: T.Tensor((1,), T.float32)):
+        with T.Kernel(1):
+            buf[0] = 1.0
+            # 2.0 in IEEE float32. The runtime index may alias the previous store.
+            T.view(buf, dtype=T.int32)[idx[0] % 4] = 0x40000000
+            out[0] = buf[0]
+
+    kernel = tilelang.compile(update, target="c", execution_backend="cython", out_idx=-1)
+    for index, expected in ((0, 2.0), (1, 1.0)):
+        buf = torch.zeros(4, dtype=torch.float32)
+        out = kernel(torch.tensor([index], dtype=torch.int32), buf)
+        assert out.item() == buf[0].item() == expected
+
+
+def test_autotuner_cache_tracks_cpu_toolchain(monkeypatch):
+    from tilelang.autotuner import AutoTuner
+
+    def kernel(n=4):
+        return n
+
+    fake = _FakeCompiler()
+    tuner = AutoTuner(kernel, configs=[{"n": 4}]).set_compile_args(target="c", execution_backend="cython")
+    _use_compiler(monkeypatch, fake)
+
+    def key():
+        return tuner.generate_cache_key(inspect.signature(kernel).parameters, {})
+
+    first = key()
+    assert first is not None and key() == first
+    monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "0")
+    assert first != key()

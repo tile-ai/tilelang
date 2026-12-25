@@ -1,4 +1,8 @@
-"""OpenMP compile-flag helpers for CPU kernels (``tl.cpu_parallel``).
+"""C compile flags for CPU kernels (``target="c"``).
+
+On Unix, serial and OpenMP builds share the same optimization
+defaults. Kernel and autotuning caches use the same compiler fingerprint.
+Explicit Cython compile flags follow the defaults and take precedence.
 
 The kernel shared library must link the *same* libomp copy the host process
 already loaded, otherwise macOS dyld raises ``OMP: Error #15`` (multiple
@@ -10,38 +14,113 @@ OpenMP runtimes). Detection order (mirrors torch inductor's cpp_builder):
 3. the conda prefix of the current interpreter;
 4. Homebrew's ``libomp``.
 
-On Linux the compiler runtime ``-fopenmp`` is used directly. When no runtime
-can be found the OpenMP flags are dropped with a warning: unknown pragmas
-are ignored by the compiler, so the kernel stays correct, just serial.
+On Linux ``-fopenmp`` is passed as is, without looking for a runtime: GCC
+links its own libgomp, whereas clang asks the linker for a libomp that it
+does not bring along, so without one a ``tl.cpu_parallel`` kernel fails to
+link. Where no runtime can be found (macOS, Windows) the OpenMP flags are
+dropped with a warning: unknown pragmas are ignored by the compiler, so the
+kernel stays correct, just serial.
 """
 
 from __future__ import annotations
 
+import functools
 import os
+import shlex
+import subprocess
 import sys
 import warnings
-from typing import Any
+from collections.abc import Mapping
 
 from tvm.target import Target
 
+from tilelang import env
 from tilelang.transform.pass_config import PassConfigKey
 
+# Driver-only compiler probe (``--version``). A compiler that
+# cannot answer it in time is treated as unknown instead of stalling every
+# kernel compile.
+_PROBE_TIMEOUT_SECONDS = 30.0
+_OPT_LEVELS = ("0", "1", "2", "3")
 
-def get_compile_flags(target: Target, pass_configs: dict[str, Any] | None, *, execution_backend: str) -> list[str]:
-    """CPU flags for the selected target, pass configuration, and adapter.
 
-    LLVM uses TVM's thread pool, so OpenMP flags only apply to the C target.
-    Disabled parallelization leaves the serial compile command unchanged.
+def _cpu_parallel(pass_configs: Mapping[str, object] | None) -> bool:
+    return bool(pass_configs and pass_configs.get(PassConfigKey.TL_CPU_PARALLEL, False))
+
+
+def _opt_level() -> str:
+    level = str(env.TILELANG_CPU_OPT_LEVEL).strip()
+    if level not in _OPT_LEVELS:
+        raise ValueError(f"TILELANG_CPU_OPT_LEVEL must be one of {', '.join(_OPT_LEVELS)}, got {level!r}")
+    return level
+
+
+def _compiler() -> str:
+    from tilelang.contrib.cc import get_cplus_compiler
+
+    return get_cplus_compiler() or ""
+
+
+def get_compile_flags(target: Target, pass_configs: Mapping[str, object] | None, *, execution_backend: str) -> list[str]:
+    """C compiler flags for ``target``, as consumed by the selected execution backend.
+
+    Only the ``c`` target compiles kernel bodies with the host C++ compiler; the
+    LLVM target takes its codegen parameters from its Target instead.
     """
-    if target.kind.name != "c" or not pass_configs or not pass_configs.get(PassConfigKey.TL_CPU_PARALLEL, False):
+    if target.kind.name != "c":
         return []
-    if sys.platform == "win32" and execution_backend == "tvm_ffi":
-        warnings.warn(
-            "tl.cpu_parallel: OpenMP flag injection for the tvm_ffi backend is not supported on Windows yet; compiling serially.",
-            stacklevel=2,
-        )
-        return []
-    return get_openmp_compile_flags()
+    parallel = _cpu_parallel(pass_configs)
+    if sys.platform == "win32":
+        if not parallel:
+            return []
+        # Keep the historical Cython optimization level on Windows.
+        return (["-O2"] if execution_backend == "cython" else []) + get_openmp_compile_flags()
+    return _resolve_flags(parallel)[0]
+
+
+def toolchain_stamp(_execution_backend: str, pass_configs: Mapping[str, object] | None, target: Target) -> dict[str, str] | None:
+    """Identity of the C++ toolchain behind ``target``, for kernel cache keys."""
+    if target.kind.name != "c" or sys.platform == "win32":
+        return None
+    flags, version = _resolve_flags(_cpu_parallel(pass_configs))
+    return {"cxx": version, "flags": shlex.join(flags)}
+
+
+def _resolve_flags(parallel: bool) -> tuple[list[str], str]:
+    """Resolve the compiler options and cache identity together."""
+    compiler = _compiler()
+    family, version = _compiler_info(compiler)
+    # T.view can access the same storage through pointers of different types.
+    flags = [f"-O{_opt_level()}", "-fno-strict-aliasing"]
+    if family in ("gcc", "clang") and sys.platform.startswith("linux"):
+        flags.append("-fno-semantic-interposition")
+    if parallel:
+        flags += get_openmp_compile_flags()
+    return flags, version
+
+
+@functools.cache
+def _compiler_info(compiler: str) -> tuple[str, str]:
+    """Identify GCC even when invoked via the c++ driver alias."""
+    output = _probe(compiler, ["--version"]).strip()
+    version = output.partition("\n")[0]
+    lowered = version.lower()
+    if "clang" in lowered:
+        return "clang", version
+    if "gcc" in lowered or "g++" in lowered or "Free Software Foundation" in output:
+        return "gcc", version
+    return "unknown", version
+
+
+def _probe(compiler: str, args: list[str]) -> str:
+    """An unavailable compiler or unsupported option yields no probe data."""
+    if not compiler:
+        return ""
+    try:
+        result = subprocess.run([compiler, *args], capture_output=True, text=True, errors="replace", timeout=_PROBE_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
 
 
 class _LibompLocation:
@@ -103,9 +182,7 @@ def _find_libomp() -> _LibompLocation | None:
 
 
 def get_openmp_compile_flags() -> list[str]:
-    """Compile flags for OpenMP CPU kernels: ``-O2`` plus OpenMP flags."""
-    flags = ["-O2"]
-
+    """OpenMP flags for CPU kernels; empty when no runtime can be linked."""
     if sys.platform == "darwin":
         loc = _find_libomp()
         if loc is None:
@@ -113,10 +190,10 @@ def get_openmp_compile_flags() -> list[str]:
                 "tl.cpu_parallel: no libomp runtime found (tried OMP_PREFIX, "
                 "torch, conda prefix, Homebrew); compiling serially. Install "
                 "libomp (e.g. `brew install libomp`) to enable OpenMP.",
-                stacklevel=2,
+                stacklevel=3,
             )
-            return flags
-        flags += ["-Xclang", "-fopenmp", f"-L{loc.lib_dir}", "-lomp", f"-Wl,-rpath,{loc.lib_dir}"]
+            return []
+        flags = ["-Xclang", "-fopenmp", f"-L{loc.lib_dir}", "-lomp", f"-Wl,-rpath,{loc.lib_dir}"]
         if loc.include_dir is not None:
             flags.append(f"-I{loc.include_dir}")
         return flags
@@ -124,10 +201,10 @@ def get_openmp_compile_flags() -> list[str]:
     if sys.platform == "win32":
         warnings.warn(
             "tl.cpu_parallel: OpenMP flag injection is not supported on Windows yet; compiling serially.",
-            stacklevel=2,
+            stacklevel=3,
         )
-        return flags
+        return []
 
-    # Linux / other Unix: the compiler runtime carries libomp/libgomp.
-    flags += ["-fopenmp"]
-    return flags
+    # Linux / other Unix: not probed. GCC links its bundled libgomp; clang
+    # needs a separately installed libomp and fails to link without it.
+    return ["-fopenmp"]

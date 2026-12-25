@@ -382,6 +382,17 @@ class AutoTuner:
             "compile_args": hash(self.compile_args),
             "profile_args": hash(self.profile_args),
         }
+        # The autotuner loads the winning shared library directly, bypassing KernelCache.
+        args = self.compile_args
+        target = args.target
+        kind = target.kind.name if isinstance(target, Target) else target.get("kind") if isinstance(target, dict) else target
+        if kind == "c":
+            from tilelang.backend import get_backend
+
+            cpu = get_backend("cpu")
+            stamp = cpu.get_toolchain_stamp(args.execution_backend, args.pass_configs or {}, Target(target))
+            if stamp is not None:
+                key_data["toolchain"] = stamp
         # Sort keys to ensure consistency
         key_string = json.dumps(key_data, sort_keys=True)
         return hashlib.sha256(key_string.encode()).hexdigest()

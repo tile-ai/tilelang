@@ -271,6 +271,11 @@ Control via env vars (tilelang.env)
   are never automatically repaired or deleted. Generated Python sources use only the
   first root. Use `;` as the separator
   on Windows. Empty path components are rejected.
+- On Unix, CPU kernels (`target="c"`) default to `-O3`.
+  Both the kernel cache and the autotuner cache include the compiler version
+  and compiler flags in their keys. Windows keeps its existing serial fallback.
+- `TILELANG_CPU_OPT_LEVEL` (default `3`) sets the `-O` level, from `0` to `3`.
+  Cython appends function annotations and then explicit `compile_flags` in order.
 - Disable all kernel caches: `TILELANG_DISABLE_CACHE=1`
 - Disable autotune disk cache only: `TILELANG_AUTO_TUNING_DISABLE_CACHE=1`
 
