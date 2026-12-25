@@ -99,6 +99,7 @@ public:
 private:
   std::unordered_set<const VarNode *> bypass_vars_;
   bool inside_vf_{false};
+  bool under_address_of_{false};
 
   bool ShouldBypass(const Buffer &buffer) const {
     if (inside_vf_)
@@ -122,7 +123,27 @@ private:
     return ret;
   }
 
+  // The load under address_of names a location for the call that takes the
+  // pointer: it is not a read that the dcache could answer with stale data,
+  // and the code generators expect a BufferLoad there.
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(tirx::builtin::address_of()) && op->args.size() == 1U &&
+        op->args[0].as<BufferLoadNode>() != nullptr) {
+      bool saved = under_address_of_;
+      under_address_of_ = true;
+      PrimExpr visited = StmtExprMutator::VisitExpr_(op);
+      under_address_of_ = saved;
+      return visited;
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+    if (under_address_of_) {
+      // What the location is indexed by is read as usual.
+      under_address_of_ = false;
+      return StmtExprMutator::VisitExpr_(op);
+    }
     if (op->indices.size() == 1 && op->dtype.is_scalar() &&
         ShouldBypass(op->buffer)) {
       ICHECK(!op->predicate.defined())
