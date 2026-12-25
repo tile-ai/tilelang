@@ -12,8 +12,9 @@
  *
  * Only data vars that are *genuinely* allocated / typed as fp4 are re-indexed;
  * fp4 `T.view`s layered over non-fp4 (e.g. int8) storage keep their existing
- * byte-based addressing: when the pass runs, their accesses are only retyped
- * to the packed pair so that every fp4 access carries the same element type.
+ * byte-based addressing. When the pass runs, such a view access that carries
+ * a packed pair (a value loaded from fp4 storage) takes the pair element type
+ * to match; one that carries a scalar fp4 value stays scalar.
  */
 
 #include "support/check.h"
@@ -58,9 +59,9 @@ static DataType BufferStorageDType(const Buffer &buf) {
   return prim_type ? prim_type->dtype : buf->dtype;
 }
 
-// Whether the storage a buffer's data Var points at is fp4.
+// Whether the storage a buffer's data Var points at is fp4, packed or not.
 inline bool HasFp4Storage(const Buffer &buf) {
-  return IsFp4Scalar(BufferStorageDType(buf));
+  return BufferStorageDType(buf).is_float4_e2m1fn();
 }
 
 // A buffer is genuine fp4 storage only when both its dtype and the storage
@@ -161,8 +162,7 @@ private:
   }
 
   // A byte-backed fp4 T.view indexes its wider storage in bytes, so only its
-  // element type becomes the packed pair: the index stays a byte offset while
-  // the loaded or stored value keeps the same lanes as genuine fp4 accesses.
+  // element type becomes the packed pair: the index stays a byte offset.
   Buffer RetypeViewBuffer(const Buffer &buffer) {
     Buffer buf = buffer;
     buf.CopyOnWrite()->dtype = Fp4x2();
@@ -216,9 +216,15 @@ private:
       if (HasFp4Storage(node->buffer)) {
         w->buffer = RemapBuffer(node->buffer);
         w->indices = {HalveEven(node->indices[0], "fp4 index")};
-      } else {
+      } else if (node->value->dtype.is_float4_e2m1fn() &&
+                 node->value->dtype.lanes() ==
+                     2 * node->indices[0]->dtype.lanes()) {
+        // The value holds one packed pair per index lane, for example a load
+        // from fp4 storage, so the access takes the pair element type.
         w->buffer = RetypeViewBuffer(node->buffer);
       }
+      // Otherwise each index lane stores one scalar fp4 value (a cast, say):
+      // the access stays scalar with its byte index.
     }
     return std::move(node);
   }
