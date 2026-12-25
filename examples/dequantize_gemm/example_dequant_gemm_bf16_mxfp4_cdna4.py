@@ -32,8 +32,10 @@ def _tir_u8_to_f4_to_bf16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, sca
     f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
     s = f4 >> tirx.const(3, T.uint16)
     e_f4 = (f4 & tirx.const(6, T.uint16)) >> tirx.const(1, T.uint16)
-    e_bf16 = e_f4 + tirx.const(126, T.uint16)
-    m_f4 = f4 & tirx.const(1, T.uint16)
+    zero_u16 = tirx.const(0, T.uint16)
+    is_zero = (f4 & tirx.const(7, T.uint16)) == zero_u16
+    e_bf16 = tirx.Select(is_zero, zero_u16, e_f4 + tirx.const(126, T.uint16))
+    m_f4 = tirx.Select(e_f4 == zero_u16, zero_u16, f4 & tirx.const(1, T.uint16))
     val_bf16 = tirx.reinterpret(
         T.bfloat16,
         ((((s << tirx.const(8, T.uint16)) | e_bf16) << tirx.const(7, T.uint16)) | (m_f4 << tirx.const(6, T.uint16))).astype(T.uint16),
