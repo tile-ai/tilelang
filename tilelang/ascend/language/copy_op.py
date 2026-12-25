@@ -123,10 +123,14 @@ def dual_copy(
         return [_is_half(lhs_shape[axis], rhs_shape[axis]) or _is_half(rhs_shape[axis], lhs_shape[axis]) for axis, _ in split_candidates]
 
     halved_axes = infer_halved_axes(src_shape, dst_shape)
-    # Runtime tail regions may not retain a structural 2:1 relationship with
-    # the fixed allocation. Fall back to allocation shapes for split inference
-    # while preserving the actual region extents for the copy.
-    if sum(halved_axes) != 1:
+    symbolic_region_axes = {
+        axis for axis, _ in split_candidates if any(not isinstance(shape[axis], (int, tirx.IntImm)) for shape in (src_shape, dst_shape))
+    }
+    # Runtime symbolic tail regions may not retain a structural 2:1 relationship
+    # with the fixed allocation. Fall back to allocation shapes for split
+    # inference while preserving the actual region extents for the copy.
+    use_allocation_shapes = sum(halved_axes) != 1 and bool(symbolic_region_axes)
+    if use_allocation_shapes:
         halved_axes = infer_halved_axes(alloc_src_shape, alloc_dst_shape)
     if sum(halved_axes) != 1:
         raise ValueError(f"Cannot infer dual_copy split direction: src shape {src_shape} vs dst shape {dst_shape}. " + ratio_requirement)
@@ -151,7 +155,11 @@ def dual_copy(
         )
 
     annotations = {"dual_dst_ctl": dual_dst_ctl}
-    if _is_half(dst_shape[split_axis], src_shape[split_axis]) or _is_half(alloc_dst_shape[split_axis], alloc_src_shape[split_axis]):
+    # With two static extents, only a 2:1 ratio in the regions can establish direction.
+    use_allocation_direction = use_allocation_shapes and split_axis in symbolic_region_axes
+    split_src_shape = alloc_src_shape if use_allocation_direction else src_shape
+    split_dst_shape = alloc_dst_shape if use_allocation_direction else dst_shape
+    if _is_half(split_dst_shape[split_axis], split_src_shape[split_axis]):
         annotations["double"] = True
 
     return copy(
