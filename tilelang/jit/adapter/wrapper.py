@@ -79,7 +79,6 @@ PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY_HIP = """
         );
         return -1;
     }}
-    return 0;
 """
 
 PREDEF_ERROR_BUF = """
