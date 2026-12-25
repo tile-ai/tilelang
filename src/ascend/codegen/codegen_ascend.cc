@@ -3336,25 +3336,23 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
   if (op->dtype.is_bfloat16() || op->dtype.is_float16() ||
       op->dtype.is_float()) {
     std::ostringstream temp;
-    // DataType::is_float() is true for every kDLFloat code, including
-    // float16, so the narrower types must be tested first.
     if (std::isinf(op->value)) {
       temp << "tl::limits::";
-      if (op->dtype.is_float16()) {
-        temp << (op->value < 0 ? "kHalfNInf" : "kHalfInf");
-      } else if (op->dtype.is_bfloat16()) {
-        temp << (op->value < 0 ? "kBf16NInf" : "kBf16Inf");
-      } else {
+      if (op->dtype.is_float()) {
         temp << (op->value < 0 ? "kFloatNInf" : "kFloatInf");
+      } else if (op->dtype.is_float16()) {
+        temp << (op->value < 0 ? "kHalfNInf" : "kHalfInf");
+      } else {
+        temp << (op->value < 0 ? "kBf16NInf" : "kBf16Inf");
       }
     } else if (std::isnan(op->value)) {
       temp << "tl::limits::";
-      if (op->dtype.is_float16()) {
-        temp << "kHalfNaN";
-      } else if (op->dtype.is_bfloat16()) {
-        temp << "kBf16NaN";
-      } else {
+      if (op->dtype.is_float()) {
         temp << "kFloatNaN";
+      } else if (op->dtype.is_float16()) {
+        temp << "kHalfNaN";
+      } else {
+        temp << "kBf16NaN";
       }
     } else {
       p->PrintType(op->dtype, temp);
@@ -3368,28 +3366,6 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
   }
   // Type code is kFloat8_e5m2 or kE4M4Float
   if (op->dtype.is_float8() || op->dtype.is_float4()) {
-    // std::hexfloat formats inf/nan as bare `inf`/`nan`, so appending 'f'
-    // would emit the undeclared identifiers inff/-inff/nanf. Constructing
-    // from tl::limits::kFloatInf would also be wrong: the fp8 constructors
-    // convert through a saturating intrinsic, turning inf into the largest
-    // finite value. Emit the exact bit patterns instead, and reject the
-    // dtypes with no non-finite encoding rather than generating poison.
-    if (std::isinf(op->value) || std::isnan(op->value)) {
-      if (!op->dtype.is_float8_e5m2()) {
-        LOG(FATAL) << "Non-finite constants for " << op->dtype
-                   << " are not supported by Ascend codegen: e4m3fn has no"
-                      " inf, and no exact bit-pattern constructor is emitted"
-                      " for the remaining float8/float4 types";
-      }
-      uint32_t bits =
-          std::isnan(op->value) ? 0x7Eu : (op->value < 0 ? 0xFCu : 0x7Cu);
-      std::ostringstream temp;
-      p->PrintType(op->dtype, temp);
-      temp << "::from_bits(0x" << std::hex << bits << ")";
-      p->MarkConst(temp.str());
-      os << temp.str();
-      return;
-    }
     p->PrintType(op->dtype, os);
     os << '(' << std::hexfloat << op->value << 'f';
     os << "/*" << std::scientific << op->value << "*/";
