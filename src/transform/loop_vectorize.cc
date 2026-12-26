@@ -765,6 +765,18 @@ private:
       buffer_vector_infos_.push_back(
           {Buffer(), vectorize_length, false, {}, /*is_cast=*/false});
       return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
+    } else if (!node->args.empty() && node->args[0].dtype().is_bfloat16() &&
+               vector_load_bits_max_ > 128 &&
+               TargetIsCuda(Target::Current(false)) &&
+               !TargetIsCuTeDSL(Target::Current(false)) &&
+               node->op.same_as(Op::Get("tirx.sigmoid"))) {
+      // LowerIntrin runs after this pass and expands sigmoid into
+      // 1 / (1 + exp(-x)); for a bfloat16 argument its exp is evaluated in
+      // float32 of the same lane count and cast back. The CUDA code generator
+      // has no type for more than eight float32 lanes, so the loop must not
+      // take more than eight.
+      buffer_vector_infos_.push_back({Buffer(), 8, false, {}});
+      return arith::IRMutatorWithAnalyzer::VisitExpr_(node);
     } else if (node->op == tl::atomic_add_elem_op()) {
       ICHECK_GE(node->args.size(), 2U)
           << "atomic_add_elem_op requires at least 2 args (dst and src)";
