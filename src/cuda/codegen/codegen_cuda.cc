@@ -5490,7 +5490,15 @@ void CodeGenTileLangCUDA::VisitStmt_(const AllocBufferNode *op) {
         }
         init = user_init;
       }
-      stream << ' ' << vid << " = " << PrintExpr(init) << ";\n";
+      if (constant_size > 1) {
+        // Software pipelining gives a local.var one slot per in-flight
+        // iteration. Use the local array path in GetBufferRef for all views.
+        alloc_storage_scope_[buffer] = "local";
+        stream << ' ' << vid << '[' << constant_size << "] = {"
+               << PrintExpr(init) << "};\n";
+      } else {
+        stream << ' ' << vid << " = " << PrintExpr(init) << ";\n";
+      }
     } else if (scope.find("local.descriptor") != 0) {
       ICHECK(false) << "Unsupported scope: " << scope << " for buffer "
                     << op->buffer->data->name_hint;
