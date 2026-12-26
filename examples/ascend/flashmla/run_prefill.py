@@ -63,6 +63,9 @@ def main():
             lib.TestParam(65, 128, 64, h_q=64, seed=42, is_all_indices_invalid=True),
             lib.TestParam(33, 95, 192, h_q=64, seed=42, have_attn_sink=True, have_topk_length=True),
         ]
+    # Reject an out-of-range --case before mkdir or writing a report, so an empty loop cannot exit 0.
+    if args.case is not None and not 0 <= args.case < len(cases):
+        parser.error(f"--case must be in [0, {len(cases)}) for --mode {args.mode}, got {args.case}")
     result = {
         "torch": torch.__version__,
         "torch_npu": torch_npu.__version__,
