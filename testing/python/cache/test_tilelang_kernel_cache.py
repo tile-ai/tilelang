@@ -213,6 +213,9 @@ def test_full_kernel_cache_tracks_cuda_compiler(clean_cache_env, monkeypatch, ba
         with T.Kernel(1, threads=32):
             A[0] += 1
 
+    flags = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS") if compiler == "nvcc" else ()
+    for flag in flags:
+        monkeypatch.delenv(flag, raising=False)
     target = "cutedsl" if backend == "cutedsl" else "cuda"
     first = tilelang.compile(kernel, target=target, execution_backend=backend, pass_configs=pass_configs)
     cache, context, _ = _resolve_cache_dispatch(target, None, backend, False)
@@ -223,14 +226,21 @@ def test_full_kernel_cache_tracks_cuda_compiler(clean_cache_env, monkeypatch, ba
             func=kernel, out_idx=None, backend_context=context, pass_configs=normalize_pass_configs(pass_configs), compile_flags=None
         )
 
-    key, hit = lookup()
-    assert key == first._tilelang_cache_key
-    assert hit is not None and hit.artifact is None
-    # A version change must skip both the restored memory entry and its disk artifact.
-    monkeypatch.setattr(compiler_module, f"get_{compiler}_version", lambda: (99, 0))
-    next_key, hit = lookup()
-    assert next_key != key
-    assert hit is None
+    for flag in flags:
+        monkeypatch.setenv(flag, "")
+    for flag in (*flags, None):
+        key, hit = lookup()
+        assert key == first._tilelang_cache_key
+        assert hit is not None and hit.artifact is None
+        # Changing a single toolchain input must skip both memory and disk entries.
+        with monkeypatch.context() as mp:
+            if flag is None:
+                mp.setattr(compiler_module, f"get_{compiler}_version", lambda: (99, 0))
+            else:
+                mp.setenv(flag, "-DTILELANG_CACHE_TEST=1")
+            next_key, hit = lookup()
+            assert next_key != key
+            assert hit is None
 
 
 @tilelang.testing.requires_cuda
