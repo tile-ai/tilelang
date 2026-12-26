@@ -19,6 +19,8 @@ from tilelang._typing import DType, ShapeType
 from tilelang.language.allocate import alloc_var as _alloc_var, alloc_local as _alloc_local
 from tilelang.language.builtin import access_ptr
 
+from .vmi import _UB_SCOPES
+
 _Op = tirx.op.Op.get
 
 
@@ -1181,14 +1183,65 @@ def vgather2(base, index, mask=None):
     )
 
 
+def _annotated_scope(value):
+    """The storage scope in the pointer type of *value*, or None."""
+    return getattr(getattr(value, "type_annotation", None), "storage_scope", None)
+
+
+# The builtin pointer expressions and the argument each takes its pointer from.
+_POINTER_ARGUMENT = {
+    "tl.access_ptr": 0,
+    "tirx.address_of": 0,
+    "tirx.tvm_access_ptr": 1,
+    "tirx.handle_add_byte_offset": 0,
+}
+
+
+def _storage_scope_of(value, _seen=()):
+    """The storage scope of the buffer that a pointer expression leads to, or None.
+
+    The known forms are a buffer load, the data handle of a buffer, a pointer that
+    a builtin pointer expression made to one, and a variable bound to any of them.
+    A variable that is not bound is known by its own pointer type. Variables that
+    are bound in a cycle name no buffer.
+    """
+    if isinstance(value, BufferLoad):
+        return value.buffer.scope()
+    if isinstance(value, tirx.Call):
+        argument = _POINTER_ARGUMENT.get(getattr(value.op, "name", None))
+        if argument is not None and len(value.args) > argument:
+            return _storage_scope_of(value.args[argument], _seen)
+        return None
+    if isinstance(value, tirx.Var):
+        from tilelang.language.frame import get_let_value, has_let_value
+
+        if any(value.same_as(seen) for seen in _seen):
+            return None
+        if has_let_value(value):
+            bound = get_let_value(value)
+            if bound is not None:
+                scope = _storage_scope_of(bound, _seen + (value,))
+                if scope is not None:
+                    return scope
+        return _annotated_scope(value)
+    return None
+
+
 def vscatter(src, base, index, mask=None):
     """Scatter-store: base[index[lane]] = src[lane].
 
     Write-side counterpart to vgatherb/vgather2. ``index`` is a vector register of
     per-lane element offsets (uint32 for 32-bit elements, uint16 for 8/16-bit).
+    ``base`` must be in UB: a ``shared`` or ``shared.dyn`` buffer, or a pointer
+    to one.
     """
     if mask is None:
         mask = _default_mask(src.dtype)
+    # A pointer made outside the SIMD block carries no BufferLoad into it, so the
+    # semantic check of the block does not see the address space of the buffer.
+    scope = _storage_scope_of(base)
+    if scope is not None and scope not in _UB_SCOPES:
+        raise TypeError(f"T.simd.vscatter(...) requires a UB pointer, got buffer scope {scope!r}")
     if isinstance(base, BufferLoad):
         base = access_ptr(base, "w", extent=_vreg_lanes(base.buffer.dtype))
     return tirx.call_intrin("void", _Op("tl.simd.vscatter"), src, base, index, mask)
