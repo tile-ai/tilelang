@@ -8,6 +8,10 @@ from tilelang.env import CUDA_HOME
 from . import nvcc
 from .cuda_include import discover_cuda_include_paths
 
+# NVRTC ships its own clang-based frontend, so the C++ standard it accepts does
+# not depend on the host compiler NVCC would have used.
+_NVRTC_CXX_STANDARD = "c++20"
+
 
 @cache
 def get_nvrtc_version() -> tuple[int, int]:
@@ -24,7 +28,9 @@ def toolchain_stamp() -> dict[str, str]:
 
 def default_compile_options(compile_flags: list[str] | str | None = None) -> list[str]:
     """Extend the common CUDA compile options with NVRTC header compatibility."""
-    options = nvcc.default_compile_options(compile_flags)
+    # NVRTC uses its own clang-based frontend and never invokes the host
+    # compiler, so pin the standard instead of probing the host toolchain.
+    options = nvcc.default_compile_options(compile_flags, cxx_std=_NVRTC_CXX_STANDARD)
     include_paths = discover_cuda_include_paths(CUDA_HOME or "/usr/local/cuda")
     major = get_nvrtc_version()[0]
     options += [f"-I{path}" for path in include_paths if f"-I{path}" not in options]
