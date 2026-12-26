@@ -678,6 +678,28 @@ def test_fp4_unpacksmem_tma_store_is_rejected():
 
 
 @tilelang.testing.requires_cuda
+@pytest.mark.parametrize("arch", ["sm_90", "sm_100"])
+def test_copy_loop_indexed_shared_row_slice(arch):
+    @T.prim_func
+    def main(A: T.Tensor((256, 256), T.float16), B: T.Tensor((256, 256), T.float16)):
+        with T.Kernel(1, threads=128):
+            a_shared = T.alloc_shared((256, 256), T.float16)
+            for i in T.serial(4):
+                T.copy(A[i * 64 : (i + 1) * 64, :], a_shared[i * 64 : (i + 1) * 64, :])
+                T.copy(a_shared[i * 64 : (i + 1) * 64, :], B[i * 64 : (i + 1) * 64, :])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    source = str(artifact.kernel_source)
+    # Both pointers advance by 64 * 256 elements. The transfer size is in bytes.
+    store = next((line for line in source.splitlines() if "tl::tma_store(" in line), "")
+    assert "B[(i * 16384)]" in store
+    assert "a_shared[(i * 16384)]" in store
+    assert store.endswith(", 32768);")
+
+
+@tilelang.testing.requires_cuda
 def test_copy_prefer_tma_lowers_as_synchronous_tma_load():
     @T.prim_func
     def main(x: T.Tensor((128, 32), T.float32)):

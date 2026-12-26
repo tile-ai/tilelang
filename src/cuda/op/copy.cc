@@ -757,9 +757,19 @@ LayoutMap Copy::InferBulkLayout(const CopyNode &op,
           MakeGemmABLayoutHopper(mat_stride, mat_continuous, mat_continuous,
                                  shared_tensor->dtype.bits(),
                                  /*k_inner=*/true);
-      if (StructuralEqual()(swizzle_layout_2d, MakeLinearLayout(Array<PrimExpr>{
-                                                   Integer(mat_stride),
-                                                   Integer(mat_continuous)}))) {
+      Layout linear_layout_2d =
+          MakeLinearLayout({Integer(mat_stride), Integer(mat_continuous)});
+      // Hopper swizzles group columns outside the row axis. A proper row
+      // slice spans disjoint runs when there is more than one column group.
+      // Keep it row-major so even rows wider than a TMA box stay contiguous.
+      const int64_t *rows = as_const_int(shared_range[0]->extent);
+      if (dim == 2 && rows && *rows > 0 && *rows < mat_stride &&
+          is_zero(shared_range[1]->min) &&
+          is_const_int(shared_range[1]->extent, mat_continuous) &&
+          swizzle_layout_2d->OutputDim() == 3 &&
+          !is_one(swizzle_layout_2d->OutputShape()[0])) {
+        result_map.Set(shared_tensor, linear_layout_2d);
+      } else if (StructuralEqual()(swizzle_layout_2d, linear_layout_2d)) {
         result_map.Set(shared_tensor,
                        MakeTmaLinearLayout(shared_tensor->shape, shared_range));
       } else {
