@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from typing import Literal
-from tvm import tirx
+from tvm import arith, tirx
 from tilelang.language.common import copy, macro, alloc_fragment, evaluate
 from tilelang.utils.language import to_buffer_region, to_tile_region, retrieve_shape, _get_buffer
 from tilelang.utils.language import is_shared, is_fragment, is_local
@@ -58,6 +58,14 @@ def reduce(
     """
     if batch < 1:
         raise ValueError(f"batch must be >= 1, got {batch}")
+    # Fragment lowering reduces the entire layout. Shared inputs are first
+    # copied into a fragment sized to the requested region.
+    if not isinstance(buffer, tirx.Buffer) and is_fragment(buffer):
+        region = to_buffer_region(buffer)
+        analyzer = arith.Analyzer()
+        for axis, size in zip(region.region, region.buffer.shape):
+            if not analyzer.can_prove_equal(axis.min, 0) or not analyzer.can_prove_equal(axis.extent, size):
+                raise ValueError(f"reduce_{reduce_type} requires a full fragment input, got a partial region")
     out_region = to_buffer_region(out)
     out_buffer = out_region.buffer
     if reduce_type in ("bitand", "bitor", "bitxor"):
