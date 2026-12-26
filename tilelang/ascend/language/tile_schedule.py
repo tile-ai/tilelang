@@ -510,15 +510,22 @@ class AscendKGroupedTileScheduler(AscendBaseTileScheduler):
         self.last_psum_k[0] = 0
         self.sf_k_cumsum[0] = 0
         self.k_block_cumsum[0] = 0
-        self.cur_psum_k[0] = self._grouped_layout[0]
-        self.cur_shape_k[0] = self.cur_psum_k[0]
+        # Empty group lists must not read grouped_layout[0]; the buffer may have length 0.
+        self.cur_psum_k[0] = 0
+        self.cur_shape_k[0] = 0
+        if self._num_groups > 0:
+            self.cur_psum_k[0] = self._grouped_layout[0]
+            self.cur_shape_k[0] = self.cur_psum_k[0]
 
     def _step(self):
         block_idx = self._advance_block_idx()
-        self.valid_flag[0] = 1
+        # Default invalid until a non-empty group containing this block is found.
+        # Starting from 0 also prevents a later step from reviving validity after exhaustion.
+        self.valid_flag[0] = 0
         # all groups share the M x N grid; each spans exactly num_blocks
         while self.group_idx[0] < self._num_groups:
             if self.cur_shape_k[0] > 0 and block_idx < self.k_block_cumsum[0] + self._num_blocks:
+                self.valid_flag[0] = 1
                 T.loop_break()
             self.group_idx[0] = self.group_idx[0] + 1
             if self.group_idx[0] == self._num_groups:
