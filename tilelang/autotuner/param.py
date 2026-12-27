@@ -420,12 +420,32 @@ class AutotuneResult:
         if os.path.lexists(path):
             return
 
+        from tilelang.cache.permissions import (
+            is_within_dir,
+            legalize_staged_entry,
+            makedirs_shared,
+            shared_cache_dir_mode,
+        )
+        from tilelang.env import env
+
+        path = Path(path)
+        write_root = env.get_cache_write_dir()
+        shared_write_root: str | None = None
+        shared_dir_mode: int | None = None
+        if is_within_dir(path, write_root):
+            os.makedirs(write_root, exist_ok=True)
+            shared_dir_mode = shared_cache_dir_mode(write_root)
+            if shared_dir_mode is not None:
+                shared_write_root = write_root
+
         # Keep autotuner staging under the shared namespace staging root so stale cleanup
         # never needs to scan the full cache directory.
-        staging_path = path.parent.parent / ".staging" / f"{Path(path).name}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-        os.makedirs(staging_path)
+        staging_root = path.parent.parent / ".staging"
+        makedirs_shared(staging_root, shared_dir_mode)
         # Ensure the parent of the final path exists (e.g. ~/.tilelang/cache/<namespace>/autotuner/)
-        os.makedirs(Path(path).parent, exist_ok=True)
+        makedirs_shared(path.parent, shared_dir_mode)
+        staging_path = staging_root / f"{path.name}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        os.mkdir(staging_path)
 
         try:
             # save best config
@@ -476,6 +496,11 @@ class AutotuneResult:
             if missing_files:
                 missing_names = ", ".join(path.name for path in missing_files)
                 raise RuntimeError(f"Incomplete autotune staging directory is missing required file(s): {missing_names}")
+
+            # Shared caches: give the staged entry group-readable permissions
+            # before it is published via rename.
+            if shared_write_root is not None:
+                legalize_staged_entry(staging_path, write_root=shared_write_root)
 
             # Durability barrier: keep the staged data ahead of the rename so a
             # crash cannot publish a truncated cache entry.

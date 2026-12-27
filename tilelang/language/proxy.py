@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+from typing import Any, Self, TYPE_CHECKING
 from tilelang._typing import DType, ShapeType
-from typing_extensions import Self
 
 from tvm import DataType, ir as tvm_ir, tirx
 from tvm.tirx import Var, PrimExpr

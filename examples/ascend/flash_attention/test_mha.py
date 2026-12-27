@@ -1,9 +1,23 @@
 """pytest test for example_mha.py — MHA Mix kernel (SimdVF softmax)."""
 
+import pytest
 import torch
 import tilelang
 
+from core import max_relative_error
 from example_mha import mha, ref_program
+
+
+@pytest.mark.parametrize(
+    "actual,expected,error",
+    [
+        ([0.0, 0.0], [0.0, 0.0], 0.0),
+        ([0.0, 1.0], [0.0, 0.0], float("inf")),
+        ([1.0, -3.0], [1.0, -4.0], 0.25),
+    ],
+)
+def test_max_relative_error(actual, expected, error):
+    assert max_relative_error(torch.tensor(actual), torch.tensor(expected)) == error
 
 
 def test_mha():
@@ -26,8 +40,7 @@ def test_mha():
     torch.npu.synchronize()
 
     expected = ref_program(Q, K, V)
-    max_diff = (O.cpu().float() - expected.cpu()).abs().max().item()
-    rel = max_diff / expected.cpu().abs().max().item()
+    rel = max_relative_error(O.cpu().float(), expected.cpu())
     assert rel < 0.05, f"rel={rel:.4f}"
 
 

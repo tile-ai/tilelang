@@ -10,10 +10,13 @@ The only change from vanilla FlashAttention is that `sinks` should be taken into
 Based on detailed mathematical derivation, interestingly, the backward computation process of `dQ`, `dK`, `dv` is almost identical to that in vanilla FlashAttention, except for that the specific meanings of `lse` differ. We only need to compute `dsinks` additionally, which is given by:
 
 $$
-dsink_h=-\sum_{b}\sum_{q}P_{b, h, q}Delta_{b, h, q}
+\mathrm{d}s_h = -\sum_b \sum_q P_{b,h,q}\,\Delta_{b,h,q}
 $$
 
-where $P_{b, h, q}$ is the proportion of $sink_h$ in the softmax in the $b$-th block, $h$-th head and $q$-th query(row).
+Here $b$ indexes the batch, $h$ the attention head, and $q$ the query row.
+For sink logit $s_h$, $P_{b,h,q} = \exp(s_h - \mathrm{LSE}_{b,h,q})$ is its softmax probability, with $\mathrm{LSE}$ denoting the natural-log normalizer including the sink.
+The kernels store the normalizer in base 2 and use the equivalent base-2 exponential.
+$\Delta_{b,h,q}$ is the dot product of the attention output row and its upstream gradient.
 
 ## Benchmark of forward process
 

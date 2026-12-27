@@ -10,7 +10,7 @@ import tilelang
 
 from tilelang.profiler import do_bench
 
-from core import flash_attention_fwd
+from core import flash_attention_fwd, max_relative_error
 
 
 def mha(D_val=128, SEQ_LEN=4096):
@@ -98,8 +98,7 @@ if __name__ == "__main__":
     torch.npu.synchronize()
 
     expected = ref_program(Q, K, V)
-    diff = (O.cpu().float() - expected.cpu()).abs().max().item()
-    rel = diff / expected.cpu().abs().max().item()
+    rel = max_relative_error(O.cpu().float(), expected.cpu())
     print(f"  rel={rel:.4f} {'PASS' if rel < 0.05 else 'FAIL'}")
 
     prof = do_bench(lambda: kernel(Q, K, V), backend="msprof_detail", _n_warmup=30, _n_repeat=500)

@@ -6,7 +6,7 @@
 #ifndef TVM_TL_ASCEND_OP_BUILTIN_H_
 #define TVM_TL_ASCEND_OP_BUILTIN_H_
 
-#include "op/builtin.h"
+#include "../../op/builtin.h"
 
 namespace tvm {
 namespace tl {

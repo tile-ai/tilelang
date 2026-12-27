@@ -1,4 +1,5 @@
 #!/bin/bash
+set -e
 
 # Usage:
 #   bash maint/scripts/run_local_ci_test.sh [DEVICE]
@@ -185,8 +186,12 @@ else
 fi
 
 # Run pytest in parallel for all tests in the examples directory
+# Exclude tests under ascend/ from this run.
+# For Ascend tests, use maint/scripts/run_local_ci_test_ascend.sh instead.
 cd examples || exit 1
-python -m pytest "${PYTEST_ARGS_DEVICE[@]}" . "${PYTEST_ARGS_COMMON[@]}"
+python -m pytest "${PYTEST_ARGS_DEVICE[@]}" \
+  --ignore=ascend \
+  . "${PYTEST_ARGS_COMMON[@]}"
 cd .. || exit 1
 
 # Run pytest in parallel for all tests in the testing/python directory.

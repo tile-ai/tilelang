@@ -102,84 +102,70 @@ def test_rocm_arch_detection_reads_current_device(monkeypatch):
     assert probed == [1]
 
 
+def test_rocm_auto_detect_skips_non_hip_torch(monkeypatch):
+    import torch
+
+    import tilelang.backend.target as target_registry
+    import tilelang.cuda.target as cuda_target
+    import tilelang.rocm.target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(cuda_target, "check_cuda_availability", lambda: True)
+    monkeypatch.setattr(cuda_target, "_detect_torch_cuda_arch", lambda: "sm_89")
+
+    assert rocm_target._detect_rocm_target() is None
+
+    old_detectors = dict(target_registry._TARGET_DETECTORS)
+    try:
+        target_registry._TARGET_DETECTORS.clear()
+        target_registry.register_target_detector("hip", rocm_target._detect_rocm_target, override=True)
+        target_registry.register_target_detector("cuda", cuda_target._detect_cuda_target, override=True)
+
+        target = determine_target("auto", return_object=True)
+        assert target.kind.name == "cuda"
+        assert str(target.attrs["arch"]) == "sm_89"
+    finally:
+        target_registry._TARGET_DETECTORS.clear()
+        target_registry._TARGET_DETECTORS.update(old_detectors)
+
+
+def test_rocm_auto_detect_requires_available_device(monkeypatch):
+    import torch
+
+    import tilelang.rocm.target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    assert rocm_target._detect_rocm_target() is None
+
+
+def test_rocm_auto_detect_returns_hip_target_for_hip_torch(monkeypatch):
+    import torch
+
+    import tilelang.rocm.target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(rocm_target, "_detect_rocm_arch", lambda: "gfx942")
+
+    target = rocm_target._detect_rocm_target()
+    assert isinstance(target, Target)
+    assert target.kind.name == "hip"
+    assert target_get_mcpu(target) == "gfx942"
+    assert int(target.attrs["thread_warp_size"]) == 64
+
+
 def test_rdna_gfx1151_target_classification():
     target = _hip_target("gfx1151")
     assert target_is_rdna(target)
     assert not target_is_cdna(target)
     assert target_get_rdna_generation(target) == 11
     assert target_get_warp_size(target) == 32
-
-
-def test_carver_routes_rdna_without_instantiating_device(monkeypatch):
-    import torch
-
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    if hasattr(torch, "mps"):
-        monkeypatch.setattr(torch.mps, "is_available", lambda: False, raising=False)
-
-    import tilelang.carver.arch as arch_mod
-
-    def fake_rdna(target):
-        return ("rdna", target)
-
-    monkeypatch.setattr(arch_mod, "RDNA", fake_rdna)
-    arch = arch_mod.get_arch(_hip_target("gfx1151"))
-    assert arch[0] == "rdna"
-    assert target_get_mcpu(arch[1]) == "gfx1151"
-
-
-@tilelang.testing.requires_rocm
-def test_carver_rejects_unsupported_rdna_generations(monkeypatch):
-    import tilelang.carver.arch as arch_mod
-
-    def fake_cdna(target):
-        return ("cdna", target)
-
-    # gfx11 and gfx12 are the only generations `target_is_rdna` reports, so the
-    # unsupported-generation guard is unreachable without forcing the value.
-    monkeypatch.setattr(arch_mod, "CDNA", fake_cdna)
-    monkeypatch.setattr(arch_mod, "target_get_rdna_generation", lambda target: 10)
-    with pytest.raises(ValueError, match="gfx11/gfx12 targets only"):
-        arch_mod.get_arch(_hip_target("gfx1200"))
-
-
-@tilelang.testing.requires_rocm
-def test_rdna_device_model_rejects_unsupported_generation_before_device_probe(monkeypatch):
-    from tilelang.carver.arch import rdna as rdna_mod
-
-    monkeypatch.setattr(rdna_mod, "target_get_rdna_generation", lambda target: 10)
-    with pytest.raises(ValueError, match="gfx11/gfx12 targets only"):
-        rdna_mod.RDNA(_hip_target("gfx1200"))
-
-
-@tilelang.testing.requires_rocm
-def test_rdna_tensor_instruction_lookup_is_generation_aware():
-    from tilelang.carver.arch.rdna import RDNA
-
-    arch = RDNA.__new__(RDNA)
-    for generation in (11, 12):
-        arch.rdna_generation = generation
-        assert arch.get_avaliable_tensorintrin_shapes() == [[16, 16]]
-        assert isinstance(arch.available_tensor_instructions, list)
-
-    arch.rdna_generation = 10
-    with pytest.raises(ValueError, match="Unsupported RDNA generation"):
-        arch.get_avaliable_tensorintrin_shapes()
-
-
-def test_rdna_internal_tuning_config_allows_mcpu_overrides():
-    from tilelang.carver.arch.rdna import _get_rdna_tuning_config
-
-    default = _get_rdna_tuning_config("gfx1100")
-    gfx1151 = _get_rdna_tuning_config("gfx1151:sramecc+:xnack-")
-
-    assert default.preferred_warps_per_block == 4
-    assert default.pipeline_stage == 1
-    assert default.reduction_step_for_dtype_bits(16) == 32
-    assert gfx1151.preferred_warps_per_block == 4
-    assert gfx1151.pipeline_stage == 2
-    assert gfx1151.reduction_step_for_dtype_bits(16) == 32
 
 
 @pytest.mark.skipif(

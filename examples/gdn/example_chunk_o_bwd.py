@@ -219,7 +219,6 @@ def tilelang_chunk_o_bwd_dqkwg(
 
             T.clear(dg_last_local_0)
             T.clear(dg_last_local_1)
-            T.clear(G_last_local)
             T.clear(G_shared)
             T.clear(q_fragment)
             T.clear(k_fragment)
@@ -269,9 +268,8 @@ def tilelang_chunk_o_bwd_dqkwg(
                 T.clear(dg_fragment_2)
                 for i_s, i_k in T.Parallel(block_S, block_DK):
                     G_shared[i_s, i_k] = G[bb, bs * block_S + i_s, bh]
-                dg_last_local_0 = G[bb, bs * block_S + block_S - 1, bh]
-                # Use gmem directly instead of local register
-                dg_last_local_0 = dg_last_local_0 * T.exp(G[bb, bs * block_S + block_S - 1, bh])
+                G_last_local = G[bb, bs * block_S + block_S - 1, bh]
+                dg_last_local_0 = dg_last_local_0 * T.exp(G_last_local)
 
                 for i_s, i_k in T.Parallel(block_S, block_DK):
                     dq_fragment[i_s, i_k] = dq_fragment[i_s, i_k] * T.exp(G[bb, bs * block_S + i_s, bh]) * scale
@@ -335,7 +333,8 @@ def tilelang_chunk_o_bwd_dqkwg(
                 T.gemm(ds_shared, q_shared, dk_fragment, transpose_A=True)
 
                 for i_s in T.Parallel(block_S):
-                    dg_fragment_final[i_s] = dg_fragment_final[i_s] + dg_last_local_0 + dg_last_local_1
+                    if i_s == block_S - 1:
+                        dg_fragment_final[i_s] = dg_fragment_final[i_s] + dg_last_local_0 + dg_last_local_1
 
                 T.copy(dq_fragment, dq[bb, bs * block_S : (bs + 1) * block_S, bh, bk * block_DK : (bk + 1) * block_DK])
                 T.copy(dk_fragment, dk[bb, bs * block_S : (bs + 1) * block_S, bh, bk * block_DK : (bk + 1) * block_DK])

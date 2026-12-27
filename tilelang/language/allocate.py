@@ -92,67 +92,35 @@ def alloc_fragment(shape: ShapeType, dtype: DType, scope="local.fragment") -> Bu
     return _with_span(T.sblock_alloc_buffer(shape, dtype, scope=scope))
 
 
-@overload
-def alloc_var(dtype: DType, init: PrimExpr | int | float, scope: str = "local.var") -> Buffer: ...
-
-
-@overload
-def alloc_var(dtype: DType, scope: str = "local.var", *, init: PrimExpr | int | float | None = None) -> Buffer: ...
-
-
-def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | int | float | None = None) -> Buffer:
-    """Allocate a single-element variable buffer.
+def alloc_var(dtype: DType, init: PrimExpr | int | float | None = None) -> Buffer:
+    """Allocate a single-element variable buffer in ``local.var`` scope.
 
     Args:
-        dtype (str): The data type of the buffer (e.g., 'float32', 'int32')
-        *args: Optional positional arguments. A single positional string is treated
-            as the scope for backward compatibility. A single non-string positional
-            argument (or keyword ``init``) specifies the initializer. When two
-            positional arguments are provided, they are interpreted as
-            ``(init, scope)``.
-        scope (str, optional): The memory scope. Defaults to "local.var".
-            Use as keyword argument for clarity when also providing an initializer.
-        init (PrimExpr, optional): The optional initializer value. When provided,
-            the generated code will initialize the variable with this value instead
-            of defaulting to zero.
+        dtype (DType): The data type of the buffer (e.g., ``'float32'``, ``'int32'``).
+        init (PrimExpr | int | float, optional): Optional initializer value.
+            When provided, the generated code initializes the variable with
+            this value instead of defaulting to zero.
+
     Examples:
-        a = T.alloc_var('int32', 1) # var with init 1
-        a = T.alloc_var('int32', 'local.var') # var with local.var scope
-        a = T.alloc_var('int32', 1, 'local.var') # var with init 1 and local.var scope
-        a = T.alloc_var('int32', 'local.var', init=1) # var with init 1 and local.var scope
-        a = T.alloc_var('int32', init=1) # var with init 1 and local.var scope
+        a = T.alloc_var("int32")          # uninitialized scalar var
+        a = T.alloc_var("int32", 1)       # scalar var initialized to 1
+        a = T.alloc_var("int32", init=1)  # scalar var initialized to 1
+
     Returns:
-        T.Buffer: A TVM buffer object allocated as a single-element variable
+        T.Buffer: A TVM buffer object allocated as a single-element ``local.var``.
     """
-    parsed_scope = scope
-    parsed_init = init
-
-    if len(args) == 1:
-        arg = args[0]
-        if isinstance(arg, str) and parsed_init is None and scope == "local.var":
-            parsed_scope = arg
-        else:
-            if parsed_init is not None:
-                raise TypeError("Initializer specified multiple times in alloc_var.")
-            parsed_init = arg
-    elif len(args) == 2:
-        if parsed_init is not None:
-            raise TypeError("Initializer specified multiple times in alloc_var.")
-        parsed_init, parsed_scope_arg = args
-        if not isinstance(parsed_scope_arg, str):
-            raise TypeError("Scope must be provided as a string in alloc_var.")
-        parsed_scope = parsed_scope_arg
-    elif len(args) > 2:
-        raise TypeError(f"alloc_var expected at most 3 positional arguments but got {len(args) + 1}.")
-
-    if not isinstance(parsed_scope, str):
-        raise TypeError("Scope must be a string in alloc_var.")
+    if isinstance(init, str):
+        raise TypeError(
+            f"T.alloc_var does not accept a string initializer or scope ({init!r}); "
+            "it always allocates in 'local.var'. Use T.alloc_shared, T.alloc_local, "
+            "or T.alloc_fragment for other memory scopes."
+        )
 
     if dtype is _ptr_sentinel:
         dtype = _dtypes.int64
 
-    buffer = _with_span(T.sblock_alloc_buffer([1], dtype, scope=parsed_scope))
-    if parsed_init is not None:
+    buffer = _with_span(T.sblock_alloc_buffer([1], dtype, scope="local.var"))
+    if init is not None:
         # Always use T.buffer_store for reliable initialisation across all
         # backends.  The sblock_attr("tl.local_var_init") path feeds into the
         # flatten_buffer transform which does not reliably emit initialiser
@@ -160,11 +128,11 @@ def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | in
         # annotation for integer/float literals, leaving the scalar
         # uninitialised).  T.buffer_store emits an explicit BufferStore TIR
         # node that every backend lowers to an assignment statement.
-        if isinstance(parsed_init, (int, float)):
-            parsed_init = tvm.tirx.const(parsed_init, dtype=tl_dtype(dtype))
-        elif isinstance(parsed_init, (IntImm, FloatImm)):
-            parsed_init = tl_dtype(dtype)(parsed_init)
-        T.buffer_store(buffer, parsed_init, 0)
+        if isinstance(init, (int, float)):
+            init = tvm.tirx.const(init, dtype=tl_dtype(dtype))
+        elif isinstance(init, (IntImm, FloatImm)):
+            init = tl_dtype(dtype)(init)
+        T.buffer_store(buffer, init, 0)
     return buffer
 
 

@@ -81,7 +81,7 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             start = blocks_per_split * sid + T.min(sid, remaining_blocks)
             has_valid_block = False
             for k in T.Pipelined(loop_range, num_stages=num_stages):
-                if block_mask[bid, hid, start + k]:
+                if block_mask[bid, cur_kv_head, start + k] and (start + k) * block_N < cache_seqlens[bid]:
                     has_valid_block = True
                     T.copy(K[bid, (start + k) * block_N : (start + k + 1) * block_N, cur_kv_head, :], K_shared)
                     T.clear(acc_s)
@@ -109,6 +109,9 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
                     acc_o[i, j] /= logsum[i]
                 for i in T.Parallel(block_H):
                     logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
+            else:
+                for i in T.Parallel(block_H):
+                    logsum[i] = -T.infinity(accum_dtype)
 
             # TODO(lei): Support T.Parallel(valid_block_H)
             for i in T.Parallel(block_H):
@@ -126,30 +129,32 @@ def flashattn(batch, heads, heads_kv, dim, dim_v, block_N, block_H, num_stages, 
             lse_logsum_local = T.alloc_var(accum_dtype)
             lse_max_local = T.alloc_var(accum_dtype)
             scale_local = T.alloc_var(accum_dtype)
-            max_split = T.alloc_var(T.int32)
+            has_valid_split = T.alloc_var(T.bool)
 
             T.clear(lse_logsum_local)
             T.clear(o_accum_local)
             lse_max_local = -T.infinity(accum_dtype)
+            has_valid_split = False
             for k in T.serial(num_split):
                 lse_local_split = glse[bz, by, k]
-                if lse_local_split != 0:
-                    max_split = k
-                    lse_max_local = T.max(lse_max_local, glse[bz, by, k])
+                if lse_local_split != -T.infinity(accum_dtype):
+                    has_valid_split = True
+                    lse_max_local = T.max(lse_max_local, lse_local_split)
 
-            for k in T.Pipelined(num_split, num_stages=1):
-                if k <= max_split:
+            if has_valid_split:
+                for k in T.Pipelined(num_split, num_stages=1):
                     lse_local_split = glse[bz, by, k]
-                    lse_logsum_local += T.exp2(lse_local_split - lse_max_local)
-            lse_logsum_local = T.log2(lse_logsum_local) + lse_max_local
-            for k in T.serial(num_split):
-                if k <= max_split:
-                    for i in T.Parallel(dim_v):
-                        po_local[i] = Output_partial[bz, by, k, i]
+                    if lse_local_split != -T.infinity(accum_dtype):
+                        lse_logsum_local += T.exp2(lse_local_split - lse_max_local)
+                lse_logsum_local = T.log2(lse_logsum_local) + lse_max_local
+                for k in T.serial(num_split):
                     lse_local_split = glse[bz, by, k]
-                    scale_local = T.exp2(lse_local_split - lse_logsum_local)
-                    for i in T.Parallel(dim_v):
-                        o_accum_local[i] += po_local[i] * scale_local
+                    if lse_local_split != -T.infinity(accum_dtype):
+                        for i in T.Parallel(dim_v):
+                            po_local[i] = Output_partial[bz, by, k, i]
+                        scale_local = T.exp2(lse_local_split - lse_logsum_local)
+                        for i in T.Parallel(dim_v):
+                            o_accum_local[i] += po_local[i] * scale_local
             for i in T.Parallel(dim_v):
                 Output[bz, by, i] = o_accum_local[i]
 
@@ -313,8 +318,10 @@ def assert_close(name, expect, actual, atol=1e-3, rtol=1e-3):
         diff = (expect - actual).abs()
         print("all_close={}, max={}, min={}, mean={}".format(all_close, diff.max().item(), diff.min().item(), diff.mean().item()))
         max_indices = torch.nonzero(diff == diff.max().item())
-        first_index = tuple(max_indices[0].tolist())
-        print(f"Index: {first_index}, expect: {expect[first_index]}, actual: {actual[first_index]}")
+        if max_indices.numel() > 0:
+            first_index = tuple(max_indices[0].tolist())
+            print(f"Index: {first_index}, expect: {expect[first_index]}, actual: {actual[first_index]}")
+    torch.testing.assert_close(actual, expect, atol=atol, rtol=rtol)
 
 
 def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=128, sparse_ratio=0.8, block_size=32):

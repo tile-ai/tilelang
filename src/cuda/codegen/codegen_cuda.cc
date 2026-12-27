@@ -166,6 +166,11 @@ const char *GetPackedMathIntrinsicName(const Call &call) {
   return nullptr;
 }
 
+bool IsLowPrecisionFloat(DataType t) {
+  return t.is_float16() || t.is_bfloat16() || t.is_float8() || t.is_float6() ||
+         t.is_float4_e2m1fn() || t.is_tfloat32();
+}
+
 } // namespace
 
 struct CUDAMath {
@@ -1732,21 +1737,16 @@ std::string CodeGenTileLangCUDA::CastFromTo(std::string value, DataType from,
   if (from == target)
     return value;
   std::ostringstream os;
+  if (from.is_scalar() && target.is_scalar() &&
+      (IsLowPrecisionFloat(from) || IsLowPrecisionFloat(target))) {
+    os << "tl::cast<";
+    this->PrintType(target, os);
+    os << ">(" << value << ")";
+    return os.str();
+  }
   os << "((";
   this->PrintType(target, os);
-  os << ")";
-  if (from.is_float16() && (target.is_int() || target.is_uint()) &&
-      target.bits() == 8) {
-    os << "(";
-    if (target.is_uint()) {
-      os << "u";
-    }
-    os << "int)";
-  }
-  if ((from.is_float16() || from.is_bfloat16()) && target.is_float8()) {
-    os << "(float)";
-  }
-  os << value << ")";
+  os << ")" << value << ")";
   return os.str();
 }
 
@@ -2382,23 +2382,32 @@ void CodeGenTileLangCUDA::VisitExpr_(const CastNode *op, std::ostream &os) {
   }
 
   // Fallback: elementwise cast.
-  // fp16<->bf16 elements load as native __half/__nv_bfloat16, where a direct
-  // `(half_t)(__nv_bfloat16)` (or reverse) is an ambiguous conversion; route
-  // through float to disambiguate.
-  bool cross_half = (from_ty.is_float16() && target_ty.is_bfloat16()) ||
-                    (from_ty.is_bfloat16() && target_ty.is_float16());
+  // Vector lanes for fp16/bf16 load and store as native __half/__nv_bfloat16,
+  // so pass the native lane type to tl::cast to avoid constructor ambiguity
+  // and redundant CUTLASS wrapper -> float -> native round-trips.
+  DataType from_elem = from_ty.element_of();
+  DataType target_elem = target_ty.element_of();
+  bool use_tl_cast =
+      IsLowPrecisionFloat(from_elem) || IsLowPrecisionFloat(target_elem);
+  std::string tl_cast_dst;
+  if (use_tl_cast) {
+    std::ostringstream dst_ty;
+    if (target_elem.is_float16()) {
+      dst_ty << "__half";
+    } else if (target_elem.is_bfloat16()) {
+      dst_ty << "__nv_bfloat16";
+    } else {
+      PrintType(target_elem, dst_ty);
+    }
+    tl_cast_dst = dst_ty.str();
+  }
   for (int i = 0, lanes = from_ty.lanes(); i < lanes; ++i) {
-    std::ostringstream val;
-    val << "(";
-    PrintType(target_ty.element_of(), val);
-    val << ")(";
-    if (cross_half)
-      val << "(float)(";
-    PrintVecElemLoad(src, from_ty, i, val);
-    if (cross_half)
-      val << ")";
-    val << ")";
-    PrintVecElemStore(sret, target_ty, i, val.str());
+    std::ostringstream elem;
+    PrintVecElemLoad(src, from_ty, i, elem);
+    std::string converted =
+        use_tl_cast ? ("tl::cast<" + tl_cast_dst + ">(" + elem.str() + ")")
+                    : CastFromTo(elem.str(), from_elem, target_elem);
+    PrintVecElemStore(sret, target_ty, i, converted);
   }
 
   os << sret;

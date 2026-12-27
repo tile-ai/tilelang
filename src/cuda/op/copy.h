@@ -6,9 +6,9 @@
 #ifndef TVM_TL_BACKEND_CUDA_OP_COPY_H_
 #define TVM_TL_BACKEND_CUDA_OP_COPY_H_
 
+#include "../../op/copy.h"
 #include "cuda/op/tma_layout.h"
 #include "layout/cute_layout.h"
-#include "op/copy.h"
 #include "op/operator.h"
 #include "support/check.h"
 

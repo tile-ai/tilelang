@@ -5,7 +5,7 @@
 **Prerequisites for installation via wheel or PyPI:**
 
 - **glibc**: 2.28 (Ubuntu 20.04 or later)
-- **Python Version**: >= 3.10
+- **Python Version**: >= 3.11
 - **NVIDIA GPUs — CUDA Version**: >= 10.0 (host installation), or pip-provided CUDA toolchain (>= 13.0)
 - **AMD GPUs — ROCm**: a host ROCm installation providing `hipcc` (see [Installing on AMD GPUs (ROCm)](#installing-on-amd-gpus-rocm))
 
@@ -72,7 +72,7 @@ Notes:
 **Prerequisites for building from source:**
 
 - **Operating System**: Linux or Windows
-- **Python Version**: >= 3.10
+- **Python Version**: >= 3.11
 - **CUDA Version**: >= 10.0 (host installation), or pip-provided CUDA toolchain (>= 13.0)
 
 If you prefer Docker, please skip to the [Install Using Docker](#install-using-docker) section. The commands below use Ubuntu/Debian as the Linux example; Windows-specific notes are called out where they differ.

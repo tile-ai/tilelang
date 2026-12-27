@@ -87,7 +87,7 @@ def alloc_var(dtype, *, size):
     elem = _scalar_dtype(dtype, context="T.vmi.alloc_var(...)")
     from tilelang.language.allocate import alloc_var as _alloc_var
 
-    buffer = _alloc_var(f"{elem}x{lanes}", scope="local.var")
+    buffer = _alloc_var(f"{elem}x{lanes}")
     _sblock_attr({"tl.vmi.alloc_kind": {buffer.data: "data"}})
     return buffer
 

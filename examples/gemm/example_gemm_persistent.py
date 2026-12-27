@@ -1,6 +1,6 @@
 import tilelang
 import tilelang.language as T
-from tilelang.carver.arch import driver
+from tilelang.cuda import driver
 import argparse
 
 

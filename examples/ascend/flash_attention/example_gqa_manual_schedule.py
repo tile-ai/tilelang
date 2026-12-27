@@ -20,6 +20,7 @@ import tilelang
 import torch
 from tilelang.profiler import do_bench
 
+from core import max_relative_error
 from example_gqa import gqa, ref_program
 
 
@@ -50,8 +51,7 @@ def check_correctness():
     actual = kernel(Q, K, V)
     torch.npu.synchronize()
     expected = ref_program(Q, K, V, S1=S1, G=G)
-    max_abs = (actual.float() - expected.float()).abs().max().item()
-    rel_diff = max_abs / expected.float().abs().max().item()
+    rel_diff = max_relative_error(actual.float(), expected.float())
     assert torch.isfinite(actual).all()
     assert rel_diff < 0.05, f"rel_diff={rel_diff:.4f}"
     print(f"PASS: manually scheduled GQA, rel_diff={rel_diff:.6f}")

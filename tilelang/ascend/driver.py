@@ -74,3 +74,13 @@ def get_l2_cache_size(device_id: int = 0, format: str = "bytes") -> int | None:
         return size // (1024 * 1024)
     else:
         raise RuntimeError("Invalid format. Must be one of: bytes, kb, mb")
+
+
+__all__ = [
+    "get_ascend_device_properties",
+    "get_device_name",
+    "get_num_cube_cores",
+    "get_num_vector_cores",
+    "get_total_memory",
+    "get_l2_cache_size",
+]

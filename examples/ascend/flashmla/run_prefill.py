@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--detail", action="store_true", help="Also capture msprof pipe statistics")
     parser.add_argument("--case", type=int, help="Run only this zero-based case number")
     args = parser.parse_args()
+    if args.mode == "bench" and args.rounds < 1:
+        parser.error("--rounds must be at least 1 in bench mode")
     sys.path[:0] = [str(args.reference.resolve()), str(args.reference.resolve() / "tests")]
     import lib
     import ref

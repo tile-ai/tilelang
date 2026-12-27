@@ -97,7 +97,13 @@ def check_hip_availability() -> bool:
 
 
 def _detect_rocm_target() -> Target | str | None:
+    import torch
+
+    if getattr(torch.version, "hip", None) is None:
+        return None
     if not check_hip_availability():
+        return None
+    if not torch.cuda.is_available():
         return None
 
     return _target_from_arch(_detect_rocm_arch())

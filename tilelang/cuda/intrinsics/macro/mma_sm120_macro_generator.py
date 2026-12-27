@@ -551,7 +551,8 @@ class TensorCoreIntrinEmitterSM120(MMAIntrinEmitter):
                 f"got sf_granularity_k={sf_granularity_k}"
             )
         _k_start = tvm.tirx.const(k_start, "int32") if isinstance(k_start, int) else k_start
-        return (_k_start + self.micro_size_k * ki) // packed_word_k
+        # SFA/SFB hold this K tile's scales, starting at the packed word that contains k_start.
+        return (_k_start % packed_word_k + self.micro_size_k * ki) // packed_word_k
 
     @staticmethod
     def _kmajor_scale_word(idx: PrimExpr, word_k: PrimExpr):

@@ -200,3 +200,28 @@ def test_frontend_aliases_share_one_storage_address():
 def test_absent_placement_preserves_existing_no_contract_behavior():
     before = _allocation_program([_buffer("a")], aliases=False)
     tvm.ir.assert_structural_equal(before, transform.MergeUBAllocations()(before))
+
+
+def test_ub_placement_honors_released_ub_reserves():
+    """Placed UB allocations honor Bisheng reserve-release flags on plain AscendC only."""
+    from tilelang.transform import PassConfigKey
+    from tvm.script.ir_builder import IRBuilder, tirx as tir_builder
+
+    flag_cfg = {PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-vf-stack-reserved-ubuf"]}
+    full = _buffer("full", 250 * 1024, "shared.dyn")
+    tail = _buffer("tail", 4 * 1024, "shared.dyn")
+    with IRBuilder(), tir_builder.sblock("root"):
+        T.annotate_buffer_addresses({tail: 248 * 1024})
+    with pytest.raises(ValueError, match="262144-byte capacity"):
+        T.annotate_buffer_addresses({tail: 256 * 1024})
+    for buf, addr in ((full, 0), (tail, 248 * 1024)):
+        before = _allocation_program([buf], {buf.data: addr})
+        with pytest.raises(tvm.error.InternalError, match="capacity of 253952 bytes"):
+            transform.MergeUBAllocations()(before)
+        with tvm.transform.PassContext(config=flag_cfg):
+            assert _store_offsets(transform.MergeUBAllocations()(before)) == [addr]
+            pto_before = tvm.IRModule(
+                {"main": before["main"].with_attr("target", tvm.target.Target({"kind": "ascend", "keys": ["pto", "ascend"]}))}
+            )
+            with pytest.raises(tvm.error.InternalError, match="capacity of 253952 bytes"):
+                transform.MergeUBAllocations()(pto_before)

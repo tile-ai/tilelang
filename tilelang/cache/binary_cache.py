@@ -14,6 +14,7 @@ from hashlib import sha256
 from typing import Any, ClassVar
 
 from tilelang import __version__
+from tilelang.cache.permissions import legalize_staged_entry, makedirs_shared, shared_cache_dir_mode
 from tilelang.env import env
 
 
@@ -158,8 +159,12 @@ class BinaryCache:
         if not env.is_cache_enabled():
             return
 
+        write_root = env.get_cache_write_dir()
+        os.makedirs(write_root, exist_ok=True)
+        shared_dir_mode = shared_cache_dir_mode(write_root)
+
         cache_root = cls._get_write_cache_root()
-        os.makedirs(cache_root, exist_ok=True)
+        makedirs_shared(cache_root, shared_dir_mode)
         path = cls.get_write_path(key, compile_format)
         cache_path = os.path.dirname(path)
         # Published directories are immutable. Invalid entries require offline
@@ -168,7 +173,7 @@ class BinaryCache:
             return
 
         staging_root = cls._get_staging_root()
-        os.makedirs(staging_root, exist_ok=True)
+        makedirs_shared(staging_root, shared_dir_mode)
         staging_path = os.path.join(staging_root, f"{key}.{os.getpid()}.{uuid.uuid4().hex}")
         os.mkdir(staging_path)
         try:
@@ -183,6 +188,9 @@ class BinaryCache:
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
+            # Shared caches: give the staged entry group-readable permissions
+            # before it is published via rename.
+            legalize_staged_entry(staging_path, write_root=write_root)
             cls._fsync_dir(staging_path)
 
             try:

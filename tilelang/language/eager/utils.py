@@ -1,7 +1,9 @@
 from __future__ import annotations
 import ast
+import contextlib
 import inspect
 import os
+import uuid
 from types import CodeType
 from typing import Any, Literal
 from collections.abc import Callable, Sequence
@@ -12,13 +14,32 @@ import linecache
 
 
 def disk_compile(source, name):
+    from tilelang.cache.permissions import legalize_shared_file, makedirs_shared, shared_cache_dir_mode
+
     cache_dir = env.get_cache_write_dir()
+    os.makedirs(cache_dir, exist_ok=True)
+    shared_dir_mode = shared_cache_dir_mode(cache_dir)
     save_dir = os.path.join(cache_dir, "py-cache")
-    os.makedirs(save_dir, exist_ok=True)
+    makedirs_shared(save_dir, shared_dir_mode)
     hash_sfx = sha256(source.encode("utf-8")).hexdigest()[:8]
     path = os.path.join(save_dir, f"{name}.{hash_sfx}.py")
-    with open(path, "w") as f:
-        f.write(source)
+    if not os.path.exists(path):
+        temp_path = os.path.join(save_dir, f".{name}.{hash_sfx}.{os.getpid()}.{uuid.uuid4().hex}.tmp.py")
+        try:
+            with open(temp_path, "w") as f:
+                f.write(source)
+            if shared_dir_mode is not None:
+                legalize_shared_file(temp_path, write_root=cache_dir)
+            try:
+                os.link(temp_path, path)
+            except FileExistsError:
+                pass
+            except OSError:
+                if not os.path.exists(path):
+                    os.replace(temp_path, path)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
     linecache.cache[path] = (len(source), None, source.splitlines(), path)
     return compile(source, path, "exec")
 

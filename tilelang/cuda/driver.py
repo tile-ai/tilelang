@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import ctypes
 import sys
 
@@ -34,6 +35,7 @@ def get_device_name(device_id: int = 0) -> str | None:
     prop = get_cuda_device_properties(device_id)
     if prop:
         return prop.name
+    return None
 
 
 def get_shared_memory_per_block(device_id: int = 0, format: str = "bytes") -> int | None:
@@ -64,7 +66,7 @@ def _load_cudart():
     return ctypes.cdll.LoadLibrary("libcudart.so")
 
 
-def get_device_attribute(attr: int, device_id: int = 0) -> int:
+def get_device_attribute(attr: int, device_id: int = 0) -> int | None:
     try:
         libcudart = _load_cudart()
 
@@ -93,6 +95,8 @@ def get_max_dynamic_shared_size_bytes(device_id: int = 0, format: str = "bytes")
     """
     assert format in ["bytes", "kb", "mb"], "Invalid format. Must be one of: bytes, kb, mb"
     shared_mem = get_device_attribute(cudaDeviceAttrNames.cudaDevAttrMaxSharedMemoryPerMultiprocessor, device_id)
+    if shared_mem is None:
+        return None
     if format == "bytes":
         return shared_mem
     elif format == "kb":
@@ -103,7 +107,7 @@ def get_max_dynamic_shared_size_bytes(device_id: int = 0, format: str = "bytes")
         raise RuntimeError("Invalid format. Must be one of: bytes, kb, mb")
 
 
-def get_persisting_l2_cache_max_size(device_id: int = 0) -> int:
+def get_persisting_l2_cache_max_size(device_id: int = 0) -> int | None:
     prop = get_device_attribute(cudaDeviceAttrNames.cudaDevAttrMaxPersistingL2CacheSize, device_id)
     return prop
 
@@ -127,7 +131,7 @@ def get_num_sms(device_id: int = 0) -> int:
     return prop.multi_processor_count
 
 
-def get_registers_per_block(device_id: int = 0) -> int:
+def get_registers_per_block(device_id: int = 0) -> int | None:
     """
     Get the maximum number of 32-bit registers available per block.
     """
@@ -136,3 +140,16 @@ def get_registers_per_block(device_id: int = 0) -> int:
         device_id,
     )
     return prop
+
+
+__all__ = [
+    "cudaDeviceAttrNames",
+    "get_cuda_device_properties",
+    "get_device_name",
+    "get_shared_memory_per_block",
+    "get_device_attribute",
+    "get_max_dynamic_shared_size_bytes",
+    "get_persisting_l2_cache_max_size",
+    "get_num_sms",
+    "get_registers_per_block",
+]

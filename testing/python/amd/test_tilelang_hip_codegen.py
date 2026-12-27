@@ -394,6 +394,9 @@ def test_alloc_var_zero_init_correctness():
         (0.0, "float32"),
         (1.0, "float32"),
         (-0.5, "float32"),
+        # fp32(1/6) needs 9 significant digits to round-trip, fp64(1/6) 17.
+        (1.0 / 6.0, "float32"),
+        (1.0 / 6.0, "float64"),
     ],
 )
 def test_alloc_var_literal_init_is_reliable(init_val, dtype_str):
@@ -403,8 +406,8 @@ def test_alloc_var_literal_init_is_reliable(init_val, dtype_str):
     Old: int/float literals → block_attr (silently ignored) → uninit.
     New: always T.buffer_store → `vid = init_val;` in generated HIP C.
     """
-    tl_dtype = T.int32 if dtype_str == "int32" else T.float32
-    torch_dtype = torch.int32 if dtype_str == "int32" else torch.float32
+    tl_dtype = getattr(T, dtype_str)
+    torch_dtype = getattr(torch, dtype_str)
     N = 32
 
     @tilelang.jit

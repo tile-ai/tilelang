@@ -13,7 +13,6 @@ import pytest
 import tilelang as tl
 import tilelang.rocm.language as T
 import tilelang.testing
-from tilelang.testing import _check_is_gfx950 as _is_gfx950
 
 
 def _matmul_kernel(
@@ -147,31 +146,7 @@ def test_gfx950_cp_async_gs_16_in_codegen():
 
 
 # ---------------------------------------------------------------------------
-# Test 2: LDS capacity reported as 160 KB on gfx950
-# ---------------------------------------------------------------------------
-
-
-@tilelang.testing.requires_rocm
-def test_gfx950_smem_cap_160kb():
-    """CDNA arch helper must report 160 KB LDS for gfx950."""
-    from tilelang import tvm
-    from tilelang.carver.arch.cdna import CDNA, _GFX950_LDS_SIZE
-
-    target = tvm.target.Target("rocm")
-    arch = CDNA(target)
-
-    if _is_gfx950():
-        assert arch.smem_cap == _GFX950_LDS_SIZE, f"Expected smem_cap={_GFX950_LDS_SIZE} for gfx950, got {arch.smem_cap}"
-    else:
-        # On non-gfx950 devices the override must NOT kick in
-        from tilelang import tvm as _tvm
-
-        dev = _tvm.device("rocm", 0)
-        assert arch.smem_cap == dev.max_shared_memory_per_block
-
-
-# ---------------------------------------------------------------------------
-# Test 3: numerical correctness — pipelined copy.async GEMM (num_stages=2)
+# Test 2: numerical correctness — pipelined copy.async GEMM (num_stages=2)
 # ---------------------------------------------------------------------------
 
 

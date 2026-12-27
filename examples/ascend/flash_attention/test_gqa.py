@@ -3,6 +3,7 @@
 import torch
 import tilelang
 
+from core import max_relative_error
 from example_gqa import gqa, ref_program
 
 
@@ -23,8 +24,7 @@ def test_gqa():
     output = kernel(q, k, v)
     torch.npu.synchronize()
     expected = ref_program(q, k, v, S1=S1, G=G)
-    max_diff = (output.cpu().float() - expected.cpu().float()).abs().max().item()
-    rel_diff = max_diff / expected.cpu().float().abs().max().item()
+    rel_diff = max_relative_error(output.cpu().float(), expected.cpu().float())
     assert rel_diff < 0.05, f"rel_diff={rel_diff:.4f}"
 
 
