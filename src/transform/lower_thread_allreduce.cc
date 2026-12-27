@@ -112,72 +112,6 @@ public:
       return stmt;
     }
   }
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    auto node = Downcast<AllocBuffer>(StmtExprMutator::VisitStmt_(op));
-
-    if (auto it = alloc_remap_.find(node->buffer->data.get());
-        it != alloc_remap_.end()) {
-      Buffer buf = Downcast<Buffer>(it->second);
-      auto write_ptr = node.CopyOnWrite();
-      write_ptr->buffer = buf;
-
-      // Use volatile access to shared buffer.
-      // In the flat model, we emit an AttrStmt separately after this node
-      // rather than wrapping a body.
-    }
-    return std::move(node);
-  }
-
-  Optional<Buffer> GetRemappedBuffer(const Buffer &buf) {
-    if (auto it = buf_remap_.find(buf.get()); it != buf_remap_.end()) {
-      return it->second;
-    }
-
-    if (auto it = var_remap_.find(buf->data.get()); it != var_remap_.end()) {
-      Buffer new_buf = buf;
-      new_buf.CopyOnWrite()->data = it->second;
-      buf_remap_[buf.get()] = new_buf;
-      return new_buf;
-    }
-
-    return std::nullopt;
-  }
-
-  Stmt VisitStmt_(const DeclBufferNode *op) final {
-    auto node = Downcast<DeclBuffer>(StmtExprMutator::VisitStmt_(op));
-    if (auto buf = GetRemappedBuffer(node->buffer)) {
-      node.CopyOnWrite()->buffer = buf.value();
-    }
-    return std::move(node);
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    if (auto it = load_remap_.find(op->buffer->data.get());
-        it != load_remap_.end()) {
-      for (const auto &index : op->indices) {
-        ICHECK(is_zero(index))
-            << "The index of buffer " << op->buffer << " is " << index;
-      }
-      return it->second;
-    }
-
-    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-
-    if (auto opt = GetRemappedBuffer(load->buffer)) {
-      load.CopyOnWrite()->buffer = opt.value();
-    }
-    return std::move(load);
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-
-    if (auto opt = GetRemappedBuffer(store->buffer)) {
-      store.CopyOnWrite()->buffer = opt.value();
-    }
-    return std::move(store);
-  }
-
 private:
   // Thread entry
   struct ThreadEntry {
@@ -471,16 +405,12 @@ private:
         seq.push_back(SyncThread(shared_scope));
       }
 
-      // Write back allreduce results and update existing allocations.
+      // Write the allreduce result back into the destination buffer. The
+      // reduction temporaries are declared in this block, so reads elsewhere
+      // must go through the destination rather than a remapped temporary.
       for (size_t i = 0; i < size; ++i) {
-        ICHECK(!load_remap_.count(buffers[i]->data.get()));
-        Buffer buf = Downcast<BufferLoad>(reduce_results[i])->buffer;
         ICHECK_EQ(reduce_results[i]->dtype, types[i]);
-        load_remap_[buffers[i]->data.get()] = reduce_results[i];
-
-        alloc_remap_[buffers[i]->data.get()] = buf;
-        var_remap_[buffers[i]->data.get()] = buf->data;
-        buf_remap_[buffers[i].get()] = buf;
+        seq.push_back(BufferStore(buffers[i], reduce_results[i], {0}));
       }
     } else {
       std::vector<Buffer> shared_bufs(size);
@@ -509,16 +439,14 @@ private:
       seq.emplace_back(MakeBufAllreduce(
           combiner, types, shared_bufs, reduce_index, group_index,
           reduce_extent, group_extent, contiguous_reduce_extent));
+      // Write the allreduce result back into the destination buffer, keeping
+      // the store inside the current block (see the warp path above).
       for (size_t idx = 0; idx < size; ++idx) {
-        ICHECK(!load_remap_.count(buffers[idx]->data.get()));
         BufferLoad load(shared_bufs[idx],
                         {BufIndex(make_zero(reduce_index.dtype()), group_index,
                                   reduce_extent)});
         ICHECK_EQ(load->dtype, types[idx]);
-        load_remap_[buffers[idx]->data.get()] = load;
-        alloc_remap_[buffers[idx]->data.get()] = shared_bufs[idx];
-        var_remap_[buffers[idx]->data.get()] = shared_bufs[idx]->data;
-        buf_remap_[buffers[idx].get()] = shared_bufs[idx];
+        seq.emplace_back(BufferStore(buffers[idx], load, {0}));
       }
     }
 
@@ -925,14 +853,6 @@ private:
   // surrounding scope of thread extent.
   std::vector<const AttrStmtNode *> thread_extents_;
   std::vector<const CommReducerNode *> reduce_combiner_;
-  // The load remap
-  std::unordered_map<const VarNode *, PrimExpr> load_remap_;
-  // Allocate remap
-  std::unordered_map<const VarNode *, Buffer> alloc_remap_;
-  // BufferVar remap
-  std::unordered_map<const VarNode *, Var> var_remap_;
-  // Buffer remap
-  std::unordered_map<const BufferNode *, Buffer> buf_remap_;
   // Internal analyzer
   arith::Analyzer analyzer_;
 };
