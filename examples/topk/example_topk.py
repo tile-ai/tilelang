@@ -16,6 +16,11 @@ def get_configs():
 @tilelang.autotune(configs=get_configs())
 @tilelang.jit
 def tl_topk(logits, topk, blk_m, threads=128):
+    """Return the top-k logits and their indices for each row.
+
+    NaN logits are unsupported and can produce out-of-range indices.
+    Negative infinity (``-inf``) is supported, even for an entire row.
+    """
     M, N = T.const("M, N")
     dtype = T.float32
 
