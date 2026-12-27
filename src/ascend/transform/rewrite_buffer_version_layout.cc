@@ -36,6 +36,7 @@
 #include <utility>
 
 #include "arith/ir_mutator_with_analyzer.h"
+#include "ascend/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
 #include "tir/transforms/ir_utils.h"
@@ -312,22 +313,65 @@ private:
   }
 
   PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5U) {
-      Var data = Downcast<Var>(op->args[1]);
-      if (layouts_.count(data)) {
-        Array<PrimExpr> args = op->args;
-        int elem_bits = ElementBits(op->args[0].dtype());
-        PrimExpr old_offset = VisitExpr(op->args[2]);
-        PrimExpr extent = VisitExpr(op->args[3]);
-        PrimExpr new_offset = RewriteCompactOffset(data, old_offset, elem_bits);
-        ValidatePointerSpan(data, old_offset, extent, elem_bits);
-        args.Set(2, std::move(new_offset));
-        args.Set(3, std::move(extent));
-        args.Set(4, VisitExpr(op->args[4]));
-        return Call(op->dtype, op->op, std::move(args), op->span);
+    bool load = op->op.same_as(ascend_copy_gm_to_ubuf());
+    if (load || op->op.same_as(ascend_copy_ubuf_to_gm())) {
+      size_t ub = load ? 0 : 1;
+      auto *ptr = op->args[ub].as<CallNode>();
+      if (ptr && ptr->op.same_as(builtin::tvm_access_ptr()) &&
+          layouts_.count(Downcast<Var>(ptr->args[1])) &&
+          !analyzer_->CanProveEqual(op->args[3], 1)) {
+        return RewriteStridedDMA(op, ptr, ub);
       }
     }
+    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5U &&
+        layouts_.count(Downcast<Var>(op->args[1]))) {
+      return RewritePointer(op);
+    }
     return IRMutatorWithAnalyzer::VisitExpr_(op);
+  }
+
+  // Both MTE descriptors end in GM and UB strides in bytes. Their pointer
+  // extent counts payload elements, not the span of the strided rows.
+  PrimExpr RewriteStridedDMA(const CallNode *op, const CallNode *ptr,
+                             size_t ub) {
+    const auto &info = layouts_.at(Downcast<Var>(ptr->args[1]));
+    Array<PrimExpr> args = op->args;
+    for (size_t i = 0; i < args.size(); ++i) {
+      if (i != ub) {
+        args.Set(i, VisitExpr(op->args[i]));
+      }
+    }
+    PrimExpr stride = args.back();
+    DataType dtype = stride.dtype();
+    PrimExpr slot = CastIndex(info.compact_slot_bits, dtype);
+    PrimExpr step = stride * 8;
+    PrimExpr span = CastIndex(args[4], dtype) * 8;
+    if (analyzer_->CanProveEqual(indexmod(step, slot), 0)) {
+      // Every row has the same intra-slot offset. Validate one row and
+      // advance by the same number of physical slots.
+      PrimExpr pitch = CastIndex(info.aligned_slot_bits, dtype);
+      args.Set(args.size() - 1,
+               analyzer_->Simplify(indexdiv(step, slot) * indexdiv(pitch, 8)));
+    } else {
+      // An intra-slot stride is unchanged only while all rows fit in one slot.
+      span = span + (CastIndex(args[3], dtype) - 1) * step;
+    }
+    args.Set(ub, RewritePointer(ptr, span));
+    return Call(op->dtype, op->op, std::move(args), op->span);
+  }
+
+  PrimExpr RewritePointer(const CallNode *op, PrimExpr span_bits = {}) {
+    Var data = Downcast<Var>(op->args[1]);
+    Array<PrimExpr> args = op->args;
+    int elem_bits = ElementBits(op->args[0].dtype());
+    PrimExpr old_offset = VisitExpr(op->args[2]);
+    PrimExpr extent = VisitExpr(op->args[3]);
+    PrimExpr new_offset = RewriteCompactOffset(data, old_offset, elem_bits);
+    ValidatePointerSpan(data, old_offset, extent, elem_bits, span_bits);
+    args.Set(2, std::move(new_offset));
+    args.Set(3, std::move(extent));
+    args.Set(4, VisitExpr(op->args[4]));
+    return Call(op->dtype, op->op, std::move(args), op->span);
   }
 
   template <typename Node> Node RewriteBufferAccess(Node node) {
@@ -358,22 +402,6 @@ private:
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
     const StorageLayout &info = layout->second;
-    // Both layouts must have whole elements at every slot boundary. Otherwise
-    // padding can split an element or indexdiv can truncate its new address.
-    auto divisible = [&](const PrimExpr &bits) {
-      return analyzer_->CanProveEqual(
-          indexmod(bits, make_const(bits.dtype(), elem_bits)), 0);
-    };
-    if (!divisible(info.storage_base_bits) ||
-        !divisible(info.compact_slot_bits) ||
-        !divisible(info.aligned_slot_bits)) {
-      LOG(FATAL) << "Versioned buffer " << data->name_hint
-                 << " cannot represent its slot layout with " << elem_bits
-                 << "-bit elements: storage_base_bits="
-                 << info.storage_base_bits
-                 << ", compact_slot_bits=" << info.compact_slot_bits
-                 << ", aligned_slot_bits=" << info.aligned_slot_bits;
-    }
     DataType dtype = compact_offset.dtype();
     PrimExpr elem_bits_c = make_const(dtype, elem_bits);
     PrimExpr storage_base = CastIndex(info.storage_base_bits, dtype);
@@ -383,26 +411,49 @@ private:
     PrimExpr version = indexdiv(relative, compact_slot);
     PrimExpr inner = indexmod(relative, compact_slot);
     PrimExpr new_bits = storage_base + version * aligned_slot + inner;
+    // Whole-element slots are safe for any index. Otherwise prove that
+    // this element fits before the gap and its new address is representable.
+    auto divisible = [&](const PrimExpr &bits) {
+      return analyzer_->CanProveEqual(indexmod(bits, elem_bits_c), 0);
+    };
+    if (!divisible(storage_base) || !divisible(aligned_slot) ||
+        (!divisible(compact_slot) &&
+         !(analyzer_->CanProve(inner + elem_bits_c <= compact_slot) &&
+           divisible(new_bits)))) {
+      LOG(FATAL) << "Versioned buffer " << data->name_hint
+                 << " cannot represent offset " << compact_offset << " with "
+                 << elem_bits
+                 << "-bit elements: compact_slot_bits=" << compact_slot;
+    }
     return analyzer_->Simplify(indexdiv(new_bits, elem_bits_c));
   }
 
   void ValidatePointerSpan(const Var &data, PrimExpr compact_offset,
-                           PrimExpr extent, int elem_bits) {
+                           PrimExpr extent, int elem_bits,
+                           PrimExpr dma_span_bits) {
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
     DataType dtype = compact_offset.dtype();
     PrimExpr elem_bits_c = make_const(dtype, elem_bits);
     PrimExpr storage_base = CastIndex(layout->second.storage_base_bits, dtype);
     PrimExpr compact_slot = CastIndex(layout->second.compact_slot_bits, dtype);
-    if (extent.dtype() != dtype) {
-      extent = cast(dtype, extent);
-    }
+    PrimExpr span_bits = dma_span_bits.defined()
+                             ? CastIndex(dma_span_bits, dtype)
+                             : CastIndex(extent, dtype) * elem_bits_c;
     PrimExpr inner =
         indexmod(compact_offset * elem_bits_c - storage_base, compact_slot);
-    if (analyzer_->CanProve(inner + extent * elem_bits_c > compact_slot)) {
+    PrimExpr end = inner + span_bits;
+    if (analyzer_->CanProve(end > compact_slot)) {
       LOG(FATAL) << "tvm_access_ptr for versioned buffer " << data->name_hint
                  << " crosses a 32-byte-aligned version slot: offset="
-                 << compact_offset << ", extent=" << extent
+                 << compact_offset << ", span_bits=" << span_bits
+                 << ", compact_slot_bits=" << compact_slot;
+    }
+    // A single descriptor cannot skip padding at irregular row intervals.
+    // Do not silently retain a stride whose footprint is unknown.
+    if (dma_span_bits.defined() && !analyzer_->CanProve(end <= compact_slot)) {
+      LOG(FATAL) << "Cannot prove strided DMA stays within version slots for "
+                 << data->name_hint << ": end_bits=" << end
                  << ", compact_slot_bits=" << compact_slot;
     }
   }

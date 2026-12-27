@@ -121,5 +121,30 @@ def test_manual_reshaped_ring_dma_alignment(dtype, slot_extent):
     torch.testing.assert_close(actual[:, :slot_extent].cpu(), a[:, :slot_extent].cpu(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("multi_row_load", [True, False], ids=["gm-to-ub", "ub-to-gm"])
+def test_manual_ring_dma_row_stride(multi_row_load):
+    # Use single-slot transfers on the opposite side so two stale strides
+    # cannot cancel each other out in a round trip.
+    @T.prim_func
+    def main(A: T.Tensor((2, 32), "float16"), B: T.Tensor((2, 32), "float16")):
+        with T.Kernel(1):
+            raw = T.alloc_shared((20,), "float16")
+            ring = T.reshape(raw, (2, 10))
+            T.annotate_manual_multi_buffer(ring)
+            if multi_row_load:
+                T.copy(A[:, :5], ring[:, :5])
+                for k in T.serial(2):
+                    T.copy(ring[k, :5], B[k, :5])
+            else:
+                for k in T.serial(2):
+                    T.copy(A[k, :5], ring[k, :5])
+                T.copy(ring[:, :5], B[:, :5])
+
+    kernel = tilelang.compile(main, target="ascend", out_idx=-1)
+    a = torch.arange(64, dtype=torch.float16).reshape(2, 32).npu()
+    actual = kernel(a)
+    torch.testing.assert_close(actual[:, :5].cpu(), a[:, :5].cpu(), rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

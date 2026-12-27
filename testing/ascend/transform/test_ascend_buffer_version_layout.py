@@ -83,6 +83,11 @@ def test_version_pointer_spans_padding():
 
 
 def test_compatible_version_access():
+    # A 32-bit element can still fit entirely before the first padding gap.
+    after = _rewrite_uint32_storage(10, lambda raw, ring: tirx.Evaluate(raw[1]))
+    (load,) = nodes(after, tirx.BufferLoad)
+    assert int(load.indices[0]) == 1
+
     # The allocation dtype alone does not imply a uint32 access.
     after = _rewrite_uint32_storage(10, lambda raw, ring: tirx.Evaluate(ring[1, 2]))
     (load,) = nodes(after, tirx.BufferLoad)
@@ -154,6 +159,56 @@ def test_manual_version_view_survives_lowering(dtype, slot_extent, versions, cou
             offset = tirx.stmt_functor.substitute(pointer.args[2], {loop.loop_var: iteration})
             assert int(analyzer.simplify(offset)) == expected
         assert int(pointer.args[3]) == slot_extent
+
+
+@pytest.mark.parametrize("width,rows_per_slot,expected_stride", [(5, 1, 32), (8, 1, 32), (3, 2, 10)])
+def test_manual_ring_dma_row_stride(width, rows_per_slot, expected_stride):
+    @T.prim_func
+    def main(A: T.Tensor((2, 32), "float16"), B: T.Tensor((2, 32), "float16")):
+        with T.Kernel(1):
+            raw = T.alloc_shared((20,), "float16")
+            if rows_per_slot == 1:
+                ring = T.reshape(raw, (2, 10))
+                T.annotate_manual_multi_buffer(ring)
+                T.copy(A[:, :width], ring[:, :width])
+                T.copy(ring[:, :width], B[:, :width])
+            else:
+                ring = T.reshape(raw, (2, 2, 5))
+                T.annotate_manual_multi_buffer(ring)
+                T.copy(A[:, :width], ring[1, :, :width])
+                T.copy(ring[1, :, :width], B[:, :width])
+
+    snapshots = []
+
+    @tvm.instrument.pass_instrument
+    class Capture:
+        def run_after_pass(self, mod, info):
+            if info.name == "tl.RewriteAscendBufferVersionLayout":
+                snapshots.append(mod)
+
+    with tvm.transform.PassContext(instruments=[Capture()]):
+        tilelang.lower(main, target="ascend", enable_device_compile=False)
+
+    (after,) = snapshots
+    for name in ("tl.ascend_copy_gm_to_ubuf", "tl.ascend_copy_ubuf_to_gm"):
+        (dma,) = calls(after, name)
+        # Both descriptors end in GM stride, UB stride (bytes).
+        assert tuple(int(dma.args[i]) for i in (3, 4, -2, -1)) == (2, width * 2, 64, expected_stride)
+
+
+def test_manual_ring_rejects_irregular_dma_stride():
+    # Row starts at bytes 0, 10, 20 would become 0, 10, 32 after padding.
+    @T.prim_func
+    def main(A: T.Tensor((3, 32), "float16")):
+        with T.Kernel(1):
+            raw = T.alloc_shared((20,), "float16")
+            ring = T.reshape(raw, (2, 10))
+            rows = T.reshape(raw, (4, 5))
+            T.annotate_manual_multi_buffer(ring)
+            T.copy(A[:, :3], rows[:3, :3])
+
+    with pytest.raises(tvm.error.TVMError, match="crosses a 32-byte-aligned version slot"):
+        tilelang.lower(main, target="ascend", enable_device_compile=False)
 
 
 def test_manual_slot_bits_follow_projected_storage():
