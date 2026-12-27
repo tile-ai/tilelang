@@ -3,6 +3,8 @@
 import inspect
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -176,10 +178,15 @@ def test_cpu_windows_serial_fallback(monkeypatch, backend, expected):
     assert _c_flags(execution_backend=backend) == []
 
 
-def test_tvm_ffi_uses_cpu_toolchain_flags(monkeypatch):
+@pytest.mark.parametrize("host_kind,parallel", [("c", True), ("llvm", False)])
+def test_tvm_ffi_uses_cpu_toolchain_flags(monkeypatch, tmp_path, host_kind, parallel):
+    from tilelang.autotuner.param import AutotuneResult
+    from tilelang.cache.kernel_cache import KernelCache
     from tilelang.jit.adapter import tvm_ffi
+    from tilelang.jit.adapter.kernel_cache import TVMFFIKernelCache
 
     seen = {}
+    exports = []
 
     class Executable:
         def __init__(self, mod):
@@ -188,21 +195,39 @@ def test_tvm_ffi_uses_cpu_toolchain_flags(monkeypatch):
         def jit(self, **kwargs):
             seen.update(kwargs)
 
-    def flags(target, pass_configs, *, execution_backend):
-        assert target.same_as(adapter.target)
-        assert pass_configs == {"tl.cpu_parallel": True}
-        assert execution_backend == "tvm_ffi"
-        return ["-O3", "-fno-strict-aliasing", "-fopenmp"]
+        def export_library(self, path, **kwargs):
+            exports.append(kwargs)
+            Path(path).write_bytes(b"fake-so")
 
+    _use_compiler(monkeypatch, _FakeCompiler())
     adapter = tvm_ffi.TVMFFIKernelAdapter.__new__(tvm_ffi.TVMFFIKernelAdapter)
     adapter.rt_mod = object()
     adapter.target = tvm.target.Target("c")
-    adapter.pass_configs = {"tl.cpu_parallel": True}
+    adapter.pass_configs = {"tl.cpu_parallel": parallel}
     monkeypatch.setattr(tvm_ffi.runtime, "Executable", Executable)
-    monkeypatch.setattr(tvm_ffi, "COMPILE_ARGS", {"options": ["-existing"]})
-    monkeypatch.setattr(toolchain, "get_compile_flags", flags)
-    adapter._make_executable()
-    assert seen["options"] == ["-existing", "-O3", "-fno-strict-aliasing", "-fopenmp"]
+    source_args = {"options": ["-existing"]}
+    monkeypatch.setattr(tvm_ffi, "COMPILE_ARGS", source_args)
+    monkeypatch.setattr(KernelCache, "_get_source_compile_args", staticmethod(lambda: source_args))
+    monkeypatch.setattr(KernelCache, "_get_export_link_args", staticmethod(lambda: {}))
+    adapter.executable = adapter._make_executable()
+    flags = LINUX_GCC_FLAGS + (["-fopenmp"] if parallel else [])
+    assert seen["options"] == ["-existing", *flags]
+
+    kernel = SimpleNamespace(
+        execution_backend="tvm_ffi",
+        adapter=adapter,
+        target=adapter.target,
+        pass_configs=adapter.pass_configs,
+        artifact=SimpleNamespace(target_host=tvm.target.Target(host_kind)),
+        kernel_source="",
+        params=[],
+    )
+    monkeypatch.setattr(adapter, "get_host_source", lambda: "")
+    TVMFFIKernelCache()._save_so_cubin_to_disk(kernel, str(tmp_path))
+    AutotuneResult()._save_kernel_to_disk(tmp_path / "autotune", kernel)
+    expected = {"options": ["-existing", *flags] if host_kind == "c" else flags}
+    assert exports == [expected, expected]
+    assert source_args == {"options": ["-existing"]}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows uses the serial fallback tested separately")
