@@ -10,6 +10,7 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
+#include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -31,6 +32,28 @@ namespace {
 bool IsGlobalBufferVar(const Var &var) {
   std::string scope = GetPtrStorageScope(var);
   return scope == "global";
+}
+
+// Same logic as GetBufferStorageDType in src/ascend/op/copy.cc.
+DataType BufferStorageDType(const Buffer &buf) {
+  const auto *ptr_type = buf->data->type_annotation.as<PointerTypeNode>();
+  if (!ptr_type)
+    return buf->dtype;
+  const auto *prim_type = ptr_type->element_type.as<PrimTypeNode>();
+  return prim_type ? prim_type->dtype : buf->dtype;
+}
+
+inline bool IsPackedFp4Pair(const DataType &dtype) {
+  return dtype.is_float4_e2m1fn() && dtype.lanes() == 2;
+}
+
+// Scalars, plus the packed fp4 pair of a byte-backed fp4 T.view (fp4 typed
+// over non-fp4 storage) that RewriteFp4ToFp4x2 retypes its accesses to: the
+// pair is one byte on the wire, so the bypass intrinsic handles it like a
+// scalar byte.
+bool IsBypassableAccess(const Buffer &buffer, const DataType &dtype) {
+  return dtype.is_scalar() || (IsPackedFp4Pair(dtype) &&
+                               !BufferStorageDType(buffer).is_float4_e2m1fn());
 }
 
 /*!
@@ -123,7 +146,7 @@ private:
   }
 
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    if (op->indices.size() == 1 && op->dtype.is_scalar() &&
+    if (op->indices.size() == 1 && IsBypassableAccess(op->buffer, op->dtype) &&
         ShouldBypass(op->buffer)) {
       ICHECK(!op->predicate.defined())
           << "ScalarDcacheBypass: predicated buffer load not implemented";
@@ -135,20 +158,26 @@ private:
   }
 
   Stmt VisitStmt_(const BufferStoreNode *op) final {
-    if (op->indices.size() == 1 && op->buffer->dtype.is_scalar() &&
+    if (op->indices.size() == 1 &&
+        IsBypassableAccess(op->buffer, op->buffer->dtype) &&
         ShouldBypass(op->buffer)) {
       ICHECK(!op->predicate.defined())
           << "ScalarDcacheBypass: predicated buffer store not implemented";
-      ICHECK(op->value.dtype().is_scalar())
+      // A whole vector of packed fp4 pairs is not a scalar store: it keeps
+      // the plain store below.
+      bool whole_vector = op->value.dtype().lanes() > op->buffer->dtype.lanes();
+      ICHECK(!whole_vector || IsPackedFp4Pair(op->buffer->dtype))
           << "ScalarDcacheBypass: vector-valued buffer store not implemented";
-      // Replace with:
-      //   Evaluate(ascend_write_gm_bypass_dcache(address_of(BufferLoad),
-      //                                           value))
-      auto addr =
-          MakeAddressOf(BufferLoad(op->buffer, op->indices, op->predicate));
-      auto call = Call(DataType::Void(), ascend_write_gm_bypass_dcache(),
-                       {addr, VisitExpr(op->value)});
-      return Evaluate(call);
+      if (!whole_vector) {
+        // Replace with:
+        //   Evaluate(ascend_write_gm_bypass_dcache(address_of(BufferLoad),
+        //                                           value))
+        auto addr =
+            MakeAddressOf(BufferLoad(op->buffer, op->indices, op->predicate));
+        auto call = Call(DataType::Void(), ascend_write_gm_bypass_dcache(),
+                         {addr, VisitExpr(op->value)});
+        return Evaluate(call);
+      }
     }
     return StmtExprMutator::VisitStmt_(op);
   }

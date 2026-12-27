@@ -10,9 +10,11 @@
  * (bits=4 x lanes=2 = 8 bits = one byte holding two codes) and halve every fp4
  * element count / offset / index, so `buf[i]` addresses byte i as intended.
  *
- * Only data vars that are *genuinely* allocated / typed as fp4 are rewritten;
+ * Only data vars that are *genuinely* allocated / typed as fp4 are re-indexed;
  * fp4 `T.view`s layered over non-fp4 (e.g. int8) storage keep their existing
- * byte-based addressing and are left untouched.
+ * byte-based addressing. When the pass runs, such a view access that carries
+ * a packed pair (a value loaded from fp4 storage) takes the pair element type
+ * to match; one that carries a scalar fp4 value stays scalar.
  */
 
 #include "support/check.h"
@@ -44,12 +46,39 @@ inline bool IsFp4Scalar(const DataType &dt) {
   return dt.is_float4_e2m1fn() && dt.lanes() == 1;
 }
 
+// The dtype of the storage a buffer's data Var actually points at. T.view may
+// declare an fp4-typed buffer over non-fp4 (e.g. int8) storage without
+// changing the data Var; only the storage dtype says whether the var was
+// genuinely allocated as fp4 (same logic as GetBufferStorageDType in
+// src/ascend/op/copy.cc).
+static DataType BufferStorageDType(const Buffer &buf) {
+  const auto *ptr_type = buf->data->type_annotation.as<PointerTypeNode>();
+  if (!ptr_type)
+    return buf->dtype;
+  const auto *prim_type = ptr_type->element_type.as<PrimTypeNode>();
+  return prim_type ? prim_type->dtype : buf->dtype;
+}
+
+// Whether the storage a buffer's data Var points at is fp4, packed or not.
+inline bool HasFp4Storage(const Buffer &buf) {
+  return BufferStorageDType(buf).is_float4_e2m1fn();
+}
+
+// A buffer is genuine fp4 storage only when both its dtype and the storage
+// its data Var points at are fp4. A byte-backed fp4 T.view fails the second
+// test: its indices are already byte offsets, so halving them would address
+// the wrong byte (or trip the even-index check).
+inline bool IsGenuineFp4Buffer(const Buffer &buf) {
+  return IsFp4Scalar(buf->dtype) && HasFp4Storage(buf);
+}
+
 // The 1-byte packed-pair form: same type_code, bits=4, lanes=2.
 inline DataType Fp4x2() { return DataType::Float4E2M1FN(2); }
 
 // Collect the data Vars of buffers that are genuinely allocated / typed as fp4
-// scalar: AllocBuffer/DeclBuffer with fp4 dtype and PrimFunc params whose
-// pointer element type is fp4. These are the only vars whose accesses we halve.
+// scalar: AllocBuffer/DeclBuffer backed by fp4 storage and PrimFunc params
+// whose pointer element type is fp4. These are the only vars whose accesses we
+// halve.
 class Fp4StorageCollector : public StmtExprVisitor {
 public:
   std::unordered_set<const VarNode *> fp4_vars;
@@ -77,7 +106,7 @@ private:
     StmtExprVisitor::VisitStmt_(op);
   }
   void VisitStmt_(const DeclBufferNode *op) final {
-    if (IsFp4Scalar(op->buffer->dtype))
+    if (IsGenuineFp4Buffer(op->buffer))
       fp4_vars.insert(op->buffer->data.get());
     StmtExprVisitor::VisitStmt_(op);
   }
@@ -106,8 +135,9 @@ private:
 
   // Retype an fp4-scalar buffer to fp4x2, halving the innermost dim, strides,
   // and elem_offset so the buffer now counts in packed-pair (byte) units.
+  // Only for data vars genuinely allocated / typed as fp4.
   Buffer RemapBuffer(const Buffer &buffer) {
-    if (!IsFp4Scalar(buffer->dtype))
+    if (!IsGenuineFp4Buffer(buffer))
       return buffer;
     Buffer buf = buffer;
     auto *w = buf.CopyOnWrite();
@@ -128,6 +158,14 @@ private:
     }
     if (w->elem_offset.defined() && !is_zero(w->elem_offset))
       w->elem_offset = HalveEven(w->elem_offset, "fp4 buffer elem_offset");
+    return buf;
+  }
+
+  // A byte-backed fp4 T.view indexes its wider storage in bytes, so only its
+  // element type becomes the packed pair: the index stays a byte offset.
+  Buffer RetypeViewBuffer(const Buffer &buffer) {
+    Buffer buf = buffer;
+    buf.CopyOnWrite()->dtype = Fp4x2();
     return buf;
   }
 
@@ -154,8 +192,16 @@ private:
           << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
              "FlattenBuffer";
       auto *w = node.CopyOnWrite();
-      w->buffer = RemapBuffer(node->buffer);
-      w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      if (HasFp4Storage(node->buffer)) {
+        w->buffer = RemapBuffer(node->buffer);
+        w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      } else {
+        w->buffer = RetypeViewBuffer(node->buffer);
+      }
+      // Keep the value type in sync with the packed-pair buffer: expressions
+      // combining the load with other fp4 values are type-checked, and so is
+      // a BufferStore(buffer, value).
+      w->dtype = node->dtype.with_lanes(node->dtype.lanes() * 2);
     }
     return std::move(node);
   }
@@ -167,8 +213,18 @@ private:
           << "RewriteFp4ToFp4x2 expects flat (1-D) fp4 buffers; run after "
              "FlattenBuffer";
       auto *w = node.CopyOnWrite();
-      w->buffer = RemapBuffer(node->buffer);
-      w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      if (HasFp4Storage(node->buffer)) {
+        w->buffer = RemapBuffer(node->buffer);
+        w->indices = {HalveEven(node->indices[0], "fp4 index")};
+      } else if (node->value->dtype.is_float4_e2m1fn() &&
+                 node->value->dtype.lanes() ==
+                     2 * node->indices[0]->dtype.lanes()) {
+        // The value holds one packed pair per index lane, for example a load
+        // from fp4 storage, so the access takes the pair element type.
+        w->buffer = RetypeViewBuffer(node->buffer);
+      }
+      // Otherwise each index lane stores one scalar fp4 value (a cast, say):
+      // the access stays scalar with its byte index.
     }
     return std::move(node);
   }
