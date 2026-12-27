@@ -55,7 +55,13 @@ def _opt_level() -> str:
     return level
 
 
-def _compiler() -> str:
+def _compiler(execution_backend: str) -> str:
+    if execution_backend == "tvm_ffi":
+        # TVM's create_shared resolves its own compiler for JIT and disk export.
+        from tvm.contrib.cc import get_cc
+
+        return get_cc() or ""
+
     from tilelang.contrib.cc import get_cplus_compiler
 
     return get_cplus_compiler() or ""
@@ -75,20 +81,20 @@ def get_compile_flags(target: Target, pass_configs: Mapping[str, object] | None,
             return []
         # Keep the historical Cython optimization level on Windows.
         return (["-O2"] if execution_backend == "cython" else []) + get_openmp_compile_flags()
-    return _resolve_flags(parallel)[0]
+    return _resolve_flags(execution_backend, parallel)[0]
 
 
-def toolchain_stamp(_execution_backend: str, pass_configs: Mapping[str, object] | None, target: Target) -> dict[str, str] | None:
+def toolchain_stamp(execution_backend: str, pass_configs: Mapping[str, object] | None, target: Target) -> dict[str, str] | None:
     """Identity of the C++ toolchain behind ``target``, for kernel cache keys."""
     if target.kind.name != "c" or sys.platform == "win32":
         return None
-    flags, version = _resolve_flags(_cpu_parallel(pass_configs))
+    flags, version = _resolve_flags(execution_backend, _cpu_parallel(pass_configs))
     return {"cxx": version, "flags": shlex.join(flags)}
 
 
-def _resolve_flags(parallel: bool) -> tuple[list[str], str]:
+def _resolve_flags(execution_backend: str, parallel: bool) -> tuple[list[str], str]:
     """Resolve the compiler options and cache identity together."""
-    compiler = _compiler()
+    compiler = _compiler(execution_backend)
     family, version = _compiler_info(compiler)
     # T.view can access the same storage through pointers of different types.
     flags = [f"-O{_opt_level()}", "-fno-strict-aliasing"]

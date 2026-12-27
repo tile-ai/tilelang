@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -40,7 +41,7 @@ def _isolated_probes(monkeypatch):
 
 
 def _use_compiler(monkeypatch, fake, *, host="linux"):
-    monkeypatch.setattr(toolchain, "_compiler", lambda: FAKE_COMPILER)
+    monkeypatch.setattr(toolchain, "_compiler", lambda backend: FAKE_COMPILER)
     monkeypatch.setattr(toolchain, "_probe", fake)
     monkeypatch.setattr(toolchain.sys, "platform", host)
 
@@ -86,7 +87,7 @@ def test_cpu_openmp_runtime_flags():
 
 
 def test_cpu_missing_compiler_still_yields_buildable_flags(monkeypatch):
-    monkeypatch.setattr(toolchain, "_compiler", lambda: "")
+    monkeypatch.setattr(toolchain, "_compiler", lambda backend: "")
     monkeypatch.setattr(toolchain.sys, "platform", "linux")
     assert _c_flags() == ["-O3", "-fno-strict-aliasing"]
     assert toolchain.toolchain_stamp("cython", None, tvm.target.Target("c")) == {
@@ -107,6 +108,22 @@ def test_cpu_opt_level_rejects_unknown_levels(monkeypatch):
     monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "fast")
     with pytest.raises(ValueError, match="TILELANG_CPU_OPT_LEVEL"):
         _c_flags()
+
+
+def test_cpu_toolchain_uses_execution_backend_compiler(monkeypatch):
+    from tilelang.contrib import cc as tilelang_cc
+    from tvm.contrib import cc as tvm_cc
+
+    monkeypatch.setattr(toolchain.sys, "platform", "linux")
+    monkeypatch.setattr(tilelang_cc, "get_cplus_compiler", lambda: "cxx")
+    monkeypatch.setattr(tvm_cc, "get_cc", lambda: "gcc")
+    versions = {"cxx": "other compiler", "gcc": GCC}
+    monkeypatch.setattr(toolchain, "_probe", lambda compiler, args: versions[compiler])
+    target = tvm.target.Target("c")
+    assert toolchain.toolchain_stamp("cython", {}, target)["cxx"] == versions["cxx"]
+    assert toolchain.toolchain_stamp("tvm_ffi", {}, target)["cxx"] == GCC
+    assert "-fno-semantic-interposition" not in _c_flags(execution_backend="cython")
+    assert "-fno-semantic-interposition" in _c_flags(execution_backend="tvm_ffi")
 
 
 def test_cpu_toolchain_stamp_covers_only_c_targets(monkeypatch):
@@ -173,6 +190,7 @@ def test_full_kernel_cache_ignores_cpu_toolchain_for_llvm(monkeypatch, tmp_path)
 @pytest.mark.parametrize("backend,expected", [("cython", ["-O2"]), ("tvm_ffi", [])])
 def test_cpu_windows_serial_fallback(monkeypatch, backend, expected):
     _use_compiler(monkeypatch, _FakeCompiler(), host="win32")
+    monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "0")
     with pytest.warns(UserWarning, match="compiling serially"):
         assert _c_flags({"tl.cpu_parallel": True}, execution_backend=backend) == expected
     assert _c_flags(execution_backend=backend) == []
@@ -307,3 +325,31 @@ def test_autotuner_cache_tracks_cpu_toolchain(monkeypatch):
     assert first is not None and key() == first
     monkeypatch.setenv("TILELANG_CPU_OPT_LEVEL", "0")
     assert first != key()
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_autotuner_cache_tracks_candidate_openmp_runtime(monkeypatch, parallel):
+    from tilelang.autotuner import AutoTuner
+
+    def kernel(n=4):
+        return n
+
+    configs = [{"n": n, "pass_configs": {"tl.cpu_parallel": parallel}} for n in (4, 8)]
+    if parallel:
+        # The first candidate inherits the serial default. Only later candidates need libomp.
+        configs.insert(0, {"n": 2})
+    tuner = AutoTuner(kernel, configs=configs).set_compile_args(
+        target="c", execution_backend="cython", pass_configs={"tl.cpu_parallel": not parallel}
+    )
+    _use_compiler(monkeypatch, _FakeCompiler(), host="darwin")
+
+    def key(prefix):
+        find_libomp = Mock(return_value=toolchain._LibompLocation("prefix", prefix))
+        monkeypatch.setattr(toolchain, "_find_libomp", find_libomp)
+        result = tuner.generate_cache_key(inspect.signature(kernel).parameters, {})
+        assert find_libomp.call_count == (1 if parallel else 0)
+        return result
+
+    first = key("/omp-a")
+    assert first is not None and first == key("/omp-a")
+    assert (first != key("/omp-b")) == parallel
