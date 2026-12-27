@@ -37,6 +37,7 @@
 
 #include "arith/ir_mutator_with_analyzer.h"
 #include "ascend/op/builtin.h"
+#include "ascend/op/nd2nz.h"
 #include "ascend/op/ub_version_layout.h"
 #include "op/builtin.h"
 #include "support/check.h"
@@ -344,7 +345,61 @@ private:
         layouts_.count(Downcast<Var>(op->args[1]))) {
       return RewritePointer(op);
     }
+    if (!layouts_.empty()) {
+      CheckStridedUBOperands(op);
+    }
     return IRMutatorWithAnalyzer::VisitExpr_(op);
+  }
+
+  // These intrinsics retain their compact strides. In addition to the
+  // declared pointer extent, check the last byte touched across row gaps.
+  void CheckStridedUBOperands(const CallNode *op) {
+    auto check = [&](size_t index, auto span_bits) {
+      const auto *ptr = op->args[index].as<CallNode>();
+      if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()))
+        return;
+      Var data = Downcast<Var>(ptr->args[1]);
+      if (!layouts_.count(data))
+        return;
+      int bits = ElementBits(ptr->args[0].dtype());
+      ValidatePointerSpan(data, ptr->args[2], ptr->args[3], bits,
+                          span_bits(bits));
+    };
+    const auto &a = op->args;
+    // Bit spans can exceed int32 even for encodable DMA block counts.
+    auto wide = [&](size_t i) { return CastIndex(a[i], DataType::Int(64)); };
+    if (op->op.same_as(ascend_copy_ubuf_to_cbuf())) {
+      // Burst lengths and source gaps are in 32-byte blocks.
+      check(1, [&](int) {
+        return (wide(3) * wide(4) + (wide(3) - 1) * wide(5)) * 256;
+      });
+    } else if (op->op.same_as(ascend_nd2nz_post_copy())) {
+      check(1, [&](int) {
+        auto g = ParseNd2NzGeometry(op, false);
+        return make_const(DataType::Int(64), g.SpanBytes(g.src_pitch) * 8);
+      });
+    } else if (op->op.same_as(ascend_nd2nz_scatter())) {
+      check(0, [&](int) {
+        auto g = ParseNd2NzGeometry(op, true);
+        return make_const(DataType::Int(64), g.rows * g.cols * g.src_bytes * 8);
+      });
+      check(1, [&](int) {
+        auto g = ParseNd2NzGeometry(op, true);
+        return make_const(DataType::Int(64), g.SpanBytes(g.dst_pitch) * 8);
+      });
+    } else if (op->op.same_as(ascend_copy_matrix_cc_to_ub())) {
+      check(0, [&](int bits) {
+        // L0C dual destinations split M (1) or N (2) between subcores.
+        PrimExpr rows = is_one(a[7]) ? indexdiv(wide(4), 2) : wide(4);
+        PrimExpr cols =
+            analyzer_->CanProveEqual(a[7], 2) ? indexdiv(wide(3), 2) : wide(3);
+        if (is_zero(a[14])) {
+          // NZ destination stride advances between 16-column panels.
+          return ((indexdiv(cols, 16) - 1) * wide(5) + rows * 16) * bits;
+        }
+        return ((rows - 1) * wide(5) + cols) * bits;
+      });
+    }
   }
 
   PrimExpr RewritePointer(const CallNode *op, PrimExpr span_bits = {}) {
@@ -403,15 +458,15 @@ private:
     auto divisible = [&](const PrimExpr &bits) {
       return analyzer_->CanProveEqual(indexmod(bits, elem_bits_c), 0);
     };
-    if (!divisible(storage_base) || !divisible(aligned_slot) ||
-        (!divisible(compact_slot) &&
-         !(analyzer_->CanProve(inner + elem_bits_c <= compact_slot) &&
-           divisible(new_bits)))) {
-      LOG(FATAL) << "Versioned buffer " << data->name_hint
-                 << " cannot represent offset " << compact_offset << " with "
-                 << elem_bits
-                 << "-bit elements: compact_slot_bits=" << compact_slot;
-    }
+    TVM_FFI_CHECK(
+        divisible(storage_base) && divisible(aligned_slot) &&
+            (divisible(compact_slot) ||
+             (analyzer_->CanProve(inner + elem_bits_c <= compact_slot) &&
+              divisible(new_bits))),
+        ValueError)
+        << "Versioned buffer " << data->name_hint << " cannot represent offset "
+        << compact_offset << " with " << elem_bits
+        << "-bit elements: compact_slot_bits=" << compact_slot;
     return analyzer_->Simplify(indexdiv(new_bits, elem_bits_c));
   }
 
@@ -424,25 +479,23 @@ private:
     PrimExpr elem_bits_c = make_const(dtype, elem_bits);
     PrimExpr storage_base = CastIndex(layout->second.storage_base_bits, dtype);
     PrimExpr compact_slot = CastIndex(layout->second.compact_slot_bits, dtype);
+    DataType wide = DataType::Int(64);
     PrimExpr span_bits = dma_span_bits.defined()
-                             ? CastIndex(dma_span_bits, dtype)
-                             : CastIndex(extent, dtype) * elem_bits_c;
+                             ? CastIndex(dma_span_bits, wide)
+                             : CastIndex(extent, wide) * elem_bits;
     PrimExpr inner =
         indexmod(compact_offset * elem_bits_c - storage_base, compact_slot);
-    PrimExpr end = inner + span_bits;
-    if (analyzer_->CanProve(end > compact_slot)) {
-      LOG(FATAL) << "tvm_access_ptr for versioned buffer " << data->name_hint
-                 << " crosses a 32-byte-aligned version slot: offset="
-                 << compact_offset << ", span_bits=" << span_bits
-                 << ", compact_slot_bits=" << compact_slot;
-    }
-    // A single descriptor cannot skip padding at irregular row intervals.
-    // Do not silently retain a stride whose footprint is unknown.
-    if (dma_span_bits.defined() && !analyzer_->CanProve(end <= compact_slot)) {
-      LOG(FATAL) << "Cannot prove strided DMA stays within version slots for "
-                 << data->name_hint << ": end_bits=" << end
-                 << ", compact_slot_bits=" << compact_slot;
-    }
+    PrimExpr end = CastIndex(analyzer_->Simplify(inner), wide) + span_bits;
+    // A contiguous pointer cannot skip padding. This applies to raw UB->L1
+    // and VF accesses too, even when their runtime length is block-aligned.
+    TVM_FFI_CHECK(analyzer_->CanProve(end <= CastIndex(compact_slot, wide),
+                                      arith::ProofStrength::kSymbolicBound),
+                  ValueError)
+        << "tvm_access_ptr for versioned buffer " << data->name_hint
+        << " crosses a 32-byte-aligned version slot or cannot be proven to "
+           "fit: offset="
+        << compact_offset << ", span_bits=" << span_bits
+        << ", compact_slot_bits=" << compact_slot;
   }
 
   static bool IsCompact(const Buffer &buffer, arith::Analyzer *analyzer) {

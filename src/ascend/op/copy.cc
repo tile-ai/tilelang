@@ -513,9 +513,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                                    0)) {
         end = end + (cast(dtype, plan.n_rows) - 1) * step;
       }
-      ICHECK(analyzer->CanProve(end <= layout.aligned_slot_bits) &&
-             (analyzer->CanProveEqual(plan.n_rows, 1) ||
-              analyzer->CanProve(padded <= step)))
+      TVM_FFI_CHECK(analyzer->CanProve(end <= layout.aligned_slot_bits) &&
+                        (analyzer->CanProveEqual(plan.n_rows, 1) ||
+                         analyzer->CanProve(padded <= step)),
+                    ValueError)
           << "GM-to-UB right padding would overlap a row or exceed a physical "
              "version slot";
     }

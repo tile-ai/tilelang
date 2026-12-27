@@ -91,13 +91,13 @@ def _rewrite_uint32_storage(slot_bytes, access):
     ids=["misaligned-load", "split-store", "misaligned-pointer"],
 )
 def test_incompatible_version_access(access):
-    with pytest.raises(tvm.error.TVMError, match="cannot represent.*32-bit"):
+    with pytest.raises(ValueError, match="cannot represent.*32-bit"):
         _rewrite_uint32_storage(10, access)
 
 
 def test_version_pointer_spans_padding():
     # The start is representable, but the second uint32 belongs to the next slot.
-    with pytest.raises(tvm.error.TVMError, match="crosses a 32-byte-aligned version slot"):
+    with pytest.raises(ValueError, match="crosses a 32-byte-aligned version slot"):
         _rewrite_uint32_storage(20, lambda raw, ring: tirx.Evaluate(raw.access_ptr("r", offset=4, extent=2)))
 
 
@@ -204,7 +204,7 @@ def test_manual_ring_rejects_irregular_dma_stride():
             T.annotate_manual_multi_buffer(ring)
             T.copy(A[:, :3], rows[:3, :3])
 
-    with pytest.raises(tvm.error.TVMError, match="crosses a 32-byte-aligned version slot"):
+    with pytest.raises(ValueError, match="crosses a 32-byte-aligned version slot"):
         tilelang.lower(main, target="ascend", enable_device_compile=False)
 
 
@@ -290,7 +290,7 @@ def test_reject_unproven_flat_dma_span(load):
             else:
                 T.copy(raw[:n], A[:n])
 
-    with pytest.raises(tvm.error.TVMError, match="cannot be proven to fit"):
+    with pytest.raises(ValueError, match="cannot be proven to fit"):
         tilelang.lower(main, target="ascend", enable_device_compile=False)
 
 
@@ -363,7 +363,7 @@ def test_reject_right_padding_overflow():
             T.annotate_manual_multi_buffer(ring)
             T.copy(A[:, :5], ring[:, 2:7], pad_value=0.0)
 
-    with pytest.raises(tvm.error.TVMError, match="right padding would overlap"):
+    with pytest.raises(ValueError, match="right padding would overlap"):
         tilelang.lower(main, target="ascend", enable_device_compile=False)
 
 
@@ -389,6 +389,121 @@ def test_dynamic_intra_slot_width():
                 return int(analyzer.simplify(tirx.stmt_functor.substitute(expr, {n: width})))
 
             assert _dma_addresses(dma, ub_index, evaluate) == [(i * 20 + j, i * 32 + j) for i in range(2) for j in range(width * 2)]
+
+
+@pytest.mark.parametrize("case", ["dynamic", "static", "bounded", "second-slot", "aligned", "count-only"])
+def test_raw_ub_to_l1_slot_span(case):
+    # 48 logical bytes per slot, 64 physical. A 64-byte burst is an integral
+    # number of blocks but would read 16 bytes of padding.
+    slot = 32 if case == "aligned" else 24
+
+    @T.prim_func
+    def main(A: T.Tensor((2, slot), "float16"), n: T.int32):
+        with T.Kernel(1):
+            raw = T.alloc_shared((2 * slot,), "float16")
+            ring = T.reshape(raw, (2, slot))
+            l1 = T.alloc_l1((2 * slot,), "float16")
+            if case == "count-only":
+                T.annotate_manual_multi_buffer({raw: 2})
+            else:
+                T.annotate_manual_multi_buffer(ring)
+            T.copy(A[:, :], ring[:, :])
+            if case == "static":
+                T.copy(raw[:32], l1[:32])
+            elif case == "bounded":
+                T.copy(raw[: T.min(n, 1) * 16], l1[: T.min(n, 1) * 16])
+            elif case == "second-slot":
+                T.copy(ring[1, :16], l1[:16])
+            else:
+                T.copy(raw[: n * 16], l1[: n * 16])
+
+    if case in ("dynamic", "static"):
+        with pytest.raises(ValueError, match="version slot"):
+            _layout_snapshots(main)
+        return
+    _, after = _layout_snapshots(main)
+    (dma,) = calls(after, "tl.ascend_copy_ubuf_to_cbuf")
+    assert int(dma.args[1].args[2]) == (32 if case == "second-slot" else 0)
+    assert int(dma.args[4]) == 1
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+def test_dynamic_access_ptr_span(bounded):
+    raw = tirx.decl_buffer((2, 24), "float16", name="raw", scope="shared.dyn")
+    n = tirx.Var("n", "int32")
+    extent = tirx.min(n, 16) if bounded else n
+    pointer = raw.access_ptr("r", offset=32, extent=extent)
+    body = tirx.SeqStmt([tirx.AllocBuffer(raw), tirx.Evaluate(pointer)])
+    body = tirx.AttrStmt({raw.data: 2}, "tl.buffer_version", 1, body)
+    mod = tvm.IRModule({"main": tirx.PrimFunc([n], body)})
+    if not bounded:
+        with pytest.raises(ValueError, match="version slot"):
+            transform.RewriteAscendBufferVersionLayout()(mod)
+        return
+    (ptr,) = calls(transform.RewriteAscendBufferVersionLayout()(mod), "tirx.tvm_access_ptr")
+    assert int(ptr.args[2]) == 40
+
+
+@pytest.mark.parametrize("pitch", [16, 18])
+def test_nd2nz_post_copy_slot_span(pitch):
+    # Two 16-block bursts fit in 1040 bytes only without the 2-block gap.
+    @T.prim_func
+    def main(A: T.Tensor((2, 520), "float16")):
+        with T.Kernel(1):
+            raw = T.alloc_shared((1040,), "float16")
+            ring = T.reshape(raw, (2, 520))
+            l1 = T.alloc_l1((1024,), "float16")
+            T.annotate_manual_multi_buffer(ring)
+            T.copy(A[:, :], ring[:, :])
+            T.ascend_nd2nz_post_copy(l1[0], raw[0], 16, 32, src_pitch=pitch, dst_pitch=16, dtype="float16")
+
+    if pitch == 18:
+        with pytest.raises(ValueError, match="version slot"):
+            _layout_snapshots(main)
+        return
+    _, after = _layout_snapshots(main)
+    assert len(calls(after, "tl.ascend_nd2nz_post_copy")) == 1
+
+
+@pytest.mark.parametrize("op", ["raw", "scatter-src", "scatter-dst", "l0c-nd", "l0c-nz", "dual-m", "dual-n"])
+@pytest.mark.parametrize("fits", [True, False], ids=["inside", "crossing"])
+def test_strided_version_operand_span(op, fits):
+    # Deliberately declare just the payload. The final row/panel may touch
+    # the next slot even when the sum of payload lengths fits.
+    slot = 552 if fits else 520  # FP16 elements, both padded to a multiple of 16
+    raw = tirx.decl_buffer((2, slot), "float16", name="raw", scope="shared.dyn")
+    scope = "shared.l1" if op == "raw" else "shared.dyn" if op.startswith("scatter") else "shared.l0c"
+    other = tirx.decl_buffer((2048,), "float16", name="other", scope=scope)
+    src = raw.access_ptr("r", offset=0, extent=512)
+    dst = raw.access_ptr("w", offset=0, extent=512)
+    peer = other.access_ptr("rw")
+    if op == "raw":
+        name = "ascend_copy_ubuf_to_cbuf"
+        args = [peer, src, 0, 2, 16, 2, 0]  # (16 + 2 + 16) blocks
+    elif op.startswith("scatter"):
+        name = "ascend_nd2nz_scatter"
+        if op == "scatter-src":
+            # The source is contiguous. Start 32 elements into the slot.
+            args = [raw.access_ptr("r", offset=32, extent=1), peer, 16, 32, 16, "half", "half"]
+        else:
+            args = [peer, dst, 16, 32, 18, "half", "half"]
+    else:
+        name = "ascend_copy_matrix_cc_to_ub"
+        dual = {"dual-m": 1, "dual-n": 2}.get(op, 0)
+        nz = op == "l0c-nz"
+        cols, rows = (64 if dual == 2 else 32), (32 if dual == 1 else 16)
+        args = [dst, peer, 0, cols, rows, 288 if nz else 34, 32, dual] + [0] * 18
+        args[14] = int(not nz)
+    call = tirx.call_intrin("void", tvm.ir.Op.get("tl." + name), *args)
+    body = tirx.SeqStmt([tirx.AllocBuffer(raw), tirx.AllocBuffer(other), tirx.Evaluate(call)])
+    body = tirx.AttrStmt({raw.data: 2}, "tl.buffer_version", 1, body)
+    mod = tvm.IRModule({"main": tirx.PrimFunc([], body)})
+    if fits:
+        after = transform.RewriteAscendBufferVersionLayout()(mod)
+        assert len(calls(after, "tl." + name)) == 1
+    else:
+        with pytest.raises(ValueError, match="version slot"):
+            transform.RewriteAscendBufferVersionLayout()(mod)
 
 
 def test_manual_slot_bits_follow_projected_storage():

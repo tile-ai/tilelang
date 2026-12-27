@@ -221,7 +221,8 @@ inline StridedLayout PlanVersionedUBRegion(const StridedLayout &region,
     PrimExpr step = index(mode.stride) * bits;
     if (analyzer->CanProveEqual(indexmod(step, slot), 0)) {
       PrimExpr physical = indexdiv(step, slot) * pitch;
-      ICHECK(analyzer->CanProveEqual(indexmod(physical, bits), 0))
+      TVM_FFI_CHECK(analyzer->CanProveEqual(indexmod(physical, bits), 0),
+                    ValueError)
           << "UB version stride cannot be expressed in DMA elements";
       mode.stride = analyzer->Simplify(indexdiv(physical, bits));
     } else {
@@ -233,13 +234,14 @@ inline StridedLayout PlanVersionedUBRegion(const StridedLayout &region,
   }
   // A contiguous run of complete slots, including dynamic row counts.
   auto dense = region.Coalesce(analyzer);
-  ICHECK(dense.modes.size() == 1 &&
-         analyzer->CanProveEqual(dense.modes[0].stride, 1) &&
-         analyzer->CanProveEqual(inner, 0) &&
-         analyzer->CanProveEqual(
-             indexmod(index(dense.modes[0].size) * bits, slot), 0) &&
-         analyzer->CanProveEqual(indexmod(slot, bits), 0) &&
-         analyzer->CanProveEqual(indexmod(pitch, bits), 0))
+  TVM_FFI_CHECK(dense.modes.size() == 1 &&
+                    analyzer->CanProveEqual(dense.modes[0].stride, 1) &&
+                    analyzer->CanProveEqual(inner, 0) &&
+                    analyzer->CanProveEqual(
+                        indexmod(index(dense.modes[0].size) * bits, slot), 0) &&
+                    analyzer->CanProveEqual(indexmod(slot, bits), 0) &&
+                    analyzer->CanProveEqual(indexmod(pitch, bits), 0),
+                ValueError)
       << "DMA crosses a 32-byte-aligned version slot or cannot be proven "
          "to fit: inner_bits="
       << inner << ", span_bits=" << span << ", compact_slot_bits=" << slot;
