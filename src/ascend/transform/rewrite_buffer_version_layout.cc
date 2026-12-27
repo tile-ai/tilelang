@@ -187,6 +187,13 @@ public:
           << "Versioned buffer " << owner->name
           << " must use an integer index dtype";
       int elem_bits = ElementBits(owner->dtype);
+      // An explicit zero preserves the manual layout even when the owner's
+      // leading dimension happens to match the version count.
+      auto manual_bits = version_collector.manual_slot_bits_.Get(data);
+      if (manual_bits &&
+          layout_analyzer.CanProveEqual(manual_bits.value(), 0)) {
+        continue;
+      }
       PrimExpr compact_slot_bits;
       if (VersionedStorageAllocationCollector::CarriesVersions(owner,
                                                                num_versions)) {
@@ -194,13 +201,9 @@ public:
         compact_slot_bits = ShapeBits(owner, 1, index_dtype);
       } else {
         // The frontend preserves the pitch of a bare-buffer view before
-        // LowerTileOp/LowerAccessPtr erase its shape. A zero pitch explicitly
-        // denotes manual layout, where the count alone must not imply padding.
-        if (auto bits = version_collector.manual_slot_bits_.Get(data)) {
-          compact_slot_bits = bits.value();
-          if (layout_analyzer.CanProveEqual(compact_slot_bits, 0)) {
-            continue;
-          }
+        // LowerTileOp/LowerAccessPtr erase its shape.
+        if (manual_bits) {
+          compact_slot_bits = manual_bits.value();
         } else {
           // Earlier/hand-written TIR may still explicitly declare the view.
           for (const Buffer &alias : allocation->second.declared_carriers) {

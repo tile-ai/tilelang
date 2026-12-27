@@ -94,24 +94,29 @@ def test_compatible_version_access():
 
 
 @pytest.mark.parametrize(
-    "dtype,slot_extent,versions,count_only,expected_pitch",
+    "dtype,slot_extent,versions,count_only,expected_pitch,shaped_owner",
     [
-        ("float16", 10, 2, False, 16),
-        ("uint8", 20, 2, False, 32),
-        ("float16", 16, 2, False, 16),
-        ("float16", 10, 2, True, 10),
-        ("float16", 10, 1, False, 10),
+        ("float16", 10, 2, False, 16, False),
+        ("uint8", 20, 2, False, 32, False),
+        ("float16", 16, 2, False, 16, False),
+        ("float16", 10, 2, True, 10, False),
+        ("float16", 10, 2, True, 10, True),
+        ("float16", 10, 2, False, 16, True),
+        ("float16", 10, 1, False, 10, False),
     ],
 )
-def test_manual_version_view_survives_lowering(dtype, slot_extent, versions, count_only, expected_pitch):
+def test_manual_version_view_survives_lowering(dtype, slot_extent, versions, count_only, expected_pitch, shaped_owner):
     elements = slot_extent * tvm.DataType(dtype).bits // 16
+    raw_shape = (versions, elements) if shaped_owner else (versions * elements,)
     row_extent = 32 if dtype == "uint8" else 16
 
     @T.prim_func
     def main(A: T.Tensor((4, row_extent), dtype), B: T.Tensor((4, row_extent), dtype)):
         with T.Kernel(1):
-            raw = T.alloc_shared((versions * elements,), "float16")
-            if dtype == "float16":
+            raw = T.alloc_shared(raw_shape, "float16")
+            if shaped_owner:
+                ring = raw
+            elif dtype == "float16":
                 ring = T.reshape(raw, (versions, slot_extent))
             else:
                 ring = T.view(raw, (versions, slot_extent), dtype=dtype)
@@ -138,7 +143,8 @@ def test_manual_version_view_survives_lowering(dtype, slot_extent, versions, cou
     assert all(node.attr_key != "tl.manual_multi_buffer_slot_bits" for node in nodes(after, tirx.AttrStmt))
     (allocation,) = nodes(after, tirx.AllocBuffer)
     (loop,) = nodes(after, tirx.For)
-    assert tuple(map(int, allocation.buffer.shape)) == (versions * expected_pitch * tvm.DataType(dtype).bits // 16,)
+    expected_shape = raw_shape if count_only else (versions * expected_pitch * tvm.DataType(dtype).bits // 16,)
+    assert tuple(map(int, allocation.buffer.shape)) == expected_shape
     pointers = [ptr for ptr in calls(after, "tirx.tvm_access_ptr") if ptr.args[1].same_as(allocation.buffer.data)]
     assert len(pointers) == 2
     analyzer = tvm.arith.Analyzer()
