@@ -453,6 +453,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   PrimExpr call;
   if (dma_path == DMAPath::kGMToUB || dma_path == DMAPath::kUBToGM) {
+    if (op.ub_version_layout) {
+      auto &ub = dma_path == DMAPath::kGMToUB ? dst_region : src_region;
+      ub = PlanVersionedUBRegion(ub, *op.ub_version_layout, analyzer);
+    }
     MTECopy2D plan = PlanMTECopy(src_region, dst_region, analyzer);
 
     PrimExpr plan_row_bytes =
@@ -493,6 +497,28 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       right_pad_elems = ((aligned_bytes - rb_plan) * 8) / elem_bits;
     }
     bool do_pad = right_pad_elems > 0;
+    if (do_pad && op.ub_version_layout) {
+      // The payload can fit while rightPadding writes past the physical
+      // slot, particularly for an alias starting partway through a row.
+      const auto &layout = *op.ub_version_layout;
+      DataType dtype = layout.compact_slot_bits.dtype();
+      PrimExpr start = cast(dtype, dst_region.offset) * elem_bits;
+      PrimExpr inner =
+          indexmod(start - layout.storage_base_bits, layout.compact_slot_bits);
+      PrimExpr padded =
+          make_const(dtype, rb_plan * 8 + right_pad_elems * elem_bits);
+      PrimExpr step = cast(dtype, plan_dst_stride_bytes) * 8;
+      PrimExpr end = inner + padded;
+      if (!analyzer->CanProveEqual(indexmod(step, layout.aligned_slot_bits),
+                                   0)) {
+        end = end + (cast(dtype, plan.n_rows) - 1) * step;
+      }
+      ICHECK(analyzer->CanProve(end <= layout.aligned_slot_bits) &&
+             (analyzer->CanProveEqual(plan.n_rows, 1) ||
+              analyzer->CanProve(padded <= step)))
+          << "GM-to-UB right padding would overlap a row or exceed a physical "
+             "version slot";
+    }
 
     // Collapse into a single contiguous burst only when the region is truly
     // contiguous on both sides: one row, or each side's inter-row stride equals

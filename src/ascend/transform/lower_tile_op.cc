@@ -19,6 +19,7 @@
 
 #include "ascend/layout/ascend_layouts.h"
 #include "ascend/op/copy.h"
+#include "ascend/op/oob_padding.h"
 #include "ascend/op/utils.h"
 #include "cuda/op/builtin.h"
 #include "layout/layout.h"
@@ -212,6 +213,7 @@ public:
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
+    substituter.ub_layouts_ = CollectUBVersionLayouts(f->body);
     substituter.mx_sf_bindings_ = CollectL0SFBindings(f->body);
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
@@ -1200,6 +1202,21 @@ private:
       tile_op = std::move(bound_copy);
     }
 
+    if (const auto *copy = tile_op.as<CopyNode>();
+        copy && !ub_layouts_.empty()) {
+      auto path = GetDMAPath(copy->src, copy->dst);
+      if (path == DMAPath::kGMToUB || path == DMAPath::kUBToGM) {
+        const Buffer &ub = path == DMAPath::kGMToUB ? copy->dst : copy->src;
+        if (auto it = ub_layouts_.find(ub->data); it != ub_layouts_.end()) {
+          AscendCopy planned = tile_op.as<AscendCopyNode>()
+                                   ? Downcast<AscendCopy>(tile_op)
+                                   : AscendCopy(*copy);
+          planned.CopyOnWrite()->ub_version_layout = it->second;
+          tile_op = std::move(planned);
+        }
+      }
+    }
+
     Range thread_bounds = GetActiveThreadBounds();
 
     // Convert bind_var_to_expr_ to Map<Var, PrimExpr> for LowerArgs
@@ -1608,6 +1625,7 @@ private:
       bind_var_to_expr_;
   // Mapping from data Var of a Buffer to Buffer, for lookup
   std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> buffer_map_;
+  UBVersionLayouts ub_layouts_;
   Map<Var, Var> var_remap_;
   bool has_tma_{false};
   // Flag to indicate we are inside a TMA context (tma_load, tma_load_im2col,

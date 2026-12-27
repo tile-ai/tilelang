@@ -122,28 +122,56 @@ def test_manual_reshaped_ring_dma_alignment(dtype, slot_extent):
 
 
 @pytest.mark.parametrize("multi_row_load", [True, False], ids=["gm-to-ub", "ub-to-gm"])
-def test_manual_ring_dma_row_stride(multi_row_load):
+@pytest.mark.parametrize("gm_width,width", [(32, 5), (10, 10)], ids=["partial", "whole"])
+def test_manual_ring_dma_row_stride(multi_row_load, gm_width, width):
     # Use single-slot transfers on the opposite side so two stale strides
     # cannot cancel each other out in a round trip.
     @T.prim_func
-    def main(A: T.Tensor((2, 32), "float16"), B: T.Tensor((2, 32), "float16")):
+    def main(A: T.Tensor((2, gm_width), "float16"), B: T.Tensor((2, gm_width), "float16")):
         with T.Kernel(1):
             raw = T.alloc_shared((20,), "float16")
             ring = T.reshape(raw, (2, 10))
             T.annotate_manual_multi_buffer(ring)
             if multi_row_load:
-                T.copy(A[:, :5], ring[:, :5])
+                T.copy(A[:, :width], ring[:, :width])
                 for k in T.serial(2):
-                    T.copy(ring[k, :5], B[k, :5])
+                    T.copy(ring[k, :width], B[k, :width])
             else:
                 for k in T.serial(2):
-                    T.copy(A[k, :5], ring[k, :5])
-                T.copy(ring[:, :5], B[:, :5])
+                    T.copy(A[k, :width], ring[k, :width])
+                T.copy(ring[:, :width], B[:, :width])
 
     kernel = tilelang.compile(main, target="ascend", out_idx=-1)
-    a = torch.arange(64, dtype=torch.float16).reshape(2, 32).npu()
+    a = torch.arange(2 * gm_width, dtype=torch.float16).reshape(2, gm_width).npu()
     actual = kernel(a)
-    torch.testing.assert_close(actual[:, :5].cpu(), a[:, :5].cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(actual[:, :width].cpu(), a[:, :width].cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("load", [True, False], ids=["gm-to-ub", "ub-to-gm"])
+def test_dynamic_ring_dma(load):
+    @T.prim_func
+    def main(A: T.Tensor((3, 10), "float16"), B: T.Tensor((3, 10), "float16"), n: T.int32):
+        with T.Kernel(1):
+            raw = T.alloc_shared((30,), "float16")
+            ring = T.reshape(raw, (3, 10))
+            T.annotate_manual_multi_buffer(ring)
+            if load:
+                T.copy(A[:n, :], ring[:n, :], pad_value=0.0)
+                for k in T.serial(n):
+                    T.copy(ring[k, :], B[k, :])
+            else:
+                for k in T.serial(3):
+                    T.copy(A[k, :], ring[k, :])
+                T.copy(ring[:n, :], B[:n, :])
+
+    kernel = tilelang.compile(main, target="ascend")
+    a = torch.arange(30, dtype=torch.float16).reshape(3, 10).npu()
+    for n in (0, 1, 2, 3):
+        b = torch.full_like(a, -1)
+        kernel(a, b, n)
+        expected = torch.full_like(a, -1)
+        expected[:n] = a[:n]
+        torch.testing.assert_close(b.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

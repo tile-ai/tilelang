@@ -37,6 +37,7 @@
 
 #include "arith/ir_mutator_with_analyzer.h"
 #include "ascend/op/builtin.h"
+#include "ascend/op/ub_version_layout.h"
 #include "op/builtin.h"
 #include "support/check.h"
 #include "tir/transforms/ir_utils.h"
@@ -104,6 +105,16 @@ public:
   explicit VersionedStorageAllocationCollector(BufferVersionMap versions)
       : versions_(std::move(versions)) {}
 
+  // Before LowerOpaqueBlock, owners may still live on the enclosing block.
+  void VisitStmt_(const SBlockNode *op) final {
+    for (const Buffer &buffer : op->alloc_buffers) {
+      if (versions_.count(buffer->data)) {
+        allocations_[buffer->data].allocation = buffer;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
   void VisitStmt_(const AllocBufferNode *op) final {
     const Buffer &buffer = op->buffer;
     if (versions_.count(buffer->data)) {
@@ -136,39 +147,22 @@ private:
   BufferVersionMap versions_;
 };
 
-// Physical layout of one versioned storage, kept in *bit* units so aliases
-// with a different element dtype (e.g. a uint16 allocation viewed as uint8)
-// can be rewritten against the same shared storage. Per-access quantities are
-// converted back to the accessing buffer's element count in
-// RewriteCompactOffset.
-struct StorageLayout {
-  PrimExpr storage_base_bits;
-  PrimExpr compact_slot_bits;
-  PrimExpr aligned_slot_bits;
-  PrimExpr physical_extent_bits;
-};
-
-using StorageLayoutTable =
-    std::unordered_map<Var, StorageLayout, ObjectPtrHash, ObjectPtrEqual>;
-
 // Rewrite to a physical one-dimensional view before the generic FlattenBuffer
 // pass. Merely changing a leading-axis stride would handle [versions, ...],
 // but not manually versioned flat buffers or aliases that hide that axis.
 class BufferVersionLayoutRewriter : public arith::IRMutatorWithAnalyzer {
 public:
-  static PrimFunc Rewrite(PrimFunc func) {
-    BufferVersionCollector version_collector;
-    version_collector(func->body);
-    if (version_collector.versions_.empty() &&
-        version_collector.manual_slot_bits_.empty()) {
-      return func;
+  static UBVersionLayouts
+  Collect(const Stmt &body, const BufferVersionCollector &version_collector) {
+    if (version_collector.versions_.empty()) {
+      return {};
     }
     VersionedStorageAllocationCollector allocation_collector(
         version_collector.versions_);
-    allocation_collector(func->body);
+    allocation_collector(body);
 
     arith::Analyzer layout_analyzer;
-    StorageLayoutTable layouts;
+    UBVersionLayouts layouts;
     for (const auto &[data, num_versions] : version_collector.versions_) {
       // This pass only realigns Unified Buffer versions; L1/L0 versioned
       // storages keep their own layout. Skip before looking up the allocation
@@ -259,12 +253,22 @@ public:
       PrimExpr storage_base_bits = layout_analyzer.Simplify(
           storage_base * make_const(index_dtype, elem_bits));
 
-      layouts.emplace(data,
-                      StorageLayout{storage_base_bits,
-                                    layout_analyzer.Simplify(compact_slot_bits),
-                                    aligned_slot_bits, physical_extent_bits});
+      layouts.emplace(
+          data, UBVersionLayout{storage_base_bits,
+                                layout_analyzer.Simplify(compact_slot_bits),
+                                aligned_slot_bits, physical_extent_bits});
     }
 
+    return layouts;
+  }
+
+  static PrimFunc Rewrite(PrimFunc func) {
+    BufferVersionCollector versions;
+    versions(func->body);
+    if (versions.versions_.empty() && versions.manual_slot_bits_.empty()) {
+      return func;
+    }
+    auto layouts = Collect(func->body, versions);
     arith::Analyzer analyzer;
     BufferVersionLayoutRewriter rewriter(&analyzer, std::move(layouts));
     PrimFuncNode *writer = func.CopyOnWrite();
@@ -279,7 +283,7 @@ private:
   using IRMutatorWithAnalyzer::VisitStmt_;
 
   BufferVersionLayoutRewriter(arith::Analyzer *analyzer,
-                              StorageLayoutTable layouts)
+                              UBVersionLayouts layouts)
       : IRMutatorWithAnalyzer(analyzer), layouts_(std::move(layouts)) {}
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
@@ -318,9 +322,22 @@ private:
       size_t ub = load ? 0 : 1;
       auto *ptr = op->args[ub].as<CallNode>();
       if (ptr && ptr->op.same_as(builtin::tvm_access_ptr()) &&
-          layouts_.count(Downcast<Var>(ptr->args[1])) &&
-          !analyzer_->CanProveEqual(op->args[3], 1)) {
-        return RewriteStridedDMA(op, ptr, ub);
+          layouts_.count(Downcast<Var>(ptr->args[1]))) {
+        // The planner has already applied the physical UB stride. Only
+        // relocate the base pointer; its extent counts payload, not gaps.
+        const auto &info = layouts_.at(Downcast<Var>(ptr->args[1]));
+        PrimExpr step = op->args.back() * 8;
+        PrimExpr pitch = CastIndex(info.aligned_slot_bits, step.dtype());
+        PrimExpr span = CastIndex(op->args[4], step.dtype()) * 8;
+        if (!analyzer_->CanProveEqual(indexmod(step, pitch), 0)) {
+          span = span + (CastIndex(op->args[3], step.dtype()) - 1) * step;
+        }
+        Array<PrimExpr> args = op->args;
+        for (size_t i = 0; i < args.size(); ++i) {
+          args.Set(i, i == ub ? RewritePointer(ptr, span)
+                              : VisitExpr(op->args[i]));
+        }
+        return Call(op->dtype, op->op, std::move(args), op->span);
       }
     }
     if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5U &&
@@ -328,36 +345,6 @@ private:
       return RewritePointer(op);
     }
     return IRMutatorWithAnalyzer::VisitExpr_(op);
-  }
-
-  // Both MTE descriptors end in GM and UB strides in bytes. Their pointer
-  // extent counts payload elements, not the span of the strided rows.
-  PrimExpr RewriteStridedDMA(const CallNode *op, const CallNode *ptr,
-                             size_t ub) {
-    const auto &info = layouts_.at(Downcast<Var>(ptr->args[1]));
-    Array<PrimExpr> args = op->args;
-    for (size_t i = 0; i < args.size(); ++i) {
-      if (i != ub) {
-        args.Set(i, VisitExpr(op->args[i]));
-      }
-    }
-    PrimExpr stride = args.back();
-    DataType dtype = stride.dtype();
-    PrimExpr slot = CastIndex(info.compact_slot_bits, dtype);
-    PrimExpr step = stride * 8;
-    PrimExpr span = CastIndex(args[4], dtype) * 8;
-    if (analyzer_->CanProveEqual(indexmod(step, slot), 0)) {
-      // Every row has the same intra-slot offset. Validate one row and
-      // advance by the same number of physical slots.
-      PrimExpr pitch = CastIndex(info.aligned_slot_bits, dtype);
-      args.Set(args.size() - 1,
-               analyzer_->Simplify(indexdiv(step, slot) * indexdiv(pitch, 8)));
-    } else {
-      // An intra-slot stride is unchanged only while all rows fit in one slot.
-      span = span + (CastIndex(args[3], dtype) - 1) * step;
-    }
-    args.Set(ub, RewritePointer(ptr, span));
-    return Call(op->dtype, op->op, std::move(args), op->span);
   }
 
   PrimExpr RewritePointer(const CallNode *op, PrimExpr span_bits = {}) {
@@ -401,7 +388,7 @@ private:
                                 int elem_bits) {
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
-    const StorageLayout &info = layout->second;
+    const UBVersionLayout &info = layout->second;
     DataType dtype = compact_offset.dtype();
     PrimExpr elem_bits_c = make_const(dtype, elem_bits);
     PrimExpr storage_base = CastIndex(info.storage_base_bits, dtype);
@@ -508,7 +495,7 @@ private:
     Buffer original = buffer;
     auto layout = layouts_.find(buffer->data);
     if (layout != layouts_.end()) {
-      const StorageLayout &info = layout->second;
+      const UBVersionLayout &info = layout->second;
       // The physical extent is dtype-agnostic (kept in bits); express it in
       // this alias's own element count so a dtype-changing view resolves
       // against the same shared storage.
@@ -525,7 +512,7 @@ private:
     return buffer;
   }
 
-  StorageLayoutTable layouts_;
+  UBVersionLayouts layouts_;
   std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>
       buffer_remap_;
 };
@@ -535,6 +522,12 @@ PrimFunc RewriteBufferVersionLayout(PrimFunc func) {
 }
 
 } // namespace
+
+UBVersionLayouts CollectUBVersionLayouts(const Stmt &body) {
+  BufferVersionCollector versions;
+  versions(body);
+  return BufferVersionLayoutRewriter::Collect(body, versions);
+}
 
 namespace transform {
 
