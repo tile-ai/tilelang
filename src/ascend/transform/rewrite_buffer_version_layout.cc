@@ -348,12 +348,29 @@ private:
 
   // Remap a compact element offset (in `elem_bits`-wide elements of the
   // accessing buffer) so that version `v` starts at its 32-byte-aligned slot.
-  // The stored layout is in bits, so aliases of any dtype resolve consistently.
+  // Check the accessed dtype, since the allocation may only back narrower
+  // views.
   PrimExpr RewriteCompactOffset(const Var &data, PrimExpr compact_offset,
                                 int elem_bits) {
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
     const StorageLayout &info = layout->second;
+    // Both layouts must have whole elements at every slot boundary. Otherwise
+    // padding can split an element or indexdiv can truncate its new address.
+    auto divisible = [&](const PrimExpr &bits) {
+      return analyzer_->CanProveEqual(
+          indexmod(bits, make_const(bits.dtype(), elem_bits)), 0);
+    };
+    if (!divisible(info.storage_base_bits) ||
+        !divisible(info.compact_slot_bits) ||
+        !divisible(info.aligned_slot_bits)) {
+      LOG(FATAL) << "Versioned buffer " << data->name_hint
+                 << " cannot represent its slot layout with " << elem_bits
+                 << "-bit elements: storage_base_bits="
+                 << info.storage_base_bits
+                 << ", compact_slot_bits=" << info.compact_slot_bits
+                 << ", aligned_slot_bits=" << info.aligned_slot_bits;
+    }
     DataType dtype = compact_offset.dtype();
     PrimExpr elem_bits_c = make_const(dtype, elem_bits);
     PrimExpr storage_base = CastIndex(info.storage_base_bits, dtype);

@@ -54,6 +54,45 @@ def test_declared_version_carrier(dtype, slot_extent, count_only, partial_first)
     assert int(pointer.args[3]) == slot_extent
 
 
+def _rewrite_uint32_storage(slot_bytes, access):
+    raw = tirx.decl_buffer((2 * slot_bytes // 4,), "uint32", name="raw", scope="shared.dyn")
+    ring = tirx.decl_buffer((2, slot_bytes), "uint8", name="ring", data=raw.data)
+    body = tirx.SeqStmt([tirx.AllocBuffer(raw), tirx.DeclBuffer(ring), access(raw, ring)])
+    body = tirx.AttrStmt({raw.data: 2}, "tl.buffer_version", 1, body)
+    return transform.RewriteAscendBufferVersionLayout()(tvm.IRModule({"main": tirx.PrimFunc([], body)}))
+
+
+@pytest.mark.parametrize(
+    "access",
+    [
+        lambda raw, ring: tirx.Evaluate(raw[3]),  # Byte 12 would move to byte 34.
+        lambda raw, ring: tirx.BufferStore(raw, tirx.const(1, "uint32"), [2]),  # Bytes [8, 12) straddle the padding.
+        lambda raw, ring: tirx.Evaluate(raw.access_ptr("r", offset=3, extent=1)),
+    ],
+    ids=["misaligned-load", "split-store", "misaligned-pointer"],
+)
+def test_incompatible_version_access(access):
+    with pytest.raises(tvm.error.TVMError, match="cannot represent.*32-bit"):
+        _rewrite_uint32_storage(10, access)
+
+
+def test_version_pointer_spans_padding():
+    # The start is representable, but the second uint32 belongs to the next slot.
+    with pytest.raises(tvm.error.TVMError, match="crosses a 32-byte-aligned version slot"):
+        _rewrite_uint32_storage(20, lambda raw, ring: tirx.Evaluate(raw.access_ptr("r", offset=4, extent=2)))
+
+
+def test_compatible_version_access():
+    # The allocation dtype alone does not imply a uint32 access.
+    after = _rewrite_uint32_storage(10, lambda raw, ring: tirx.Evaluate(ring[1, 2]))
+    (load,) = nodes(after, tirx.BufferLoad)
+    assert int(load.indices[0]) == 34
+
+    after = _rewrite_uint32_storage(20, lambda raw, ring: tirx.Evaluate(raw[5]))
+    (load,) = nodes(after, tirx.BufferLoad)
+    assert int(load.indices[0]) == 8
+
+
 @pytest.mark.parametrize(
     "dtype,slot_extent,versions,count_only,expected_pitch",
     [
