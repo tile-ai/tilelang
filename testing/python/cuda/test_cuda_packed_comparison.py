@@ -70,13 +70,7 @@ def _kernel(dtype, lanes, op, broadcast):
     return kernel
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
-@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
-@pytest.mark.parametrize("lanes", [2, 4])
-@pytest.mark.parametrize("op", OPS)
-@pytest.mark.parametrize("broadcast", [False, True])
-def test_packed_comparison_special_values(dtype, lanes, op, broadcast):
+def _check_comparison_special_values(dtype, lanes, op, broadcast):
     torch_dtype = getattr(torch, dtype)
     tiny = torch.finfo(torch_dtype).tiny
     specials = torch.tensor([float("nan"), float("inf"), -float("inf"), 0.0, -0.0, tiny / 4, -tiny / 4, 1, -1, 2, -2], dtype=torch_dtype)
@@ -91,6 +85,22 @@ def test_packed_comparison_special_values(dtype, lanes, op, broadcast):
     torch.testing.assert_close(result[0], expected.int(), rtol=0, atol=0)
     torch.testing.assert_close(result[1], torch.where(expected, 17, -9).int(), rtol=0, atol=0)
     torch.testing.assert_close(result[2], (~expected).int(), rtol=0, atol=0)
+    return kernel
+
+
+@tilelang.testing.requires_cuda
+def test_scalar_fp16_ne_special_values():
+    _check_comparison_special_values("float16", 1, "ne", False)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("lanes", [2, 4])
+@pytest.mark.parametrize("op", OPS)
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_packed_comparison_special_values(dtype, lanes, op, broadcast):
+    kernel = _check_comparison_special_values(dtype, lanes, op, broadcast)
     # Simplification may canonicalize a > b into b < a (and >= into <=).
     assert re.search(r"__h(?:eq|neu|lt|le|gt|ge)2_mask", kernel.get_kernel_source())
 

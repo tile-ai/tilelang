@@ -5870,6 +5870,17 @@ void CodeGenTileLangCUDA::VisitExpr_(const SelectNode *op, std::ostream &os) {
   os << r_var;
 }
 
+void CodeGenTileLangCUDA::VisitExpr_(const NENode *op, std::ostream &os) {
+  if (op->a.dtype() == DataType::Float(16)) {
+    // CUTLASS uses ordered __hne for half_t inequality. Match the packed
+    // __hneu2_mask path when either operand is NaN.
+    os << "__hneu(tl::cast<__half>(" << PrintExpr(op->a)
+       << "), tl::cast<__half>(" << PrintExpr(op->b) << "))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
 void CodeGenTileLangCUDA::VisitExpr_(const NotNode *op, std::ostream &os) {
   if (!op->dtype.is_fixed_length_vector()) {
     CodeGenC::VisitExpr_(op, os);
