@@ -281,8 +281,13 @@ private:
     U result;
     if constexpr (scale == 1) {
       if (local < 32) {
+        Reducer op;
         U v = (lid < num_warps) ? red_buf[partial_base + lid]
                                 : reduce_identity<U>();
+        for (int base = 32; base < num_warps; base += 32) {
+          if (base + lid < num_warps)
+            v = op(v, red_buf[partial_base + base + lid]);
+        }
         result = HwReduce<Reducer, U>::call(v);
       }
     } else if constexpr (scale * num_warps <= 32) {
