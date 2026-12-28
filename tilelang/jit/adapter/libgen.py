@@ -11,9 +11,11 @@ from tvm.target import Target
 
 from tilelang import tvm as tvm
 from tilelang.transform import PassConfigKey
+from tilelang.contrib.cc import get_cplus_compiler
 from tilelang.contrib.nvcc import (
     format_target_code_for_gencode,
     get_cuda_library_dirs,
+    get_host_cxx_standard,
     get_nvcc_compiler,
     get_target_arch_and_code,
 )
@@ -85,10 +87,11 @@ class LibraryGenerator:
 
             command = [
                 get_nvcc_compiler(),
-                # tl_templates/cuda/reduce.h uses explicit lambda template
-                # parameters (`[&]<typename T>(T) { ... }`) which are a C++20
-                # feature.
-                "-std=c++20",
+                # tl_templates and CUTLASS only need C++17, but ask for C++20
+                # when the host compiler supports it. NVCC silently ignores
+                # `-std=` otherwise and falls back to the host default (C++14),
+                # which breaks CUTLASS with cryptic template errors.
+                f"-std={get_host_cxx_standard()}",
                 "-w",
                 "-Xcudafe",
                 "--diag_suppress=177",
@@ -108,6 +111,13 @@ class LibraryGenerator:
                 # CUDA_ERROR_MISALIGNED_ADDRESS.
                 command += ["-Xcompiler", "/Zc:preprocessor /Zc:__cplusplus"]
             else:
+                # Without -ccbin, NVCC silently picks whichever g++ is first on
+                # PATH instead of the compiler the user selected via CXX/CC, so
+                # the -std below would be probed against one compiler and
+                # applied to another. Mirrors tilelang.contrib.nvcc.compile_cuda.
+                host_compiler = get_cplus_compiler()
+                if host_compiler is not None:
+                    command += [f"-ccbin={host_compiler}"]
                 command += ["--compiler-options", "-fPIC"]
             if enable_fast_math:
                 command += ["--use_fast_math"]
@@ -167,7 +177,6 @@ class LibraryGenerator:
                 src.name,
             ]
         elif is_cpu_target(target):
-            from tilelang.contrib.cc import get_cplus_compiler
             from tilelang.cpu.toolchain import get_compile_flags
 
             src = tempfile.NamedTemporaryFile(mode="w", suffix=".cpp", delete=False)  # noqa: SIM115

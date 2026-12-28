@@ -20,7 +20,7 @@ from tvm.target import Target
 from tvm.base import py_str
 from tvm.contrib import utils
 from tilelang import logger
-from .cc import get_cplus_compiler
+from .cc import get_compiler_cxx_std_support, get_cplus_compiler
 
 
 def get_nvcc_subprocess_env() -> dict[str, str] | None:
@@ -231,7 +231,39 @@ def compile_cuda(code, target_format="ptx", arch=None, options=None, path_target
         return data
 
 
-def default_compile_options(compile_flags: list[str] | str | None = None) -> list[str]:
+# The C++ standard TileLang asks NVCC for on behalf of the host compiler.
+# tl_templates and the vendored CUTLASS only require C++17, but NVCC *silently
+# ignores* ``-std=`` when the configured host compiler rejects it, then compiles
+# with the host compiler's default standard (often C++14). That used to surface
+# as unrelated CUTLASS template errors such as
+# ``namespace "std" has no member "conjunction"``. Request the newest standard
+# the host compiler actually supports instead.
+_HOST_CXX_STANDARD = "c++20"
+_HOST_CXX_STANDARD_MIN = "c++17"
+
+
+@cache
+def get_host_cxx_standard() -> str:
+    """Return the C++ standard NVCC should use for the configured host compiler.
+
+    Windows keeps ``-std=c++20`` unconditionally: NVCC resolves ``-std`` itself
+    there and the MSVC environment is validated separately.
+    """
+    if os.name == "nt":
+        return _HOST_CXX_STANDARD
+    if get_compiler_cxx_std_support(get_cplus_compiler(), _HOST_CXX_STANDARD):
+        return _HOST_CXX_STANDARD
+    logger.warning(
+        "The host C++ compiler %r does not support -std=%s; requesting -std=%s instead. "
+        "Install a newer host compiler (e.g. g++ >= 10) for the full TileLang feature set.",
+        get_cplus_compiler(),
+        _HOST_CXX_STANDARD,
+        _HOST_CXX_STANDARD_MIN,
+    )
+    return _HOST_CXX_STANDARD_MIN
+
+
+def default_compile_options(compile_flags: list[str] | str | None = None, *, cxx_std: str | None = None) -> list[str]:
     """
     Build common CUDA compile options for TileLang generated sources.
 
@@ -243,14 +275,19 @@ def default_compile_options(compile_flags: list[str] | str | None = None) -> lis
     compile_flags : Optional[Union[List[str], str]]
         Additional flags to include. Shell quoting and repeated flags are preserved.
 
+    cxx_std : Optional[str]
+        C++ standard to request. Defaults to the newest standard the configured
+        host compiler supports (see :func:`get_host_cxx_standard`). Pass an
+        explicit value for compilers that do not use a host compiler at all,
+        such as NVRTC.
+
     Returns
     -------
     List[str]
         Flags shared by NVCC and NVRTC, including caller overrides.
     """
-    # Match libgen.py: tl_templates require C++20 (explicit lambda template
-    # parameters used in tl_templates/cuda/reduce.h).
-    options: list[str] = ["-std=c++20"]
+    std = cxx_std if cxx_std is not None else get_host_cxx_standard()
+    options: list[str] = [f"-std={std}"]
     for include_path in (TILELANG_TEMPLATE_PATH, CUTLASS_INCLUDE_DIR):
         if include_path:
             options.append(f"-I{include_path}")

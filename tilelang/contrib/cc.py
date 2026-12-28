@@ -97,6 +97,45 @@ def get_cplus_compiler():
     return None
 
 
+@functools.cache
+def get_compiler_cxx_std_support(compiler: str | None, std: str) -> bool:
+    """Return whether ``compiler`` accepts ``-std=<std>``.
+
+    NVCC only *warns* when its configured host compiler rejects a ``-std=``
+    flag, then compiles with the host compiler's default standard. That used to
+    leak out as unrelated CUTLASS template errors. Probing the flag here lets
+    callers pick a standard the host compiler actually supports.
+
+    Parameters
+    ----------
+    compiler : Optional[str]
+        The compiler command to probe. ``None`` (no compiler) yields ``False``.
+    std : str
+        The C++ standard to probe, e.g. ``"c++20"``.
+
+    Returns
+    -------
+    out: bool
+        ``True`` when the compiler accepts the flag, ``False`` otherwise
+        (including when the probe itself cannot be run).
+    """
+    if not compiler:
+        return False
+    cmd = [compiler, f"-std={std}", "-fsyntax-only", "-x", "c++", "-"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def is_darwin():
     return platform.system() == "Darwin"
 
