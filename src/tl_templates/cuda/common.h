@@ -262,6 +262,12 @@ TL_PATCH TL_DEVICE bfloat16_t htanh(const bfloat16_t x) {
   return bfloat16_t(tanhf(float(x)));
 }
 
+// Vectorized FP16 loads expose native half2 lanes. Prefer CUDA's non-template
+// htanh(__half) when available, and use the scalar fallback on older toolkits.
+template <typename = void> TL_PATCH TL_DEVICE __half htanh(const __half x) {
+  return htanh(half_t(x)).to_half();
+}
+
 TL_PATCH TL_DEVICE half_t hatan(const half_t x) {
   return half_t(atanf(float(x)));
 }
@@ -319,6 +325,10 @@ TL_PATCH TL_DEVICE half_t hpow(const half_t x, const half_t y) {
 
 TL_PATCH TL_DEVICE bfloat16_t hpow(const bfloat16_t x, const bfloat16_t y) {
   return bfloat16_t(powf(float(x), float(y)));
+}
+
+TL_PATCH TL_DEVICE __half hpow(const __half x, const __half y) {
+  return hpow(half_t(x), half_t(y)).to_half();
 }
 
 TL_PATCH TL_DEVICE half_t hfmod(const half_t x, const half_t y) {
