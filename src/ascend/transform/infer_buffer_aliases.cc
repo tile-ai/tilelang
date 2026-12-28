@@ -190,6 +190,10 @@ private:
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
+    // The condition is evaluated before either branch, regardless of its value.
+    // Record its accesses outside the branch guard used by pipeline unrolling.
+    VisitExpr(op->condition);
+
     LinearEvent if_begin;
     if_begin.kind = EventKind::kIfBegin;
     if_begin.scope_level = static_cast<int>(scope_stack_.size());
