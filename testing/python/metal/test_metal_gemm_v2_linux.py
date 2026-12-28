@@ -236,6 +236,24 @@ def test_metal_gemm_v2_cooperative_tensor_codegen():
     assert_metal_gemm_v2_cooperative_tensor_codegen(128, 128, 128, 32, 64, 32, dtype=T.float16)
 
 
+@pytest.mark.parametrize("transpose_B", [False, True])
+def test_metal_gemm_v2_cooperative_tensor_b_load_shape(transpose_B):
+    """A B tile is 16 x 32 (K x N) in memory, or 32 x 16 when B is transposed."""
+
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), T.float16), B: T.Tensor((32, 32), T.float16), C: T.Tensor((32, 32), T.float32)):
+        with T.Kernel(1, threads=32):
+            T.gemm(A[0:32, 0:32], B[0:32, 0:32], C[0:32, 0:32], transpose_B=transpose_B, clear_accum=True)
+
+    with tvm.transform.PassContext(), METAL4_TARGET:
+        source = tilelang.lower(main, target=METAL4_TARGET).kernel_source
+
+    # Only B tiles have a second 16 x 16 half: 16 columns further, or 16 rows further when transposed.
+    second_half = "__base_row + 16" if transpose_B else "__base_col + 16"
+    b_loads = [line for line in source.splitlines() if "__src = " in line and "+ 16" in line]
+    assert b_loads and all(second_half in line for line in b_loads)
+
+
 def test_metal_gemm_v2_without_metal4_uses_simdgroup():
     func = matmul_gemm_v2_shared_c(128, 128, 128, 32, 64, 32, dtype=T.float16)
     with tvm.transform.PassContext(), METAL_TARGET:
