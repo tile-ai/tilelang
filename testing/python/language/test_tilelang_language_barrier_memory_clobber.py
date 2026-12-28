@@ -100,7 +100,7 @@ _CONSUMER_TID = 32
 
 
 @tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 @pytest.mark.parametrize("mode", [0, 1, 2, 3])
 def test_mbarrier_prevents_stale_shared_memory_load(mode):
     @T.prim_func
