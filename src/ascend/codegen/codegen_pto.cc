@@ -216,6 +216,17 @@ std::string AtomicTypeSuffix(DataType t) {
   return "";
 }
 
+std::string NormalizePtoConstLiteral(std::string value) {
+  // PTODSL typed constants require numeric literals rather than Python bools.
+  if (value == "True") {
+    return "1";
+  }
+  if (value == "False") {
+    return "0";
+  }
+  return value;
+}
+
 // Wrap Python/TIR immediates as typed PTODSL consts so vdup/vmaxs keep the
 // authored element dtype (e.g. bf16 vs default f16 inference).
 std::string WrapTypedConst(const std::string &printed, DataType dtype,
@@ -223,7 +234,7 @@ std::string WrapTypedConst(const std::string &printed, DataType dtype,
   if (!is_immediate) {
     return printed;
   }
-  return "pto.const(" + printed +
+  return "pto.const(" + NormalizePtoConstLiteral(printed) +
          ", dtype=" + DataTypeName(dtype.element_of()) + ")";
 }
 
@@ -2784,7 +2795,9 @@ std::string CodeGenTileLangPTO::LocalVarStoreValue(const PrimExpr &value,
   bool is_literal =
       value.as<IntImmNode>() != nullptr || value.as<FloatImmNode>() != nullptr;
   if (dtype.is_scalar() && is_literal) {
-    return "pto.const(" + RemoveOutermostParentheses(PrintExpr_(value)) +
+    return "pto.const(" +
+           NormalizePtoConstLiteral(
+               RemoveOutermostParentheses(PrintExpr_(value))) +
            ", dtype=" + DataTypeName(dtype) + ")";
   }
   if (dtype.is_bool() || dtype.bits() == 1 || dtype.is_int() ||
@@ -5757,12 +5770,7 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
       }
       std::string value = PrintExpr_(expr);
       if (expr.dtype().is_bool()) {
-        // PTODSL typed constants require numeric bool literals.
-        if (value == "True") {
-          value = "1";
-        } else if (value == "False") {
-          value = "0";
-        }
+        value = NormalizePtoConstLiteral(std::move(value));
       }
       if (expr.as<IntImmNode>() != nullptr ||
           expr.as<FloatImmNode>() != nullptr) {
@@ -6723,10 +6731,10 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     CheckPtoScalarOperand_(op->args[0], "tl.simd.vci index");
     std::string index;
     if (IsImmediateScalar(op->args[0])) {
-      index =
-          "pto.const(" +
-          RemoveOutermostParentheses(PrintExpr_(PeelScalarCasts(op->args[0]))) +
-          ", dtype=" + ScalarType(elem) + ")";
+      index = "pto.const(" +
+              NormalizePtoConstLiteral(RemoveOutermostParentheses(
+                  PrintExpr_(PeelScalarCasts(op->args[0])))) +
+              ", dtype=" + ScalarType(elem) + ")";
     } else {
       index =
           ScalarCastExpr(PrintExpr_(op->args[0]), elem, "tl.simd.vci index");
@@ -6744,10 +6752,10 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     CheckPtoScalarOperand_(op->args[0], "tl.simd.vdup scalar");
     std::string scalar;
     if (IsImmediateScalar(op->args[0])) {
-      scalar =
-          "pto.const(" +
-          RemoveOutermostParentheses(PrintExpr_(PeelScalarCasts(op->args[0]))) +
-          ", dtype=" + DataTypeName(elem) + ")";
+      scalar = "pto.const(" +
+               NormalizePtoConstLiteral(RemoveOutermostParentheses(
+                   PrintExpr_(PeelScalarCasts(op->args[0])))) +
+               ", dtype=" + DataTypeName(elem) + ")";
     } else if (elem.is_int() || elem.is_uint() || elem.is_bool()) {
       scalar = ScalarCastExpr(
           RemoveOutermostParentheses(PrintExpr_(PeelScalarCasts(op->args[0]))),
@@ -7569,7 +7577,7 @@ void CodeGenTileLangPTO::VisitExpr_(const SelectNode *op,
   auto print_select_value = [&](const PrimExpr &expr) {
     if (expr.as<IntImmNode>() != nullptr ||
         expr.as<FloatImmNode>() != nullptr) {
-      os << "pto.const(" << PrintExpr_(expr)
+      os << "pto.const(" << NormalizePtoConstLiteral(PrintExpr_(expr))
          << ", dtype=" << DataTypeName(op->dtype) << ")";
       return;
     }
