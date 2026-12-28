@@ -6,54 +6,47 @@ import tilelang.language as T
 import tilelang.testing
 
 
-@tilelang.jit
-def _persistent_visit_kernel(MB, NB, sm_num):
+_PERSISTENT_CASES = [
+    (4, 1, 3),
+    (4, 2, 3),
+    (4, 4, 3),
+    (4, 8, 3),
+    (4, 9, 3),
+    (4, 10, 3),
+    (4, 11, 3),
+    (4, 12, 3),
+    (4, 9, 36),
+    (7, 11, 5),
+    (2, 3, 16),
+]
 
+
+def _all_persistent_visit_kernel():
     @T.prim_func
-    def kernel(Visited: T.Tensor((MB, NB), T.int32)):
-        with T.Kernel(sm_num, threads=1) as block_id:
-            for bx, by in T.Persistent([MB, NB], sm_num, block_id):
-                Visited[bx, by] += 1
+    def main(
+        V0: T.Tensor((4, 1), T.int32),
+        V1: T.Tensor((4, 2), T.int32),
+        V2: T.Tensor((4, 4), T.int32),
+        V3: T.Tensor((4, 8), T.int32),
+        V4: T.Tensor((4, 9), T.int32),
+        V5: T.Tensor((4, 10), T.int32),
+        V6: T.Tensor((4, 11), T.int32),
+        V7: T.Tensor((4, 12), T.int32),
+        V8: T.Tensor((4, 9), T.int32),
+        V9: T.Tensor((7, 11), T.int32),
+        V10: T.Tensor((3, 5, 10), T.int32),
+        V11: T.Tensor((2, 3), T.int32),
+    ):
+        buffers = [V0, V1, V2, V3, V4, V5, V6, V7, V8, V9, V11]
+        for index, (m_blocks, n_blocks, sm_num) in enumerate(_PERSISTENT_CASES):
+            with T.Kernel(sm_num, threads=1) as block_id:
+                for bx, by in T.Persistent([m_blocks, n_blocks], sm_num, block_id):
+                    buffers[index][bx, by] += 1
+        with T.Kernel(4, threads=1) as block_id:
+            for i, j, k in T.Persistent([3, 5, 10], 4, block_id):
+                V10[i, j, k] += 1
 
-    return kernel
-
-
-@tilelang.jit
-def _persistent_visit_kernel_3d(D0, D1, D2, sm_num):
-
-    @T.prim_func
-    def kernel(Visited: T.Tensor((D0, D1, D2), T.int32)):
-        with T.Kernel(sm_num, threads=1) as block_id:
-            for i, j, k in T.Persistent([D0, D1, D2], sm_num, block_id):
-                Visited[i, j, k] += 1
-
-    return kernel
-
-
-def run_persistent_visit(m_blocks: int, n_blocks: int, sm_num: int):
-    kernel = _persistent_visit_kernel(m_blocks, n_blocks, sm_num)
-    visited = torch.zeros(m_blocks, n_blocks, device="cuda", dtype=torch.int32)
-    kernel(visited)
-    expected = torch.ones_like(visited)
-    assert torch.equal(visited, expected), (
-        f"T.Persistent visited grid mismatch for "
-        f"m_blocks={m_blocks}, n_blocks={n_blocks}, sm_num={sm_num}: "
-        f"missing={(visited == 0).nonzero(as_tuple=False).tolist()}, "
-        f"overflow={(visited > 1).nonzero(as_tuple=False).tolist()}"
-    )
-
-
-def run_persistent_visit_3d(d0: int, d1: int, d2: int, sm_num: int):
-    kernel = _persistent_visit_kernel_3d(d0, d1, d2, sm_num)
-    visited = torch.zeros(d0, d1, d2, device="cuda", dtype=torch.int32)
-    kernel(visited)
-    expected = torch.ones_like(visited)
-    assert torch.equal(visited, expected), (
-        f"T.Persistent 3D visited grid mismatch for "
-        f"({d0},{d1},{d2}), sm_num={sm_num}: "
-        f"missing={(visited == 0).nonzero(as_tuple=False).tolist()}, "
-        f"overflow={(visited > 1).nonzero(as_tuple=False).tolist()}"
-    )
+    return main
 
 
 @tilelang.testing.requires_cuda
@@ -64,29 +57,14 @@ def test_issue_2433():
     n_blocks % group_size != 0 trip the bug; the divisor rows act as
     controls to make sure the fix doesn't regress them.
     """
-    # Divisor controls (must always pass).
-    for n_blocks in (1, 2, 4, 8):
-        run_persistent_visit(m_blocks=4, n_blocks=n_blocks, sm_num=3)
-
-    # Non-divisor cases -- exactly the failing rows from the issue.
-    for n_blocks in (9, 10, 11, 12):
-        run_persistent_visit(m_blocks=4, n_blocks=n_blocks, sm_num=3)
-
-    # Single-wave control from the issue (sm_num >= total tiles): proves
-    # the bug is divisibility, not wave-count related.
-    run_persistent_visit(m_blocks=4, n_blocks=9, sm_num=36)
-
-    # Boundary: leading dim not a multiple of group_size either -- only the
-    # last dim is grouped, so this must still pass.
-    run_persistent_visit(m_blocks=7, n_blocks=11, sm_num=5)
-
-    # Boundary: 3D domain with non-divisor last dim, exercising the
-    # mixed-radix decode + range guard at higher rank.
-    run_persistent_visit_3d(d0=3, d1=5, d2=10, sm_num=4)
-
-    # Boundary: more SMs than tiles, so several waves end up entirely in
-    # the padded tail and must be skipped by the range guard.
-    run_persistent_visit(m_blocks=2, n_blocks=3, sm_num=16)
+    shapes = [(m_blocks, n_blocks) for m_blocks, n_blocks, _ in _PERSISTENT_CASES]
+    shapes.insert(10, (3, 5, 10))
+    visited = [torch.zeros(shape, device="cuda", dtype=torch.int32) for shape in shapes]
+    kernel = tilelang.compile(_all_persistent_visit_kernel())
+    kernel(*visited)
+    for index, actual in enumerate(visited):
+        expected = torch.ones_like(actual)
+        assert torch.equal(actual, expected), f"T.Persistent visited grid mismatch for case {index}: {actual}"
 
 
 if __name__ == "__main__":
