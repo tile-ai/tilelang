@@ -614,6 +614,10 @@ private:
         if (const auto *call = e.as<CallNode>()) {
           if (auto call_op = call->op.as<Op>()) {
             const std::string &name = call_op.value()->name;
+            if (name == "tirx.reinterpret") {
+              check(call->args[0]);
+              return;
+            }
             if (name == "tirx.fabs" || name == "tirx.exp" ||
                 name == "tirx.log" || name == "tirx.sqrt") {
               check(call->args[0]);

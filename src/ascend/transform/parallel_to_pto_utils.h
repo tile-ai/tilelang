@@ -236,9 +236,11 @@ enum class VectorCastOp {
   /*! Same-width signedness change / source-sign re-view: one
    * vinterpret_cast. */
   kIntegerReinterpret,
-  /*! Narrowing including cross-sign: one logical vcvt with NOSAT. */
+  /*! Integer narrowing with the specified saturation mode. */
   kIntegerTruncate,
-  /*! Real non-integer conversion (f16/bf16/FP8 -> f32, f32 -> f16/bf16/FP8);
+  /*! Clamp a signed halfword to the signed byte range before truncation. */
+  kClampToInt8,
+  /*! Conversion to or from a floating-point type;
    * empty options still mean a conversion, never a no-op. */
   kNonIntegerConvert,
 };
@@ -341,9 +343,8 @@ LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
  *    source-sign widen then same-width vinterpret_cast; narrowing one direct
  *    vcvt NOSAT. All 36 supported pairs are represented; no consumer-layout
  *    feasibility is guessed here;
- *  - VMI non-integer: a real conversion action for f16/bf16/FP8 -> f32
- *    (empty options are not a no-op) and for f32 -> f16/bf16/FP8 with the
- *    existing rounding/saturation policy.
+ *  - VMI floating-point conversions select attributes per type pair and
+ *    use integer steps where A5 lacks a direct conversion.
  *
  * `cast` carries the backend annotations written by the frontend cast
  * helpers (rounding mode, saturation flag, stochastic rbits operand). They

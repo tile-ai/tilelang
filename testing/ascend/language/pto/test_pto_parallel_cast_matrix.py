@@ -22,7 +22,7 @@ Covered contract:
   into generic codegen;
 * attribute rules: accepted conversions pin the emitted rounding/saturation
   mode, and unsupported combinations are rejected with a reason (unknown keys,
-  illegal sat policies, float <-> integer, f16 <-> bf16, out-of-scope FP8,
+  illegal sat policies, unsupported type pairs and rounding modes,
   lane-uniform FP8);
 * classification scenarios: external scalars, uniform loads, Bind aliases, 2D
   kept/selected coordinates, nested casts, and scalar cast then broadcast.
@@ -312,7 +312,7 @@ def _dead_chain_kernel(vl):
     return main
 
 
-def _fp8_kernel(src, dst, lanes, annotations=None, **kwargs):
+def _cast_with_options(src, dst, lanes, annotations=None, **kwargs):
     n = lanes
 
     @T.prim_func
@@ -524,11 +524,11 @@ def test_float_narrowing_accepts_sat_false_and_nosat():
 
 @pytest.mark.pto
 def test_fp8_narrowing_accepts_round_and_sat_false():
-    source = _lower_source(_fp8_kernel("float32", "float8_e5m2", 128, {"round": "Z", "sat": False}))
+    source = _lower_source(_cast_with_options("float32", "float8_e5m2", 128, {"round": "Z", "sat": False}))
     line = _cast_lines(source)[0]
     assert 'rounding="Z"' in line and 'saturate="NOSAT"' in line, line
 
-    rn_source = _lower_source(_fp8_kernel("float32", "float8_e4m3fn", 128, round="rn"))
+    rn_source = _lower_source(_cast_with_options("float32", "float8_e4m3fn", 128, round="rn"))
     rn_line = _cast_lines(rn_source)[0]
     assert 'rounding="R"' in rn_line, rn_line
 
@@ -550,27 +550,62 @@ def test_unknown_annotation_is_rejected():
 
 
 @pytest.mark.pto
-def test_float_int_conversion_is_rejected():
-    _expect_lower_error(
-        _ann_kernel("float32", "int32", 128, {}),
-        "float <-> integer conversions need per-combination",
-    )
+@pytest.mark.parametrize("dst", ["bfloat16", "float16"])
+@pytest.mark.parametrize(
+    ("options", "rounding", "saturate"),
+    [
+        ({}, "R", "SAT"),
+        ({"sat": True}, "R", "SAT"),
+        ({"round": "rn", "sat": True}, "R", "SAT"),
+        ({"sat": False}, "R", "NOSAT"),
+        ({"round": "rn", "sat": False}, "R", "NOSAT"),
+        ({"round": "rz"}, "Z", "SAT"),
+    ],
+)
+def test_float_narrowing_options(dst, options, rounding, saturate):
+    line = _one(_lower_source(_cast_with_options("float32", dst, 128, **options)), "vmi.vcvt(")
+    assert f'rounding="{rounding}"' in line and f'saturate="{saturate}"' in line
 
 
 @pytest.mark.pto
-def test_f16_bf16_cross_family_is_rejected():
-    _expect_lower_error(
-        _ann_kernel("float16", "bfloat16", 128, {}),
-        "cross-family f16 <-> bf16",
-    )
+@pytest.mark.parametrize(
+    ("src", "dst", "options", "rounding", "saturate"),
+    [
+        ("bfloat16", "float16", {"round": "H", "sat": False}, "H", "NOSAT"),
+        ("float16", "bfloat16", {"round": "A"}, "A", None),
+        ("bfloat16", "float8_e5m2", {"round": "rz", "sat": False}, "Z", "NOSAT"),
+        ("float16", "float8_e4m3fn", {}, "R", "SAT"),
+        ("float8_e4m3fn", "float16", {}, None, None),
+        ("float8_e5m2", "bfloat16", {}, None, None),
+        ("float32", "int32", {"round": "rp"}, "C", "SAT"),
+        ("float32", "int16", {"round": "rm", "sat": False}, "F", "NOSAT"),
+    ],
+)
+def test_vector_cast_instruction_options(src, dst, options, rounding, saturate):
+    line = _one(_lower_ann(src, dst, options), "vmi.vcvt(")
+    for key, mode in [("rounding", rounding), ("saturate", saturate)]:
+        if mode is None:
+            assert f"{key}=" not in line
+        else:
+            assert f'{key}="{mode}"' in line
 
 
 @pytest.mark.pto
-def test_fp8_to_half_is_rejected():
-    _expect_lower_error(
-        _fp8_kernel("float8_e4m3fn", "float16", 128),
-        "FP8 -> FP16/BF16 and FP8 <-> integer are out of scope",
-    )
+@pytest.mark.parametrize(
+    ("src", "dst", "options", "error"),
+    [
+        ("float32", "bfloat16", {"round": "H"}, "rounding mode"),
+        ("float32", "float16", {"round": "rp"}, "rounding mode"),
+        ("float16", "bfloat16", {"sat": False}, "saturation"),
+        ("bfloat16", "float32", {"round": "rn"}, "rounding mode"),
+        ("float8_e4m3fn", "float16", {"sat": True}, "saturation"),
+        ("int8", "float32", {"round": "rn"}, "rounding mode"),
+        ("float32", "uint8", {"round": "H"}, "rounding mode"),
+        ("float32", "uint32", {}, "unsupported"),
+    ],
+)
+def test_unsupported_vector_cast(src, dst, options, error):
+    _expect_lower_error(_ann_kernel(src, dst, 128, options), error)
 
 
 @pytest.mark.pto
