@@ -175,7 +175,7 @@ def _mx_operand_copy(layout, actual_k, k_alloc=128, dtype="float8_e4m3fn", *, ex
         ("float4_e2m1fn", "mn-contiguous", 34, (34, 30)),
         ("float4_e2m1fn", "mn-contiguous", 66, (66, 62)),
         ("float4_e2m1fn", "mn-contiguous", 64, None),
-        ("float4_e2m1fn", "transpose-to-k-contiguous", 66, None),
+        ("float4_e2m1fn", "k-contiguous", 66, None),
     ],
 )
 @pytest.mark.parametrize("explicit_task", [False, True], ids=["implicit-task", "explicit-task"])

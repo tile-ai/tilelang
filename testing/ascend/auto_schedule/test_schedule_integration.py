@@ -321,11 +321,14 @@ def test_oob_copy_padding_does_not_serialize_mte2():
 def test_per_core_mx_copy_padding_survives_lowering(dtype, transpose, explicit_task):
     mn, k_alloc = 64, 128
     shape = (k_alloc, mn) if transpose else (mn, k_alloc)
+    gm_transpose = transpose and dtype != "float4_e2m1fn"
+    # FP4 arrives in the L1 orientation; K remains the leading axis for MN-contiguous tiles.
+    src_shape = (mn, k_alloc) if gm_transpose else shape
 
     @T.prim_func
     def main(
-        A: T.Tensor((mn, k_alloc), dtype),
-        B: T.Tensor((mn, k_alloc), dtype),
+        A: T.Tensor(src_shape, dtype),
+        B: T.Tensor(src_shape, dtype),
         SA: T.Tensor((2, mn), "uint16"),
         SB: T.Tensor((2, mn), "uint16"),
         C: T.Tensor((mn, mn), "float32"),
@@ -346,17 +349,23 @@ def test_per_core_mx_copy_padding_survives_lowering(dtype, transpose, explicit_t
             with T.PerCoreTask():
                 if explicit_task:
                     with T.Task():
-                        if transpose:
+                        if gm_transpose:
                             T.copy(A[:, :k], a[:k, :], transpose=True)
+                        elif transpose:
+                            T.copy(A[:k, :], a[:k, :])
                         else:
                             T.copy(A[:, :k], a[:, :k])
                 else:
-                    if transpose:
+                    if gm_transpose:
                         T.copy(A[:, :k], a[:k, :], transpose=True)
+                    elif transpose:
+                        T.copy(A[:k, :], a[:k, :])
                     else:
                         T.copy(A[:, :k], a[:, :k])
-            if transpose:
+            if gm_transpose:
                 T.copy(B[:, :k], b[:k, :], transpose=True)
+            elif transpose:
+                T.copy(B[:k, :], b[:k, :])
             else:
                 T.copy(B[:, :k], b[:, :k])
             T.copy(SA, sa, transpose=True)
