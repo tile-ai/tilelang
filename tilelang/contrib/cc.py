@@ -312,7 +312,11 @@ def cross_compiler(compile_func, options=None, output_format=None, get_target_tr
         Library output format.
 
     get_target_triple: Optional[Callable]
-        Function that can target triple according to dumpmachine option of compiler.
+        Callback returning the target triple. On Windows, if ``compile_func``
+        is a compiler path, the default query runs that driver with
+        ``-dumpmachine`` alone.
+        If options such as ``--target`` change the target, supply a callback
+        that returns the matching triple.
 
     add_files: Optional[List[str]]
         List of paths to additional object, source, library files
