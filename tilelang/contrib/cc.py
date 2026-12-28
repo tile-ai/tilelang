@@ -345,6 +345,9 @@ def cross_compiler(compile_func, options=None, output_format=None, get_target_tr
     # handle case where compile_func is the name of the cc
     if isinstance(compile_func, str):
         kwargs = {"cc": compile_func}
+        # On Windows create_shared's default probe may point to cl.exe.
+        if _is_windows_like() and compile_func and get_target_triple is None:
+            get_target_triple = get_target_by_dump_machine(compile_func)
         compile_func = create_shared
 
     def _fcompile(outputs, objects, options=None):
