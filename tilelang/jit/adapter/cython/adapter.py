@@ -11,6 +11,7 @@ from tilelang import tvm as tvm
 from tvm.target import Target
 from tilelang.engine.param import KernelParam
 from tilelang.engine.host_mapped import get_host_mapped_params
+from tilelang.language.dtypes import float4_e2m1fn
 from tvm import tirx
 from tvm.relax import TensorType
 
@@ -65,6 +66,11 @@ def is_symbolic_expr(expr) -> bool:
     return not isinstance(expr, tirx.IntImm) and isinstance(expr, tirx.PrimExpr)
 
 
+def _shape_scale(buffer: tirx.Buffer, dim: int) -> int:
+    """Map a Torch storage dimension to the logical extent used by the kernel."""
+    return 2 if buffer.dtype == float4_e2m1fn and dim == len(buffer.shape) - 1 else 1
+
+
 class CythonKernelAdapter(BaseKernelAdapter):
     """Adapter class that converts TVM/TIR functions to callable CUDA kernels using cython.
 
@@ -83,7 +89,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
     device_kernel_source: str | None = None
     kernel_global_source: str | None = None  # Alias for device_kernel_source for compatibility
     lib: ctypes.CDLL | None = None  # Compiled library handle
-    # Maps symbolic variables to (kind, buffer_index, dimension, stride_scale)
+    # Maps symbolic variables to (kind, buffer_index, dimension, scale)
     dynamic_symbolic_map: dict[tirx.Var, tuple[int, int, int, int]] | None = None
     # Maps symbolic variable names to ALL buffers that carry them, for cascaded None resolution
     dynamic_symbolic_sources: dict[str, list[tuple[int, int, int, int]]] | None = None
@@ -268,11 +274,10 @@ class CythonKernelAdapter(BaseKernelAdapter):
     def _process_dynamic_symbolic(self) -> dict[tirx.Var, tuple[int, int, int, int]]:
         """Extract information about dynamic shapes from the TIR function.
 
-        Maps symbolic variables to their corresponding (id, buffer_index, dimension, stride_scale)
+        Maps symbolic variables to their corresponding (id, buffer_index, dimension, scale)
         for runtime shape resolution.
         id represents shape or stride, 0 represents shape, 1 represents stride.
-        stride_scale compensates for sub-byte dtypes (e.g. float4_e2m1fn) where torch strides
-        are in storage units but the kernel expects logical element strides.
+        The scale converts packed storage dimensions and strides to logical units.
         """
         func = self.prim_func
         params = func.params
@@ -290,7 +295,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
                 buffer = buffer_map[param]
                 for j, shape in enumerate(buffer.shape):
                     if isinstance(shape, tirx.Var) and (shape not in dynamic_symbolic_map) and (shape not in params):
-                        dynamic_symbolic_map[shape] = (0, i, j, 1)
+                        dynamic_symbolic_map[shape] = (0, i, j, _shape_scale(buffer, j))
         for i in ordered:
             param = params[i]
             if param in buffer_map:
@@ -305,7 +310,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
     def _process_dynamic_symbolic_sources(self) -> dict[str, list[tuple[int, int, int, int]]]:
         """Build a multi-source map for cascaded None resolution.
 
-        For each dynamic symbol, maps to ALL buffers that carry it as (kind, buffer_idx, dim_idx, stride_scale).
+        For each dynamic symbol, maps to ALL buffers that carry it as (kind, buffer_idx, dim_idx, scale).
         Each source retains its own kind: 0 for shape, 1 for stride.
         This allows the Cython wrapper to find a non-None carrier when some buffers are None.
         """
@@ -323,7 +328,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
                         key = str(dim)
                         if key not in sources:
                             sources[key] = []
-                        sources[key].append((0, i, j, 1))
+                        sources[key].append((0, i, j, _shape_scale(buffer, j)))
                 for j, stride in enumerate(buffer.strides):
                     if isinstance(stride, tirx.Var) and stride not in params:
                         key = str(stride)
@@ -379,8 +384,8 @@ class CythonKernelAdapter(BaseKernelAdapter):
             if param in buffer_map:
                 buffer = buffer_map[param]
                 static_shape, static_strides = [], []
-                packing_factor = 1
                 innermost_dim = len(buffer.shape) - 1
+                packing_factor = _shape_scale(buffer, innermost_dim)
                 for j, s in enumerate(buffer.shape):
                     if isinstance(s, tirx.IntImm):
                         extent = s.value
@@ -397,11 +402,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
                     else:
                         raise ValueError(f"Unsupported shape type: {type(s)}")
                 for j, s in enumerate(buffer.strides):
-                    if j != innermost_dim and packing_factor > 1 and is_symbolic_expr(s):
-                        raise ValueError(
-                            f"Packed {buffer.dtype} buffers do not support dynamic outer strides; "
-                            f"stride index {j} must be a compile-time storage-aligned value"
-                        )
+                    # Symbolic outer strides are scaled by the dynamic symbol maps.
                     if j == innermost_dim and packing_factor > 1 and (not isinstance(s, tirx.IntImm) or s.value != 1):
                         raise ValueError(f"Packed {buffer.dtype} buffers require a static innermost stride of 1")
                     if isinstance(s, tirx.IntImm):

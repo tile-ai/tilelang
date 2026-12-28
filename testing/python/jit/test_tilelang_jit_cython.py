@@ -156,6 +156,48 @@ def test_scalar_parameter_output_shape_disk_cache(tmp_path, monkeypatch):
         assert args[0].value == size
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_cython_profiler_packed_fp4(monkeypatch, dynamic):
+    """Validate packed inputs while keeping output extents and launch arguments in logical units."""
+    from unittest.mock import Mock
+
+    from tilelang.engine.param import KernelParam
+    from tilelang.jit.adapter.cython.adapter import CythonKernelAdapter
+    from tilelang.jit.adapter.libgen import LibraryGenerator
+    from tilelang.profiler import Profiler
+    from tilelang.utils import device
+    from tilelang.utils.tensor import TensorSupplyType
+
+    width = tvm.tirx.Var("width", "int64") if dynamic else 6
+    buffers = [
+        tvm.tirx.decl_buffer((4, width), dtype, name=name, strides=(width, 1))
+        for name, dtype in [("src", T.float4_e2m1fn), ("packed", T.float4_e2m1fn), ("unpacked", T.float16)]
+    ]
+    func = tvm.tirx.PrimFunc([b.data for b in buffers], tvm.tirx.Evaluate(0), buffer_map={b.data: b for b in buffers})
+    params = [KernelParam.from_buffer(b) for b in buffers]
+    lib = Mock()
+    lib.init.return_value = lib.call.return_value = 0
+    monkeypatch.setattr(LibraryGenerator, "load_lib", lambda *args, **kwargs: lib)
+    monkeypatch.setattr(device, "get_current_device", lambda: torch.device("cpu"))
+    adapter = CythonKernelAdapter.from_database(
+        params=params,
+        result_idx=[1, 2],
+        target="c",
+        func_or_mod=tvm.IRModule({"main": func}),
+        host_kernel_source="",
+        device_kernel_source="",
+        kernel_lib_path="unused.so",
+    )
+    profiler = Profiler(params, [1, 2], TensorSupplyType.Zero)
+    inputs = profiler._get_inputs(dynamic_symbolic_constraints={"width": 6})
+    packed, unpacked = adapter(*inputs, stream=0)
+    assert inputs[0].shape == packed.shape == (4, 3)
+    assert unpacked.shape == (4, 6)
+    lib.call.assert_called_once()
+    if dynamic:
+        assert lib.call.call_args.args[3].value == 6
+
+
 @pytest.mark.parametrize("present", [(True, True), (True, False), (False, True), (False, False)])
 def test_cython_dynamic_symbol_shared_by_shape_and_stride(present):
     """Each non-null carrier must retain whether it supplies a shape or stride."""

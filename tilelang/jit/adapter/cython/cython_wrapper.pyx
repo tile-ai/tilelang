@@ -7,6 +7,7 @@ from libc.stdint cimport int64_t, uintptr_t
 from libc.stdlib cimport malloc, free
 from tvm import tirx
 from tilelang.jit.adapter.base import output_allocation_stream
+from tilelang.language.dtypes import float4_e2m1fn
 
 
 cdef class CythonKernelWrapper:
@@ -27,6 +28,7 @@ cdef class CythonKernelWrapper:
         # Add new cache attributes
         list param_dtypes              # Cache for parameter dtypes
         list param_shapes              # Cache for parameter shapes as native Python lists
+        set packed_fp4_outputs
         object get_current_device
         object get_current_stream      # Raw-stream provider injected by the adapter (None = CUDA default)
         object host_mapped_indices
@@ -45,6 +47,7 @@ cdef class CythonKernelWrapper:
         # Convert TVM types to native Python types during initialization
         # Convert tvm.DataType to torch.dtype for tensor creation
         self.param_dtypes = [param.torch_dtype() for param in params]
+        self.packed_fp4_outputs = {i for i in result_idx if params[i].dtype == float4_e2m1fn}
         # Convert TVM shape arrays to native Python lists
         self.param_shapes = []
         self.output_scalar_dim_map = {}
@@ -248,11 +251,11 @@ cdef class CythonKernelWrapper:
                     if isinstance(s, tirx.Var):
                         for key in self.dynamic_symbolic_map:
                             if str(s) == str(key):
-                                ref_id, ref_tensor_idx, ref_shape_idx, stride_scale = self.dynamic_symbolic_map[key]
+                                ref_id, ref_tensor_idx, ref_shape_idx, scale = self.dynamic_symbolic_map[key]
                                 if ref_id == 0:
-                                    shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
+                                    shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx] * scale)
                                 else:
-                                    shape.append(tensor_list[ref_tensor_idx].stride(ref_shape_idx) * stride_scale)
+                                    shape.append(tensor_list[ref_tensor_idx].stride(ref_shape_idx) * scale)
                     else:  # Already converted to Python int during initialization
                         shape.append(s)
 
@@ -265,6 +268,11 @@ cdef class CythonKernelWrapper:
                         f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
                         f"Expected shape: {shape}"
                     )
+                if i in self.packed_fp4_outputs:
+                    last = len(shape) - 1
+                    if shape[last] % 2:
+                        raise ValueError(f"Packed FP4 outputs require an even last dimension, got {shape[last]}")
+                    shape[last] //= 2
                 if alloc_stream is None:
                     tensor_list[i] = torch.empty(*shape, dtype=dtype, device=device)
                 else:
@@ -327,18 +335,18 @@ cdef class CythonKernelWrapper:
                 raise ValueError(f"Unsupported tensor type: {type(tensor)}")
 
         # Add dynamic dimension values to kernel arguments
-        for var, (ref_id, buffer_idx, shape_idx, stride_scale) in self.dynamic_symbolic_map.items():
+        for var, (ref_id, buffer_idx, shape_idx, scale) in self.dynamic_symbolic_map.items():
             # Cascaded resolution across all carrier buffers to handle None
             var_key = str(var)
-            sources = self.dynamic_symbolic_sources.get(var_key, [(ref_id, buffer_idx, shape_idx, stride_scale)])
+            sources = self.dynamic_symbolic_sources.get(var_key, [(ref_id, buffer_idx, shape_idx, scale)])
             value = 0
-            for src_ref_id, src_buf_idx, src_dim_idx, src_stride_scale in sources:
+            for src_ref_id, src_buf_idx, src_dim_idx, src_scale in sources:
                 tensor = tensor_list[src_buf_idx]
                 if tensor is not None:
                     if src_ref_id == 0:
-                        value = tensor.shape[src_dim_idx]
+                        value = tensor.shape[src_dim_idx] * src_scale
                     else:
-                        value = tensor.stride(src_dim_idx) * src_stride_scale
+                        value = tensor.stride(src_dim_idx) * src_scale
                     break
             call_args.append(ctypes.c_int64(value))
 
