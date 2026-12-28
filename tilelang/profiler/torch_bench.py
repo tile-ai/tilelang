@@ -24,8 +24,22 @@ def _get_npu_l2_cache_flush():
     return flush
 
 
+@cache
+def _skip_npu_l2_cache_flush() -> bool:
+    from tilelang.contrib.bisheng import get_active_cann_version
+
+    if get_active_cann_version().startswith("9.1."):
+        try:
+            _get_npu_l2_cache_flush()
+        except AttributeError:
+            return True
+    return False
+
+
 def _flush_cache(cache: torch.Tensor) -> None:
     if cache.device.type == "npu":
+        if _skip_npu_l2_cache_flush():
+            return
         with torch.npu.device(cache.device):
             torch.npu.synchronize()
             status = _get_npu_l2_cache_flush()(None)

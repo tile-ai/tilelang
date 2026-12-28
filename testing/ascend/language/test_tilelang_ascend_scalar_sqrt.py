@@ -8,6 +8,7 @@ import tilelang.ascend.language as T
 import tilelang.testing
 from tvm import tirx
 from testing.ascend._ir import nodes
+from testing.ascend._cann import requires_cann_91
 
 
 def _math_kernel(math_op):
@@ -66,6 +67,24 @@ def test_mixed_scalar_simt_codegen_restores_execution_domain(math_op, intrinsic)
     assert source.count("#include <utils/std/cmath.h>") == 1
     assert source.count("AscendC::Std::sqrt(") == 2
     assert source.count(intrinsic + "(") == 1
+
+
+@requires_cann_91
+def test_math_headers_precede_imported_source():
+    helper = "__aicore__ inline float scale_input(float v) { return v * 2; }"
+
+    @T.prim_func
+    def main(x: T.float32, out: T.Tensor((2,), "float32")):
+        with T.Kernel(1):
+            T.import_source(helper)
+            out[0] = T.sqrt(T.call_extern("float32", "scale_input", x))
+            with T.SimtVF(threads=1):
+                out[1] = T.pow(x, x)
+
+    source = tilelang.lower(main, target="ascend").kernel_source
+    preamble = source[: source.index(helper)]
+    for header in ("kernel_operator.h", "utils/std/cmath.h", "tl_templates/ascend/simt_math.h"):
+        assert f"#include <{header}>" in preamble
 
 
 @tilelang.testing.requires_ascend
