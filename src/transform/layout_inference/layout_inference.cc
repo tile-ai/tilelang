@@ -82,6 +82,22 @@ Optional<Buffer> FindLayoutAnchorBuffer(const Array<Buffer> &buffers,
   return Optional<Buffer>();
 }
 
+// A fragment's identity includes its thread mapping. LayoutNode::IsEqual (which
+// a call through a Layout reference resolves to) compares only the shapes and
+// the forward index, so two fragments that place the same register index on
+// different threads would compare equal. Compare the thread mapping as well.
+bool SameLayoutForCommit(const Layout &a, const Layout &b) {
+  if (!a->IsEqual(b.get())) {
+    return false;
+  }
+  auto fa = a.as<Fragment>();
+  auto fb = b.as<Fragment>();
+  if (fa && fb) {
+    return fa.value()->IsEqual(fb.value().get());
+  }
+  return true;
+}
+
 // A fragment layout published into the global layout map must be a closed
 // function of its own bound variables (input indices + replication). Loop
 // completion can legitimately produce layouts referencing an enclosing serial
@@ -341,7 +357,7 @@ public:
                         Integer(GetElementStorageBits(src_buffer->dtype)),
                         Integer(GetElementStorageBits(sib->dtype)));
           if (layout_map.count(sib)) {
-            ICHECK(target_layout->IsEqual(layout_map[sib].get()))
+            ICHECK(SameLayoutForCommit(target_layout, layout_map[sib]))
                 << "Get different layout for alias buffer " << sib
                 << " (data-shared with " << src_buffer
                 << ")\n current: " << target_layout->DebugOutput()
@@ -448,7 +464,7 @@ public:
         }
 
         // If already in map, check if they are structurally equal
-        if (!layout->IsEqual(layout_map[buffer].get())) {
+        if (!SameLayoutForCommit(layout, layout_map[buffer])) {
           // Try to merge swizzle layouts if both are swizzle layouts
           const Layout &existing = layout_map[buffer];
           if (!layout.as<Fragment>() && !existing.as<Fragment>()) {
