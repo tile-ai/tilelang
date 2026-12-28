@@ -75,7 +75,7 @@ def tilelang_callback_pto_compile(code, target, pass_config=None):
 
 # Plain Ascend and PTO share the "ascend" target kind, so each is its own
 # BackendModule with a mutually exclusive `supports_target` predicate; the
-# resolver then selects exactly one. Both reuse the same lowering pipeline.
+# resolver then selects exactly one.  Both reuse the same lowering pipeline.
 BACKEND = register_backend(
     BackendModule(
         name="ascend",
