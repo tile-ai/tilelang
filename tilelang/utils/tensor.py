@@ -63,17 +63,33 @@ def get_tensor_supply(supply_type: TensorSupplyType = TensorSupplyType.Integer):
                 )
 
         shape = list(map(int, param.shape))
+        if param.is_float4() and supply_type in (
+            TensorSupplyType.Auto,
+            TensorSupplyType.Integer,
+            TensorSupplyType.Zero,
+            TensorSupplyType.One,
+        ):
+            # PyTorch stores two E2M1 values per byte. FP4x2 shapes already count pairs.
+            if param.tilelang_dtype().lanes == 1:
+                if shape[-1] % 2:
+                    raise ValueError(f"Packed FP4 inputs require an even last dimension, got {shape[-1]}")
+                shape[-1] //= 2
+
+            # Fill the underlying bytes since PyTorch lacks FP4 random and fill kernels.
+            if supply_type in (TensorSupplyType.Auto, TensorSupplyType.Integer):
+                return torch.randint(0, 256, shape, device=device, dtype=torch.uint8).view(dtype)
+            # E2M1 encodes +1 as 0b0010 in each nibble.
+            fill = 0x22 if supply_type == TensorSupplyType.One else 0
+            return torch.full(shape, fill, device=device, dtype=torch.uint8).view(dtype)
+
         if supply_type == TensorSupplyType.Auto:
             is_unsigned = param.is_unsigned()
             is_float8 = param.is_float8()
-            is_float4 = param.is_float4()
             is_boolean = param.is_boolean()
             if is_unsigned:
                 return torch.randint(low=0, high=3, size=shape, device=device, dtype=dtype)
             elif is_float8:
                 return torch.randint(low=-128, high=128, size=shape, device=device, dtype=torch.int8).to(dtype)
-            elif is_float4:
-                return torch.randint(low=0, high=16, size=shape, device=device, dtype=dtype)
             elif is_boolean:
                 return torch.randint(low=0, high=2, size=shape, device=device, dtype=dtype)
             elif dtype in {torch.float16, torch.float32, torch.bfloat16}:
@@ -90,14 +106,11 @@ def get_tensor_supply(supply_type: TensorSupplyType = TensorSupplyType.Integer):
         if supply_type == TensorSupplyType.Integer:
             is_unsigned = param.is_unsigned()
             is_float8 = param.is_float8()
-            is_float4 = param.is_float4()
             is_boolean = param.is_boolean()
             if is_unsigned:
                 return torch.randint(low=0, high=3, size=shape, device=device, dtype=dtype)
             elif is_float8:
                 return torch.randint(low=-128, high=128, size=shape, device=device, dtype=torch.int8).to(dtype)
-            elif is_float4:
-                return torch.randint(low=0, high=16, size=shape, device=device, dtype=dtype)
             elif is_boolean:
                 return torch.randint(low=0, high=2, size=shape, device=device, dtype=dtype)
             else:
