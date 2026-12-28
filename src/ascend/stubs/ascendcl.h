@@ -69,7 +69,8 @@ struct TILELANG_ASCENDCL_STUB_API AscendCLAPI {
   /// Throws std::runtime_error when libascendcl.so (or a required symbol
   /// within it) is unavailable.
   static AscendCLAPI *get();
-  /// Never throws; returns nullptr when the library could not be loaded.
+  /// Return an API table with null function pointers if loading/resolution
+  /// fails, without the required-symbol errors reported by get().
   static AscendCLAPI *get_or_null();
   static bool is_available();
   static void *get_handle();
