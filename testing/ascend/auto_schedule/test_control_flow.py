@@ -30,3 +30,26 @@ def test_control_read_is_snapshotted_before_body_mutates_it(control):
     before_snapshot, after_snapshot = after["main"].body.block.body.seq
     assert before_snapshot.same_as(snapshot)
     tvm.ir.assert_structural_equal(nodes(after_snapshot, tirx.BufferStore)[0], write)
+
+
+def test_control_flow_normalizer_preserves_while_inside_opaque_task():
+    import tilelang
+    import tilelang.ascend.language as T
+
+    @T.prim_func
+    def while_inside_task(A: T.Tensor((4, 64), "float32"), C: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((64,), "float32")
+            idx = T.alloc_var("int32", init=0)
+            with T.Task():
+                while idx < 4:
+                    T.copy(A[idx, :], ub)
+                    idx = idx + 1
+            T.copy(ub, C)
+
+    mod = tvm.IRModule({"main": while_inside_task})
+    mod = transform.NormalizeControlFlowForSchedule()(mod)
+    assert len(nodes(mod, tirx.While)) == 1
+    mod = transform.MaterializeScheduleUnits()(mod)
+    source = tilelang.lower(while_inside_task, target="ascend").kernel_source
+    assert "while (" in source
