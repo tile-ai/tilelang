@@ -709,16 +709,16 @@ TL_DEVICE void AtomicAddx2(bfloat16_t *ref, ValType val,
   }
 }
 
-template <typename src_type>
+template <typename ValType>
 TL_DEVICE __nv_bfloat162
-AtomicAddx2Ret(bfloat16_t *ref, src_type *val,
+AtomicAddx2Ret(bfloat16_t *ref, ValType val,
                int memory_order = int(cuda::memory_order_relaxed)) {
+  // Same conversion as the non-ret path. Reinterpreting a float* as
+  // __nv_bfloat162* bit-casts the first 4 bytes and corrupts the add.
+  __nv_bfloat162 add_val = ToBfloat162(val);
   if (tl_atomic_detail::IsRelaxedMemoryOrder(memory_order)) {
-    return atomicAdd(reinterpret_cast<__nv_bfloat162 *>(ref),
-                     static_cast<__nv_bfloat162>(
-                         *reinterpret_cast<const __nv_bfloat162 *>(val)));
+    return atomicAdd(reinterpret_cast<__nv_bfloat162 *>(ref), add_val);
   } else {
-    __nv_bfloat162 add_val = *reinterpret_cast<const __nv_bfloat162 *>(val);
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     unsigned short add_val_x_cast = tl_atomic_detail::PackBits16(add_val.x);
     unsigned short add_val_y_cast = tl_atomic_detail::PackBits16(add_val.y);
@@ -751,9 +751,9 @@ TL_DEVICE void AtomicAddx2(bfloat16_t *ref, ValType val,
                                       bfloat16_t(add_val.y));
 }
 
-template <typename src_type>
+template <typename ValType>
 TL_DEVICE __nv_bfloat162
-AtomicAddx2Ret(bfloat16_t *ref, src_type *val,
+AtomicAddx2Ret(bfloat16_t *ref, ValType val,
                int memory_order = int(cuda::memory_order_relaxed)) {
   (void)memory_order;
   __nv_bfloat162 add_val = ToBfloat162(val);
@@ -840,11 +840,75 @@ template <typename T> TL_DEVICE float2 ToFloat2(T *val) {
 
 TL_DEVICE float2 ToFloat2(float2 val) { return val; }
 
+// 16-bit sources: convert, don't bit-cast. The generic T* path would
+// load 8 bytes (and require 8-byte alignment) from a 4-byte pair.
+TL_DEVICE float2 ToFloat2(const half *val) {
+  return make_float2(__half2float(val[0]), __half2float(val[1]));
+}
+TL_DEVICE float2 ToFloat2(half *val) {
+  return ToFloat2(static_cast<const half *>(val));
+}
+TL_DEVICE float2 ToFloat2(const half_t *val) {
+  return make_float2(float(val[0]), float(val[1]));
+}
+TL_DEVICE float2 ToFloat2(half_t *val) {
+  return ToFloat2(static_cast<const half_t *>(val));
+}
+TL_DEVICE float2 ToFloat2(const bfloat16_t *val) {
+  return make_float2(float(val[0]), float(val[1]));
+}
+TL_DEVICE float2 ToFloat2(bfloat16_t *val) {
+  return ToFloat2(static_cast<const bfloat16_t *>(val));
+}
+#if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ > 750))
+TL_DEVICE float2 ToFloat2(const __nv_bfloat16 *val) {
+  return make_float2(__bfloat162float(val[0]), __bfloat162float(val[1]));
+}
+TL_DEVICE float2 ToFloat2(__nv_bfloat16 *val) {
+  return ToFloat2(static_cast<const __nv_bfloat16 *>(val));
+}
+#endif
+
 template <typename T> TL_DEVICE float4 ToFloat4(T *val) {
   return *reinterpret_cast<const float4 *>(val);
 }
 
 TL_DEVICE float4 ToFloat4(float4 val) { return val; }
+
+TL_DEVICE float4 ToFloat4(const half *val) {
+  float2 lo = ToFloat2(val);
+  float2 hi = ToFloat2(val + 2);
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+TL_DEVICE float4 ToFloat4(half *val) {
+  return ToFloat4(static_cast<const half *>(val));
+}
+TL_DEVICE float4 ToFloat4(const half_t *val) {
+  float2 lo = ToFloat2(val);
+  float2 hi = ToFloat2(val + 2);
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+TL_DEVICE float4 ToFloat4(half_t *val) {
+  return ToFloat4(static_cast<const half_t *>(val));
+}
+TL_DEVICE float4 ToFloat4(const bfloat16_t *val) {
+  float2 lo = ToFloat2(val);
+  float2 hi = ToFloat2(val + 2);
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+TL_DEVICE float4 ToFloat4(bfloat16_t *val) {
+  return ToFloat4(static_cast<const bfloat16_t *>(val));
+}
+#if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ > 750))
+TL_DEVICE float4 ToFloat4(const __nv_bfloat16 *val) {
+  float2 lo = ToFloat2(val);
+  float2 hi = ToFloat2(val + 2);
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+TL_DEVICE float4 ToFloat4(__nv_bfloat16 *val) {
+  return ToFloat4(static_cast<const __nv_bfloat16 *>(val));
+}
+#endif
 
 #if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ >= 900))
 template <typename ValType>
