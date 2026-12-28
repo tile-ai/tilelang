@@ -155,8 +155,8 @@ class SimdVFFrame(TIRFrame):
             from .simd import _reset_default_mask_cache
 
             _reset_default_mask_cache()
-        _inside_simdvf[0] += 1
         super().__enter__()
+        _inside_simdvf[0] += 1
         return self
 
     def __exit__(self, ptype, value, trace):
