@@ -308,14 +308,6 @@ def test_tvm_ffi_dynamic_shape():
     )
 
 
-def check_hopper():
-    if not torch.cuda.is_available():
-        return False
-    props = torch.cuda.get_device_properties(0)
-    compute_capability = props.major, props.minor
-    return compute_capability == (9, 0)
-
-
 def convolution_im2col(N, C, H, W, F, K, S, D, P, block_M, block_N, block_K, num_stages, threads, dtype=T.float16, accum_dtype=T.float32):
     KH, KW = K, K
     OH = (H + 2 * P - D * (K - 1) - 1) // S + 1
@@ -371,16 +363,33 @@ def run_tvm_ffi_im2col_tma_desc(N, C, H, W, F, K, S, D, P, block_M, block_N, blo
     tilelang.testing.torch_assert_close(out_c, ref_c, atol=1e-2, rtol=1e-2, max_mismatched_ratio=0.05)
 
 
-def test_tvm_ffi_im2col_tma_desc():
+@tilelang.testing.requires_cuda_compute_version_eq(9, 0)
+@pytest.mark.parametrize(
+    "size,stride,dilation,padding",
+    [
+        (32, 1, 1, 1),
+        (34, 1, 1, 0),
+        (33, 2, 2, 1),
+    ],
+)
+def test_tvm_ffi_im2col_tma_desc(size, stride, dilation, padding):
     """Test im2col TMA descriptor with tvm_ffi backend."""
-    if not check_hopper():
-        import pytest
-
-        pytest.skip("Test requires Hopper GPU (compute capability 9.0)")
-
-    # Small test case for im2col TMA descriptor
+    # Each 64-pixel TMA load crosses output rows, exercising the pixel box bounds.
     run_tvm_ffi_im2col_tma_desc(
-        N=4, C=64, H=32, W=32, F=64, K=3, S=1, D=1, P=1, block_M=64, block_N=128, block_K=32, num_stages=3, num_threads=256
+        N=4,
+        C=64,
+        H=size,
+        W=size,
+        F=64,
+        K=3,
+        S=stride,
+        D=dilation,
+        P=padding,
+        block_M=64,
+        block_N=128,
+        block_K=32,
+        num_stages=3,
+        num_threads=256,
     )
 
 

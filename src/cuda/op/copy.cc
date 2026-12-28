@@ -2674,20 +2674,24 @@ Stmt Im2Col::Lower(const Im2ColOpNode &op, const LowerArgs &lower_args,
   desc.global_stride = desc.global_stride.Map(
       [&](PrimExpr e) { return TMAGlobalBytesFromElements(e, src->dtype); });
   desc.elem_stride = {1, op.stride_, op.stride_, 1};
+  // The pixel box bounds window origins. Leave room for the last dilated
+  // filter tap before TMA advances to the next row or image.
+  const int last_filter_offset = (op.kernel_ - 1) * op.dilation_;
+  const int upper_corner = op.padding_ - last_filter_offset;
   desc.lower_corner = {-op.padding_, -op.padding_};
-  desc.upper_corner = {-op.padding_, -op.padding_};
+  desc.upper_corner = {upper_corner, upper_corner};
   desc.l2_promotion = static_cast<int>(CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
   desc.oob_fill = static_cast<int>(CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   desc.interleave = static_cast<int>(CU_TENSOR_MAP_INTERLEAVE_NONE);
 
-  PrimExpr h_dim = FloorDiv(src->shape[1] + 2 * op.padding_ -
-                                (op.kernel_ - 1) * op.dilation_ - 1,
-                            op.stride_) +
-                   1;
-  PrimExpr w_dim = FloorDiv(src->shape[2] + 2 * op.padding_ -
-                                (op.kernel_ - 1) * op.dilation_ - 1,
-                            op.stride_) +
-                   1;
+  PrimExpr h_dim =
+      FloorDiv(src->shape[1] + 2 * op.padding_ - last_filter_offset - 1,
+               op.stride_) +
+      1;
+  PrimExpr w_dim =
+      FloorDiv(src->shape[2] + 2 * op.padding_ - last_filter_offset - 1,
+               op.stride_) +
+      1;
 
   // Same decomposition as LowerBulk, over a virtual (pixels, channels) view
   // of the global tensor: the composed shared layout decides the box and the
