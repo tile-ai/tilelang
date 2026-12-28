@@ -129,8 +129,31 @@ def test_untyped_buffer_reports_internal_error():
         tl.cuda.transform.LowerSharedTmem()(mod)
 
 
+@tilelang.testing.requires_cuda
+def test_lower_shared_tmem_int64_thread_index():
+    tirx = tvm.tirx
+    dom = (tirx.IntImm("int64", 0), tirx.IntImm("int64", 128))
+    tx = tirx.IterVar(dom, tirx.Var("threadIdx_x", "int64"), tirx.IterVar.ThreadIndex, "threadIdx.x")
+    tmem = tirx.decl_buffer((128, 64), "float32", name="tmem", scope="shared.tmem")
+    block = tirx.SBlock([], [], [], "root", tirx.Evaluate(0), alloc_buffers=[tmem])
+    func = (
+        tirx.PrimFunc([], tirx.AttrStmt(tx, "thread_extent", tirx.IntImm("int64", 128), block))
+        .with_attr("global_symbol", "main")
+        .with_attr("target", tvm.target.Target({"kind": "cuda", "arch": "sm_100a"}))
+    )
+
+    mod = tl.cuda.transform.LowerSharedTmem()(tvm.IRModule.from_expr(func))
+    body = mod["main"].body
+    guards = tl.testing.ir.collect_nodes(body, tirx.IfThenElse)
+    assert len(guards) == 2
+    expected_cond = tirx.EQ(tirx.FloorDiv(tx.var, tirx.IntImm("int64", 32)), tirx.IntImm("int64", 0))
+    for guard in guards:
+        tvm.ir.assert_structural_equal(guard.condition, expected_cond)
+
+
 if __name__ == "__main__":
     test_explicit_deallocate_tmem_suppresses_auto_dealloc()
     test_explicit_deallocate_only_suppresses_matching_buffer()
     test_dealloc_before_thread_return_keeps_auto_dealloc()
     test_untyped_buffer_reports_internal_error()
+    test_lower_shared_tmem_int64_thread_index()

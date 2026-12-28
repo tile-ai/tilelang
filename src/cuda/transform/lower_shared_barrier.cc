@@ -135,7 +135,7 @@ private:
     if (!disable_shuffle_elect_) {
       condition = Call(DataType::Bool(), tl_shuffle_elect(), {0});
     } else {
-      condition = EQ(thread_var_->var, 0);
+      condition = EQ(thread_var_->var, make_zero(thread_var_->var.dtype()));
     }
     new_body.push_back(IfThenElse(condition,
                                   init_mbarrier_calls_.size() == 1

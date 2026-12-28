@@ -162,7 +162,7 @@ public:
           if (!disable_shuffle_elect_) {
             condition = Call(DataType::Bool(), tl_shuffle_elect(), {0});
           } else {
-            condition = EQ(iv->var, 0);
+            condition = EQ(iv->var, make_zero(iv->var.dtype()));
           }
           auto stmts = prefetch_calls_;
           auto stmt_ = IfThenElse(condition,

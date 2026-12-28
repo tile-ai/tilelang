@@ -163,5 +163,28 @@ def test_plan_update_keeps_barrier_init_with_tcgen05_no_tma():
     assert len(_collect_fence_barrier_init(body)) == 1
 
 
+@tilelang.testing.requires_cuda
+def test_lower_shared_barrier_int64_thread_index_disable_shuffle_elect():
+    tirx = tvm.tirx
+    dom = (tirx.IntImm("int64", 0), tirx.IntImm("int64", 128))
+    tx = tirx.IterVar(dom, tirx.Var("threadIdx_x", "int64"), tirx.IterVar.ThreadIndex, "threadIdx.x")
+    mbar = tirx.decl_buffer((2,), "uint64", name="mbar", scope="shared.barrier")
+    barrier_init = tvm.runtime.convert({mbar.data: tvm.runtime.convert([tirx.IntImm("int32", 128), tirx.IntImm("int32", 128)])})
+    block = tirx.SBlock([], [], [], "root", tirx.Evaluate(0), alloc_buffers=[mbar], annotations={"barrier_init": barrier_init})
+    func = (
+        tirx.PrimFunc([], tirx.AttrStmt(tx, "thread_extent", tirx.IntImm("int64", 128), block))
+        .with_attr("global_symbol", "main")
+        .with_attr("target", tvm.target.Target({"kind": "cuda", "arch": "sm_90"}))
+    )
+
+    with tvm.transform.PassContext(config={"tl.disable_shuffle_elect": True}):
+        mod = tl.cuda.transform.LowerSharedBarrier()(tvm.IRModule.from_expr(func))
+
+    (guard,) = collect_nodes(mod["main"].body, tirx.IfThenElse)
+    expected_cond = tirx.EQ(tx.var, tirx.IntImm("int64", 0))
+    tvm.ir.assert_structural_equal(guard.condition, expected_cond)
+    assert len(_collect_init_barrier_calls(guard.then_case)) == 2
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
