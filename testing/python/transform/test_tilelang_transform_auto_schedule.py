@@ -1567,5 +1567,121 @@ def test_seamless_sibling_bindings_rejected_by_materializer():
         tilelang.cuda.transform.MaterializeWSSchedule()(mod)
 
 
+def _bsparse_shared_mask_kernel(num_stages):
+    @T.prim_func
+    def bsparse_shared_mask(
+        A: T.Tensor((128, 128), "float16"),
+        B: T.Tensor((128, 128), "float16"),
+        Mask: T.Tensor((4,), "int32"),
+        O: T.Tensor((128, 128), "float32"),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            As = T.alloc_shared((64, 32), "float16")
+            Bs = T.alloc_shared((32, 64), "float16")
+            Cl = T.alloc_fragment((64, 64), "float32")
+            mk = T.alloc_shared((4,), "int32")
+            T.copy(Mask[:], mk)
+            T.clear(Cl)
+            for k in T.Pipelined(4, num_stages=num_stages):
+                if mk[k] != 0:
+                    T.copy(A[by * 64 : (by + 1) * 64, k * 32 : (k + 1) * 32], As)
+                    T.copy(B[k * 32 : (k + 1) * 32, bx * 64 : (bx + 1) * 64], Bs)
+                    T.gemm(As, Bs, Cl)
+            T.copy(Cl, O[by * 64 : (by + 1) * 64, bx * 64 : (bx + 1) * 64])
+
+    return bsparse_shared_mask
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    ("arch", "num_stages"),
+    [
+        ("sm_90", 1),
+        ("sm_90a", 1),
+        ("sm_100", 1),
+        ("sm_100a", 1),
+        ("sm_120", 1),
+        ("sm_120", 0),
+    ],
+)
+def test_shared_mask_read_by_multiple_roles_in_loop_declines(arch, num_stages):
+    """A shared mask written before T.Pipelined and only read in loop guards by
+    multiple roles must decline cleanly instead of emitting a producer-less
+    loop-local pipeline that crashes MaterializeWSSchedule."""
+    kernel = _bsparse_shared_mask_kernel(num_stages)
+    if arch == "sm_100a" and num_stages == 1:
+        prepared = _prepare(kernel)
+        scheduled = _auto_warp_specialization(prepared)
+        assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+
+    target = {"kind": "cuda", "arch": arch}
+    with (
+        tvm.transform.PassContext(opt_level=3, config={"tl.enable_auto_warp_specialization": "role_based"}),
+        tvm.target.Target(target),
+    ):
+        tilelang.lower(kernel, target=target)
+
+
+@tilelang.testing.requires_cuda
+def test_shared_mask_read_by_single_consumer_role_schedules():
+    """Positive control: a pre-loop shared mask read only by Worker inside
+    T.Pipelined stays scheduled via a root pipeline and materializes cleanly."""
+
+    @T.prim_func
+    def kernel(
+        Mask: T.Tensor((4,), "int32"),
+        A: T.Tensor((4, 64, 64), "float16"),
+        O: T.Tensor((4, 64, 64), "float16"),
+    ):
+        with T.Kernel(1, threads=128):
+            mk = T.alloc_shared((4,), "int32")
+            S = T.alloc_shared((64, 64), "float16")
+            F = T.alloc_fragment((64, 64), "float16")
+            T.copy(Mask[:], mk)
+            for k in T.Pipelined(4, num_stages=1):
+                T.copy(A[k, :, :], S)
+                if mk[k] != 0:
+                    T.copy(S, F)
+                    T.copy(F, O[k, :, :])
+
+    _, schedule = _schedule(kernel)
+    assert schedule is not None
+    assert [str(p.name) for p in schedule.pipelines] == ["mk", "S"]
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
+    mod = tvm.IRModule.from_expr(kernel.with_attr("global_symbol", "main"))
+    with target, tvm.transform.PassContext(config={"tl.enable_auto_warp_specialization": "role_based"}):
+        out = tilelang.cuda.pipeline.CUDAPassPipelineBodyPrologue(mod, target)["main"]
+    script = str(out)
+    assert 'T.launch_thread("threadIdx.x", 256)' in script
+    assert "ws_schedule" not in script
+
+
+@tilelang.testing.requires_cuda
+def test_write_only_consumer_handoff_declines():
+    """A buffer written by Load and only overwritten (never read) by Worker
+    must decline cleanly instead of crashing MaterializeWSSchedule with
+    'pipeline has no consumer'."""
+
+    @T.prim_func
+    def kernel(A: T.Tensor((4, 64, 64), "float16")):
+        with T.Kernel(1, threads=128):
+            S = T.alloc_shared((64, 64), "float16")
+            for k in T.Pipelined(4, num_stages=1):
+                T.copy(A[k, :, :], S)
+                T.fill(S, 0)
+
+    prepared = _prepare(kernel)
+    scheduled = _auto_warp_specialization(prepared)
+    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+
+    target = {"kind": "cuda", "arch": "sm_120"}
+    with (
+        tvm.transform.PassContext(opt_level=3, config={"tl.enable_auto_warp_specialization": "role_based"}),
+        tvm.target.Target(target),
+    ):
+        tilelang.lower(kernel, target=target)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
