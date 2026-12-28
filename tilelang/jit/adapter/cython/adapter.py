@@ -12,7 +12,7 @@ from tvm.target import Target
 from tilelang.engine.param import KernelParam
 from tilelang.engine.host_mapped import get_host_mapped_params
 from tilelang.language.dtypes import float4_e2m1fn
-from tvm import tirx
+from tvm import arith, tirx
 from tvm.relax import TensorType
 
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
@@ -192,6 +192,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.cython_wrapper.set_buffer_dtype_map(self.buffer_dtype_map)
         self.cython_wrapper.set_static_shape_map(self.static_shape_map)
         self.cython_wrapper.set_static_strides_map(self.static_strides_map)
+        self.cython_wrapper.set_packed_layout_checks(self._process_packed_layout_checks())
         self.cython_wrapper.set_static_contiguous_list(self.static_contiguous_list)
         self.cython_wrapper.set_buffer_device_map(self.buffer_device_map)
         self.cython_wrapper.set_ptr_map(self.ptr_map)
@@ -264,6 +265,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         adapter.cython_wrapper.set_buffer_dtype_map(adapter.buffer_dtype_map)
         adapter.cython_wrapper.set_static_shape_map(adapter.static_shape_map)
         adapter.cython_wrapper.set_static_strides_map(adapter.static_strides_map)
+        adapter.cython_wrapper.set_packed_layout_checks(adapter._process_packed_layout_checks())
         adapter.cython_wrapper.set_static_contiguous_list(adapter.static_contiguous_list)
         adapter.cython_wrapper.set_buffer_device_map(adapter.buffer_device_map)
         adapter.cython_wrapper.set_ptr_map(adapter.ptr_map)
@@ -318,6 +320,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         params = func.params
         buffer_map = func.buffer_map
         sources: dict[str, list[tuple[int, int, int, int]]] = {}
+        packed_strides = set()
         for i, param in enumerate(params):
             if param in buffer_map:
                 buffer = buffer_map[param]
@@ -335,6 +338,12 @@ class CythonKernelAdapter(BaseKernelAdapter):
                         if key not in sources:
                             sources[key] = []
                         sources[key].append((1, i, j, stride_scale))
+                        if buffer.dtype == float4_e2m1fn:
+                            packed_strides.add(key)
+        # Prefer a shared extent over the stride being checked, even if the
+        # packed buffer comes first. Match the order in _process_dynamic_symbolic.
+        for key in packed_strides:
+            sources[key].sort(key=lambda src: (src[0], src[1] in self.result_idx))
         return sources
 
     def _process_buffer_dtype(self) -> dict[tirx.Var, tuple[int, torch.dtype]]:
@@ -366,6 +375,27 @@ class CythonKernelAdapter(BaseKernelAdapter):
             if param.dtype == "handle":
                 ptr_map[i] = param.name
         return ptr_map
+
+    def _process_packed_layout_checks(self) -> list[tuple[str, int, str, int, int, int]]:
+        """Match FP4 shapes and strides to the scalar or inferred symbol used at launch."""
+        if not any(param.dtype == float4_e2m1fn for param in self.params):
+            return []
+        func = self.prim_func
+        # The wrapper appends inferred symbols after the authored parameters.
+        arg_indices = {var: i for i, var in enumerate([*func.params, *self.dynamic_symbolic_map])}
+        checks = []
+        for i, param in enumerate(func.params):
+            if param not in func.buffer_map:
+                continue
+            buffer = func.buffer_map[param]
+            if buffer.dtype == float4_e2m1fn:
+                for j, dim in enumerate(buffer.shape):
+                    if isinstance(dim, tirx.Var):
+                        checks.append((buffer.name, i, "shape", j, arg_indices[dim], _shape_scale(buffer, j)))
+                for j, stride in enumerate(buffer.strides):
+                    if isinstance(stride, tirx.Var):
+                        checks.append((buffer.name, i, "stride", j, arg_indices[stride], 2))
+        return checks
 
     def _process_static_buffer_infos(
         self,
@@ -402,7 +432,6 @@ class CythonKernelAdapter(BaseKernelAdapter):
                     else:
                         raise ValueError(f"Unsupported shape type: {type(s)}")
                 for j, s in enumerate(buffer.strides):
-                    # Symbolic outer strides are scaled by the dynamic symbol maps.
                     if j == innermost_dim and packing_factor > 1 and (not isinstance(s, tirx.IntImm) or s.value != 1):
                         raise ValueError(f"Packed {buffer.dtype} buffers require a static innermost stride of 1")
                     if isinstance(s, tirx.IntImm):
@@ -415,10 +444,16 @@ class CythonKernelAdapter(BaseKernelAdapter):
                                 )
                             stride //= packing_factor
                         static_strides.append((j, stride))
+                # Default higher-rank tensors can have compound strides such as N * K.
+                # Only accept these when the contiguous check enforces the whole layout.
+                compound = packing_factor > 1 and any(not isinstance(s, (tirx.IntImm, tirx.Var)) for s in buffer.strides)
+                analyzer = arith.Analyzer() if compound else None
                 is_contiguous, prod = True, 1
                 for dim, stride in reversed(list(zip(buffer.shape, buffer.strides))):
-                    is_contiguous &= bool(stride == prod)
+                    is_contiguous &= analyzer.can_prove_equal(stride, prod) if compound else bool(stride == prod)
                     prod *= dim
+                if compound and (not is_contiguous or any(not isinstance(d, (tirx.IntImm, tirx.Var)) for d in buffer.shape[1:])):
+                    raise ValueError(f"Unsupported compound stride for packed buffer {buffer.name}")
                 static_shape_map[buffer.name] = (i, static_shape)
                 static_strides_map[buffer.name] = (i, static_strides)
                 if is_contiguous:

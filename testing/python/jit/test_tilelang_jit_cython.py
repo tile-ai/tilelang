@@ -156,39 +156,45 @@ def test_scalar_parameter_output_shape_disk_cache(tmp_path, monkeypatch):
         assert args[0].value == size
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_cython_profiler_packed_fp4(monkeypatch, dynamic):
-    """Validate packed inputs while keeping output extents and launch arguments in logical units."""
+def _packed_fp4_adapter(monkeypatch, buffers, result_idx, scalars=()):
     from unittest.mock import Mock
 
     from tilelang.engine.param import KernelParam
     from tilelang.jit.adapter.cython.adapter import CythonKernelAdapter
     from tilelang.jit.adapter.libgen import LibraryGenerator
-    from tilelang.profiler import Profiler
-    from tilelang.utils import device
-    from tilelang.utils.tensor import TensorSupplyType
 
-    width = tvm.tirx.Var("width", "int64") if dynamic else 6
-    buffers = [
-        tvm.tirx.decl_buffer((4, width), dtype, name=name, strides=(width, 1))
-        for name, dtype in [("src", T.float4_e2m1fn), ("packed", T.float4_e2m1fn), ("unpacked", T.float16)]
-    ]
-    func = tvm.tirx.PrimFunc([b.data for b in buffers], tvm.tirx.Evaluate(0), buffer_map={b.data: b for b in buffers})
-    params = [KernelParam.from_buffer(b) for b in buffers]
+    func = tvm.tirx.PrimFunc([b.data for b in buffers] + list(scalars), tvm.tirx.Evaluate(0), buffer_map={b.data: b for b in buffers})
+    params = [KernelParam.from_buffer(b) for b in buffers] + [KernelParam.from_var(s) for s in scalars]
     lib = Mock()
     lib.init.return_value = lib.call.return_value = 0
     monkeypatch.setattr(LibraryGenerator, "load_lib", lambda *args, **kwargs: lib)
-    monkeypatch.setattr(device, "get_current_device", lambda: torch.device("cpu"))
     adapter = CythonKernelAdapter.from_database(
         params=params,
-        result_idx=[1, 2],
+        result_idx=result_idx,
         target="c",
         func_or_mod=tvm.IRModule({"main": func}),
         host_kernel_source="",
         device_kernel_source="",
         kernel_lib_path="unused.so",
     )
-    profiler = Profiler(params, [1, 2], TensorSupplyType.Zero)
+    return adapter, lib
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_cython_profiler_packed_fp4(monkeypatch, dynamic):
+    """Validate packed inputs while keeping output extents and launch arguments in logical units."""
+    from tilelang.profiler import Profiler
+    from tilelang.utils import device
+    from tilelang.utils.tensor import TensorSupplyType
+
+    monkeypatch.setattr(device, "get_current_device", lambda: torch.device("cpu"))
+    width = tvm.tirx.Var("width", "int64") if dynamic else 6
+    buffers = [
+        tvm.tirx.decl_buffer((4, width), dtype, name=name, strides=(width, 1))
+        for name, dtype in [("src", T.float4_e2m1fn), ("packed", T.float4_e2m1fn), ("unpacked", T.float16)]
+    ]
+    adapter, lib = _packed_fp4_adapter(monkeypatch, buffers, [1, 2])
+    profiler = Profiler(adapter.params, [1, 2], TensorSupplyType.Zero)
     inputs = profiler._get_inputs(dynamic_symbolic_constraints={"width": 6})
     packed, unpacked = adapter(*inputs, stream=0)
     assert inputs[0].shape == packed.shape == (4, 3)
@@ -196,6 +202,56 @@ def test_cython_profiler_packed_fp4(monkeypatch, dynamic):
     lib.call.assert_called_once()
     if dynamic:
         assert lib.call.call_args.args[3].value == 6
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_cython_profiler_packed_fp4_output_stride(monkeypatch, explicit):
+    """A result allocated with three bytes per row cannot use a larger runtime pitch."""
+    pitch = tvm.tirx.Var("pitch", "int64")
+    src = tvm.tirx.decl_buffer((4, 6), T.float4_e2m1fn, name="src", strides=(6 if explicit else pitch, 1))
+    dst = tvm.tirx.decl_buffer((4, 6), T.float4_e2m1fn, name="dst", strides=(pitch, 1))
+    adapter, lib = _packed_fp4_adapter(monkeypatch, [src, dst], [1], [pitch] if explicit else [])
+    dense = torch.empty((4, 3), dtype=T.float4_e2m1fn.as_torch())
+    output = adapter(*([dense, 6] if explicit else [dense]), stream=0)
+    assert output.stride() == (3, 1)
+    assert lib.call.call_args.args[2].value == 6
+
+    padded = torch.empty_strided((4, 3), (4, 1), dtype=dense.dtype)
+    for skip in (False, True):
+        with pytest.raises(ValueError, match="stride.*dst"):
+            adapter(*([dense, 8] if explicit else [padded]), stream=0, skip_tensor_validation=skip)
+    lib.call.assert_called_once()
+
+
+def test_cython_profiler_packed_fp4_shared_stride(monkeypatch):
+    """A padded input is valid only when its logical pitch agrees with the shared extent."""
+    pitch = tvm.tirx.Var("pitch", "int64")
+    src = tvm.tirx.decl_buffer((4, 6), T.float4_e2m1fn, name="src", strides=(pitch, 1))
+    ref = tvm.tirx.decl_buffer((pitch,), T.float32, name="ref")
+    adapter, lib = _packed_fp4_adapter(monkeypatch, [src, ref], [])
+    padded = torch.empty_strided((4, 3), (4, 1), dtype=T.float4_e2m1fn.as_torch())
+    adapter(padded, torch.empty(8), stream=0)
+    assert lib.call.call_args.args[2].value == 8
+    with pytest.raises(ValueError, match="stride.*src"):
+        adapter(padded, torch.empty(6), stream=0)
+    lib.call.assert_called_once()
+
+
+def test_cython_profiler_packed_fp4_compound_stride(monkeypatch):
+    width = tvm.tirx.Var("width", "int64")
+    src = tvm.tirx.decl_buffer((4, width), T.float4_e2m1fn, name="src", strides=(2 * width, 1))
+    with pytest.raises(ValueError, match="stride.*src"):
+        _packed_fp4_adapter(monkeypatch, [src], [])
+
+    # A dense batch stride is valid only if the scalar agrees with the row count.
+    rows = tvm.tirx.Var("rows", "int64")
+    batch = tvm.tirx.decl_buffer((4, rows, 6), T.float4_e2m1fn, name="batch", strides=(6 * rows, 6, 1))
+    adapter, lib = _packed_fp4_adapter(monkeypatch, [batch], [], [rows])
+    value = torch.empty((4, 2, 3), dtype=T.float4_e2m1fn.as_torch())
+    adapter(value, 2, stream=0)
+    with pytest.raises(ValueError, match="shape.*batch"):
+        adapter(value, 3, stream=0)
+    lib.call.assert_called_once()
 
 
 @pytest.mark.parametrize("present", [(True, True), (True, False), (False, True), (False, False)])

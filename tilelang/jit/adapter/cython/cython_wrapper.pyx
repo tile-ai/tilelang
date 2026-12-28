@@ -20,6 +20,7 @@ cdef class CythonKernelWrapper:
         object buffer_dtype_map        # Maps buffer variables to their corresponding dtypes
         object static_shape_map        # Maps buffer variables to their corresponding static shapes
         object static_strides_map      # Maps buffer variables to their corresponding static strides
+        list packed_layout_checks      # (name, buffer index, kind, dimension, launch argument index, scale)
         object static_contiguous_list  # A list contains contiguous buffers
         object ptr_map                 # Maps pointer arguments to their corresponding buffer indices
         list result_idx                # Indices of output tensors in the params list
@@ -86,6 +87,10 @@ cdef class CythonKernelWrapper:
 
     def set_static_strides_map(self, static_strides_map):
         self.static_strides_map = static_strides_map
+        return self
+
+    def set_packed_layout_checks(self, checks):
+        self.packed_layout_checks = checks
         return self
 
     def set_static_contiguous_list(self, static_contiguous_list):
@@ -155,8 +160,10 @@ cdef class CythonKernelWrapper:
                         f"got {actual_shape}"
                     )
 
-    cpdef void _check_static_strides(self, list tensor_list):
+    cpdef void _check_static_strides(self, list tensor_list, bint packed_outputs_only = False):
         for param, (buffer_idx, strides_list) in self.static_strides_map.items():
+            if packed_outputs_only and buffer_idx not in self.packed_fp4_outputs:
+                continue
             tensor = tensor_list[buffer_idx]
             if not isinstance(tensor, torch.Tensor):
                 # otherwise, maybe torch.data_ptr() for T.ptr inputs
@@ -308,6 +315,8 @@ cdef class CythonKernelWrapper:
             self._check_static_shape(tensor_list)
             self._check_static_strides(tensor_list)
             self._check_static_contiguous(tensor_list)
+        elif self.packed_fp4_outputs:
+            self._check_static_strides(tensor_list, True)
 
         call_args = []
         for i, tensor in enumerate(tensor_list):
@@ -349,6 +358,25 @@ cdef class CythonKernelWrapper:
                         value = tensor.stride(src_dim_idx) * src_scale
                     break
             call_args.append(ctypes.c_int64(value))
+
+        # A packed output is always allocated densely. Check the resolved launch
+        # pitch even when the caller opts out of validating their own tensors.
+        if self.packed_layout_checks:
+            for name, buffer_idx, kind, dim, arg_idx, scale in self.packed_layout_checks:
+                if skip_tensor_validation and buffer_idx not in self.packed_fp4_outputs:
+                    continue
+                tensor = tensor_list[buffer_idx]
+                if not isinstance(tensor, torch.Tensor):
+                    continue
+                if kind == "stride" and (not tensor.numel() or tensor.shape[dim] == 1):
+                    continue
+                expected = call_args[arg_idx].value
+                actual = (tensor.shape[dim] if kind == "shape" else tensor.stride(dim)) * scale
+                if actual != expected:
+                    raise ValueError(
+                        f"Packed FP4 {kind} mismatch for parameter {name}: "
+                        f"expected {expected} at index {dim}, got {actual}"
+                    )
 
         # Add CUDA stream to kernel arguments
         call_args.append(ctypes.c_void_p(stream))
