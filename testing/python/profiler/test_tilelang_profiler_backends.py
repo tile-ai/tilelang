@@ -107,6 +107,33 @@ def test_wall_benchmark_forwarding(monkeypatch):
     assert len(function_calls) == 3
 
 
+@pytest.mark.parametrize("quantiles, expected", [(None, 2.0), ([], []), ([0.5], 2.0), ([0.5, 0.95], [2.0, 2.0])])
+def test_event_early_stop_preserves_quantile_result_shape(monkeypatch, quantiles, expected):
+    class FakeEvent:
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+
+        def record(self):
+            pass
+
+        def synchronize(self):
+            pass
+
+        def elapsed_time(self, other):
+            return 10.0
+
+    def should_not_run(*args, **kwargs):
+        pytest.fail("Early stop must skip the full benchmark")
+
+    monkeypatch.setattr(bench, "Event", FakeEvent)
+    monkeypatch.setattr(bench, "_cuda_synchronize", lambda _: None)
+    monkeypatch.setattr(bench, "_cache_device", lambda _: "cpu")
+    monkeypatch.setattr(bench, "_flush_cache", lambda _: None)
+    monkeypatch.setattr(bench, "_bench_with_cuda_events", should_not_run)
+
+    assert profiler.do_bench(lambda: None, backend="event", cache_size=0, quantiles=quantiles, early_stop_baseline=1.0) == expected
+
+
 @pytest.mark.parametrize("device", [pytest.param(torch.device("cpu"), id="cpu"), pytest.param(torch.device("mps"), id="metal")])
 def test_profiler_wall_non_cuda_device(monkeypatch, device):
     calls = []

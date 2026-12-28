@@ -236,7 +236,7 @@ def _do_bench_impl(
             early_stop_baseline,
         )
         if quantiles is not None:
-            return [estimate_ms] * len(quantiles)
+            return estimate_ms if len(quantiles) == 1 else [estimate_ms] * len(quantiles)
         return estimate_ms
 
     # Calculate warmup and repeat counts (minimum 1 iteration each)
