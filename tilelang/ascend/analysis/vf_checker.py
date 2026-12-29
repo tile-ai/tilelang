@@ -39,6 +39,13 @@ class _VFCheckVisitor(PyStmtExprVisitor):
                 self.inside_simd_vf = was_simd
                 self.vf_local_vars = saved_local_vars
         else:
+            if self.inside_vf and op.name_hint in ("CUBE", "VECTOR"):
+                raise ValueError(
+                    "[TileLang Semantic Check] "
+                    f"T.{op.name_hint.title()}() cannot be nested inside "
+                    "T.SimdVF()/T.SimtVF(). Put the T.Cube()/T.Vector() "
+                    "region outside the VF block."
+                )
             if self.inside_vf:
                 owner = self.vf_scope_stack[-1]
                 for buffer in op.alloc_buffers:
