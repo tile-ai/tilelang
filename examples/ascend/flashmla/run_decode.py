@@ -112,6 +112,9 @@ def main():
                 for fmt in [fp8, fp4]
                 for b, lengths, sink, invalid in [(1, False, False, True), (74, True, True, False), (35, False, False, False)]
             ]
+    # Reject an out-of-range --case before mkdir or writing a report, so an empty loop cannot exit 0.
+    if args.case is not None and not 0 <= args.case < len(cases):
+        parser.error(f"--case must be in [0, {len(cases)}) for --mode {args.mode}, got {args.case}")
     result = {
         "torch": torch.__version__,
         "torch_npu": torch_npu.__version__,
