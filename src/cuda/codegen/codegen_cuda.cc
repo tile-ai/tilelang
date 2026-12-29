@@ -6561,11 +6561,10 @@ void CodeGenTileLangCUDA::PrintVecElemLoadExpr(DataType t, int i,
   return;
 }
 
-
 namespace {
 
 class ReadWriteParamCollector final : public StmtExprVisitor {
- public:
+public:
   explicit ReadWriteParamCollector(const PrimFunc &func) {
     for (const tirx::Var &p : func->params) {
       if (!p.dtype().is_handle()) {
@@ -6588,7 +6587,7 @@ class ReadWriteParamCollector final : public StmtExprVisitor {
     return result;
   }
 
- private:
+private:
   void AddAlias(const VarNode *alias, const VarNode *param) {
     if (!alias || !param) {
       return;
@@ -6602,30 +6601,67 @@ class ReadWriteParamCollector final : public StmtExprVisitor {
     vec.push_back(param);
   }
 
+  void CollectPointerProvenance(const PrimExpr &expr,
+                                std::vector<const VarNode *> *out) const {
+    if (const auto *v = expr.as<VarNode>()) {
+      auto it = alias_to_params_.find(v);
+      if (it != alias_to_params_.end()) {
+        out->insert(out->end(), it->second.begin(), it->second.end());
+      }
+    } else if (const auto *cast = expr.as<CastNode>()) {
+      CollectPointerProvenance(cast->value, out);
+    } else if (const auto *call = expr.as<CallNode>()) {
+      if (call->op.same_as(builtin::address_of()) && call->args.size() >= 1U) {
+        if (const auto *bl = call->args[0].as<BufferLoadNode>()) {
+          auto it = alias_to_params_.find(bl->buffer->data.get());
+          if (it != alias_to_params_.end()) {
+            out->insert(out->end(), it->second.begin(), it->second.end());
+          }
+        }
+      } else if (call->op.same_as(tl::access_ptr()) &&
+                 call->args.size() >= 1U) {
+        if (const auto *bl = call->args[0].as<BufferLoadNode>()) {
+          auto it = alias_to_params_.find(bl->buffer->data.get());
+          if (it != alias_to_params_.end()) {
+            out->insert(out->end(), it->second.begin(), it->second.end());
+          }
+        }
+      } else if (call->op.same_as(builtin::tvm_access_ptr()) &&
+                 call->args.size() >= 2U) {
+        CollectPointerProvenance(call->args[1], out);
+      } else if (call->op.same_as(builtin::reinterpret()) &&
+                 call->args.size() >= 1U) {
+        CollectPointerProvenance(call->args[0], out);
+      } else if (call->op.same_as(builtin::if_then_else()) &&
+                 call->args.size() >= 3U) {
+        CollectPointerProvenance(call->args[1], out);
+        CollectPointerProvenance(call->args[2], out);
+      }
+    } else if (const auto *sel = expr.as<SelectNode>()) {
+      CollectPointerProvenance(sel->true_value, out);
+      CollectPointerProvenance(sel->false_value, out);
+    } else if (const auto *add = expr.as<AddNode>()) {
+      CollectPointerProvenance(add->a, out);
+      CollectPointerProvenance(add->b, out);
+    } else if (const auto *sub = expr.as<SubNode>()) {
+      CollectPointerProvenance(sub->a, out);
+      CollectPointerProvenance(sub->b, out);
+    } else if (const auto *let = expr.as<LetNode>()) {
+      CollectPointerProvenance(let->body, out);
+    }
+    // Intentionally ignore BufferLoadNode: loading a pointer from a pointer
+    // table (e.g. T.make_tensor(c_ptrs[idx], ...)) does not alias the table.
+  }
+
   void RecordHandleAlias(const tirx::Var &var, const PrimExpr &value) {
     if (!var.defined() || !var.dtype().is_handle()) {
       return;
     }
-    PostOrderVisit(value, [&](const ffi::ObjectRef &node) {
-      if (const auto *v = node.as<VarNode>()) {
-        auto it = alias_to_params_.find(v);
-        if (it != alias_to_params_.end()) {
-          // Copy to avoid iterator invalidation when var is already in map.
-          std::vector<const VarNode *> params = it->second;
-          for (const VarNode *p : params) {
-            AddAlias(var.get(), p);
-          }
-        }
-      } else if (const auto *bl = node.as<BufferLoadNode>()) {
-        auto it = alias_to_params_.find(bl->buffer->data.get());
-        if (it != alias_to_params_.end()) {
-          std::vector<const VarNode *> params = it->second;
-          for (const VarNode *p : params) {
-            AddAlias(var.get(), p);
-          }
-        }
-      }
-    });
+    std::vector<const VarNode *> params;
+    CollectPointerProvenance(value, &params);
+    for (const VarNode *p : params) {
+      AddAlias(var.get(), p);
+    }
   }
 
   void MarkDataVar(const VarNode *var, bool mark_read, bool mark_write) {
@@ -6653,7 +6689,8 @@ class ReadWriteParamCollector final : public StmtExprVisitor {
           }
           return;
         }
-      } else if (call->op.same_as(tl::access_ptr()) && call->args.size() == 3U) {
+      } else if (call->op.same_as(tl::access_ptr()) &&
+                 call->args.size() == 3U) {
         if (const auto *bl = call->args[0].as<BufferLoadNode>()) {
           const IntImmNode *flag = call->args[2].as<IntImmNode>();
           bool r = mark_read && (!flag || (flag->value & 1) != 0);
@@ -6840,7 +6877,7 @@ CollectNonRestrictParams(const PrimFunc &func) {
   return non_restrict;
 }
 
-}  // namespace
+} // namespace
 
 void CodeGenTileLangCUDA::PrintFunctionSignature(const String &function_name,
                                                  const PrimFunc &func,

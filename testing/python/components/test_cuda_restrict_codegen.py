@@ -61,7 +61,6 @@ def test_cuda_restrict_annotation_keeps_handle_suffix_buffers():
     assert "__restrict__" not in sig
 
 
-
 def _param_clause(sig: str, name: str) -> str:
     lparen = sig.find("(")
     rparen = sig.rfind(")")
@@ -131,6 +130,25 @@ def test_cuda_restrict_readwrite_only_drops_rw_param():
     assert "const float* __restrict__" in _param_clause(sig, "A")
     assert "__restrict__" in _param_clause(sig, "O")
     assert "__restrict__" not in _param_clause(sig, "S")
+
+
+@tilelang.testing.requires_cuda
+def test_cuda_restrict_pointer_table_keeps_restrict():
+    """Loading an output pointer from a read-only pointer table keeps __restrict__ on the table."""
+
+    @T.prim_func
+    def kernel(
+        c_ptrs: T.Tensor((4,), T.uint64),
+        idx: T.int32,
+    ):
+        with T.Kernel(1, threads=32) as pid:
+            C = T.make_tensor(c_ptrs[idx], (32,), T.float32)
+            C[pid] = 1.0
+
+    artifact = tilelang.lower(kernel, target="cuda")
+    sig = _get_sig_line(artifact.kernel_source)
+    assert "__restrict__" in _param_clause(sig, "c_ptrs")
+
 
 if __name__ == "__main__":
     tilelang.testing.main()
