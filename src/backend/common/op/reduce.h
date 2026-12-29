@@ -751,6 +751,15 @@ template <typename Impl> struct ReduceLowerer {
       // physical register indices, replication, and participating thread range.
       dst_layout = Downcast<Fragment>(
           dst_layout->Reshape(red_layout->InputShape(), analyzer));
+      if (IsPaddedFragment(dst_layout) || IsPaddedFragment(red_layout)) {
+        LOG(FATAL)
+            << "ReduceOp does not support padded fragment layout for "
+               "destination `"
+            << op.dst->name << "`: dst=" << dst_layout->DebugOutput()
+            << ", reduced=" << red_layout->DebugOutput()
+            << ". Pad the fragment shape to a multiple of the thread count or "
+               "stage through shared memory.";
+      }
       auto src_dim = src_layout->InputDim();
       auto dst_dim = dst_layout->InputDim();
 
@@ -789,6 +798,34 @@ template <typename Impl> struct ReduceLowerer {
 
       auto reduce_plan = reduce::MakeReduceOwnershipPlan(
           src_indices, src_thread, src_vars, src_vars[op.dim]->var, analyzer);
+
+      // Reject ragged/padded source fragments whose unguarded local loop +
+      // AllReduce over-cover the reduction extent and would read uninitialized
+      // padding registers. Non-padded custom layouts (offset or strided thread
+      // subsets) cover the exact reduction extent and pass unaffected.
+      {
+        PrimExpr covered = make_const(DataType::Int(64), 1);
+        for (const auto &iv : reduce_plan.local_reduce_vars) {
+          covered = covered * cast(DataType::Int(64), iv->dom->extent);
+        }
+        for (const auto &step : reduce_plan.thread_steps) {
+          covered = covered * IntImm(DataType::Int(64), step.extent);
+        }
+        PrimExpr reduce_extent =
+            cast(DataType::Int(64), src_layout->InputShape()[op.dim]);
+        if (IsPaddedFragment(src_layout) &&
+            analyzer->CanProve(covered > reduce_extent)) {
+          LOG(FATAL)
+              << "ReduceOp does not support padded fragment layout for source `"
+              << op.src->name << "`: " << src_layout->DebugOutput()
+              << ". Its unguarded local/thread reduction covers "
+              << analyzer->Simplify(covered) << " slots for reduction extent "
+              << reduce_extent
+              << ", which would read uninitialized padding registers. Pad the "
+                 "fragment shape to a multiple of the thread count or stage "
+                 "through shared memory.";
+        }
+      }
 
       Array<Stmt> stmts;
 

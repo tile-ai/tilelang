@@ -555,9 +555,9 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
     return {};
   }
 
-  // Non-fragment SIMT loops may deliberately over-cover a ragged iteration
-  // space; PartitionLoop emits guards for the padded points. Fragment/reducer
-  // loops stay strict because padding would change per-thread ownership.
+  // Ragged SIMT loops (both non-fragment and fragment) may over-cover their
+  // iteration space with unused physical slots; PartitionLoop emits bounds
+  // guards for the padded points.
   auto injective_res =
       loop_layout_->DetectInjective(loop_layout_requires_padding_guard_);
   if (!injective_res->errors.empty()) {
@@ -567,6 +567,13 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
         << "  errors: " << injective_res->errors << '\n'
         << "  loop AST: " << root_;
     throw LoopLayoutInjectiveException(oss.str());
+  }
+  if (!loop_layout_requires_padding_guard_ && IsPaddedFragment(loop_layout_)) {
+    // Verify the padded layout admits a round-tripping guarded inverse now so
+    // non-invertible candidates are discarded during inference instead of
+    // failing later in lowering.
+    (void)loop_layout_->InverseWithLevel(/*require_padding_guard=*/true);
+    loop_layout_requires_padding_guard_ = true;
   }
 
   PrimExpr loop_thread_extent = loop_layout_->ThreadExtent();
@@ -1117,7 +1124,9 @@ void ParallelOpNode::BuildReplicationGuardsIfNeeded(
            "in replicated loop layout.";
     return;
   } else {
-    auto inv = loop_layout_->Inverse();
+    auto inv =
+        loop_layout_->InverseWithLevel(loop_layout_requires_padding_guard_)
+            .first;
     Array<PrimExpr> fwd;
     for (size_t i = 0; i < loop_layout_->OutputDim(); i++)
       fwd.push_back(0);
@@ -1252,6 +1261,14 @@ FragmentThreadIndexProbe::FragmentThreadIndexProbe(
   try {
     auto inv_loop = loop_layout->InverseWithLevel().first;
     recovered_indices = inv_loop->Forward(partition_vars);
+  } catch (const NormalizeIterException &) {
+    try {
+      auto inv_loop =
+          loop_layout->InverseWithLevel(/*require_padding_guard=*/true).first;
+      recovered_indices = inv_loop->Forward(partition_vars);
+    } catch (const std::exception &) {
+      return;
+    }
   } catch (const std::exception &) {
     // Non-invertible layout: leave the probe invalid — callers must treat
     // this as "unknown", never as "clean".
