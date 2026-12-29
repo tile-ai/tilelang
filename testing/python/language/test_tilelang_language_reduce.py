@@ -711,6 +711,26 @@ def test_reduce_keepdim(op, dtype, shape, dim, clear):
     torch.testing.assert_close(B, ref, rtol=0, atol=0)
 
 
+def test_reduce_input_region():
+    def make_kernel(extent, scope="local.fragment"):
+        @T.prim_func
+        def kernel(A: T.Tensor((128,), T.float32), B: T.Tensor((1,), T.float32)):
+            with T.Kernel(1, threads=128):
+                src = T.alloc_buffer((128,), T.float32, scope=scope)
+                dst = T.alloc_fragment((1,), T.float32)
+                T.copy(A, src)
+                T.reduce_sum(src[0:extent], dst, dim=0)
+                T.copy(dst, B)
+
+        return kernel
+
+    make_kernel(128)
+    make_kernel(T.int64(128))
+    make_kernel(64, scope="shared")
+    with pytest.raises(ValueError, match="reduce_sum requires a full fragment input"):
+        make_kernel(64)
+
+
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("out_shape", [(32, 1), (32, 2), (4, 4, 4)])
 def test_reduce_rejects_invalid_destination_shape(out_shape):
