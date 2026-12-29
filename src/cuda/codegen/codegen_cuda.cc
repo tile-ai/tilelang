@@ -6893,11 +6893,12 @@ private:
             MarkPtrArg(arg, /*mark_read=*/true, /*mark_write=*/true);
             continue;
           }
-        } else if (const auto *v = arg.as<VarNode>()) {
-          if (v->dtype.is_handle()) {
-            MarkDataVar(v, /*mark_read=*/true, /*mark_write=*/true);
-            continue;
-          }
+        }
+        std::vector<const VarNode *> params;
+        CollectPointerProvenance(arg, &params);
+        for (const VarNode *p : params) {
+          read_params_.insert(p);
+          written_params_.insert(p);
         }
         this->VisitExpr(arg);
       }
