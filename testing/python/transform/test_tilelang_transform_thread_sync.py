@@ -2101,5 +2101,43 @@ def test_full_sync_after_possibly_empty_thread_loop():
     _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), output_write)
 
 
+@pytest.mark.parametrize("fp16_byte_offset,expect_sync", [(256, True), (512, False)])
+def test_thread_sync_shared_dyn_pointer_access_different_element_sizes(fp16_byte_offset, expect_sync):
+    """Pointer disjointness across aliased shared.dyn views must compare byte ranges.
+
+    x_ub writes 128 float32 elements covering bytes [0, 512). y_ub starts at
+    fp16_byte_offset: at 256 bytes (float16 element offset 128), element indices
+    [0, 127] vs [128, 255] look disjoint in element units even though bytes
+    [256, 512) overlap; at 512 bytes, the byte intervals are disjoint.
+    """
+
+    @T.prim_func(private=True)
+    def func():
+        buf_dyn_shmem = T.alloc_buffer((1024,), "uint8", scope="shared.dyn")
+        x_ub: T.handle("float32", "shared.dyn") = T.handle_add_byte_offset(buf_dyn_shmem.data, 0)
+        y_ub: T.handle("float16", "shared.dyn") = T.handle_add_byte_offset(buf_dyn_shmem.data, fp16_byte_offset)
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        T.evaluate(
+            T.call_extern(
+                "handle",
+                "produce_f32",
+                T.tvm_access_ptr(T.type_annotation("float32"), x_ub, tx, 1, 2),
+            )
+        )
+        T.evaluate(
+            T.call_extern(
+                "handle",
+                "consume_f16",
+                T.tvm_access_ptr(T.type_annotation("float16"), y_ub, tx, 1, 1),
+            )
+        )
+
+    lowered = tilelang.transform.ThreadSync("shared.dyn")(tvm.IRModule({"main": func}))["main"]
+    syncs = _storage_syncs(lowered, "shared.dyn")
+    assert bool(syncs) == expect_sync
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
