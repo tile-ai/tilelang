@@ -38,7 +38,17 @@ def unroll(
         annotation.
     annotations : Optional[Dict[str, Any]]
         Additional loop annotations; values in it take precedence.
+
+    Raises
+    ------
+    TypeError
+        If ``explicit`` is not a Python ``bool``. Non-bool values such as
+        ``"False"`` would otherwise be treated as true by the common unroll.
     """
+    # Reject non-bool values before forwarding: the common unroll uses
+    # truthiness, so a string like "False" would enable explicit unrolling.
+    if not isinstance(explicit, bool):
+        raise TypeError(f"T.unroll() argument 'explicit' must be a bool, got {explicit!r}")
     ann: dict[str, Any] = dict(annotations) if annotations is not None else {}
     if unroll_factor is not None:
         ann.setdefault("pragma_unroll_factor", unroll_factor)
