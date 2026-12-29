@@ -259,6 +259,173 @@ class TestCountChanges:
         assert dels == 0
 
 
+class TestParseDiffIntoRows:
+    @pytest.mark.parametrize(
+        "before,after,expected_body",
+        [
+            (
+                ["ctx1", "old_1", "old_2", "old_3", "ctx2"],
+                ["ctx1", "new_1", "new_2", "new_3", "ctx2"],
+                [
+                    ("ctx", "ctx1", "ctx1", 1, 1),
+                    ("pair", "old_1", "new_1", 2, 2),
+                    ("pair", "old_2", "new_2", 3, 3),
+                    ("pair", "old_3", "new_3", 4, 4),
+                    ("ctx", "ctx2", "ctx2", 5, 5),
+                ],
+            ),
+            (
+                ["ctx1", "old_1", "old_2", "old_3", "ctx2"],
+                ["ctx1", "new_1", "new_2", "ctx2"],
+                [
+                    ("ctx", "ctx1", "ctx1", 1, 1),
+                    ("pair", "old_1", "new_1", 2, 2),
+                    ("pair", "old_2", "new_2", 3, 3),
+                    ("del", "old_3", "", 4, None),
+                    ("ctx", "ctx2", "ctx2", 5, 4),
+                ],
+            ),
+            (
+                ["ctx1", "old_1", "old_2", "ctx2"],
+                ["ctx1", "new_1", "new_2", "new_3", "ctx2"],
+                [
+                    ("ctx", "ctx1", "ctx1", 1, 1),
+                    ("pair", "old_1", "new_1", 2, 2),
+                    ("pair", "old_2", "new_2", 3, 3),
+                    ("add", "", "new_3", None, 4),
+                    ("ctx", "ctx2", "ctx2", 4, 5),
+                ],
+            ),
+        ],
+        ids=["3x3", "3x2", "2x3"],
+    )
+    def test_multiline_replacement_pairs_positionally(self, before, after, expected_body):
+        from tilelang.utils.pass_diff import _compute_diff, _parse_diff_into_rows
+
+        diff = _compute_diff(before, after, context=1)
+        rows, _ = _parse_diff_into_rows(diff, before, after)
+        body = [(r["type"], r["left"], r["right"], r["left_num"], r["right_num"]) for r in rows[1:]]
+        assert body == expected_body
+
+    @pytest.mark.parametrize(
+        "before,after",
+        [
+            ([], ["a", "b", "c"]),
+            (["a", "b", "c"], []),
+        ],
+        ids=["empty_before", "empty_after"],
+    )
+    def test_empty_side_has_no_phantom_expand_section(self, before, after):
+        from tilelang.utils.pass_diff import _compute_diff, _parse_diff_into_rows
+
+        diff = _compute_diff(before, after, context=3)
+        _, expand_sections = _parse_diff_into_rows(diff, before, after)
+        assert expand_sections == []
+
+    def test_zero_count_hunk_expand_alignment_for_pure_insertion(self):
+        from tilelang.utils.pass_diff import _compute_diff, _parse_diff_into_rows
+
+        before = ["l1", "l2", "l3", "l4"]
+        after = ["l1", "l2", "INS", "l3", "l4"]
+        diff = _compute_diff(before, after, context=0)
+        _, expand_sections = _parse_diff_into_rows(diff, before, after)
+
+        assert expand_sections == [
+            {
+                "position": "before",
+                "hunk_idx": 0,
+                "direction": "up",
+                "count": 2,
+                "lines": [
+                    {"left": "l1", "right": "l1", "left_num": 1, "right_num": 1},
+                    {"left": "l2", "right": "l2", "left_num": 2, "right_num": 2},
+                ],
+            },
+            {
+                "position": "after",
+                "hunk_idx": 0,
+                "direction": "down",
+                "count": 2,
+                "lines": [
+                    {"left": "l3", "right": "l3", "left_num": 3, "right_num": 4},
+                    {"left": "l4", "right": "l4", "left_num": 4, "right_num": 5},
+                ],
+            },
+        ]
+
+    def test_zero_count_hunk_expand_alignment_for_pure_deletion(self):
+        from tilelang.utils.pass_diff import _compute_diff, _parse_diff_into_rows
+
+        before = ["l1", "l2", "DEL", "l3", "l4"]
+        after = ["l1", "l2", "l3", "l4"]
+        diff = _compute_diff(before, after, context=0)
+        _, expand_sections = _parse_diff_into_rows(diff, before, after)
+
+        assert expand_sections == [
+            {
+                "position": "before",
+                "hunk_idx": 0,
+                "direction": "up",
+                "count": 2,
+                "lines": [
+                    {"left": "l1", "right": "l1", "left_num": 1, "right_num": 1},
+                    {"left": "l2", "right": "l2", "left_num": 2, "right_num": 2},
+                ],
+            },
+            {
+                "position": "after",
+                "hunk_idx": 0,
+                "direction": "down",
+                "count": 2,
+                "lines": [
+                    {"left": "l3", "right": "l3", "left_num": 4, "right_num": 3},
+                    {"left": "l4", "right": "l4", "left_num": 5, "right_num": 4},
+                ],
+            },
+        ]
+
+    def test_no_newline_marker_does_not_shift_line_numbers(self):
+        from tilelang.utils.pass_diff import _parse_diff_into_rows
+
+        diff = [
+            "--- before",
+            "+++ after",
+            "@@ -1,2 +1,2 @@",
+            " ctx",
+            "-old_last",
+            r"\ No newline at end of file",
+            "+new_last",
+            r"\ No newline at end of file",
+        ]
+        rows, _ = _parse_diff_into_rows(diff)
+        assert [(r["type"], r["left"], r["right"], r["left_num"], r["right_num"]) for r in rows[1:]] == [
+            ("ctx", "ctx", "ctx", 1, 1),
+            ("pair", "old_last", "new_last", 2, 2),
+        ]
+
+
+class TestInlineHighlight:
+    @pytest.mark.parametrize(
+        "old_text,new_text",
+        [
+            ("    x = 1", "     x = 1"),
+            (" x", "x"),
+            ("a b", "a  b"),
+            ("    a = b < c", "    a = d > c"),
+            ("", "  x"),
+        ],
+    )
+    def test_preserves_text_and_highlights_whitespace_changes(self, old_text, new_text):
+        import html
+        import re
+        from tilelang.utils.pass_diff import _inline_highlight
+
+        old_html, new_html = _inline_highlight(old_text, new_text)
+        assert html.unescape(re.sub(r"</?span[^>]*>", "", old_html)) == old_text
+        assert html.unescape(re.sub(r"</?span[^>]*>", "", new_html)) == new_text
+        assert '<span class="hl">' in old_html or '<span class="hl">' in new_html
+
+
 # ---------------------------------------------------------------------------
 # pass_diff() — programmatic API
 # ---------------------------------------------------------------------------

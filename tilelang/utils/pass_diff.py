@@ -28,6 +28,7 @@ from __future__ import annotations
 import difflib
 import html as html_module
 import os
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -578,8 +579,6 @@ def _parse_diff_into_rows(
         (visible_rows, expand_sections).  Expand sections have keys:
         position ('before'|'after'), hunk_idx, direction, count, lines.
     """
-    import re
-
     # ── Phase 1: parse visible diff rows ──
     visible_rows = []
     i = 0
@@ -593,7 +592,11 @@ def _parse_diff_into_rows(
     while i < len(diff_lines):
         line = diff_lines[i]
 
-        if line.startswith("---") or line.startswith("+++"):
+        if not visible_rows and (line.startswith("---") or line.startswith("+++")):
+            i += 1
+            continue
+
+        if line.startswith("\\"):
             i += 1
             continue
 
@@ -608,38 +611,54 @@ def _parse_diff_into_rows(
                         right_num,
                     )
                 )
-            m = re.match(r"@@ -(\d+)", line)
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
             if m:
-                left_num = int(m.group(1)) - 1
+                left_start = int(m.group(1))
+                left_count = 1 if m.group(2) is None else int(m.group(2))
+                right_start = int(m.group(3))
+                right_count = 1 if m.group(4) is None else int(m.group(4))
+                # In unified diff format, a ",0" hunk refers to the empty gap
+                # immediately after line `start` (0-based index `start`), while
+                # non-empty hunks are 1-based (`start - 1` in 0-based indices).
+                left_num = left_start if left_count == 0 else left_start - 1
+                right_num = right_start if right_count == 0 else right_start - 1
                 current_hunk_start_left = left_num
-            m2 = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", line)
-            if m2:
-                right_num = int(m2.group(1)) - 1
                 current_hunk_start_right = right_num
             visible_rows.append({"type": "hunk", "left": line, "right": "", "left_num": None, "right_num": None})
             i += 1
             continue
 
         if line.startswith("-"):
-            if i + 1 < len(diff_lines) and diff_lines[i + 1].startswith("+"):
+            del_block: list[str] = []
+            while i < len(diff_lines) and diff_lines[i].startswith("-"):
+                del_block.append(diff_lines[i][1:])
+                i += 1
+            while i < len(diff_lines) and diff_lines[i].startswith("\\"):
+                i += 1
+            add_block: list[str] = []
+            while i < len(diff_lines) and diff_lines[i].startswith("+"):
+                add_block.append(diff_lines[i][1:])
+                i += 1
+            pair_count = min(len(del_block), len(add_block))
+            for k in range(pair_count):
                 left_num += 1
                 right_num += 1
                 visible_rows.append(
                     {
                         "type": "pair",
-                        "left": line[1:],
-                        "right": diff_lines[i + 1][1:],
+                        "left": del_block[k],
+                        "right": add_block[k],
                         "left_num": left_num,
                         "right_num": right_num,
                     }
                 )
-                i += 2
-                continue
-            else:
+            for k in range(pair_count, len(del_block)):
                 left_num += 1
-                visible_rows.append({"type": "del", "left": line[1:], "right": "", "left_num": left_num, "right_num": None})
-                i += 1
-                continue
+                visible_rows.append({"type": "del", "left": del_block[k], "right": "", "left_num": left_num, "right_num": None})
+            for k in range(pair_count, len(add_block)):
+                right_num += 1
+                visible_rows.append({"type": "add", "left": "", "right": add_block[k], "left_num": None, "right_num": right_num})
+            continue
 
         if line.startswith("+"):
             right_num += 1
@@ -751,19 +770,19 @@ def _inline_highlight(old_text: str, new_text: str) -> tuple[str, str]:
 
     Returns (old_html, new_html) with <span class='hl'> wrapping changed words.
     """
-    import difflib as _dl
+    # Keep whitespace runs as explicit tokens so single-space and indentation
+    # changes are preserved verbatim and highlighted instead of dropped.
+    old_tokens = re.findall(r"\S+|\s+", old_text)
+    new_tokens = re.findall(r"\S+|\s+", new_text)
 
-    old_words = old_text.split(" ")
-    new_words = new_text.split(" ")
-
-    sm = _dl.SequenceMatcher(None, old_words, new_words)
+    sm = difflib.SequenceMatcher(None, old_tokens, new_tokens)
 
     old_parts = []
     new_parts = []
 
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        old_chunk = " ".join(old_words[i1:i2])
-        new_chunk = " ".join(new_words[j1:j2])
+        old_chunk = "".join(old_tokens[i1:i2])
+        new_chunk = "".join(new_tokens[j1:j2])
         if tag == "equal":
             old_parts.append(html_module.escape(old_chunk))
             new_parts.append(html_module.escape(new_chunk))
@@ -773,7 +792,7 @@ def _inline_highlight(old_text: str, new_text: str) -> tuple[str, str]:
             if new_chunk:
                 new_parts.append(f'<span class="hl">{html_module.escape(new_chunk)}</span>')
 
-    return " ".join(old_parts), " ".join(new_parts)
+    return "".join(old_parts), "".join(new_parts)
 
 
 def _rows_to_html_table(rows: list[dict]) -> str:
