@@ -171,7 +171,7 @@ def bench_with_msprof(
     def _nop_trace_ready(_prof):
         pass
 
-    def _parse_ffts_profile(prof_path: Path, n_repeat: int):
+    def _parse_ffts_profile(prof_path: Path):
         hash_to_name: dict[int, str] = {}
         for f in prof_path.rglob("*hash_dic.slice_*"):
             if f.name.endswith(".done"):
@@ -218,7 +218,7 @@ def bench_with_msprof(
                 # AIC and AIV share a 32-bit task ID on Ascend 950, even across file slices.
                 intervals[name][f.parent, task_id].append((vals[14], vals[15], is_aiv))
                 metrics = {
-                    "total_cycles": float(total_cycles),
+                    "total_cycles": total_cycles,
                     "vec": vals[4] / total_cycles,
                     "mad": vals[5] / total_cycles,
                     "scalar": vals[6] / total_cycles,
@@ -239,15 +239,15 @@ def bench_with_msprof(
             n_aic = len(aic_list) or 1
             n_aiv = len(aiv_list) or 1
             profiles[name] = KernelProfile(
-                dur_ns=sum(_ffts_duration_ns(spans) for spans in intervals[name].values()) / n_repeat,
-                aic_total_cycles=int(sum(m["total_cycles"] for m in aic_list) / n_repeat),
+                dur_ns=sum(_ffts_duration_ns(spans) for spans in intervals[name].values()),
+                aic_total_cycles=int(sum(m["total_cycles"] for m in aic_list)),
                 aic_mad=sum(m["mad"] for m in aic_list) / n_aic,
                 aic_scalar=sum(m["scalar"] for m in aic_list) / n_aic,
                 aic_mte1=sum(m["mte1"] for m in aic_list) / n_aic,
                 aic_mte2=sum(m["mte2"] for m in aic_list) / n_aic,
                 aic_mte3=sum(m["mte3"] for m in aic_list) / n_aic,
                 aic_fixpipe=sum(m["fixpipe"] for m in aic_list) / n_aic,
-                aiv_total_cycles=int(sum(m["total_cycles"] for m in aiv_list) / n_repeat),
+                aiv_total_cycles=int(sum(m["total_cycles"] for m in aiv_list)),
                 aiv_vec=sum(m["vec"] for m in aiv_list) / n_aiv,
                 aiv_scalar=sum(m["scalar"] for m in aiv_list) / n_aiv,
                 aiv_mte2=sum(m["mte2"] for m in aiv_list) / n_aiv,
@@ -281,12 +281,16 @@ def bench_with_msprof(
             torch.npu.synchronize()
             prof.step()
 
-        kernel_profiles = _parse_ffts_profile(Path(prof.prof_if.prof_path), n_repeat)
+        kernel_profiles = _parse_ffts_profile(Path(prof.prof_if.prof_path))
 
     if not kernel_profiles:
         raise RuntimeError("No profiled kernels were recorded.")
 
+    # Keep full cycle counts for pipe weighting and truncate only the combined averages.
     profile = _sum_profiles(list(kernel_profiles.values()))
+    profile.dur_ns /= n_repeat
+    profile.aic_total_cycles //= n_repeat
+    profile.aiv_total_cycles //= n_repeat
     if detailed:
         return profile
     return profile.dur_ns / 1e6
