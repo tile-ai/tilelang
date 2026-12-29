@@ -1,7 +1,9 @@
 from functools import partial
 from inspect import Parameter, signature
 import runpy
+import struct
 import sys
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -37,6 +39,40 @@ def test_msprof_module_only_contains_timing_implementation():
     assert callable(msprof.bench_with_msprof)
     assert not hasattr(msprof, "do_bench")
     assert not hasattr(msprof, "_do_bench_impl")
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_msprof_times_each_launch_once(tmp_path, monkeypatch, detailed):
+    from tilelang.profiler import msprof
+
+    def record(task, aiv, start, end):
+        return struct.pack("<16Q", task << 32, end - start, int(aiv) << 32, *([0] * 11), start, end)
+
+    # The mixed launches share the low 16 bits of their task IDs. AIV can start first or finish last.
+    (tmp_path / "ffts_profile.data.0.slice_0").write_bytes(record(1, False, 10, 20) + record(65537, False, 40, 50))
+    (tmp_path / "ffts_profile.data.0.slice_1").write_bytes(record(65537, True, 25, 35) + record(1, True, 14, 50))
+    # Two replays of the same vector task with overlapping subcores.
+    (tmp_path / "task_track.slice_0").write_bytes(struct.pack("<8Q", 0, 0, 0, 3 << 32, 0, 42, 0, 0))
+    (tmp_path / "hash_dic.slice_0").write_text("42:vector_only\n")
+    (tmp_path / "ffts_profile.data.0.slice_2").write_bytes(
+        record(3, True, 200, 220) + record(3, True, 205, 225) + record(3, True, 300, 320) + record(3, True, 305, 325)
+    )
+
+    npu = MagicMock()
+    npu.profiler.profile.return_value.__enter__.return_value.prof_if.prof_path = tmp_path
+    monkeypatch.setitem(sys.modules, "torch_npu", npu)
+    monkeypatch.setitem(sys.modules, "torch_npu.profiler", npu.profiler)
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    monkeypatch.setattr(msprof, "_flush_cache", lambda cache: None)
+    result = msprof.bench_with_msprof(lambda: None, torch.empty(0), n_repeat=2, detailed=detailed)
+
+    expected_ns = (40 + 25 + 2 * 25) / 2
+    if detailed:
+        assert result.dur_ns == expected_ns
+        assert result.aic_total_cycles == 10
+        assert result.aiv_total_cycles == (36 + 10 + 4 * 20) / 2
+    else:
+        assert result == expected_ns / 1e6
 
 
 def test_common_entry_does_not_import_msprof(monkeypatch):
