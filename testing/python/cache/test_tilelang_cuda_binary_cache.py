@@ -49,6 +49,9 @@ def test_cuda_binary_cache_hit_skips_nvcc_compile(monkeypatch, tmp_path):
 
     monkeypatch.setattr(env, "TILELANG_KERNEL_CACHE_USE_LIB_STAMP", "0")
     monkeypatch.setattr(cuda_backend.nvcc, "get_nvcc_version", lambda: (13, 0, 88))
+    flags = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")
+    for flag in flags:
+        monkeypatch.delenv(flag, raising=False)
 
     compile_calls = []
 
@@ -73,15 +76,21 @@ def test_cuda_binary_cache_hit_skips_nvcc_compile(monkeypatch, tmp_path):
     third = cuda_backend.tilelang_callback_cuda_compile(source, target, fast_math_pass_configs)
     fourth = cuda_backend.tilelang_callback_cuda_compile(source, target, fast_math_pass_configs)
 
+    # The same option in each injection position has a distinct key. Empty restores the default.
+    for flag in flags:
+        monkeypatch.setenv(flag, "--use_fast_math")
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+        monkeypatch.setenv(flag, "")
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+
     assert bytes(first) == b"fake-cubin"
     assert bytes(second) == b"fake-cubin"
     assert bytes(third) == b"fake-cubin"
     assert bytes(fourth) == b"fake-cubin"
-    # first compiles, second hits; third compiles (new options), fourth hits
-    assert len(compile_calls) == 2
+    assert len(compile_calls) == 4
     assert compile_calls[0][3] != compile_calls[1][3]
     cache_files = list((tmp_path / "cache").glob("*/cuda-binaries/*/kernel.cubin"))
-    assert len(cache_files) == 2
+    assert len(cache_files) == 4
     for cache_file in cache_files:
         assert cache_file.read_bytes() == b"fake-cubin"
         assert (cache_file.parent / "metadata.json").is_file()

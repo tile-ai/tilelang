@@ -186,6 +186,7 @@ class _ProcessCompileConfig:
 @dataclass(frozen=True)
 class _ProcessCompileTask:
     key: str
+    toolchain: dict[str, str] | None
     func: PrimFunc[Any, Any]
     out_idx: list[int] | int | None
     pass_configs: dict[str, Any]
@@ -204,6 +205,8 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
             config.execution_backend,
             config.verbose,
         )
+        if backend_context.toolchain_stamp(task.pass_configs) != task.toolchain:
+            raise RuntimeError("Worker and parent toolchain stamps differ. Check compiler versions and environment flags.")
         return cache.compile_to_disk(
             task.func,
             key=task.key,
@@ -257,10 +260,12 @@ def _par_compile_process(
         try:
             fn_out_idx, fn_pass_configs, fn_compile_flags = _merge_func_compile_args(func, out_idx, pass_configs, compile_flags)
             normalized_pc = normalize_pass_configs(fn_pass_configs)
+            toolchain = backend_context.toolchain_stamp(normalized_pc)
             key, cached_kernel = cache.lookup(
                 func=func,
                 out_idx=fn_out_idx,
                 backend_context=backend_context,
+                toolchain=toolchain,
                 pass_configs=normalized_pc,
                 compile_flags=fn_compile_flags,
                 verbose=resolved_verbose,
@@ -271,6 +276,7 @@ def _par_compile_process(
                 if key not in miss_tasks:
                     miss_tasks[key] = _ProcessCompileTask(
                         key=key,
+                        toolchain=toolchain,
                         func=func,
                         out_idx=fn_out_idx,
                         pass_configs=normalized_pc,
@@ -380,7 +386,8 @@ def par_compile(
         the disk cache by worker processes, and the parent loads each published
         cache entry directly. Script callers must use
         ``if __name__ == "__main__":``. Parent-only FFI registrations are not
-        inherited by spawned workers.
+        inherited by spawned workers. Workers reject compilation if the backend
+        toolchain stamp differs from the parent's.
 
     Environment Variables
     ---------------------

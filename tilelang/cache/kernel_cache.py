@@ -433,6 +433,7 @@ class KernelCache:
         backend_context: BackendContext,
         pass_configs: dict | None,
         compile_flags: list[str] | str | None,
+        toolchain: dict[str, str] | None = None,
         verbose: bool = False,
     ) -> tuple[str, JITKernel | None]:
         """Look up a kernel in memory and disk caches without compiling on miss."""
@@ -445,7 +446,7 @@ class KernelCache:
             target_host=backend_context.target_host,
             pass_configs=pass_configs,
             compile_flags=compile_flags,
-            toolchain=backend_context.toolchain_stamp(pass_configs),
+            toolchain=toolchain if toolchain is not None else backend_context.toolchain_stamp(pass_configs),
         )
         if verbose:
             self.logger.info(f"Generated cache key: {key} for kernel {get_prim_func_name(func, '<unknown>')}")

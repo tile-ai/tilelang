@@ -23,6 +23,10 @@ from tilelang import logger
 from .cc import get_cplus_compiler
 
 
+def _nvcc_env_flags() -> dict[str, str]:
+    return {key: os.environ.get(key, "") for key in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")}
+
+
 def get_nvcc_subprocess_env() -> dict[str, str] | None:
     """Return the environment used by NVCC subprocesses.
 
@@ -34,7 +38,13 @@ def get_nvcc_subprocess_env() -> dict[str, str] | None:
 
     from tilelang.contrib.msvc import get_msvc_subprocess_env
 
-    return get_msvc_subprocess_env()
+    compiler_env = get_msvc_subprocess_env()
+    if compiler_env is None:
+        return None
+
+    # VsDevCmd can cache the same Windows variable under several spellings.
+    flags = _nvcc_env_flags()
+    return {key: value for key, value in compiler_env.items() if key.upper() not in flags} | flags
 
 
 def _get_compile_timeout_seconds() -> float | None:
@@ -702,5 +712,5 @@ def get_nvcc_version() -> tuple[int, ...]:
 
 
 def toolchain_stamp() -> dict[str, str]:
-    """Identity of the selected NVCC compiler for cache keys."""
-    return {"nvcc": ".".join(map(str, get_nvcc_version()))}
+    """Identity of the selected NVCC compiler and its injected options for cache keys."""
+    return {"nvcc": ".".join(map(str, get_nvcc_version())), **_nvcc_env_flags()}
