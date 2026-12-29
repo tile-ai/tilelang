@@ -1736,7 +1736,11 @@ private:
 
     For producer_loop(loop_var, loop_min, loop_extent, ForKind::kSerial,
                       producer_body, Optional<IterVar>(), loop_annos);
-    For consumer_loop(loop_var, loop_min, loop_extent, ForKind::kSerial,
+    // Each loop needs its own definition so Simplify can bind its range
+    // without reusing the other partition's analyzer state.
+    Var consumer_var = loop_var.copy_with_suffix("");
+    consumer_body = tirx::Substitute(consumer_body, {{loop_var, consumer_var}});
+    For consumer_loop(consumer_var, loop_min, loop_extent, ForKind::kSerial,
                       consumer_body, Optional<IterVar>(), loop_annos);
 
     // Wrap loops with phase counter allocation when needed.
