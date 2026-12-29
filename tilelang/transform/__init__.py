@@ -383,6 +383,11 @@ def HoistNonRestrictParams():
     return _ffi_api.HoistNonRestrictParams()  # type: ignore
 
 
+def HoistWarpUniform():
+    """Fold constant tl.make_warp_uniform calls and hoist loop-invariant ones."""
+    return _ffi_api.HoistWarpUniform()  # type: ignore
+
+
 def StorageRewrite():
     """StorageRewrite
 
