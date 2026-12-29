@@ -150,5 +150,30 @@ def test_cuda_restrict_pointer_table_keeps_restrict():
     assert "__restrict__" in _param_clause(sig, "c_ptrs")
 
 
+@tilelang.testing.requires_cuda
+def test_cuda_restrict_readonly_alias_view_keeps_restrict():
+    """Address-taking in a handle alias initializer must not mark a read-only param as written."""
+    N = 128
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((N,), T.float32),
+        S: T.Tensor((N,), T.float32),
+        B: T.Tensor((N,), T.float32),
+    ):
+        with T.Kernel(N, threads=32) as pid:
+            a_view = T.make_tensor(T.address_of(A[0]), (N,), T.float32)
+            s_view = T.make_tensor(T.address_of(S[0]), (N,), T.float32)
+            s_view[pid] = a_view[pid] + 1.0
+            T.sync_threads()
+            B[pid] = s_view[pid] + a_view[pid]
+
+    artifact = tilelang.lower(kernel, target="cuda")
+    sig = _get_sig_line(artifact.kernel_source)
+    assert "__restrict__" in _param_clause(sig, "A")
+    assert "__restrict__" in _param_clause(sig, "B")
+    assert "__restrict__" not in _param_clause(sig, "S")
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

@@ -6727,14 +6727,71 @@ private:
     this->VisitExpr(arg);
   }
 
+  void VisitHandleAliasValue(const PrimExpr &expr) {
+    if (const auto *call = expr.as<CallNode>()) {
+      if (call->op.same_as(builtin::address_of()) && call->args.size() >= 1U) {
+        if (const auto *bl = call->args[0].as<BufferLoadNode>()) {
+          for (const PrimExpr &idx : bl->indices) {
+            this->VisitExpr(idx);
+          }
+          return;
+        }
+      } else if (call->op.same_as(builtin::reinterpret()) &&
+                 call->args.size() >= 1U) {
+        VisitHandleAliasValue(call->args[0]);
+        return;
+      } else if (call->op.same_as(builtin::if_then_else()) &&
+                 call->args.size() >= 3U) {
+        this->VisitExpr(call->args[0]);
+        VisitHandleAliasValue(call->args[1]);
+        VisitHandleAliasValue(call->args[2]);
+        return;
+      }
+    } else if (const auto *cast = expr.as<CastNode>()) {
+      VisitHandleAliasValue(cast->value);
+      return;
+    } else if (const auto *sel = expr.as<SelectNode>()) {
+      this->VisitExpr(sel->condition);
+      VisitHandleAliasValue(sel->true_value);
+      VisitHandleAliasValue(sel->false_value);
+      return;
+    } else if (const auto *add = expr.as<AddNode>()) {
+      VisitHandleAliasValue(add->a);
+      VisitHandleAliasValue(add->b);
+      return;
+    } else if (const auto *sub = expr.as<SubNode>()) {
+      VisitHandleAliasValue(sub->a);
+      VisitHandleAliasValue(sub->b);
+      return;
+    } else if (const auto *let = expr.as<LetNode>()) {
+      if (let->var.defined() && let->var.dtype().is_handle()) {
+        VisitHandleAliasValue(let->value);
+        RecordHandleAlias(let->var, let->value);
+      } else {
+        this->VisitExpr(let->value);
+      }
+      VisitHandleAliasValue(let->body);
+      return;
+    }
+    this->VisitExpr(expr);
+  }
+
   void VisitStmt_(const BindNode *op) final {
-    StmtExprVisitor::VisitStmt_(op);
-    RecordHandleAlias(op->var, op->value);
+    if (op->var.defined() && op->var.dtype().is_handle()) {
+      VisitHandleAliasValue(op->value);
+      RecordHandleAlias(op->var, op->value);
+    } else {
+      StmtExprVisitor::VisitStmt_(op);
+    }
   }
 
   void VisitExpr_(const LetNode *op) final {
-    this->VisitExpr(op->value);
-    RecordHandleAlias(op->var, op->value);
+    if (op->var.defined() && op->var.dtype().is_handle()) {
+      VisitHandleAliasValue(op->value);
+      RecordHandleAlias(op->var, op->value);
+    } else {
+      this->VisitExpr(op->value);
+    }
     this->VisitExpr(op->body);
   }
 
