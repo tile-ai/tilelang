@@ -6561,6 +6561,287 @@ void CodeGenTileLangCUDA::PrintVecElemLoadExpr(DataType t, int i,
   return;
 }
 
+
+namespace {
+
+class ReadWriteParamCollector final : public StmtExprVisitor {
+ public:
+  explicit ReadWriteParamCollector(const PrimFunc &func) {
+    for (const tirx::Var &p : func->params) {
+      if (!p.dtype().is_handle()) {
+        continue;
+      }
+      AddAlias(p.get(), p.get());
+      if (auto opt = func->buffer_map.Get(p)) {
+        AddAlias(opt.value()->data.get(), p.get());
+      }
+    }
+  }
+
+  std::unordered_set<const VarNode *> GetReadWriteParams() const {
+    std::unordered_set<const VarNode *> result;
+    for (const VarNode *p : read_params_) {
+      if (written_params_.count(p)) {
+        result.insert(p);
+      }
+    }
+    return result;
+  }
+
+ private:
+  void AddAlias(const VarNode *alias, const VarNode *param) {
+    if (!alias || !param) {
+      return;
+    }
+    auto &vec = alias_to_params_[alias];
+    for (const VarNode *existing : vec) {
+      if (existing == param) {
+        return;
+      }
+    }
+    vec.push_back(param);
+  }
+
+  void RecordHandleAlias(const tirx::Var &var, const PrimExpr &value) {
+    if (!var.defined() || !var.dtype().is_handle()) {
+      return;
+    }
+    PostOrderVisit(value, [&](const ffi::ObjectRef &node) {
+      if (const auto *v = node.as<VarNode>()) {
+        auto it = alias_to_params_.find(v);
+        if (it != alias_to_params_.end()) {
+          // Copy to avoid iterator invalidation when var is already in map.
+          std::vector<const VarNode *> params = it->second;
+          for (const VarNode *p : params) {
+            AddAlias(var.get(), p);
+          }
+        }
+      } else if (const auto *bl = node.as<BufferLoadNode>()) {
+        auto it = alias_to_params_.find(bl->buffer->data.get());
+        if (it != alias_to_params_.end()) {
+          std::vector<const VarNode *> params = it->second;
+          for (const VarNode *p : params) {
+            AddAlias(var.get(), p);
+          }
+        }
+      }
+    });
+  }
+
+  void MarkDataVar(const VarNode *var, bool mark_read, bool mark_write) {
+    auto it = alias_to_params_.find(var);
+    if (it == alias_to_params_.end()) {
+      return;
+    }
+    for (const VarNode *p : it->second) {
+      if (mark_read) {
+        read_params_.insert(p);
+      }
+      if (mark_write) {
+        written_params_.insert(p);
+      }
+    }
+  }
+
+  void MarkPtrArg(const PrimExpr &arg, bool mark_read, bool mark_write) {
+    if (const auto *call = arg.as<CallNode>()) {
+      if (call->op.same_as(builtin::address_of()) && call->args.size() >= 1U) {
+        if (const auto *bl = call->args[0].as<BufferLoadNode>()) {
+          MarkDataVar(bl->buffer->data.get(), mark_read, mark_write);
+          for (const PrimExpr &idx : bl->indices) {
+            this->VisitExpr(idx);
+          }
+          return;
+        }
+      } else if (call->op.same_as(tl::access_ptr()) && call->args.size() == 3U) {
+        if (const auto *bl = call->args[0].as<BufferLoadNode>()) {
+          const IntImmNode *flag = call->args[2].as<IntImmNode>();
+          bool r = mark_read && (!flag || (flag->value & 1) != 0);
+          bool w = mark_write && (!flag || (flag->value & 2) != 0);
+          MarkDataVar(bl->buffer->data.get(), r, w);
+          for (const PrimExpr &idx : bl->indices) {
+            this->VisitExpr(idx);
+          }
+          this->VisitExpr(call->args[1]);
+          return;
+        }
+      } else if (call->op.same_as(builtin::tvm_access_ptr()) &&
+                 call->args.size() == 5U) {
+        if (const auto *v = call->args[1].as<VarNode>()) {
+          const IntImmNode *flag = call->args[4].as<IntImmNode>();
+          bool r = mark_read && (!flag || (flag->value & 1) != 0);
+          bool w = mark_write && (!flag || (flag->value & 2) != 0);
+          MarkDataVar(v, r, w);
+          this->VisitExpr(call->args[2]);
+          this->VisitExpr(call->args[3]);
+          return;
+        }
+      }
+    } else if (const auto *bl = arg.as<BufferLoadNode>()) {
+      MarkDataVar(bl->buffer->data.get(), mark_read, mark_write);
+      for (const PrimExpr &idx : bl->indices) {
+        this->VisitExpr(idx);
+      }
+      return;
+    } else if (const auto *v = arg.as<VarNode>()) {
+      MarkDataVar(v, mark_read, mark_write);
+      return;
+    }
+    this->VisitExpr(arg);
+  }
+
+  void VisitStmt_(const BindNode *op) final {
+    StmtExprVisitor::VisitStmt_(op);
+    RecordHandleAlias(op->var, op->value);
+  }
+
+  void VisitExpr_(const LetNode *op) final {
+    this->VisitExpr(op->value);
+    RecordHandleAlias(op->var, op->value);
+    this->VisitExpr(op->body);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    MarkDataVar(op->buffer->data.get(), /*mark_read=*/false,
+                /*mark_write=*/true);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    MarkDataVar(op->buffer->data.get(), /*mark_read=*/true,
+                /*mark_write=*/false);
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      MarkPtrArg(ffi::GetRef<PrimExpr>(op), true, true);
+      return;
+    }
+    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5U) {
+      MarkPtrArg(ffi::GetRef<PrimExpr>(op), true, true);
+      return;
+    }
+    if (op->op.same_as(builtin::ptx_cp_async()) ||
+        op->op.same_as(tl::ptx_cp_async())) {
+      if (op->args.size() >= 2U) {
+        MarkPtrArg(op->args[0], /*mark_read=*/false, /*mark_write=*/true);
+        MarkPtrArg(op->args[1], /*mark_read=*/true, /*mark_write=*/false);
+        for (size_t i = 2; i < op->args.size(); ++i) {
+          this->VisitExpr(op->args[i]);
+        }
+        return;
+      }
+    }
+    if (op->op.same_as(tl::__ldg())) {
+      if (!op->args.empty()) {
+        MarkPtrArg(op->args[0], /*mark_read=*/true, /*mark_write=*/false);
+      }
+      for (size_t i = 1; i < op->args.size(); ++i) {
+        this->VisitExpr(op->args[i]);
+      }
+      return;
+    }
+    if (op->op.same_as(builtin::ptx_ldg32()) && op->args.size() >= 3U) {
+      this->VisitExpr(op->args[0]);
+      this->VisitExpr(op->args[1]);
+      MarkPtrArg(op->args[2], /*mark_read=*/true, /*mark_write=*/false);
+      for (size_t i = 3; i < op->args.size(); ++i) {
+        this->VisitExpr(op->args[i]);
+      }
+      return;
+    }
+    if (op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
+        op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256()) ||
+        op->op.same_as(tl::atomic_load_elem_op())) {
+      if (!op->args.empty()) {
+        MarkPtrArg(op->args[0], /*mark_read=*/true, /*mark_write=*/false);
+      }
+      for (size_t i = 1; i < op->args.size(); ++i) {
+        this->VisitExpr(op->args[i]);
+      }
+      return;
+    }
+    if (op->op.same_as(tl::stg32()) || op->op.same_as(tl::stg64()) ||
+        op->op.same_as(tl::stg128()) || op->op.same_as(tl::stg256()) ||
+        op->op.same_as(tl::atomic_store_elem_op())) {
+      if (!op->args.empty()) {
+        MarkPtrArg(op->args[0], /*mark_read=*/false, /*mark_write=*/true);
+      }
+      for (size_t i = 1; i < op->args.size(); ++i) {
+        this->VisitExpr(op->args[i]);
+      }
+      return;
+    }
+    if (op->op.same_as(tl::atomic_add_elem_op()) ||
+        op->op.same_as(tl::atomic_add_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_addx2_elem_op()) ||
+        op->op.same_as(tl::atomic_addx2_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_addx4_elem_op()) ||
+        op->op.same_as(tl::atomic_addx4_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_or_elem_op()) ||
+        op->op.same_as(tl::atomic_max_elem_op()) ||
+        op->op.same_as(tl::atomic_max_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_min_elem_op()) ||
+        op->op.same_as(tl::atomic_min_ret_elem_op())) {
+      if (!op->args.empty()) {
+        MarkPtrArg(op->args[0], /*mark_read=*/true, /*mark_write=*/true);
+      }
+      for (size_t i = 1; i < op->args.size(); ++i) {
+        this->VisitExpr(op->args[i]);
+      }
+      return;
+    }
+    if (op->op.same_as(builtin::call_extern())) {
+      for (const PrimExpr &arg : op->args) {
+        if (const auto *c = arg.as<CallNode>()) {
+          if (c->op.same_as(builtin::address_of())) {
+            MarkPtrArg(arg, /*mark_read=*/true, /*mark_write=*/true);
+            continue;
+          }
+        } else if (const auto *v = arg.as<VarNode>()) {
+          if (v->dtype.is_handle()) {
+            MarkDataVar(v, /*mark_read=*/true, /*mark_write=*/true);
+            continue;
+          }
+        }
+        this->VisitExpr(arg);
+      }
+      return;
+    }
+    if (op->op.same_as(builtin::address_of())) {
+      MarkPtrArg(ffi::GetRef<PrimExpr>(op), /*mark_read=*/true,
+                 /*mark_write=*/true);
+      return;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  std::unordered_map<const VarNode *, std::vector<const VarNode *>>
+      alias_to_params_;
+  std::unordered_set<const VarNode *> read_params_;
+  std::unordered_set<const VarNode *> written_params_;
+};
+
+std::unordered_set<const VarNode *>
+CollectNonRestrictParams(const PrimFunc &func) {
+  std::unordered_set<const VarNode *> non_restrict;
+  if (auto opt =
+          func->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
+    for (const tirx::Var &v : opt.value()) {
+      non_restrict.insert(v.get());
+    }
+  }
+  ReadWriteParamCollector collector(func);
+  collector(func->body);
+  for (const VarNode *v : collector.GetReadWriteParams()) {
+    non_restrict.insert(v);
+  }
+  return non_restrict;
+}
+
+}  // namespace
+
 void CodeGenTileLangCUDA::PrintFunctionSignature(const String &function_name,
                                                  const PrimFunc &func,
                                                  std::ostream &os) {
@@ -6572,12 +6853,8 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(const String &function_name,
   // (Programmatic Dependent Launch) synchronization. Suppress the annotation
   // when kHasGridSync is set.
   bool has_cuda_pdl_sync = func->HasNonzeroAttr(tl::attr::kHasGridSync);
-  std::unordered_set<const VarNode *> non_restrict;
-  if (auto opt =
-          func->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
-    for (const tirx::Var &v : opt.value())
-      non_restrict.insert(v.get());
-  }
+  std::unordered_set<const VarNode *> non_restrict =
+      CollectNonRestrictParams(func);
   // Read-only param indices attribute, if present.
   std::unordered_set<int> ro_param_indices;
   if (auto opt = func->GetAttr<Array<Integer>>("tl.readonly_param_indices")) {
@@ -6682,11 +6959,8 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
   // (Programmatic Dependent Launch) synchronization. Suppress the annotation
   // when kHasGridSync is set.
   bool has_cuda_pdl_sync = f->HasNonzeroAttr(tl::attr::kHasGridSync);
-  std::unordered_set<const VarNode *> non_restrict;
-  if (auto opt = f->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
-    for (const tirx::Var &v : opt.value())
-      non_restrict.insert(v.get());
-  }
+  std::unordered_set<const VarNode *> non_restrict =
+      CollectNonRestrictParams(f);
   // Read-only param indices attribute, if present.
   std::unordered_set<int> ro_param_indices;
   if (auto opt = f->GetAttr<Array<Integer>>("tl.readonly_param_indices")) {

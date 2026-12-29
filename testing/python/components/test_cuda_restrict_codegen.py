@@ -1,3 +1,5 @@
+import torch
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -58,6 +60,77 @@ def test_cuda_restrict_annotation_keeps_handle_suffix_buffers():
     sig = _get_sig_line(artifact.kernel_source)
     assert "__restrict__" not in sig
 
+
+
+def _param_clause(sig: str, name: str) -> str:
+    lparen = sig.find("(")
+    rparen = sig.rfind(")")
+    assert lparen != -1 and rparen != -1, f"Malformed signature: {sig}"
+    for param in sig[lparen + 1 : rparen].split(","):
+        param = param.strip()
+        if param.endswith(f" {name}"):
+            return param
+    raise AssertionError(f"Parameter {name!r} not found in signature: {sig}")
+
+
+@tilelang.testing.requires_cuda
+def test_cuda_restrict_readwrite_param_drops_restrict():
+    """Read-write global buffers must not be marked __restrict__ (issue #5447)."""
+    B, W, N = 64, 4, 32
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((B, N), T.float32),
+        S: T.Tensor((B, N), T.float32),
+        O: T.Tensor((B, W, N), T.float32),
+    ):
+        with T.Kernel(B, threads=W * N) as b:
+            a = T.alloc_fragment((N,), T.float32)
+            o = T.alloc_fragment((W, N), T.float32)
+            T.annotate_layout({o: T.Fragment((W, N), forward_fn=lambda w, i: (w * N + i, 0))})
+            T.copy(A[b, 0], a)
+            T.copy(a, S[b, 0])
+            T.sync_threads()
+            T.copy(S[b, 0], a)
+            for w, i in T.Parallel(W, N):
+                o[w, i] = a[i]
+            T.copy(o, O[b, 0, 0])
+
+    artifact = tilelang.lower(kernel, target="cuda")
+    sig = _get_sig_line(artifact.kernel_source)
+    assert "__restrict__" in _param_clause(sig, "A")
+    assert "__restrict__" in _param_clause(sig, "O")
+    assert "__restrict__" not in _param_clause(sig, "S")
+
+    A = torch.arange(1, B * N + 1, dtype=torch.float32, device="cuda").reshape(B, N)
+    S = torch.full((B, N), -1.0, dtype=torch.float32, device="cuda")
+    O = torch.zeros((B, W, N), dtype=torch.float32, device="cuda")
+    compiled = tilelang.compile(kernel)
+    compiled(A, S, O)
+    assert torch.equal(S, A)
+    assert torch.equal(O, A[:, None, :].expand_as(O))
+
+
+@tilelang.testing.requires_cuda
+def test_cuda_restrict_readwrite_only_drops_rw_param():
+    """Only read-write params lose __restrict__; read-only and write-only keep it."""
+    N = 128
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((N,), T.float32),
+        S: T.Tensor((N,), T.float32),
+        O: T.Tensor((N,), T.float32),
+    ):
+        with T.Kernel(N, threads=32) as pid:
+            S[pid] = S[pid] + A[pid]
+            O[pid] = S[pid]
+
+    artifact = tilelang.lower(kernel, target="cuda")
+    sig = _get_sig_line(artifact.kernel_source)
+    assert "const float* __restrict__" in _param_clause(sig, "A")
+    assert "__restrict__" in _param_clause(sig, "O")
+    assert "__restrict__" not in _param_clause(sig, "S")
 
 if __name__ == "__main__":
     tilelang.testing.main()
