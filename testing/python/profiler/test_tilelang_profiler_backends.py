@@ -48,9 +48,11 @@ def test_msprof_times_each_launch_once(tmp_path, monkeypatch, detailed):
     def record(task, aiv, start, end):
         return struct.pack("<16Q", task << 32, end - start, int(aiv) << 32, *([0] * 11), start, end)
 
-    # The mixed launches share the low 16 bits of their task IDs. AIV can start first or finish last.
-    (tmp_path / "ffts_profile.data.0.slice_0").write_bytes(record(1, False, 10, 20) + record(65537, False, 40, 50))
-    (tmp_path / "ffts_profile.data.0.slice_1").write_bytes(record(65537, True, 25, 35) + record(1, True, 14, 50))
+    # Task 1 replays at [10, 50] and [90, 120]. Task 65537 shares its low 16 bits.
+    (tmp_path / "ffts_profile.data.0.slice_0").write_bytes(
+        record(1, False, 10, 20) + record(65537, False, 20, 30) + record(1, False, 110, 120)
+    )
+    (tmp_path / "ffts_profile.data.0.slice_1").write_bytes(record(1, True, 90, 114) + record(65537, True, 5, 15) + record(1, True, 14, 50))
     # Two replays of the same vector task with overlapping subcores.
     (tmp_path / "task_track.slice_0").write_bytes(struct.pack("<8Q", 0, 0, 0, 3 << 32, 0, 42, 0, 0))
     (tmp_path / "hash_dic.slice_0").write_text("42:vector_only\n")
@@ -66,11 +68,11 @@ def test_msprof_times_each_launch_once(tmp_path, monkeypatch, detailed):
     monkeypatch.setattr(msprof, "_flush_cache", lambda cache: None)
     result = msprof.bench_with_msprof(lambda: None, torch.empty(0), n_repeat=2, detailed=detailed)
 
-    expected_ns = (40 + 25 + 2 * 25) / 2
+    expected_ns = (40 + 30 + 25 + 2 * 25) / 2
     if detailed:
         assert result.dur_ns == expected_ns
-        assert result.aic_total_cycles == 10
-        assert result.aiv_total_cycles == (36 + 10 + 4 * 20) / 2
+        assert result.aic_total_cycles == (10 + 10 + 10) / 2
+        assert result.aiv_total_cycles == (36 + 24 + 10 + 4 * 20) / 2
     else:
         assert result == expected_ns / 1e6
 
