@@ -188,7 +188,7 @@ def bench_with_msprof(
                     except ValueError:
                         pass
 
-        task_names: dict[int, str] = {}
+        task_id_to_name: dict[int, str] = {}
         for f in prof_path.rglob("*task_track.slice_*"):
             if f.name.endswith(".done"):
                 continue
@@ -198,7 +198,7 @@ def bench_with_msprof(
                 task_id = (vals[3] >> 32) & 0xFFFFFFFF
                 name_hash = vals[5]
                 if name_hash != 0:
-                    task_names[task_id] = hash_to_name.get(name_hash, f"<unknown {name_hash}>")
+                    task_id_to_name[task_id] = hash_to_name.get(name_hash, f"<unknown {name_hash}>")
 
         aic_records: dict[str, list[dict[str, float]]] = defaultdict(list)
         aiv_records: dict[str, list[dict[str, float]]] = defaultdict(list)
@@ -214,7 +214,7 @@ def bench_with_msprof(
                     continue
                 task_id = (vals[0] >> 32) & 0xFFFFFFFF
                 is_aiv = vals[2] >= (1 << 31)
-                name = task_names.get(task_id, "<unknown>")
+                name = task_id_to_name.get(task_id, "<unknown>")
                 # AIC and AIV share a 32-bit task ID on Ascend 950, even across file slices.
                 intervals[name][f.parent, task_id].append((vals[14], vals[15], is_aiv))
                 metrics = {
