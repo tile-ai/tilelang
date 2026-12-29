@@ -2,6 +2,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import torch
+from tilelang.testing.ir import collect_calls
 
 
 def matmul(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float32):
@@ -140,6 +141,17 @@ def test_cluster_id_matches_hardware_rank(cluster_size=4):
 def test_cluster_barrier():
     kernel = barrier_kernel()
     kernel()
+
+
+def test_barrier_arrive_forwards_cta_id():
+    @T.prim_func
+    def main():
+        with T.ClusterKernel(2, threads=32, cluster_dims=(2, 1, 1)):
+            mbar = T.alloc_cluster_barrier([64])
+            T.barrier_arrive(mbar, 1)
+
+    (arrive,) = collect_calls(main, op="tl.ptx_arrive_cluster_barrier")
+    assert int(arrive.args[1]) == 1
 
 
 @tilelang.testing.requires_cuda

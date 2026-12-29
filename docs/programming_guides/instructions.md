@@ -267,8 +267,10 @@ Custom intrinsics
 
 Barriers, TMA, warp‑group
 - Barriers: `T.alloc_barrier(arrive_count)`.
-- Parity ops: `T.mbarrier_wait_parity(barrier, parity)`, `T.mbarrier_arrive(barrier)`.
-- Expect tx: `T.mbarrier_expect_tx(...)`; sugar: `T.barrier_wait(id, parity=None)`.
+- Parity ops: `T.mbarrier_wait_parity(mbarrier, parity)`, `T.mbarrier_arrive(mbarrier, cta_id=None)`;
+  sugar: `T.barrier_wait(mbarrier, parity)`, `T.barrier_arrive(mbarrier, cta_id=None)`.
+  `cta_id` selects the cluster rank to arrive at and requires a barrier from `T.alloc_cluster_barrier`.
+- Expect tx: `T.mbarrier_expect_tx(...)`.
 - TMA: `T.create_tma_descriptor(...)`, `T.tma_load(...)`,
   `T.tma_store_arrive(...)`, `T.tma_store_wait(count=0, read=True)`.
   `read=True` emits `cp.async.bulk.wait_group.read`; use `read=False` for
