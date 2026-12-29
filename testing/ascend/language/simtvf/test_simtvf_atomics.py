@@ -7,6 +7,38 @@ import tilelang.testing
 import tilelang.ascend.language as T
 
 
+def _gm_atomic_add_kernel(dst_dtype, src_dtype, return_previous=False):
+    @T.prim_func
+    def main(Data: T.Tensor((64,), src_dtype), Out: T.Tensor((64,), dst_dtype), Previous: T.Tensor((64,), dst_dtype)):
+        with T.Kernel(1), T.SimtVF(threads=64):
+            for i in T.thread_binding(64, "threadIdx.x"):
+                if return_previous:
+                    Previous[i] = T.atomic_add(Out[i], Data[i], return_prev=True)
+                else:
+                    T.atomic_add(Out[i], Data[i])
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "dtype,return_previous",
+    [("int8", False), ("uint8", False), ("int16", False), ("float8_e4m3fn", False), ("int8", True)],
+)
+def test_ascendc_atomic_add_rejects_unsupported_destination(dtype, return_previous):
+    main = _gm_atomic_add_kernel(dtype, dtype, return_previous)
+    with pytest.raises(tilelang.tvm.error.InternalError, match=rf"T\.atomic_add.*destination dtype {dtype}.*global"):
+        tilelang.lower(main, target="ascend")
+
+
+@pytest.mark.parametrize(
+    "dst_dtype,src_dtype",
+    [("int32", "int8"), ("int64", "int64"), ("float32", "float32"), ("float16", "float16"), ("bfloat16", "bfloat16")],
+)
+def test_ascendc_atomic_add_lowers_supported_destination(dst_dtype, src_dtype):
+    main = _gm_atomic_add_kernel(dst_dtype, src_dtype)
+    assert "asc_atomic_add(" in tilelang.lower(main, target="ascend").kernel_source
+
+
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "target",

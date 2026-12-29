@@ -33,6 +33,25 @@ namespace {
 constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 
+void ValidateSimtAtomicAddDestination(const PrimExpr &destination) {
+  const auto *address = destination.as<CallNode>();
+  if (!address || !address->op.same_as(builtin::address_of())) {
+    return;
+  }
+  ICHECK_EQ(address->args.size(), 1U);
+  Buffer buffer = Downcast<BufferLoad>(address->args[0])->buffer;
+  DataType dtype = buffer->dtype;
+  // These destination types have no CANN SIMT asc_atomic_add overload.
+  bool is_narrow_integer = (dtype.is_int() || dtype.is_uint()) &&
+                           (dtype.bits() == 8 || dtype.bits() == 16);
+  if (is_narrow_integer || dtype.is_float8()) {
+    LOG(FATAL)
+        << "AscendC SIMT T.atomic_add does not support destination dtype "
+        << dtype << " in storage scope " << buffer.scope()
+        << ". Use an int32 or float32 accumulation buffer.";
+  }
+}
+
 bool IsSimdOp(const CallNode *op, std::string *op_name = nullptr) {
   if (auto call_op = op->op.as<Op>()) {
     const std::string &name = call_op.value()->name;
@@ -2571,13 +2590,17 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     const char *fn = nullptr;
     bool is_ret = false;
     if (op->op.same_as(tl::atomic_add_elem_op()) ||
-        op->op.same_as(tl::atomic_add_ret_elem_op()))
+        op->op.same_as(tl::atomic_add_ret_elem_op())) {
+      if (IsInsideSimtVF()) {
+        ValidateSimtAtomicAddDestination(op->args[0]);
+      }
       fn = "add";
-    else if (op->op.same_as(tl::atomic_max_elem_op()) ||
-             op->op.same_as(tl::atomic_max_ret_elem_op()))
+    } else if (op->op.same_as(tl::atomic_max_elem_op()) ||
+               op->op.same_as(tl::atomic_max_ret_elem_op())) {
       fn = "max";
-    else
+    } else {
       fn = "min";
+    }
     is_ret = op->op.same_as(tl::atomic_add_ret_elem_op()) ||
              op->op.same_as(tl::atomic_max_ret_elem_op()) ||
              op->op.same_as(tl::atomic_min_ret_elem_op());
