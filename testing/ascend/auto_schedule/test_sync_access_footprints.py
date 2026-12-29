@@ -63,6 +63,25 @@ def test_contiguous_pointer_load_keeps_dma_dependency(layout, auto_schedule):
     tvm.ir.assert_structural_equal(events[0].args[1], events[1].args[1])
 
 
+@pytest.mark.parametrize("offset", [0, 8], ids=["overlap", "adjacent-block"])
+def test_blk_load_orders_only_overlapping_dma_overwrite(offset):
+    @T.prim_func
+    def main(A: T.Tensor((8,), "float32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            work = T.alloc_shared((64,), "float32")
+            out = T.alloc_shared((64,), "float32")
+            with T.Stage(0):
+                T.copy(A, work[:8])
+                with T.SimdVF():
+                    T.simd.vsts(out[0], T.simd.vld(work[0], "BLK"), dist="NORM_B32")
+                T.copy(A, work[offset : offset + 8])
+                T.copy(out, Out)
+
+    events = _events(main)
+    assert (("set", "V_MTE2") in events) == (offset == 0)
+    assert (("wait", "V_MTE2") in events) == (offset == 0)
+
+
 @pytest.mark.parametrize("row", [0, 1], ids=["overlap", "adjacent-slot"])
 def test_dense_pointer_view_preserves_slot_dependency(row):
     @T.prim_func

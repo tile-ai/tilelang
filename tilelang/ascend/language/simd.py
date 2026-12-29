@@ -395,7 +395,8 @@ def vld(addr, dist="NORM", *, post_inc=None):
             elif dist.startswith("E2B_"):
                 extent = 8
             elif dist == "BLK":
-                extent = 32
+                # BLK broadcasts one 32-byte block across the 256-byte register.
+                extent = lanes // 8
             elif dist == "UNPK4_B8":
                 extent = lanes // 4
             elif dist.startswith("US_") or dist.startswith("UNPK_"):
