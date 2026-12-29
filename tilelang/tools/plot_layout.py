@@ -214,7 +214,7 @@ def _plot_fragment_layout(
             thread_str = "T" + "/".join(thread_str)
             local_id = local_ids[0]
             # assert local id in local_ids is equal
-            assert all(local_id == local_id for local_id in local_ids)
+            assert all(lid == local_id for lid in local_ids)
 
             # Calculate thread font size based on string length
             thread_fontsize = min(font_size, font_size * (4 / len(thread_str)))
