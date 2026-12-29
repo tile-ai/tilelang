@@ -131,6 +131,9 @@ def CUDAPassPipelineBodyPrologue(mod: IRModule, target: Target) -> IRModule:
     # pipeline body extraction focused on canonical SeqStmt bodies.
     mod = tilelang.transform.IfStmtBinding()(mod)
 
+    if allow_vectorize():
+        mod = tilelang.cuda.transform.ExposeVectorLoads()(mod)
+
     # Expand only explicitly requested unroll loops before pipeline planning
     # and fold the constants exposed by substitution. This makes their
     # copy/compute statements individual scheduling units.
@@ -223,7 +226,7 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # as it will flatten index computing
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
     mod = tirx.transform.Simplify()(mod)
-    mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
+    mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize())(mod)
     mod = tilelang.transform.StorageRewrite()(mod)
     mod = tilelang.transform.LoopUnswitching()(mod)
     mod = tilelang.transform.UnrollLoop()(mod)
