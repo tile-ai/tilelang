@@ -980,6 +980,90 @@ static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
   return rewriter.Rewrite(stmt);
 }
 
+/// Return true if stmt contains any dense or sparse GEMM with wg_wait != 0
+/// (e.g. T.wgmma_gemm or T.gemm_sp with non-zero wg_wait).
+static bool ContainsAsyncWgmmaGemm(const Stmt &stmt) {
+  bool found = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (found) {
+      return;
+    }
+    const auto *call = node.as<CallNode>();
+    if (call == nullptr) {
+      return;
+    }
+    if (auto tile_op = ParseOperator(GetRef<Call>(call)); tile_op.defined()) {
+      if (auto gemm = GetGemmInfo(tile_op)) {
+        if (gemm->wg_wait != 0) {
+          found = true;
+        }
+      }
+    }
+  });
+  return found;
+}
+
+static bool HasPipelineAnnotations(const Map<String, Any> &annotations) {
+  if (auto anno = annotations.Get("num_stages")) {
+    if (const auto *imm = anno->as<IntImmNode>(); imm && imm->value >= 1) {
+      return true;
+    }
+  }
+  return annotations.count("tl_pipeline_order") ||
+         annotations.count("tl_pipeline_stage") ||
+         annotations.count("software_pipeline_order") ||
+         annotations.count("software_pipeline_stage");
+}
+
+static void ErasePipelineAnnotations(Map<String, Any> *annotations) {
+  annotations->erase("num_stages");
+  annotations->erase("tl_pipeline_order");
+  annotations->erase("tl_pipeline_stage");
+  annotations->erase("software_pipeline_order");
+  annotations->erase("software_pipeline_stage");
+}
+
+static void CollectSharedBufferData(const Stmt &stmt,
+                                    std::unordered_set<const VarNode *> *out) {
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      if (IsSharedBuffer(load->buffer)) {
+        out->insert(load->buffer->data.get());
+      }
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      if (IsSharedBuffer(store->buffer)) {
+        out->insert(store->buffer->data.get());
+      }
+    }
+  });
+}
+
+static bool
+TouchesAnySharedBuffer(const Stmt &stmt,
+                       const std::unordered_set<const VarNode *> &targets) {
+  if (targets.empty()) {
+    return false;
+  }
+  bool found = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (found) {
+      return;
+    }
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      if (IsSharedBuffer(load->buffer) &&
+          targets.count(load->buffer->data.get())) {
+        found = true;
+      }
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      if (IsSharedBuffer(store->buffer) &&
+          targets.count(store->buffer->data.get())) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
 // ---------------------------------------------------------------------------
 // Main rewriter
 // ---------------------------------------------------------------------------
@@ -1133,6 +1217,40 @@ private:
     // Require at least one TMA producer.
     if (num_tma == 0)
       return StmtExprMutator::VisitStmt_(op);
+
+    // Defense-in-depth: ProducerConsumerWarpSpecialized strips num_stages from
+    // async-GEMM loops before MVB, so this should not trigger under normal pass
+    // execution. If reached directly, strip num_stages from this declined loop
+    // independently so mixed-region kernels do not leak it to PipelinePlanning.
+    if (ContainsAsyncWgmmaGemm(loop_body)) {
+      LOG(WARNING)
+          << "ProducerConsumerWarpSpecialized skipped: pipelined loop contains "
+             "a GEMM with wg_wait != 0 that completes asynchronously; delayed "
+             "wgmma waits are not supported yet";
+      class StripLoopNumStages : public tirx::StmtExprMutator {
+      public:
+        explicit StripLoopNumStages(Var target_var)
+            : target_var_(std::move(target_var)) {}
+        tirx::Stmt VisitStmt_(const tirx::ForNode *for_op) final {
+          auto stmt = tirx::StmtExprMutator::VisitStmt_(for_op);
+          const auto *for_node = stmt.as<tirx::ForNode>();
+          ICHECK(for_node);
+          if (for_node->loop_var.same_as(target_var_) &&
+              HasPipelineAnnotations(for_node->annotations)) {
+            tirx::For new_for = Downcast<tirx::For>(stmt);
+            ErasePipelineAnnotations(&new_for.CopyOnWrite()->annotations);
+            return std::move(new_for);
+          }
+          return stmt;
+        }
+
+      private:
+        Var target_var_;
+      };
+      StripLoopNumStages stripper(pipeline_loop->loop_var);
+      Stmt stripped = stripper(GetRef<Stmt>(op));
+      return StmtExprMutator::VisitStmt(stripped);
+    }
 
     // --- Build the WS transformation ---
     return BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
@@ -2638,6 +2756,100 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
       DLOG(WARNING) << "[WS] skipped: no TMA copies in pipeline loop";
       return f;
     }
+    // Decline pipelined loops that contain asynchronous GEMMs (wg_wait != 0,
+    // e.g. T.wgmma_gemm or T.gemm_sp with non-zero wg_wait) BEFORE running MVB.
+    // Strip all pipeline-enabling annotations (including explicit order/stage)
+    // so declined loops remain sequential in downstream PipelinePlanning and do
+    // not incur wasted MVB expansion. If any remaining pipelined loop reuses a
+    // shared buffer touched by a declined loop, strip it as well so MVB does
+    // not expand that buffer and break the sequential loop's un-versioned
+    // loads.
+    class StripAsyncWgmmaPipelineLoops : public tirx::StmtExprMutator {
+    public:
+      tirx::Stmt VisitStmt_(const tirx::ForNode *op) final {
+        auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
+        const auto *for_node = stmt.as<tirx::ForNode>();
+        ICHECK(for_node);
+        if (!HasPipelineAnnotations(for_node->annotations)) {
+          return stmt;
+        }
+        if (ContainsAsyncWgmmaGemm(for_node->body)) {
+          LOG(WARNING)
+              << "ProducerConsumerWarpSpecialized skipped: pipelined loop '"
+              << for_node->loop_var->name_hint
+              << "' contains a GEMM with wg_wait != 0 that completes "
+                 "asynchronously; delayed wgmma waits are not supported yet";
+          CollectSharedBufferData(for_node->body, &declined_shared_bufs_);
+          tirx::For new_for = Downcast<tirx::For>(stmt);
+          ErasePipelineAnnotations(&new_for.CopyOnWrite()->annotations);
+          stripped_ = true;
+          return std::move(new_for);
+        }
+        return stmt;
+      }
+
+      bool stripped() const { return stripped_; }
+      const std::unordered_set<const VarNode *> &declined_shared_bufs() const {
+        return declined_shared_bufs_;
+      }
+
+    private:
+      bool stripped_{false};
+      std::unordered_set<const VarNode *> declined_shared_bufs_;
+    };
+    class StripConflictingSharedBufferLoops : public tirx::StmtExprMutator {
+    public:
+      explicit StripConflictingSharedBufferLoops(
+          std::unordered_set<const VarNode *> *declined_bufs)
+          : declined_bufs_(declined_bufs) {}
+
+      tirx::Stmt VisitStmt_(const tirx::ForNode *op) final {
+        auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
+        const auto *for_node = stmt.as<tirx::ForNode>();
+        ICHECK(for_node);
+        if (!HasPipelineAnnotations(for_node->annotations)) {
+          return stmt;
+        }
+        if (TouchesAnySharedBuffer(for_node->body, *declined_bufs_)) {
+          LOG(WARNING)
+              << "ProducerConsumerWarpSpecialized skipped: pipelined loop '"
+              << for_node->loop_var->name_hint
+              << "' shares a shared-memory buffer with a declined async-GEMM "
+                 "loop; keeping both sequential to avoid versioned-buffer "
+                 "conflicts";
+          CollectSharedBufferData(for_node->body, declined_bufs_);
+          tirx::For new_for = Downcast<tirx::For>(stmt);
+          ErasePipelineAnnotations(&new_for.CopyOnWrite()->annotations);
+          stripped_ = true;
+          return std::move(new_for);
+        }
+        return stmt;
+      }
+
+      bool stripped() const { return stripped_; }
+
+    private:
+      std::unordered_set<const VarNode *> *declined_bufs_;
+      bool stripped_{false};
+    };
+    StripAsyncWgmmaPipelineLoops async_stripper;
+    Stmt stripped_async_body = async_stripper(f->body);
+    if (async_stripper.stripped()) {
+      std::unordered_set<const VarNode *> declined_bufs =
+          async_stripper.declined_shared_bufs();
+      while (!declined_bufs.empty()) {
+        StripConflictingSharedBufferLoops conflict_stripper(&declined_bufs);
+        stripped_async_body = conflict_stripper(std::move(stripped_async_body));
+        if (!conflict_stripper.stripped()) {
+          break;
+        }
+      }
+      f.CopyOnWrite()->body = std::move(stripped_async_body);
+      if (!TiledWSCandidate::Check(f->body, target.value())) {
+        DLOG(WARNING) << "[WS] skipped: all candidate loops have async GEMM";
+        return f;
+      }
+    }
     DLOG(WARNING) << "[WS] candidate found, applying MVB + WS";
     // Expand shared buffers for pipelining before the WS split.
     // Keep the original so we can fall back if the WS rewriter doesn't fire
@@ -2658,10 +2870,9 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
           auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
           const auto *for_node = stmt.as<tirx::ForNode>();
           ICHECK(for_node);
-          if (for_node->annotations.count("num_stages")) {
+          if (HasPipelineAnnotations(for_node->annotations)) {
             tirx::For new_for = Downcast<tirx::For>(stmt);
-            auto *n = new_for.CopyOnWrite();
-            n->annotations.erase("num_stages");
+            ErasePipelineAnnotations(&new_for.CopyOnWrite()->annotations);
             return std::move(new_for);
           }
           return stmt;

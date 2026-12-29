@@ -162,7 +162,8 @@ public:
   // (see the protocol documented at Gemm::Gemm) into `node`. Shared by the
   // constructors of every GEMM flavour.
   static void InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
-                                const Map<String, ObjectRef> &annotations);
+                                const Map<String, ObjectRef> &annotations,
+                                bool allow_nonzero_wg_wait = false);
 
 private:
   mutable bool completed_ = false;
@@ -198,7 +199,8 @@ class Gemm : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Gemm, TileOperator, GemmNode);
   TVM_DLL Gemm(Array<PrimExpr> args,
-               Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+               Map<String, ObjectRef> annotations = Map<String, ObjectRef>(),
+               bool allow_nonzero_wg_wait = false);
   static const Op &Get();
 };
 

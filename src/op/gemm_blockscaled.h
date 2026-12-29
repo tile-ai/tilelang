@@ -50,7 +50,8 @@ public:
                                              GemmBlockScaledNode);
   TVM_DLL
   GemmBlockScaled(ffi::Array<PrimExpr> args,
-                  ffi::Map<ffi::String, ffi::ObjectRef> annotations = {});
+                  ffi::Map<ffi::String, ffi::ObjectRef> annotations = {},
+                  bool allow_nonzero_wg_wait = false);
   static const Op &Get();
 };
 

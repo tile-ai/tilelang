@@ -912,6 +912,172 @@ def test_tiled_ws_wide_linear_smem_three_stages():
     _run_wide_linear_reduce(kernel, 48, 2, 768, "float32")
 
 
+@tilelang.testing.requires_cuda
+def test_tiled_ws_skips_async_wgmma_gemm():
+    """ProducerConsumerWarpSpecialized must decline pipelined loops containing
+    async GEMMs (wg_wait != 0, such as T.wgmma_gemm) so it does not release a
+    stage's back-pressure mbarrier before T.wait_wgmma retires the MMA."""
+
+    @T.prim_func
+    def async_wgmma_pipelined(
+        A: T.Tensor((128, 256), "bfloat16"),
+        B: T.Tensor((128, 256), "bfloat16"),
+        C: T.Tensor((128, 128), "bfloat16"),
+    ):
+        with T.Kernel(1, threads=128):
+            a_s = T.alloc_shared((128, 64), "bfloat16")
+            b_s = T.alloc_shared((128, 64), "bfloat16")
+            c_f = T.alloc_fragment((128, 128), "float32")
+            T.clear(c_f)
+            for bk in T.Pipelined(4, num_stages=3):
+                T.copy(A[:, bk * 64 : (bk + 1) * 64], a_s)
+                T.copy(B[:, bk * 64 : (bk + 1) * 64], b_s)
+                T.wgmma_gemm(a_s, b_s, c_f, transpose_B=True)
+                T.wait_wgmma(0)
+            T.copy(c_f, C)
+
+    func = async_wgmma_pipelined.with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    script = mod["main"].script()
+
+    assert "tl_tiled_ws_applied" not in script
+    assert "kWarpSpecializationScope" not in script
+    assert "num_stages" not in script
+
+    # Explicit schedule annotations (order/stage) on a declined async-GEMM loop
+    # must also be cleared so downstream PipelinePlanning leaves it sequential.
+    @T.prim_func
+    def async_wgmma_explicit_schedule(
+        A: T.Tensor((128, 256), "bfloat16"),
+        B: T.Tensor((128, 256), "bfloat16"),
+        C: T.Tensor((128, 128), "bfloat16"),
+    ):
+        with T.Kernel(1, threads=128):
+            a_s = T.alloc_shared((128, 64), "bfloat16")
+            b_s = T.alloc_shared((128, 64), "bfloat16")
+            c_f = T.alloc_fragment((128, 128), "float32")
+            T.clear(c_f)
+            for bk in T.Pipelined(4, num_stages=3, order=[0, 1, 2, 3], stage=[0, 0, 1, 1]):
+                T.copy(A[:, bk * 64 : (bk + 1) * 64], a_s)
+                T.copy(B[:, bk * 64 : (bk + 1) * 64], b_s)
+                T.wgmma_gemm(a_s, b_s, c_f, transpose_B=True)
+                T.wait_wgmma(0)
+            T.copy(c_f, C)
+
+    mod_sched = tvm.IRModule.from_expr(async_wgmma_explicit_schedule.with_attr("global_symbol", "main"))
+    mod_sched = tvm.tirx.transform.BindTarget(target)(mod_sched)
+    mod_sched = tilelang.transform.MaterializeKernelLaunch()(mod_sched)
+    mod_sched = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod_sched)
+    mod_sched = tilelang.transform.PipelinePlanning()(mod_sched)
+    script_sched = mod_sched["main"].script()
+
+    assert "tl_tiled_ws_applied" not in script_sched
+    assert "num_stages" not in script_sched
+    assert "tl_pipeline_order" not in script_sched
+    assert "tl_pipeline_stage" not in script_sched
+    assert "software_pipeline_order" not in script_sched
+    assert "software_pipeline_stage" not in script_sched
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_mixed_sync_and_async_wgmma_loops():
+    """In a mixed-region kernel with both an eligible synchronous T.gemm loop
+    and a declined async T.wgmma_gemm loop, the eligible loop must still
+    specialize while the declined loop has num_stages stripped (avoiding both
+    MVB expansion and downstream software pipelining)."""
+
+    @T.prim_func
+    def mixed_gemm_kernel(
+        A: T.Tensor((128, 256), "bfloat16"),
+        B: T.Tensor((128, 256), "bfloat16"),
+        C_sync: T.Tensor((128, 128), "bfloat16"),
+        C_async: T.Tensor((128, 128), "bfloat16"),
+    ):
+        with T.Kernel(1, threads=128):
+            a_sync = T.alloc_shared((128, 64), "bfloat16")
+            b_sync = T.alloc_shared((128, 64), "bfloat16")
+            c_sync = T.alloc_fragment((128, 128), "float32")
+            T.clear(c_sync)
+            for bk_sync in T.Pipelined(4, num_stages=3):
+                T.copy(A[:, bk_sync * 64 : (bk_sync + 1) * 64], a_sync)
+                T.copy(B[:, bk_sync * 64 : (bk_sync + 1) * 64], b_sync)
+                T.gemm(a_sync, b_sync, c_sync, transpose_B=True)
+            T.copy(c_sync, C_sync)
+
+            a_async = T.alloc_shared((128, 64), "bfloat16")
+            b_async = T.alloc_shared((128, 64), "bfloat16")
+            c_async = T.alloc_fragment((128, 128), "float32")
+            T.clear(c_async)
+            for bk_async in T.Pipelined(4, num_stages=3):
+                T.copy(A[:, bk_async * 64 : (bk_async + 1) * 64], a_async)
+                T.copy(B[:, bk_async * 64 : (bk_async + 1) * 64], b_async)
+                T.wgmma_gemm(a_async, b_async, c_async, transpose_B=True)
+                T.wait_wgmma(0)
+            T.copy(c_async, C_async)
+
+    func = mixed_gemm_kernel.with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    script = mod["main"].script()
+
+    assert "tl_tiled_ws_applied" in script
+    assert "kWarpSpecializationScope" in script
+    assert "num_stages" not in script
+    # The eligible loop's shared buffers are multi-versioned to (3, 128, 64),
+    # whereas the declined async loop's buffers stay un-versioned at (128, 64).
+    assert "a_sync = T.sblock_alloc_buffer((3, 128, 64)" in script
+    assert "a_async = T.sblock_alloc_buffer((128, 64)" in script
+
+    # When a synchronous loop and a declined async-GEMM loop reuse the same
+    # shared buffers, the pass must avoid multi-versioning those buffers (which
+    # would otherwise crash MVB with an escaped versioned load) while still
+    # leaving both loops cleanly un-pipelined.
+    @T.prim_func
+    def mixed_reused_shared_kernel(
+        A: T.Tensor((128, 256), "bfloat16"),
+        B: T.Tensor((128, 256), "bfloat16"),
+        C_sync: T.Tensor((128, 128), "bfloat16"),
+        C_async: T.Tensor((128, 128), "bfloat16"),
+    ):
+        with T.Kernel(1, threads=128):
+            a_shared = T.alloc_shared((128, 64), "bfloat16")
+            b_shared = T.alloc_shared((128, 64), "bfloat16")
+            c_sync = T.alloc_fragment((128, 128), "float32")
+            c_async = T.alloc_fragment((128, 128), "float32")
+            T.clear(c_sync)
+            for bk_sync in T.Pipelined(4, num_stages=3):
+                T.copy(A[:, bk_sync * 64 : (bk_sync + 1) * 64], a_shared)
+                T.copy(B[:, bk_sync * 64 : (bk_sync + 1) * 64], b_shared)
+                T.gemm(a_shared, b_shared, c_sync, transpose_B=True)
+            T.copy(c_sync, C_sync)
+
+            T.clear(c_async)
+            for bk_async in T.Pipelined(4, num_stages=3):
+                T.copy(A[:, bk_async * 64 : (bk_async + 1) * 64], a_shared)
+                T.copy(B[:, bk_async * 64 : (bk_async + 1) * 64], b_shared)
+                T.wgmma_gemm(a_shared, b_shared, c_async, transpose_B=True)
+                T.wait_wgmma(0)
+            T.copy(c_async, C_async)
+
+    mod_reused = tvm.IRModule.from_expr(mixed_reused_shared_kernel.with_attr("global_symbol", "main"))
+    mod_reused = tvm.tirx.transform.BindTarget(target)(mod_reused)
+    mod_reused = tilelang.transform.MaterializeKernelLaunch()(mod_reused)
+    mod_reused = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod_reused)
+    script_reused = mod_reused["main"].script()
+
+    assert "tl_tiled_ws_applied" not in script_reused
+    assert "num_stages" not in script_reused
+    assert "a_shared = T.sblock_alloc_buffer((128, 64)" in script_reused
+    assert "b_shared = T.sblock_alloc_buffer((128, 64)" in script_reused
+
+
 if __name__ == "__main__":
     test_tiled_ws_skips_device_bound_tma_descriptor_base()
     test_tiled_ws_places_producer_in_first_warp_group()
