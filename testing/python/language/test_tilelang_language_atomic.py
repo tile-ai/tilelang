@@ -1194,8 +1194,9 @@ def test_atomic_max_scalar_fp16():
 
 
 @tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
 def test_atomic_max_scalar_bf16():
+    # 16-bit atomicCAS exists from sm_70, so bf16 max/min works on Turing too.
     run_atomic_max_scalar_literal("bfloat16")
 
 
@@ -1205,8 +1206,9 @@ def test_atomic_min_scalar_fp16():
 
 
 @tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
 def test_atomic_min_scalar_bf16():
+    # 16-bit atomicCAS exists from sm_70, so bf16 max/min works on Turing too.
     run_atomic_min_scalar_literal("bfloat16")
 
 

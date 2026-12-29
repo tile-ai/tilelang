@@ -1414,7 +1414,13 @@ TL_DEVICE void st_bulk_shared(void *smem_ptr) {
                "l"(bytes)
                : "memory");
 #else
-  static_assert(false, "tl::st_bulk_shared requires CUDA >= 12.8");
+  // `static_assert(false, ...)` is not dependent on the template parameters, so
+  // it fires as soon as this template is *defined* rather than when it is
+  // instantiated. That made every translation unit including this header fail
+  // to compile on CUDA < 12.8, even when st_bulk_shared was never used (e.g.
+  // the --shared host-library path). Repeat a dependent condition instead, as
+  // the kDependentFalse idiom above does.
+  static_assert(bytes != bytes, "tl::st_bulk_shared requires CUDA >= 12.8");
 #endif
 }
 
