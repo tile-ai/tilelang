@@ -348,6 +348,8 @@ private:
 
   bool ValidateNoEscapingBuffers(const Stmt &body) {
     std::unordered_map<const BufferNode *, int> planned_stages;
+    std::unordered_map<const ForNode *, std::unordered_set<const BufferNode *>>
+        loop_selected_buffers;
     bool has_conflict = false;
 
     class PlanVersionedBuffers : public StmtVisitor {
@@ -355,8 +357,12 @@ private:
       PlanVersionedBuffers(
           MultiVersionBufferRewriter *rewriter,
           std::unordered_map<const BufferNode *, int> *planned_stages,
+          std::unordered_map<const ForNode *,
+                             std::unordered_set<const BufferNode *>>
+              *loop_selected_buffers,
           bool *has_conflict)
           : rewriter_(rewriter), planned_stages_(planned_stages),
+            loop_selected_buffers_(loop_selected_buffers),
             has_conflict_(has_conflict) {}
 
       void VisitStmt_(const SBlockNode *op) final {
@@ -378,7 +384,9 @@ private:
           int num_stages = static_cast<int>(num_stages_anno.value()->value);
           Array<Buffer> selected =
               rewriter_->SelectVersionedBuffers(op->body, num_stages);
+          auto &loop_bufs = (*loop_selected_buffers_)[op];
           for (const Buffer &buffer : selected) {
+            loop_bufs.insert(buffer.get());
             auto [it, inserted] =
                 planned_stages_->emplace(buffer.get(), num_stages);
             if (!inserted && it->second != num_stages) {
@@ -393,10 +401,14 @@ private:
     private:
       MultiVersionBufferRewriter *rewriter_;
       std::unordered_map<const BufferNode *, int> *planned_stages_;
+      std::unordered_map<const ForNode *,
+                         std::unordered_set<const BufferNode *>>
+          *loop_selected_buffers_;
       bool *has_conflict_;
     };
 
-    PlanVersionedBuffers planner(this, &planned_stages, &has_conflict);
+    PlanVersionedBuffers planner(this, &planned_stages, &loop_selected_buffers,
+                                 &has_conflict);
     planner(body);
     stmt_stack_.clear();
 
@@ -413,8 +425,12 @@ private:
     public:
       EscapeChecker(
           const std::unordered_map<const BufferNode *, int> &planned_stages,
+          const std::unordered_map<const ForNode *,
+                                   std::unordered_set<const BufferNode *>>
+              &loop_selected_buffers,
           const Map<Var, Buffer> &buffer_data_to_buffer, bool *escaped)
           : planned_stages_(planned_stages),
+            loop_selected_buffers_(loop_selected_buffers),
             buffer_data_to_buffer_(buffer_data_to_buffer), escaped_(escaped) {}
 
       void CheckBuffer(const Buffer &buffer) {
@@ -425,7 +441,14 @@ private:
         if (it == planned_stages_.end()) {
           return;
         }
-        if (pipeline_depth_ == 0 || active_num_stages_ != it->second) {
+        if (pipeline_depth_ == 0 || active_pipeline_loop_ == nullptr ||
+            active_num_stages_ != it->second) {
+          *escaped_ = true;
+          return;
+        }
+        auto loop_it = loop_selected_buffers_.find(active_pipeline_loop_);
+        if (loop_it == loop_selected_buffers_.end() ||
+            !loop_it->second.count(buffer.get())) {
           *escaped_ = true;
         }
       }
@@ -440,11 +463,14 @@ private:
         if (num_stages_anno) {
           int old_depth = pipeline_depth_;
           int old_stages = active_num_stages_;
+          const ForNode *old_loop = active_pipeline_loop_;
           ++pipeline_depth_;
           active_num_stages_ = static_cast<int>(num_stages_anno.value()->value);
+          active_pipeline_loop_ = op;
           this->VisitStmt(op->body);
           pipeline_depth_ = old_depth;
           active_num_stages_ = old_stages;
+          active_pipeline_loop_ = old_loop;
           return;
         }
         this->VisitStmt(op->body);
@@ -495,13 +521,18 @@ private:
 
     private:
       const std::unordered_map<const BufferNode *, int> &planned_stages_;
+      const std::unordered_map<const ForNode *,
+                               std::unordered_set<const BufferNode *>>
+          &loop_selected_buffers_;
       const Map<Var, Buffer> &buffer_data_to_buffer_;
       bool *escaped_;
       int pipeline_depth_ = 0;
       int active_num_stages_ = 0;
+      const ForNode *active_pipeline_loop_ = nullptr;
     };
 
-    EscapeChecker checker(planned_stages, buffer_data_to_buffer_, &escaped);
+    EscapeChecker checker(planned_stages, loop_selected_buffers,
+                          buffer_data_to_buffer_, &escaped);
     checker(body);
     return !escaped;
   }

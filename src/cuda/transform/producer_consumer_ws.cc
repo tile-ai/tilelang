@@ -2666,10 +2666,14 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
           auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
           const auto *for_node = stmt.as<tirx::ForNode>();
           ICHECK(for_node);
-          if (for_node->annotations.count("num_stages")) {
+          if (for_node->annotations.count("num_stages") ||
+              for_node->annotations.count("tl_pipeline_order") ||
+              for_node->annotations.count("tl_pipeline_stage")) {
             tirx::For new_for = Downcast<tirx::For>(stmt);
             auto *n = new_for.CopyOnWrite();
             n->annotations.erase("num_stages");
+            n->annotations.erase("tl_pipeline_order");
+            n->annotations.erase("tl_pipeline_stage");
             return std::move(new_for);
           }
           return stmt;
