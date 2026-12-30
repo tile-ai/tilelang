@@ -122,6 +122,12 @@ def test_gm2ub2gm_fp4_copy():
     torch.testing.assert_close(out_bytes.cpu(), src_bytes.cpu())
 
 
+@pytest.mark.parametrize("data_select", ["False", 0, 1, None])
+def test_copy_rejects_non_bool_data_select(data_select):
+    with pytest.raises(TypeError, match="data_select must be a bool"):
+        T.copy(object(), object(), pad_value=0, data_select=data_select)
+
+
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("reuse_pad_register", [False, True], ids=["pad-value", "data-select"])
 def test_gm_to_ub_pad_value(reuse_pad_register):
