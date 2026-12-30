@@ -20,24 +20,28 @@ TL_DEVICE unsigned sw128(unsigned row, unsigned pack) {
 // is in 16-byte units, e.g. 2 per K16 step along a BF16 row or 128
 // per K16 step down rows. Keep the start address in the low 14 bits.
 TL_DEVICE uint64_t desc128(unsigned base, unsigned displacement = 0) {
-  return ((base >> 4) | (1ull << 16) | (64ull << 32) | (1ull << 62)) + displacement;
+  return ((base >> 4) | (1ull << 16) | (64ull << 32) | (1ull << 62)) +
+         displacement;
 }
 
 namespace detail {
-template <size_t Index>
-TL_DEVICE float &reg(float4 *acc) {
+template <size_t Index> TL_DEVICE float &reg(float4 *acc) {
   float4 &v = acc[Index / 4];
-  if constexpr (Index % 4 == 0) return v.x;
-  if constexpr (Index % 4 == 1) return v.y;
-  if constexpr (Index % 4 == 2) return v.z;
+  if constexpr (Index % 4 == 0)
+    return v.x;
+  if constexpr (Index % 4 == 1)
+    return v.y;
+  if constexpr (Index % 4 == 2)
+    return v.z;
   return v.w;
 }
 
-template <int Groups>
-TL_DEVICE void fence_regs(float4 (&acc)[Groups]) {
+template <int Groups> TL_DEVICE void fence_regs(float4 (&acc)[Groups]) {
 #pragma unroll
   for (int i = 0; i < Groups; ++i) {
-    asm volatile("" : "+f"(acc[i].x), "+f"(acc[i].y), "+f"(acc[i].z), "+f"(acc[i].w));
+    asm volatile(""
+                 : "+f"(acc[i].x), "+f"(acc[i].y), "+f"(acc[i].z),
+                   "+f"(acc[i].w));
   }
 }
 
@@ -56,8 +60,7 @@ TL_DEVICE void issue(Left a, uint64_t b, float4 *acc, bool add,
 // Initialize acc before begin, even if the first issue discards it.
 // For RS also fence the register A packs. These compiler fences do not
 // publish shared data. The caller owns proxy fences and producer waits.
-template <int Groups>
-TL_DEVICE void begin(float4 (&acc)[Groups]) {
+template <int Groups> TL_DEVICE void begin(float4 (&acc)[Groups]) {
   detail::fence_regs(acc);
   cute::warpgroup_arrive();
 }
@@ -76,9 +79,11 @@ TL_DEVICE void begin(float4 (&acc)[Groups], uint4 (&a)[Packs]) {
 
 // m64n(8*Groups)k16. K-major by default, true selects MN-major.
 template <bool MnA = false, bool MnB = false, int Groups>
-TL_DEVICE void ss_bf16(uint64_t a, uint64_t b, float4 (&acc)[Groups], bool add = true) {
+TL_DEVICE void ss_bf16(uint64_t a, uint64_t b, float4 (&acc)[Groups],
+                       bool add = true) {
   using Op = typename WgmmaSSImpl<DataType::kBFloat16, DataType::kBFloat16,
-      DataType::kFloat32, 64, Groups * 8, 16, MnA, MnB, 1, 1>::Impl;
+                                  DataType::kFloat32, 64, Groups * 8, 16, MnA,
+                                  MnB, 1, 1>::Impl;
   detail::issue<Op>(a, b, acc, add, std::make_index_sequence<Groups * 4>{});
 }
 
@@ -92,17 +97,21 @@ TL_DEVICE void start_ss_bf16(uint64_t a, uint64_t b, float4 (&acc)[Groups]) {
 }
 
 template <bool MnB = false, int Groups>
-TL_DEVICE void rs_bf16(uint4 a, uint64_t b, float4 (&acc)[Groups], bool add = true) {
+TL_DEVICE void rs_bf16(uint4 a, uint64_t b, float4 (&acc)[Groups],
+                       bool add = true) {
   using Op = typename WgmmaRSImpl<DataType::kBFloat16, DataType::kBFloat16,
-      DataType::kFloat32, 64, Groups * 8, 16, false, MnB, 1, 1>::Impl;
+                                  DataType::kFloat32, 64, Groups * 8, 16, false,
+                                  MnB, 1, 1>::Impl;
   detail::issue<Op>(a, b, acc, add, std::make_index_sequence<Groups * 4>{});
 }
 
 // m64n(8*Groups)k16. K-major by default, true selects MN-major.
 template <bool MnA = false, bool MnB = false, int Groups>
-TL_DEVICE void ss_f16(uint64_t a, uint64_t b, float4 (&acc)[Groups], bool add = true) {
+TL_DEVICE void ss_f16(uint64_t a, uint64_t b, float4 (&acc)[Groups],
+                      bool add = true) {
   using Op = typename WgmmaSSImpl<DataType::kFloat16, DataType::kFloat16,
-      DataType::kFloat32, 64, Groups * 8, 16, MnA, MnB, 1, 1>::Impl;
+                                  DataType::kFloat32, 64, Groups * 8, 16, MnA,
+                                  MnB, 1, 1>::Impl;
   detail::issue<Op>(a, b, acc, add, std::make_index_sequence<Groups * 4>{});
 }
 
@@ -116,17 +125,18 @@ TL_DEVICE void start_ss_f16(uint64_t a, uint64_t b, float4 (&acc)[Groups]) {
 }
 
 template <bool MnB = false, int Groups>
-TL_DEVICE void rs_f16(uint4 a, uint64_t b, float4 (&acc)[Groups], bool add = true) {
+TL_DEVICE void rs_f16(uint4 a, uint64_t b, float4 (&acc)[Groups],
+                      bool add = true) {
   using Op = typename WgmmaRSImpl<DataType::kFloat16, DataType::kFloat16,
-      DataType::kFloat32, 64, Groups * 8, 16, false, MnB, 1, 1>::Impl;
+                                  DataType::kFloat32, 64, Groups * 8, 16, false,
+                                  MnB, 1, 1>::Impl;
   detail::issue<Op>(a, b, acc, add, std::make_index_sequence<Groups * 4>{});
 }
 
 TL_DEVICE void commit() { cute::warpgroup_commit_batch(); }
 
 // Wait for all committed groups. Fence each accumulator before reuse.
-template <int Groups>
-TL_DEVICE void wait(float4 (&acc)[Groups]) {
+template <int Groups> TL_DEVICE void wait(float4 (&acc)[Groups]) {
   cute::warpgroup_wait<0>();
   detail::fence_regs(acc);
 }
@@ -186,7 +196,8 @@ TL_DEVICE void accumulate_ss(uint64_t a, uint64_t b, float4 (&acc)[Groups]) {
 // Keep the register operands live until the group completes.
 template <int Steps, bool MnB = false, bool BF16 = false,
           int DeltaB = MnB ? 128 : 2, int Packs, int Groups>
-TL_DEVICE void accumulate_rs(uint4 (&a)[Packs], uint64_t b, float4 (&acc)[Groups]) {
+TL_DEVICE void accumulate_rs(uint4 (&a)[Packs], uint64_t b,
+                             float4 (&acc)[Groups]) {
   static_assert(Steps > 0 && Steps <= Packs);
   begin(acc, a);
 #pragma unroll
@@ -204,18 +215,22 @@ TL_DEVICE void accumulate_rs(uint4 (&a)[Packs], uint64_t b, float4 (&acc)[Groups
 // B formats independent for mixed E4M3 and E5M2 products. As with the K16
 // primitives, the caller owns operand fences, commit, wait and shared reuse.
 template <bool E5A = false, bool E5B = false, int Groups>
-TL_DEVICE void rs_fp8(uint4 a, uint64_t b, float4 (&acc)[Groups], bool add = true) {
-  using Op = typename WgmmaRSImpl<E5A ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3,
-      E5B ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3,
-      DataType::kFloat32, 64, Groups * 8, 32, false, false, 1, 1>::Impl;
+TL_DEVICE void rs_fp8(uint4 a, uint64_t b, float4 (&acc)[Groups],
+                      bool add = true) {
+  using Op = typename WgmmaRSImpl<
+      E5A ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3,
+      E5B ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3, DataType::kFloat32,
+      64, Groups * 8, 32, false, false, 1, 1>::Impl;
   detail::issue<Op>(a, b, acc, add, std::make_index_sequence<Groups * 4>{});
 }
 
 template <bool E5A = false, bool E5B = false, int Groups>
-TL_DEVICE void ss_fp8(uint64_t a, uint64_t b, float4 (&acc)[Groups], bool add = true) {
-  using Op = typename WgmmaSSImpl<E5A ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3,
-      E5B ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3,
-      DataType::kFloat32, 64, Groups * 8, 32, false, false, 1, 1>::Impl;
+TL_DEVICE void ss_fp8(uint64_t a, uint64_t b, float4 (&acc)[Groups],
+                      bool add = true) {
+  using Op = typename WgmmaSSImpl<
+      E5A ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3,
+      E5B ? DataType::kFloat8_e5m2 : DataType::kFloat8_e4m3, DataType::kFloat32,
+      64, Groups * 8, 32, false, false, 1, 1>::Impl;
   detail::issue<Op>(a, b, acc, add, std::make_index_sequence<Groups * 4>{});
 }
 
@@ -234,18 +249,25 @@ TL_DEVICE uint4 transpose_fp8_pack(unsigned base, unsigned pack) {
     // Exchange K-pairs for the second half of each group of eight
     // supplying lanes. With 128-byte rows the matrix now uses all
     // eight 16-byte bank groups. Undo the exchange in the output PRMT.
-    r = (lane % 8 / 2) * 4 + lane % 2 + ((lane / 8 % 2) ^ (lane / 4 % 2)) * 2 + lane / 16 * 16;
+    r = (lane % 8 / 2) * 4 + lane % 2 + ((lane / 8 % 2) ^ (lane / 4 % 2)) * 2 +
+        lane / 16 * 16;
     flip = (lane / 2 % 2) * 0x4444;
   } else
     r = (lane % 8 / 2) * 4 + lane % 2 + (lane / 8 % 2) * 2 + lane / 16 * 16;
-  if constexpr (ForStore) flip ^= lane / 16 * 0x1111;
+  if constexpr (ForStore)
+    flip ^= lane / 16 * 0x1111;
   unsigned sw = (r / (128 / RowBytes)) & (RowBytes / 16 - 1);
   unsigned p = base + r * RowBytes + (pack ^ sw) * 16;
   uint4 v;
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(p) : "memory");
-  return make_uint4(__byte_perm(v.x, v.y, 0x6420 ^ flip), __byte_perm(v.x, v.y, 0x7531 ^ flip),
-                    __byte_perm(v.z, v.w, 0x6420 ^ flip), __byte_perm(v.z, v.w, 0x7531 ^ flip));
+  asm volatile(
+      "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "r"(p)
+      : "memory");
+  return make_uint4(__byte_perm(v.x, v.y, 0x6420 ^ flip),
+                    __byte_perm(v.x, v.y, 0x7531 ^ flip),
+                    __byte_perm(v.z, v.w, 0x6420 ^ flip),
+                    __byte_perm(v.z, v.w, 0x7531 ^ flip));
 }
 
 } // namespace detail
@@ -266,14 +288,17 @@ TL_DEVICE uint4 load_rs_fp8_transposed(unsigned base, unsigned pack) {
 // tiles. Supply a unique pack in [0,RowBytes/16) per converged warp.
 // Publish the result via proxy fence and CTA barrier before WGMMA.
 template <int RowBytes>
-TL_DEVICE void transpose_fp8_to_shared(void *dst, unsigned base, unsigned pack) {
+TL_DEVICE void transpose_fp8_to_shared(void *dst, unsigned base,
+                                       unsigned pack) {
   unsigned lane;
   asm("mov.u32 %0, %%laneid;" : "=r"(lane));
   unsigned r = pack * 16 + 2 * (lane % 8) + ((lane / 8 % 2) ^ (lane / 4 % 2));
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    uint4 v = detail::transpose_fp8_pack<RowBytes, 0, true>(base + j * 32 * RowBytes, pack);
-    store_matrix_b16(static_cast<unsigned char *>(dst) + sw128(r, j * 2 + lane / 16), v);
+    uint4 v = detail::transpose_fp8_pack<RowBytes, 0, true>(
+        base + j * 32 * RowBytes, pack);
+    store_matrix_b16(
+        static_cast<unsigned char *>(dst) + sw128(r, j * 2 + lane / 16), v);
   }
 }
 
@@ -288,17 +313,20 @@ TL_DEVICE unsigned pack_rn_bf16(float x, float y) {
 // Ordinary (unpermuted) FP32 accumulator to a 64x64 BF16 tile with
 // 128-byte swizzle. Each lane supplies multipliers for its two rows.
 // The caller handles synchronization and any proxy fence.
-TL_DEVICE void stage_bf16(void *dst, const float4 (&acc)[8], float scale0, float scale1) {
-  unsigned t = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+TL_DEVICE void stage_bf16(void *dst, const float4 (&acc)[8], float scale0,
+                          float scale1) {
+  unsigned t =
+      threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
   unsigned row = (t / 32 % 4) * 16 + t % 16;
 #pragma unroll
   for (int i = 0; i < 8; i += 2) {
     uint4 v;
     v.x = detail::pack_rn_bf16(acc[i].x * scale0, acc[i].y * scale0);
     v.y = detail::pack_rn_bf16(acc[i].z * scale1, acc[i].w * scale1);
-    v.z = detail::pack_rn_bf16(acc[i+1].x * scale0, acc[i+1].y * scale0);
-    v.w = detail::pack_rn_bf16(acc[i+1].z * scale1, acc[i+1].w * scale1);
-    store_matrix_b16(static_cast<unsigned char *>(dst) + sw128(row, i + (t / 16 % 2)), v);
+    v.z = detail::pack_rn_bf16(acc[i + 1].x * scale0, acc[i + 1].y * scale0);
+    v.w = detail::pack_rn_bf16(acc[i + 1].z * scale1, acc[i + 1].w * scale1);
+    store_matrix_b16(
+        static_cast<unsigned char *>(dst) + sw128(row, i + (t / 16 % 2)), v);
   }
 }
 
@@ -312,7 +340,8 @@ TL_DEVICE void stage_rs_fp8_bf16(void *dst, const float4 (&acc)[Groups],
                                  float scale = 1.f) {
   unsigned lane;
   asm("mov.u32 %0, %%laneid;" : "=r"(lane));
-  unsigned t = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+  unsigned t =
+      threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
   unsigned col = (t / 32 % 4) * 8 + lane / 4;
   auto *buf = static_cast<unsigned *>(dst);
 #pragma unroll
@@ -332,9 +361,12 @@ TL_DEVICE void stage_rs_fp8_bf16(void *dst, const float4 (&acc)[Groups],
 // SingleUse permits omitting the final barrier for terminal output.
 template <bool SingleUse = false, int Groups>
 TL_DEVICE void store_rs_fp8_bf16(void *dst, long long stride, void *scratch,
-                                 const float4 (&acc)[Groups], float scale = 1.f) {
+                                 const float4 (&acc)[Groups],
+                                 float scale = 1.f) {
   static_assert(Groups > 0 && Groups % 2 == 0);
-  unsigned t = (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) % 128;
+  unsigned t =
+      (threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)) %
+      128;
   unsigned lane = t % 32;
   unsigned row = lane % 8 + (lane / 16) * 8;
   unsigned pack = t / 32 + (lane / 8 % 2) * 4;
@@ -344,8 +376,8 @@ TL_DEVICE void store_rs_fp8_bf16(void *dst, long long stride, void *scratch,
     uint4 v;
     v.x = detail::pack_rn_bf16(acc[i].x * scale, acc[i].y * scale);
     v.y = detail::pack_rn_bf16(acc[i].z * scale, acc[i].w * scale);
-    v.z = detail::pack_rn_bf16(acc[i+1].x * scale, acc[i+1].y * scale);
-    v.w = detail::pack_rn_bf16(acc[i+1].z * scale, acc[i+1].w * scale);
+    v.z = detail::pack_rn_bf16(acc[i + 1].x * scale, acc[i + 1].y * scale);
+    v.w = detail::pack_rn_bf16(acc[i + 1].z * scale, acc[i + 1].w * scale);
     store_matrix_b16<true>(buf + sw128(row + i * 8, pack), v);
   }
   __syncthreads();
@@ -356,19 +388,19 @@ TL_DEVICE void store_rs_fp8_bf16(void *dst, long long stride, void *scratch,
     uint2 a = *reinterpret_cast<uint2 *>(buf + offset);
     uint2 b = *reinterpret_cast<uint2 *>(buf + (offset ^ 64));
     auto *out = static_cast<unsigned char *>(dst) + r * stride * 2;
-    reinterpret_cast<uint4 *>(out)[col] =
-        make_uint4(__byte_perm(a.x, b.x, 0x5410), __byte_perm(a.x, b.x, 0x7632),
-                   __byte_perm(a.y, b.y, 0x5410), __byte_perm(a.y, b.y, 0x7632));
+    reinterpret_cast<uint4 *>(out)[col] = make_uint4(
+        __byte_perm(a.x, b.x, 0x5410), __byte_perm(a.x, b.x, 0x7632),
+        __byte_perm(a.y, b.y, 0x5410), __byte_perm(a.y, b.y, 0x7632));
   }
-  if constexpr (!SingleUse) __syncthreads();
+  if constexpr (!SingleUse)
+    __syncthreads();
 }
 
 // Fence just the fresh A packs. Unlike begin(acc,a), this does not induce
 // ordinary reads of an accumulator that is still owned by the async proxy.
 // For consecutive RS groups accumulating into the same untouched C only.
 // Initialize C before the first group, which must overwrite or use begin.
-template <int Packs>
-TL_DEVICE void begin_rs(uint4 (&a)[Packs]) {
+template <int Packs> TL_DEVICE void begin_rs(uint4 (&a)[Packs]) {
 #pragma unroll
   for (int j = 0; j < Packs; ++j)
     asm volatile("" : "+r"(a[j].x), "+r"(a[j].y), "+r"(a[j].z), "+r"(a[j].w));
@@ -377,8 +409,7 @@ TL_DEVICE void begin_rs(uint4 (&a)[Packs]) {
 
 // Commit and drain all but the newest Keep groups. Only reuse operands
 // from completed groups. Finish with wait(acc) before ordinary access.
-template <int Keep>
-TL_DEVICE void commit_keep() {
+template <int Keep> TL_DEVICE void commit_keep() {
   static_assert(Keep >= 0 && Keep <= 7);
   cute::warpgroup_commit_batch();
   cute::warpgroup_wait<Keep>();

@@ -10,11 +10,16 @@ __device__ __forceinline__ uint4 load_matrix_b16(const void *row) {
   unsigned p = static_cast<unsigned>(__cvta_generic_to_shared(row));
   uint4 a;
   if constexpr (Transpose)
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(p) : "memory");
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+        : "r"(p)
+        : "memory");
   else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w) : "r"(p) : "memory");
+                 : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+                 : "r"(p)
+                 : "memory");
   return a;
 }
 
@@ -23,18 +28,24 @@ template <bool Transpose = false>
 __device__ __forceinline__ void store_matrix_b16(void *row, uint4 a) {
   unsigned p = static_cast<unsigned>(__cvta_generic_to_shared(row));
   if constexpr (Transpose)
-    asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};"
-                 :: "r"(p), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w) : "memory");
+    asm volatile(
+        "stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};" ::
+            "r"(p),
+        "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w)
+        : "memory");
   else
-    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"
-                 :: "r"(p), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w) : "memory");
+    asm volatile(
+        "stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" ::"r"(
+            p),
+        "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w)
+        : "memory");
 }
 
 __device__ __forceinline__ float4 mma_f16(uint4 a, uint2 b, float4 c = {}) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
-      : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
+               : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
   return c;
 }
 
@@ -42,14 +53,15 @@ __device__ __forceinline__ float4 mma_f16(uint4 a, uint2 b, float4 c = {}) {
 // owned by this warp and a row stride in floats. Require 8-byte alignment.
 template <int Groups>
 __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
-                                             const float4 (&acc)[Groups]) {
+                                              const float4 (&acc)[Groups]) {
   unsigned lane;
   asm("mov.u32 %0, %%laneid;" : "=r"(lane));
   dst += (lane / 4) * stride + 2 * (lane % 4);
 #pragma unroll
   for (int j = 0; j < Groups; ++j) {
     *reinterpret_cast<float2 *>(dst + j * 8) = make_float2(acc[j].x, acc[j].y);
-    *reinterpret_cast<float2 *>(dst + 8 * stride + j * 8) = make_float2(acc[j].z, acc[j].w);
+    *reinterpret_cast<float2 *>(dst + 8 * stride + j * 8) =
+        make_float2(acc[j].z, acc[j].w);
   }
 }
 
@@ -59,7 +71,8 @@ __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
 // reuse within this warp only. Cross-warp reuse requires a CTA barrier.
 template <bool SingleUse = false, int Groups>
 __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
-                                             const float4 (&acc)[Groups], void *scratch) {
+                                              const float4 (&acc)[Groups],
+                                              void *scratch) {
   static_assert(Groups > 0 && !(Groups & (Groups - 1)));
   unsigned lane;
   asm("mov.u32 %0, %%laneid;" : "=r"(lane));
@@ -80,6 +93,7 @@ __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
     reinterpret_cast<float4 *>(dst + row * stride)[i % (2 * Groups)] =
         static_cast<float4 *>(scratch)[swizzled];
   }
-  if constexpr (!SingleUse) __syncwarp();
+  if constexpr (!SingleUse)
+    __syncwarp();
 }
 } // namespace tl
