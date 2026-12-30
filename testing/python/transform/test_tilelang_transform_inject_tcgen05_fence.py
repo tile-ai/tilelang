@@ -308,5 +308,59 @@ def test_non_sm100_targets_are_left_untouched():
     assert_call_count(mod["main"].body, op="tl.tcgen05_after_thread_sync", count=0)
 
 
+def test_nested_single_stmt_storage_sync_in_if_and_for_is_wrapped():
+    @T.prim_func
+    def func(flag: T.int32):
+        with T.Kernel(1):
+            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
+            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            if flag > 0:
+                T.tvm_storage_sync("shared")
+            for _ in T.serial(2):
+                T.tvm_storage_sync("shared")
+            T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
+
+    body = _apply(func)["main"].body
+    assert_call_count(body, op="tl.tcgen05_before_thread_sync", count=2)
+    assert_call_count(body, op="tl.tcgen05_after_thread_sync", count=2)
+
+
+def test_tcgen05_cp_warpx4_gets_handoff_fences():
+    @T.prim_func
+    def func():
+        with T.Kernel(1):
+            barrier = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
+            smem = T.decl_buffer((128,), T.uint32, scope="shared")
+            tmem = T.decl_buffer((1,), T.uint32, scope="shared.tmem")
+            T.mbarrier_wait_parity(barrier[0], 0)
+            T.tcgen05_cp_warpx4(smem, tmem, 0)
+            T.ptx_arrive_barrier(barrier[0])
+
+    body = _apply(func)["main"].body
+    calls = [str(getattr(call.op, "name", "")) for call in collect_nodes(body, tirx.Call)]
+    assert_call_count(body, op="tl.tcgen05_after_thread_sync", count=1)
+    assert_call_count(body, op="tl.tcgen05_before_thread_sync", count=1)
+    assert calls.index("tl.mbarrier_wait_parity") < calls.index("tl.tcgen05_after_thread_sync")
+    assert calls.index("tl.tcgen05_after_thread_sync") < calls.index("tl.ptx_tcgen05_cp_warpx4")
+    assert calls.index("tl.ptx_tcgen05_cp_warpx4") < calls.index("tl.tcgen05_before_thread_sync")
+    assert calls.index("tl.tcgen05_before_thread_sync") < calls.index("tirx.ptx_arrive_barrier")
+
+
+def test_manual_fences_around_direct_seq_sync_are_not_duplicated():
+    @T.prim_func
+    def func():
+        with T.Kernel(1):
+            C_tmem = T.decl_buffer((1,), T.uint32, scope="shared")
+            C_local = T.decl_buffer((128,), T.float32, scope="local")
+            T.tcgen05_before_thread_sync()
+            T.tvm_storage_sync("shared")
+            T.tcgen05_after_thread_sync()
+            T.evaluate(_tcgen05_ld_call(C_tmem[0], C_local))
+
+    body = _apply(func)["main"].body
+    assert_call_count(body, op="tl.tcgen05_before_thread_sync", count=1)
+    assert_call_count(body, op="tl.tcgen05_after_thread_sync", count=1)
+
+
 if __name__ == "__main__":
     tl.testing.main()
