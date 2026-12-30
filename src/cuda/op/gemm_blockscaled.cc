@@ -61,9 +61,11 @@ ffi::String SelectBlockScaledGemmInst(const GemmBlockScaled &op,
   // The block-scaled TCGEN05 emitter implements shared/shared operands only;
   // dense TCGEN05 also accepts TMEM A and therefore has a different contract.
   bool shared_operands = IsSharedBuffer(op->a_) && IsSharedBuffer(op->b_);
+  auto [tcgen5_ok, tcgen5_meta] =
+      GetTCGEN5MMAMeta(op->m_, op->n_, op->k_, op->a_->dtype, op->c_->dtype,
+                       /*disable_2cta=*/!use_2cta, /*disable_ws=*/true);
   if (TargetIsSm100(target) && shared_operands && IsTmemBuffer(op->c_) &&
-      GetTCGEN5MMAMeta(op->m_, op->n_, op->k_, op->a_->dtype, op->c_->dtype)
-          .first) {
+      tcgen5_ok && (!use_2cta || tcgen5_meta.enable_2cta)) {
     return kCudaTCGEN05BlockScaled;
   }
 

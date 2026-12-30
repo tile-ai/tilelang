@@ -81,6 +81,12 @@ class GemmTCGEN5BlockScaled(GemmBlockScaledMixin, GemmTCGEN5):
         k = int(self.chunk)
         mma_emitter.get_tcgen5_mma_meta(int(self.M), int(self.N), k, disable_2cta=not self.use_2cta, disable_ws=True)
         enable_2cta = mma_emitter.tcgen05_meta.enable_2cta
+        if self.use_2cta and not enable_2cta:
+            raise ValueError(
+                f"use_2cta=True requires a valid 2CTA TCGEN5MMA atom for shape "
+                f"(M={int(self.M)}, N={int(self.N)}, K={k}) and dtypes "
+                f"(A={self.a_dtype}, C={self.accum_dtype}); falling back to 1CTA is invalid."
+            )
 
         analyzer = Analyzer()
         warp_size = 32
