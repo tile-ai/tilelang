@@ -10,6 +10,8 @@ import example_dequant_gemm_bf16_mxfp4_hopper
 import example_dequant_gemm_w4a8
 from quantize import interleave_weight
 
+_IS_CUTEDSL = tilelang.testing.default_target_is_cutedsl()
+
 
 @tilelang.testing.requires_cuda
 def test_example_dequant_gemv_fp16xint4():
@@ -20,7 +22,12 @@ def test_example_dequant_gemv_fp16xint4():
 @pytest.mark.parametrize("source_format", ["uint", "int"])
 @pytest.mark.parametrize(
     "in_dtype, storage_dtype, num_bits",
-    [(T.float16, T.int8, 4), (T.float16, T.uint8, 4), (T.int8, T.int8, 4), (T.float16, T.int8, 1)],
+    [
+        (T.float16, T.int8, 4),
+        (T.float16, T.uint8, 4),
+        pytest.param(T.int8, T.int8, 4, marks=pytest.mark.skipif(_IS_CUTEDSL, reason="CuTeDSL does not support DP4A")),
+        pytest.param(T.float16, T.int8, 1, marks=pytest.mark.skipif(_IS_CUTEDSL, reason="CuTeDSL lacks 1-bit to FP16 decoding")),
+    ],
 )
 def test_dequant_gemv_source_format(source_format, in_dtype, storage_dtype, num_bits):
     # Select each field separately so all 256 byte patterns have exact results.
