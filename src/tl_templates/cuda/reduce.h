@@ -468,9 +468,8 @@ TL_DEVICE T warp_reduce(T value, ReduceOp op) {
 #if __CUDA_ARCH__ < 1000
   // Map negative floats in reverse bit order and positives in natural
   // order. This lets one signed integer REDUX replace five shuffle steps.
-  if constexpr (std::is_same_v<T, float> &&
-                (std::is_same_v<ReduceOp, MaxOp> ||
-                 std::is_same_v<ReduceOp, MinOp>)) {
+  if constexpr (std::is_same_v<T, float> && (std::is_same_v<ReduceOp, MaxOp> ||
+                                             std::is_same_v<ReduceOp, MinOp>)) {
     // Adding negative zero honors --ftz and preserves the sign of zero.
     int bits = __float_as_int(__fadd_rn(value, -0.0f));
     int key = bits ^ ((bits >> 31) & 0x7fffffff);
