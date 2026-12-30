@@ -762,6 +762,17 @@ private:
     bool clear = call->args[4].as<Bool>().value();
 
     DataType dtype = src->dtype;
+    // Integer vcadd accepts 16- or 32-bit inputs, but only the latter
+    // preserve the type shared by the row accumulator and the store.
+    // Keep dim=0 disabled for integers: it chunks the wrong axis.
+    if (rtype == "sum" && (dtype.is_int() || dtype.is_uint()) &&
+        (dim != 1 || !dtype.is_scalar() || dtype.bits() != 32 ||
+         dst->dtype != dtype)) {
+      TVM_FFI_THROW(ValueError)
+          << "Integer T.reduce_sum inside SimdVF requires dim=1 and matching "
+             "int32 or uint32 input and output, got dim="
+          << dim << ", " << dtype << " -> " << dst->dtype;
+    }
     vreg_size_ = ComputeVRegSize(dtype);
     elem_bits_ = dtype.bits();
 
@@ -797,7 +808,7 @@ private:
     const Op &element_op = (rtype == "sum") ? simd_vadd() : simd_vmax();
     const Op &reduce_op = (rtype == "sum") ? simd_vcadd() : simd_vcmax();
     PrimExpr init_value = (rtype == "sum")
-                              ? PrimExpr(FloatImm(dtype, 0.0))
+                              ? make_zero(dtype)
                               : PrimExpr(FloatImm(dtype, -3.402823e+38));
 
     auto i32 = [](int64_t v) { return IntImm(DataType::Int(32), v); };
