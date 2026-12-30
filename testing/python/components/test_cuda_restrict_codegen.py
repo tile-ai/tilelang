@@ -190,8 +190,7 @@ def test_cuda_restrict_call_extern_compound_handle_drops_restrict():
         with T.Kernel(N, threads=32) as pid:
             a_view = T.make_tensor(T.address_of(A[0]), (N,), T.float32)
             b_view = T.make_tensor(T.address_of(B[0]), (N,), T.float32)
-            ptr = T.if_then_else(flag > 0, a_view.data, b_view.data)
-            T.call_extern("void", "extern_fn", ptr)
+            T.call_extern("void", "extern_fn", T.if_then_else(flag > 0, a_view.data, b_view.data))
             C[pid] = 1.0
 
     artifact = tilelang.lower(kernel, target="cuda")
@@ -199,6 +198,33 @@ def test_cuda_restrict_call_extern_compound_handle_drops_restrict():
     assert "__restrict__" not in _param_clause(sig, "A")
     assert "__restrict__" not in _param_clause(sig, "B")
     assert "__restrict__" in _param_clause(sig, "C")
+
+
+@tilelang.testing.requires_cuda
+def test_cuda_restrict_call_extern_readonly_access_ptr_keeps_restrict():
+    """Read-only access_ptr in call_extern preserves __restrict__, while rw drops it."""
+    N = 128
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((N,), T.float32),
+        C: T.Tensor((N,), T.float32),
+        B: T.Tensor((N,), T.float32),
+    ):
+        with T.Kernel(N, threads=32) as pid:
+            T.call_extern(
+                "void",
+                "extern_rw_fn",
+                T.access_ptr(A, "r"),
+                T.access_ptr(C, "rw"),
+            )
+            B[pid] = 1.0
+
+    artifact = tilelang.lower(kernel, target="cuda")
+    sig = _get_sig_line(artifact.kernel_source)
+    assert "__restrict__" in _param_clause(sig, "A")
+    assert "__restrict__" not in _param_clause(sig, "C")
+    assert "__restrict__" in _param_clause(sig, "B")
 
 
 if __name__ == "__main__":

@@ -6566,6 +6566,14 @@ namespace {
 class ReadWriteParamCollector final : public StmtExprVisitor {
 public:
   explicit ReadWriteParamCollector(const PrimFunc &func) {
+    if (auto opt = func->GetAttr<Array<Integer>>("tl.readonly_param_indices")) {
+      for (const auto &idx : opt.value()) {
+        int64_t i = Downcast<Integer>(idx)->value;
+        if (i >= 0 && static_cast<size_t>(i) < func->params.size()) {
+          ro_params_.insert(func->params[static_cast<size_t>(i)].get());
+        }
+      }
+    }
     for (const tirx::Var &p : func->params) {
       if (!p.dtype().is_handle()) {
         continue;
@@ -6889,8 +6897,25 @@ private:
     if (op->op.same_as(builtin::call_extern())) {
       for (const PrimExpr &arg : op->args) {
         if (const auto *c = arg.as<CallNode>()) {
-          if (c->op.same_as(builtin::address_of())) {
+          if ((c->op.same_as(tl::access_ptr()) && c->args.size() == 3U) ||
+              (c->op.same_as(builtin::tvm_access_ptr()) &&
+               c->args.size() == 5U)) {
             MarkPtrArg(arg, /*mark_read=*/true, /*mark_write=*/true);
+            continue;
+          }
+          if (c->op.same_as(builtin::address_of()) && c->args.size() >= 1U) {
+            // LowerIntrin rewrites tvm_access_ptr(..., rw_mask) into
+            // address_of(...) before CUDA codegen, dropping rw_mask.
+            // AnnotateReadOnlyParams runs earlier while rw_mask is intact, so
+            // a direct param in tl.readonly_param_indices is provably
+            // read-only.
+            bool mark_write = true;
+            if (const auto *bl = c->args[0].as<BufferLoadNode>()) {
+              if (ro_params_.count(bl->buffer->data.get())) {
+                mark_write = false;
+              }
+            }
+            MarkPtrArg(arg, /*mark_read=*/true, mark_write);
             continue;
           }
         }
@@ -6914,6 +6939,7 @@ private:
 
   std::unordered_map<const VarNode *, std::vector<const VarNode *>>
       alias_to_params_;
+  std::unordered_set<const VarNode *> ro_params_;
   std::unordered_set<const VarNode *> read_params_;
   std::unordered_set<const VarNode *> written_params_;
 };
