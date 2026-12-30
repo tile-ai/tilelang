@@ -505,8 +505,10 @@ def test_cuda_binary_cache_invalidates_on_template_header_change(monkeypatch, tm
         cuda_backend.tilelang_callback_cuda_compile(source, target)
         assert len(compile_calls) == 2
 
-        # Also verify size-changing edits invalidate the cache.
+        # Also verify size-changing edits invalidate the cache even if mtime is unchanged.
+        v2_mtime_ns = hdr.stat().st_mtime_ns
         hdr.write_text("#pragma once\n// v3 with longer content\n")
+        os.utime(hdr, ns=(v2_mtime_ns, v2_mtime_ns))
         cuda_backend._template_stamp.cache_clear()
 
         stamp_v3 = cuda_backend.BACKEND.toolchain_stamp("tvm_ffi", {})
