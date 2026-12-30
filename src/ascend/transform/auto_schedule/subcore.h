@@ -395,6 +395,17 @@ private:
     Any RewriteMetadata(const Any &value) {
       if (auto buffer = value.try_cast<Buffer>())
         return owner_->BufferFor(buffer.value(), p_);
+      if (auto region = value.try_cast<BufferRegion>()) {
+        Buffer buffer = owner_->BufferFor(region.value()->buffer, p_);
+        Array<Range> ranges;
+        ranges.reserve(region.value()->region.size());
+        for (const Range &range : region.value()->region) {
+          ranges.push_back(Range::FromMinExtent(
+              analyzer_.Simplify(VisitExpr(range->min)),
+              analyzer_.Simplify(VisitExpr(range->extent))));
+        }
+        return BufferRegion(std::move(buffer), std::move(ranges));
+      }
       if (const auto *expr = value.as<PrimExprNode>())
         return VisitExpr(ffi::GetRef<PrimExpr>(expr));
       if (auto array = value.try_cast<Array<Any>>()) {
