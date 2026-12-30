@@ -1436,5 +1436,69 @@ def test_shared_load_does_not_trigger_fence_proxy():
     _check(before, after)
 
 
+def test_generic_smem_write_then_tma_store_cluster_injects_fence_proxy():
+    @T.prim_func
+    def before():
+        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)):
+            src = T.decl_buffer((32,), T.float16, scope="shared")
+            dst = T.decl_buffer((32,), T.float16, scope="shared")
+            mbar = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
+            src[0] = T.float16(1.0)
+            T.evaluate(
+                T.call_intrin(
+                    "handle",
+                    tvm.tirx.op.Op.get("tl.tma_store_cluster"),
+                    T.tvm_access_ptr(T.type_annotation(T.float16), dst.data, 0, 32, 2),
+                    T.tvm_access_ptr(T.type_annotation(T.float16), src.data, 0, 32, 1),
+                    T.int32(1),
+                    T.uint32(64),
+                    mbar[0],
+                )
+            )
+
+    @T.prim_func
+    def after():
+        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)):
+            src = T.decl_buffer((32,), T.float16, scope="shared")
+            dst = T.decl_buffer((32,), T.float16, scope="shared")
+            mbar = T.decl_buffer((1,), T.uint64, scope="shared.barrier")
+            src[0] = T.float16(1.0)
+            T.fence_proxy_async()
+            T.evaluate(
+                T.call_intrin(
+                    "handle",
+                    tvm.tirx.op.Op.get("tl.tma_store_cluster"),
+                    T.tvm_access_ptr(T.type_annotation(T.float16), dst.data, 0, 32, 2),
+                    T.tvm_access_ptr(T.type_annotation(T.float16), src.data, 0, 32, 1),
+                    T.int32(1),
+                    T.uint32(64),
+                    mbar[0],
+                )
+            )
+
+    _check(before, after)
+
+
+def test_generic_smem_write_then_tcgen05_cp_warpx4_injects_fence_proxy():
+    @T.prim_func
+    def before():
+        with T.Kernel(1, threads=128):
+            smem = T.decl_buffer((128,), T.uint32, scope="shared")
+            tmem = T.decl_buffer((1,), T.uint32, scope="shared.tmem")
+            smem[0] = T.uint32(42)
+            T.tcgen05_cp_warpx4(smem, tmem, 0)
+
+    @T.prim_func
+    def after():
+        with T.Kernel(1, threads=128):
+            smem = T.decl_buffer((128,), T.uint32, scope="shared")
+            tmem = T.decl_buffer((1,), T.uint32, scope="shared.tmem")
+            smem[0] = T.uint32(42)
+            T.fence_proxy_async()
+            T.tcgen05_cp_warpx4(smem, tmem, 0)
+
+    _check(before, after)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

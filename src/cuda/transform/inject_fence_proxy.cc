@@ -99,6 +99,7 @@ bool IsAsyncIntrinsic(const CallNode *call) {
   // TileLang async intrinsics
   if (call->op.same_as(tma_load()) || call->op.same_as(tma_load_im2col()) ||
       call->op.same_as(tma_load_multicast()) || call->op.same_as(tma_store()) ||
+      call->op.same_as(tma_store_cluster()) ||
       call->op.same_as(tma_load_gather4()) ||
       call->op.same_as(tma_store_scatter4()) ||
       call->op.same_as(ptx_wgmma_ss()) || call->op.same_as(ptx_wgmma_rs()) ||
@@ -106,7 +107,8 @@ bool IsAsyncIntrinsic(const CallNode *call) {
       call->op.same_as(ptx_wgmma_sp_rs()) ||
       call->op.same_as(ptx_tcgen05_mma_ss()) ||
       call->op.same_as(ptx_tcgen05_mma_blockscaled_ss()) ||
-      call->op.same_as(ptx_tcgen05_mma_ts())) {
+      call->op.same_as(ptx_tcgen05_mma_ts()) ||
+      call->op.same_as(ptx_tcgen05_cp_warpx4())) {
     return true;
   }
 
