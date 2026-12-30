@@ -320,10 +320,16 @@ class MultiVersionBufferRewriter : public StmtExprMutator {
 public:
   static PrimFunc Substitute(PrimFunc f) {
     auto rewriter = MultiVersionBufferRewriter();
-    rewriter.buffer_lca_ = DetectBufferAccessLCA(f);
-    for (auto [buffer, _] : rewriter.buffer_lca_) {
-      Var buffer_var = buffer->data;
-      rewriter.buffer_data_to_buffer_.Set(buffer_var, buffer);
+    rewriter.InitBufferInfo(f);
+    f.CopyOnWrite()->body = rewriter(f->body);
+    return f;
+  }
+
+  static Optional<PrimFunc> TrySubstitute(PrimFunc f) {
+    auto rewriter = MultiVersionBufferRewriter();
+    rewriter.InitBufferInfo(f);
+    if (!rewriter.ValidateNoEscapingBuffers(f->body)) {
+      return Optional<PrimFunc>();
     }
     f.CopyOnWrite()->body = rewriter(f->body);
     return f;
@@ -331,6 +337,174 @@ public:
 
 private:
   explicit MultiVersionBufferRewriter() = default;
+
+  void InitBufferInfo(const PrimFunc &f) {
+    buffer_lca_ = DetectBufferAccessLCA(f);
+    for (auto [buffer, _] : buffer_lca_) {
+      Var buffer_var = buffer->data;
+      buffer_data_to_buffer_.Set(buffer_var, buffer);
+    }
+  }
+
+  bool ValidateNoEscapingBuffers(const Stmt &body) {
+    std::unordered_map<const BufferNode *, int> planned_stages;
+    bool has_conflict = false;
+
+    class PlanVersionedBuffers : public StmtVisitor {
+    public:
+      PlanVersionedBuffers(
+          MultiVersionBufferRewriter *rewriter,
+          std::unordered_map<const BufferNode *, int> *planned_stages,
+          bool *has_conflict)
+          : rewriter_(rewriter), planned_stages_(planned_stages),
+            has_conflict_(has_conflict) {}
+
+      void VisitStmt_(const SBlockNode *op) final {
+        rewriter_->stmt_stack_.push_back(op);
+        StmtVisitor::VisitStmt_(op);
+        rewriter_->stmt_stack_.pop_back();
+      }
+
+      void VisitStmt_(const AttrStmtNode *op) final {
+        rewriter_->stmt_stack_.push_back(op);
+        StmtVisitor::VisitStmt_(op);
+        rewriter_->stmt_stack_.pop_back();
+      }
+
+      void VisitStmt_(const ForNode *op) final {
+        rewriter_->stmt_stack_.push_back(op);
+        Optional<Integer> num_stages_anno = GetPipelineNumStages(op);
+        if (num_stages_anno) {
+          int num_stages = static_cast<int>(num_stages_anno.value()->value);
+          Array<Buffer> selected =
+              rewriter_->SelectVersionedBuffers(op->body, num_stages);
+          for (const Buffer &buffer : selected) {
+            auto [it, inserted] =
+                planned_stages_->emplace(buffer.get(), num_stages);
+            if (!inserted && it->second != num_stages) {
+              *has_conflict_ = true;
+            }
+          }
+        }
+        StmtVisitor::VisitStmt_(op);
+        rewriter_->stmt_stack_.pop_back();
+      }
+
+    private:
+      MultiVersionBufferRewriter *rewriter_;
+      std::unordered_map<const BufferNode *, int> *planned_stages_;
+      bool *has_conflict_;
+    };
+
+    PlanVersionedBuffers planner(this, &planned_stages, &has_conflict);
+    planner(body);
+    stmt_stack_.clear();
+
+    if (has_conflict) {
+      return false;
+    }
+    if (planned_stages.empty()) {
+      return true;
+    }
+
+    bool escaped = false;
+
+    class EscapeChecker : public StmtExprVisitor {
+    public:
+      EscapeChecker(
+          const std::unordered_map<const BufferNode *, int> &planned_stages,
+          const Map<Var, Buffer> &buffer_data_to_buffer, bool *escaped)
+          : planned_stages_(planned_stages),
+            buffer_data_to_buffer_(buffer_data_to_buffer), escaped_(escaped) {}
+
+      void CheckBuffer(const Buffer &buffer) {
+        if (*escaped_) {
+          return;
+        }
+        auto it = planned_stages_.find(buffer.get());
+        if (it == planned_stages_.end()) {
+          return;
+        }
+        if (pipeline_depth_ == 0 || active_num_stages_ != it->second) {
+          *escaped_ = true;
+        }
+      }
+
+      void VisitStmt_(const ForNode *op) final {
+        if (*escaped_) {
+          return;
+        }
+        this->VisitExpr(op->min);
+        this->VisitExpr(op->extent);
+        Optional<Integer> num_stages_anno = GetPipelineNumStages(op);
+        if (num_stages_anno) {
+          int old_depth = pipeline_depth_;
+          int old_stages = active_num_stages_;
+          ++pipeline_depth_;
+          active_num_stages_ = static_cast<int>(num_stages_anno.value()->value);
+          this->VisitStmt(op->body);
+          pipeline_depth_ = old_depth;
+          active_num_stages_ = old_stages;
+          return;
+        }
+        this->VisitStmt(op->body);
+      }
+
+      void VisitExpr_(const BufferLoadNode *op) final {
+        CheckBuffer(op->buffer);
+        if (!*escaped_) {
+          StmtExprVisitor::VisitExpr_(op);
+        }
+      }
+
+      void VisitStmt_(const BufferStoreNode *op) final {
+        CheckBuffer(op->buffer);
+        if (!*escaped_) {
+          StmtExprVisitor::VisitStmt_(op);
+        }
+      }
+
+      void VisitExpr_(const CallNode *op) final {
+        if (*escaped_) {
+          return;
+        }
+        if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() > 1) {
+          if (const auto *var = op->args[1].as<VarNode>()) {
+            auto it = buffer_data_to_buffer_.find(GetRef<Var>(var));
+            if (it != buffer_data_to_buffer_.end()) {
+              CheckBuffer((*it).second);
+            }
+          }
+        }
+        if (!*escaped_) {
+          auto tile_op = ParseOperator(GetRef<Call>(op));
+          if (tile_op.defined()) {
+            AccessRegions access = tile_op->GetAccessRegions();
+            for (const BufferRegion &br : access.reads) {
+              CheckBuffer(br->buffer);
+            }
+            for (const BufferRegion &br : access.writes) {
+              CheckBuffer(br->buffer);
+            }
+          }
+        }
+        if (!*escaped_) {
+          StmtExprVisitor::VisitExpr_(op);
+        }
+      }
+
+    private:
+      const std::unordered_map<const BufferNode *, int> &planned_stages_;
+      const Map<Var, Buffer> &buffer_data_to_buffer_;
+      bool *escaped_;
+      int pipeline_depth_ = 0;
+      int active_num_stages_ = 0;
+    };
+
+    EscapeChecker checker(planned_stages, buffer_data_to_buffer_, &escaped);
+    checker(body);
+    return !escaped;
+  }
 
   Array<Buffer> GetVersionedBuffers(const Array<Stmt> &seq_stmt,
                                     const Array<Buffer> &scoped_buffers) {
@@ -931,6 +1105,10 @@ private:
 
 PrimFunc ApplyMultiVersionBufferRewriter(PrimFunc f) {
   return MultiVersionBufferRewriter::Substitute(std::move(f));
+}
+
+Optional<PrimFunc> TryApplyMultiVersionBufferRewriter(PrimFunc f) {
+  return MultiVersionBufferRewriter::TrySubstitute(std::move(f));
 }
 
 } // namespace tl

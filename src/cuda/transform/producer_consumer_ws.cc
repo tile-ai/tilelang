@@ -2643,8 +2643,16 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
     // Keep the original so we can fall back if the WS rewriter doesn't fire
     // (e.g. non-tile-op consumers in the loop body).
     PrimFunc original_f = f;
-    f = ApplyMultiVersionBufferRewriter(std::move(f));
-    PrimFunc result = ProducerConsumerWSRewriter::Substitute(std::move(f));
+    Optional<PrimFunc> mvb_f = TryApplyMultiVersionBufferRewriter(f);
+    if (!mvb_f.defined()) {
+      DLOG(WARNING)
+          << "[WS] skipped: versioned buffer escapes pipeline stage context "
+             "or has conflicting num_stages";
+    }
+    PrimFunc result =
+        mvb_f.defined()
+            ? ProducerConsumerWSRewriter::Substitute(std::move(mvb_f.value()))
+            : original_f;
     if (!result->HasNonzeroAttr(kTiledWSApplied)) {
       DLOG(WARNING) << "[WS] rewriter did not fire, falling back";
       // The TMA kernel needs warp specialization for correct pipelined
