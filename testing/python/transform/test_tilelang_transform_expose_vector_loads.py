@@ -11,7 +11,7 @@ def _two_row_scale_kernel(M: int, N: int, dtype: str = "bfloat16"):
     rows_per_block = 2
     iters = N // (threads * vec)
 
-    @tilelang.jit(out_idx=[-1])
+    @tilelang.jit(out_idx=[-1], target="cuda")
     def kernel():
         @T.prim_func
         def main(
@@ -45,6 +45,7 @@ def _two_row_scale_kernel(M: int, N: int, dtype: str = "bfloat16"):
     return kernel()
 
 
+@tilelang.testing.requires_cuda
 def test_expose_vector_loads_emits_uint4_and_matches_reference():
     M, N = 128, 2048
     kernel = _two_row_scale_kernel(M, N)
