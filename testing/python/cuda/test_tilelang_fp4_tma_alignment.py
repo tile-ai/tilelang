@@ -23,7 +23,7 @@ def test_fp4_tma_rejects_misaligned_global_stride_and_accepts_aligned():
 
     @T.prim_func
     def misaligned_stride(A_raw: T.Tensor((4064,), T.uint8), B: T.Tensor((64, 64), T.float4_e2m1fn)):
-        with T.Kernel(1, threads=128) as bx:
+        with T.Kernel(1, threads=128):
             A = T.view(A_raw, shape=(64, 127), dtype=T.float4_e2m1fn)
             A_shared = T.alloc_shared((64, 64), T.float4_e2m1fn)
             mbar = T.alloc_barrier(128)
@@ -37,7 +37,7 @@ def test_fp4_tma_rejects_misaligned_global_stride_and_accepts_aligned():
 
     @T.prim_func
     def aligned_stride(A_raw: T.Tensor((4096,), T.uint8), B: T.Tensor((64, 64), T.float4_e2m1fn)):
-        with T.Kernel(1, threads=128) as bx:
+        with T.Kernel(1, threads=128):
             A = T.view(A_raw, shape=(64, 128), dtype=T.float4_e2m1fn)
             A_shared = T.alloc_shared((64, 64), T.float4_e2m1fn)
             mbar = T.alloc_barrier(128)
@@ -55,7 +55,7 @@ def test_fp4_cluster_copy_contiguous_31_elems_falls_back_and_32_uses_tma():
 
     @T.prim_func
     def cluster_copy_31(Out: T.Tensor((32,), T.float4_e2m1fn)):
-        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)) as bx:
+        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)):
             src = T.alloc_shared((31,), T.float4_e2m1fn)
             dst = T.alloc_shared((31,), T.float4_e2m1fn)
             mbar = T.alloc_barrier(1)
@@ -67,7 +67,7 @@ def test_fp4_cluster_copy_contiguous_31_elems_falls_back_and_32_uses_tma():
 
     @T.prim_func
     def cluster_copy_32(Out: T.Tensor((32,), T.float4_e2m1fn)):
-        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)) as bx:
+        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)):
             src = T.alloc_shared((32,), T.float4_e2m1fn)
             dst = T.alloc_shared((32,), T.float4_e2m1fn)
             mbar = T.alloc_barrier(1)
@@ -83,7 +83,7 @@ def test_fp4_cluster_copy_noncontiguous_rows_31_elems_falls_back_and_32_uses_tma
 
     @T.prim_func
     def cluster_rows_31(Out: T.Tensor((4, 32), T.float4_e2m1fn)):
-        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)) as bx:
+        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)):
             src = T.alloc_shared((4, 64), T.float4_e2m1fn)
             dst = T.alloc_shared((4, 64), T.float4_e2m1fn)
             mbar = T.alloc_barrier(1)
@@ -95,7 +95,7 @@ def test_fp4_cluster_copy_noncontiguous_rows_31_elems_falls_back_and_32_uses_tma
 
     @T.prim_func
     def cluster_rows_32(Out: T.Tensor((4, 32), T.float4_e2m1fn)):
-        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)) as bx:
+        with T.Kernel(2, threads=128, cluster_dims=(2, 1, 1)):
             src = T.alloc_shared((4, 64), T.float4_e2m1fn)
             dst = T.alloc_shared((4, 64), T.float4_e2m1fn)
             mbar = T.alloc_barrier(1)
