@@ -493,8 +493,10 @@ def test_cuda_binary_cache_invalidates_on_template_header_change(monkeypatch, tm
         cuda_backend.tilelang_callback_cuda_compile(source, target)
         assert len(compile_calls) == 1
 
-        # Simulate a new process after editing a CUDA template header.
-        hdr.write_text("#pragma once\n// v2 with longer content\n")
+        # Simulate a new process after a same-size edit with a distinct mtime.
+        hdr.write_text("#pragma once\n// v2\n")
+        prev_mtime_ns = hdr.stat().st_mtime_ns
+        os.utime(hdr, ns=(prev_mtime_ns, prev_mtime_ns + 1_000_000))
         cuda_backend._template_stamp.cache_clear()
 
         stamp_v2 = cuda_backend.BACKEND.toolchain_stamp("tvm_ffi", {})
@@ -502,5 +504,15 @@ def test_cuda_binary_cache_invalidates_on_template_header_change(monkeypatch, tm
 
         cuda_backend.tilelang_callback_cuda_compile(source, target)
         assert len(compile_calls) == 2
+
+        # Also verify size-changing edits invalidate the cache.
+        hdr.write_text("#pragma once\n// v3 with longer content\n")
+        cuda_backend._template_stamp.cache_clear()
+
+        stamp_v3 = cuda_backend.BACKEND.toolchain_stamp("tvm_ffi", {})
+        assert stamp_v3["cuda_headers"] != stamp_v2["cuda_headers"]
+
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+        assert len(compile_calls) == 3
     finally:
         cuda_backend._template_stamp.cache_clear()
