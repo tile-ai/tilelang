@@ -56,11 +56,12 @@ __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
                                               const float4 (&acc)[Groups]) {
   unsigned lane;
   asm("mov.u32 %0, %%laneid;" : "=r"(lane));
-  dst += (lane / 4) * stride + 2 * (lane % 4);
+  long long row_stride = static_cast<long long>(stride);
+  dst += static_cast<long long>(lane / 4) * row_stride + 2 * (lane % 4);
 #pragma unroll
   for (int j = 0; j < Groups; ++j) {
     *reinterpret_cast<float2 *>(dst + j * 8) = make_float2(acc[j].x, acc[j].y);
-    *reinterpret_cast<float2 *>(dst + 8 * stride + j * 8) =
+    *reinterpret_cast<float2 *>(dst + 8LL * row_stride + j * 8) =
         make_float2(acc[j].z, acc[j].w);
   }
 }
@@ -86,12 +87,13 @@ __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
   }
   __syncwarp();
 #pragma unroll
+  long long row_stride = static_cast<long long>(stride);
   for (int j = 0; j < Groups; ++j) {
     unsigned i = lane + j * 32;
     unsigned row = i / (2 * Groups);
     unsigned swizzled = i ^ (2 * ((row % 8) % Groups));
-    reinterpret_cast<float4 *>(dst + row * stride)[i % (2 * Groups)] =
-        static_cast<float4 *>(scratch)[swizzled];
+    reinterpret_cast<float4 *>(dst + static_cast<long long>(row) * row_stride)
+        [i % (2 * Groups)] = static_cast<float4 *>(scratch)[swizzled];
   }
   if constexpr (!SingleUse)
     __syncwarp();
