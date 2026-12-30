@@ -86,8 +86,8 @@ __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
     buf[p + 32 * Groups] = make_float2(acc[j].z, acc[j].w);
   }
   __syncwarp();
-#pragma unroll
   long long row_stride = static_cast<long long>(stride);
+#pragma unroll
   for (int j = 0; j < Groups; ++j) {
     unsigned i = lane + j * 32;
     unsigned row = i / (2 * Groups);
