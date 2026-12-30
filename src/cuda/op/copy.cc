@@ -95,16 +95,41 @@ int64_t TMATransactionBytesFromElements(int64_t elements, DataType dtype) {
   return TMABytesFromElements(elements, TMAPayloadElementBits(dtype));
 }
 
+PrimExpr TMABitsFromElements(PrimExpr elements, int bits) {
+  return cast(DataType::Int(64), elements) * IntImm(DataType::Int(64), bits);
+}
+
+int64_t TMABitsFromElements(int64_t elements, int bits) {
+  return elements * bits;
+}
+
+PrimExpr TMABitsFromElements(PrimExpr elements, DataType dtype) {
+  return TMABitsFromElements(elements, dtype.bits());
+}
+
+int64_t TMABitsFromElements(int64_t elements, DataType dtype) {
+  return TMABitsFromElements(elements, dtype.bits());
+}
+
+PrimExpr TMAGlobalBitsFromElements(PrimExpr elements, DataType dtype) {
+  return TMABitsFromElements(elements, TMAPayloadElementBits(dtype));
+}
+
+PrimExpr TMATransactionBitsFromElements(PrimExpr elements, DataType dtype) {
+  return TMABitsFromElements(elements, TMAPayloadElementBits(dtype));
+}
+
 int64_t TMAElementsForBytes(int64_t bytes, DataType dtype) {
   ICHECK_EQ((bytes * 8) % dtype.bits(), 0)
       << bytes << " bytes cannot be represented as whole elements of " << dtype;
   return bytes * 8 / dtype.bits();
 }
 
-bool IsProvably16ByteMultiple(const PrimExpr &bytes,
+bool IsProvably16ByteMultiple(const PrimExpr &elements, DataType dtype,
                               arith::Analyzer *analyzer) {
-  return analyzer->CanProveEqual(FloorMod(bytes, IntImm(bytes.dtype(), 16)),
-                                 IntImm(bytes.dtype(), 0));
+  PrimExpr bits = TMABitsFromElements(elements, dtype);
+  return analyzer->CanProveEqual(FloorMod(bits, IntImm(bits.dtype(), 128)),
+                                 IntImm(bits.dtype(), 0));
 }
 
 PrimExpr GetCopyMbarPhaseExpr(const Map<String, ObjectRef> &annotations,
@@ -292,10 +317,10 @@ MakeTMARows(const Buffer &src, const Array<Range> &src_ranges,
     for (const auto &r : src_ranges) {
       total_elems = total_elems * r->extent;
     }
-    PrimExpr total_bytes = TMABytesFromElements(total_elems, src->dtype);
-    if (!IsProvably16ByteMultiple(total_bytes, analyzer)) {
+    if (!IsProvably16ByteMultiple(total_elems, src->dtype, analyzer)) {
       return std::nullopt;
     }
+    PrimExpr total_bytes = TMABytesFromElements(total_elems, src->dtype);
     PrimExpr size_bytes = cast(DataType::UInt(32), total_bytes);
     PrimExpr src_ptr = src.access_ptr(1, DataType::Handle(), 1,
                                       linear_off(src, src_ranges), total_elems);
@@ -957,7 +982,7 @@ Stmt Copy::LowerCluster(const CopyNode &op, const LowerArgs &lower_args,
       }
       PrimExpr total_bytes = TMABytesFromElements(total_elements, src->dtype);
 
-      if (IsProvably16ByteMultiple(total_bytes, analyzer)) {
+      if (IsProvably16ByteMultiple(total_elements, src->dtype, analyzer)) {
         PrimExpr size_bytes = cast(DataType::UInt(32), total_bytes);
 
         PrimExpr dst_ptr = dst.access_ptr(2, DataType::Handle(), 1, dst_offset,
@@ -1961,8 +1986,8 @@ AnalyzeTMABulkCopy(const LowerArgs &lower_args, const Buffer &global_tensor,
       int64_t inner = -1;
       for (int64_t d = cap; d > 1; --d) {
         if (box_dim % d == 0 &&
-            TMABytesFromElements(box_elems * d, shared_tensor->dtype) %
-                    kTmaSmemAddrAlign ==
+            TMABitsFromElements(box_elems * d, shared_tensor->dtype) %
+                    (kTmaSmemAddrAlign * 8) ==
                 0) {
           inner = d;
           break;
@@ -1980,11 +2005,11 @@ AnalyzeTMABulkCopy(const LowerArgs &lower_args, const Buffer &global_tensor,
     // The innermost box dim must be a whole 16-byte multiple: TMA transfers the
     // innermost box as 16-byte vectors.
     if (i == 0 &&
-        TMABytesFromElements(box_dim, shared_tensor->dtype) % 16 != 0) {
+        TMABitsFromElements(box_dim, shared_tensor->dtype) % 128 != 0) {
       std::ostringstream oss;
       oss << "TMA innermost box dim " << box_dim
-          << " (=" << TMABytesFromElements(box_dim, shared_tensor->dtype)
-          << " bytes) is not a whole 16-byte multiple";
+          << " (=" << TMABitsFromElements(box_dim, shared_tensor->dtype)
+          << " bits) is not a whole 16-byte multiple";
       return unsupported(oss.str());
     }
     box_shape.push_back(cute::IntTuple(box_dim));
@@ -2054,11 +2079,11 @@ AnalyzeTMABulkCopy(const LowerArgs &lower_args, const Buffer &global_tensor,
   // Rest instructions step the shared tile by the box size; the divisor
   // search above keeps split boxes aligned, but a box formed from unpaired
   // slower modes may still violate the instruction address alignment.
-  int64_t box_bytes = TMABytesFromElements(plan.box_size, shared_tensor->dtype);
-  if (plan.rest_size > 1 && box_bytes % kTmaSmemAddrAlign != 0) {
+  int64_t box_bits = TMABitsFromElements(plan.box_size, shared_tensor->dtype);
+  if (plan.rest_size > 1 && box_bits % (kTmaSmemAddrAlign * 8) != 0) {
     std::ostringstream oss;
-    oss << "TMA rest instructions step the shared tile by " << box_bytes
-        << " bytes, which is not a whole " << kTmaSmemAddrAlign
+    oss << "TMA rest instructions step the shared tile by " << box_bits
+        << " bits, which is not a whole " << kTmaSmemAddrAlign
         << "-byte multiple";
     return unsupported(oss.str());
   }
@@ -2097,14 +2122,16 @@ AnalyzeTMABulkCopy(const LowerArgs &lower_args, const Buffer &global_tensor,
           << " != 1 element (transposed/non-contiguous box)";
       return unsupported(oss.str());
     }
+    PrimExpr bit_stride =
+        TMAGlobalBitsFromElements(elem_stride, global_tensor->dtype);
     PrimExpr byte_stride =
         TMAGlobalBytesFromElements(elem_stride, global_tensor->dtype);
     if (i >= 1) {
-      if (auto s = as_const_int(byte_stride)) {
-        if (*s % 16 != 0 || *s >= (1LL << 40)) {
+      if (auto b = as_const_int(bit_stride)) {
+        if (*b % 128 != 0 || (*b / 8) >= (1LL << 40)) {
           std::ostringstream oss;
-          oss << "TMA global stride " << byte_stride
-              << " must be a 16-byte multiple below 2^40";
+          oss << "TMA global stride " << bit_stride
+              << " bits must be a 16-byte multiple below 2^40 bytes";
           return unsupported(oss.str());
         }
       }
@@ -2564,6 +2591,8 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
   }
 
   Stmt tma_copy;
+  PrimExpr total_bits =
+      TMATransactionBitsFromElements(elements, shared_tensor->dtype);
   PrimExpr total_bytes =
       TMATransactionBytesFromElements(elements, shared_tensor->dtype);
 
@@ -2571,8 +2600,8 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
   // provably misaligned transfer here. Symbolic sizes cannot be proven
   // either way and are allowed through, matching the selection logic.
   ICHECK(!analyzer->CanProve(
-      FloorMod(total_bytes, make_const(total_bytes.dtype(), 16)) !=
-          make_const(total_bytes.dtype(), 0),
+      FloorMod(total_bits, make_const(total_bits.dtype(), 128)) !=
+          make_const(total_bits.dtype(), 0),
       arith::ProofStrength::kSymbolicBound))
       << "BulkCopy1D requires total_bytes to be 16-byte aligned, but got "
          "invalid size.\n"

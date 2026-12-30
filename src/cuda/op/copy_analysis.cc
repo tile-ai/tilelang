@@ -165,18 +165,19 @@ bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
   }
 
   for (size_t i = 0; i + 1 < strides.size(); ++i) {
-    PrimExpr stride_bytes =
-        TMAGlobalBytesFromElements(strides[i], buffer->dtype);
+    PrimExpr stride_bits = TMAGlobalBitsFromElements(strides[i], buffer->dtype);
     if (analyzer->CanProve(
-            FloorMod(stride_bytes, IntImm(DataType::Int(64), 16)) != 0,
+            FloorMod(stride_bits, IntImm(DataType::Int(64), 128)) != 0,
             arith::ProofStrength::kSymbolicBound)) {
       if (emit_diagnostics) {
         DLOG(WARNING) << "TMA bulk copy cannot support a global stride of "
-                      << stride_bytes << " for buffer " << buffer->name
+                      << stride_bits << " bits for buffer " << buffer->name
                       << ", fallback to normal copy.";
       }
       return false;
     }
+    PrimExpr stride_bytes =
+        TMAGlobalBytesFromElements(strides[i], buffer->dtype);
     if (const int64_t *stride =
             as_const_int(analyzer->Simplify(stride_bytes))) {
       if (*stride >= (int64_t{1} << 40)) {
@@ -356,13 +357,15 @@ bool CheckBulkCopy1D(const Buffer &global_tensor, const Buffer &shared_tensor,
   bool element_match =
       analyzer->CanProveEqual(shared_elements, global_elements);
 
-  PrimExpr total_bits = shared_elements * shared_tensor->dtype.bits();
+  PrimExpr total_bits =
+      TMAGlobalBitsFromElements(shared_elements, shared_tensor->dtype);
 
   // Reject only when the total transfer size is provably not 16-byte
   // aligned (e.g. constant shapes like 63 x fp32). Symbolic shapes stay on
   // the 1D TMA path, consistent with the last-dim check in CheckBulkLoad.
   bool total_16b_aligned = !analyzer->CanProve(
-      FloorMod(total_bits, 128) != 0, arith::ProofStrength::kSymbolicBound);
+      FloorMod(total_bits, IntImm(DataType::Int(64), 128)) != 0,
+      arith::ProofStrength::kSymbolicBound);
 
   return shared_is_contiguous && global_is_contiguous && element_match &&
          total_16b_aligned;
