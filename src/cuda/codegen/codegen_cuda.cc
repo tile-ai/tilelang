@@ -6732,7 +6732,17 @@ private:
       MarkDataVar(v, mark_read, mark_write);
       return;
     }
-    this->VisitExpr(arg);
+    std::vector<const VarNode *> params;
+    CollectPointerProvenance(arg, &params);
+    for (const VarNode *p : params) {
+      if (mark_read) {
+        read_params_.insert(p);
+      }
+      if (mark_write) {
+        written_params_.insert(p);
+      }
+    }
+    VisitHandleAliasValue(arg);
   }
 
   void VisitHandleAliasValue(const PrimExpr &expr) {

@@ -227,5 +227,53 @@ def test_cuda_restrict_call_extern_readonly_access_ptr_keeps_restrict():
     assert "__restrict__" in _param_clause(sig, "B")
 
 
+@tilelang.testing.requires_cuda
+def test_cuda_restrict_mark_ptr_arg_inline_conditional_drops_restrict():
+    """Inline conditional pointer passed to tl.stg32 must drop __restrict__ on both branches."""
+    import tvm
+    from tvm import tirx
+
+    pt = tvm.ir.PointerType(tvm.ir.PrimType("float32"), "global")
+    A = tirx.Var("A", pt)
+    B = tirx.Var("B", pt)
+    C = tirx.Var("C", pt)
+    flag = tirx.Var("flag", "int32")
+    A_buf = tirx.decl_buffer((128,), "float32", data=A)
+    B_buf = tirx.decl_buffer((128,), "float32", data=B)
+    C_buf = tirx.decl_buffer((128,), "float32", data=C)
+    ptr = tirx.if_then_else(flag > 0, A, B)
+    st = tirx.SeqStmt(
+        [
+            tirx.Evaluate(
+                tirx.call_intrin(
+                    "void",
+                    tvm.ir.Op.get("tl.stg32"),
+                    ptr,
+                    tirx.FloatImm("float32", 1.0),
+                )
+            ),
+            tirx.BufferStore(
+                C_buf,
+                tirx.BufferLoad(A_buf, [0]) + tirx.BufferLoad(B_buf, [0]),
+                [0],
+            ),
+        ]
+    )
+    func = tirx.PrimFunc([A, B, C, flag], st).with_attrs(
+        {
+            "global_symbol": "test_inline_stg",
+            "calling_conv": 2,
+            "tirx.noalias": True,
+            "tirx.is_global_func": True,
+        }
+    )
+    mod = tvm.IRModule({"test_inline_stg": func})
+    cg = tvm.ffi.get_global_func("target.build.tilelang_cuda_without_compile")(mod, tvm.target.Target("cuda"))
+    sig = _get_sig_line(cg.inspect_source())
+    assert "__restrict__" not in _param_clause(sig, "A")
+    assert "__restrict__" not in _param_clause(sig, "B")
+    assert "__restrict__" in _param_clause(sig, "C")
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
