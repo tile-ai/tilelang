@@ -38,6 +38,7 @@
 #include "arith/ir_mutator_with_analyzer.h"
 #include "arith/ir_visitor_with_analyzer.h"
 #include "backend/common/target_utils.h"
+#include "bitwise_index_utils.h"
 #include "layout_cost_model.h"
 #include "parallel_loop_layout_validator.h"
 #include "tir/transforms/ir_utils.h"
@@ -1554,6 +1555,7 @@ public:
   static PrimFunc Substitute(PrimFunc f) {
     arith::Analyzer analyzer;
     PrimFuncNode *fptr = f.CopyOnWrite();
+    fptr->body = BitwiseIndexNormalizer::Normalize(f);
     fptr->body = ParallelLoopFuser::Fuse(f->body);
     BufferUseDefCollector collector;
     collector.Collect(f);
