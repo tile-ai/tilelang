@@ -1617,6 +1617,28 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       // - A[i%2] write, A[i%2] read: After shift, comparing A[i%2] vs
       // A[(i+1)%2],
       //   which are disjoint for modulo buffering
+      bool may_skip_sync = false;
+      PostOrderVisit(loop->body, [&](const ffi::ObjectRef &node) {
+        const auto *call = node.as<CallNode>();
+        may_skip_sync |=
+            call != nullptr && call->op.same_as(builtin::continue_loop());
+      });
+      bool synced_each_iter =
+          !may_skip_sync &&
+          std::any_of(seq.begin(), seq.end(), [&](const StmtEntry &s) {
+            if (syncs_inserted_.count(s.stmt) != 0)
+              return true;
+            const auto *eval = s.stmt->IsInstance<EvaluateNode>()
+                                   ? static_cast<const EvaluateNode *>(s.stmt)
+                                   : nullptr;
+            const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+            return call != nullptr &&
+                   call->op.same_as(builtin::tvm_storage_sync()) &&
+                   std::any_of(s.access.begin(), s.access.end(),
+                               [](const AccessEntry &acc) {
+                                 return acc.type == kSync;
+                               });
+          });
       for (size_t i = 0; i < seq.size(); ++i) {
         const StmtEntry &s = seq[i];
         if (syncs_inserted_.count(s.stmt) != 0)
@@ -1627,14 +1649,14 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         for (const AccessEntry &acc : s.access) {
           if (acc.type == kRead) {
             // Loop-carry conflict: pass loop for iteration shift analysis
-            if (FindConflict(writes, acc, loop)) {
+            if (FindConflict(writes, acc, loop, synced_each_iter)) {
               need_loop_sync = true;
               break;
             }
           } else if (acc.type == kWrite) {
             // Loop-carry conflict: pass loop for iteration shift analysis
-            if (FindConflict(reads, acc, loop) ||
-                FindConflict(writes, acc, loop)) {
+            if (FindConflict(reads, acc, loop, synced_each_iter) ||
+                FindConflict(writes, acc, loop, synced_each_iter)) {
               need_loop_sync = true;
               break;
             }
@@ -1899,6 +1921,25 @@ private:
 
     LOG(WARNING) << output.str();
   }
+  /*! \brief Whether a predicate in \p cset depends on \p loop_var. */
+  static bool IsGuardedBy(const ConstrSet &cset, const Var &loop_var) {
+    std::unordered_set<const VarNode *> dependent{loop_var.get()};
+    auto depends = [&](const PrimExpr &e) {
+      return UsesVar(e, [&](const VarNode *v) { return dependent.count(v); });
+    };
+    for (const Constr &c : cset.constrs_) {
+      if (c.kind == Constr::kBindValue && depends(c.value)) {
+        dependent.insert(c.var.get());
+      } else if (c.kind == Constr::kBindRange &&
+                 (depends(c.range->min) || depends(c.range->extent))) {
+        dependent.insert(c.var.get());
+      } else if (c.kind == Constr::kConstr && !c.is_assume &&
+                 depends(c.value)) {
+        return true;
+      }
+    }
+    return false;
+  }
   /*!
    * \brief Check if two access entries conflict, considering loop-carried
    * dependencies.
@@ -1915,10 +1956,13 @@ private:
    * \param curr The access entry to check against
    * \param loop The loop node for loop-carry analysis, nullptr for
    * same-iteration
+   * \param guarded_iter If set, the value of the loop variable for \p curr,
+   * applied to its guards as well as its indices
    * \return true if the accesses conflict and need synchronization
    */
   bool FindConflict(const AccessEntry &prev, const AccessEntry &curr,
-                    const ForNode *loop) {
+                    const ForNode *loop,
+                    Optional<PrimExpr> guarded_iter = std::nullopt) {
     // Special case: ignore conflicts between async-copy writes (e.g., TMA
     // loads into shared memory). Multiple async writes do not require
     // interspersed barriers among themselves. We still respect conflicts with
@@ -1966,7 +2010,8 @@ private:
     if (loop != nullptr) {
       PrimExpr step =
           loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
-      loop_shift_sub.Set(loop->loop_var, loop->loop_var + step);
+      loop_shift_sub.Set(loop->loop_var,
+                         guarded_iter.value_or(loop->loop_var + step));
       // Only iterations with i + step < min + extent have a successor.
       adjusted_extent = loop->extent - step;
     }
@@ -1993,7 +2038,7 @@ private:
     // (e.g. float32 index i aliases fp8 index 4*i). Fall through to byte-range
     // analysis in that case so cross-thread WAR/RAW hazards are not missed.
     bool same_index_means_same_byte = prev.dtype.bytes() == curr.dtype.bytes();
-    if (has_same_index && same_index_means_same_byte) {
+    if (has_same_index && same_index_means_same_byte && !guarded_iter) {
       // Use Z3 to check if prev and curr constraints are equivalent.
       // If equivalent, the same set of threads execute both accesses, so no
       // sync is needed.
@@ -2041,8 +2086,9 @@ private:
       const auto &prev_indice = prev.buffer_indices[i];
       PrimExpr curr_indice = curr.buffer_indices[i];
 
-      // For loop-carry, shift the curr index to represent next iteration
-      if (loop != nullptr) {
+      // For loop-carry, shift the curr index to represent next iteration.
+      // With guarded_iter, curr_sub does it for indices and guards alike.
+      if (loop != nullptr && !guarded_iter) {
         curr_indice = Substitute(curr_indice, loop_shift_sub);
       }
 
@@ -2057,6 +2103,13 @@ private:
       if (loop != nullptr) {
         analyzer.Bind(loop->loop_var,
                       Range::FromMinExtent(loop->min, adjusted_extent));
+      }
+      if (guarded_iter) {
+        PrimExpr step =
+            loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
+        PrimExpr distance = guarded_iter.value() - loop->loop_var;
+        analyzer.EnterConstraint(distance >= step);
+        analyzer.EnterConstraint(floormod(distance, step) == 0);
       }
 
       // A same-iteration WAW must model two distinct threads: program order
@@ -2097,6 +2150,13 @@ private:
       }
       if (use_distinct_threads) {
         analyzer.EnterConstraint(thread_condition);
+      }
+      if (guarded_iter) {
+        // The two iterations also run their own inner loops.
+        prev_sub.Set(loop->loop_var, loop->loop_var);
+        curr_sub.Set(loop->loop_var, guarded_iter.value());
+        prev_cset.RenameFrom("<PREV>", prev_sub, loop->loop_var);
+        curr_cset.RenameFrom("<CURR>", curr_sub, loop->loop_var);
       }
       // Two instances in one analyzer, so per-instance binds need their own
       // copy; see ConstrSet::RenameFrom. They differ for cross-thread proofs
@@ -2197,9 +2257,27 @@ private:
   }
 
   bool FindConflict(const std::vector<AccessEntry> &prev,
-                    const AccessEntry &curr, const ForNode *loop) {
+                    const AccessEntry &curr, const ForNode *loop,
+                    bool synced_each_iter = false) {
     for (const AccessEntry &x : prev) {
       if (FindConflict(x, curr, loop)) {
+        return true;
+      }
+      // The check above shifts the indices of curr but not its guards, so it
+      // misses guards that hold in different iterations. WAW keeps that model,
+      // see use_distinct_threads.
+      if (loop == nullptr || x.type == curr.type ||
+          !(IsGuardedBy(x.cset, loop->loop_var) ||
+            IsGuardedBy(curr.cset, loop->loop_var))) {
+        continue;
+      }
+      // A guard can skip iterations, so unless each one has a barrier, the
+      // conflicting iteration may be any later one.
+      const Var &i = loop->loop_var;
+      PrimExpr iter = i + loop->step.value_or(make_const(i.dtype(), 1));
+      if (!synced_each_iter)
+        iter = Var(i->name_hint + "<LATER>", i.dtype());
+      if (FindConflict(x, curr, loop, iter)) {
         return true;
       }
     }
