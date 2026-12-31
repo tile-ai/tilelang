@@ -101,6 +101,12 @@ class WMMAIntrinEmitter:
         # C/D outputs are distributed over the full wave32 layout on both gfx11 and gfx12.
         self.local_size_out = (self.M_DIM * self.N_DIM) // self.WARP_SIZE
 
+        assert warp_row_tiles >= self.M_DIM and warp_row_tiles % self.M_DIM == 0, (
+            f"warp_row_tiles ({warp_row_tiles}) must be a positive multiple of M_DIM ({self.M_DIM})"
+        )
+        assert warp_col_tiles >= self.N_DIM and warp_col_tiles % self.N_DIM == 0, (
+            f"warp_col_tiles ({warp_col_tiles}) must be a positive multiple of N_DIM ({self.N_DIM})"
+        )
         self.warp_rows = warp_row_tiles // self.M_DIM
         self.warp_cols = warp_col_tiles // self.N_DIM
         self.threads = self.WARP_SIZE * block_row_warps * block_col_warps

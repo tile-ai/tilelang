@@ -20,6 +20,9 @@ GEMM_INST_MFMA = "rocm.mfma"
 class GemmMFMA(GemmBase):
     def infer_layout(self, target: Target, thread_nums: int):
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_MFMA)
+        assert self.M % m_warp == 0 and self.N % n_warp == 0, (
+            f"Gemm tile {self.M}x{self.N} must be divisible by warp partition {m_warp}x{n_warp}"
+        )
         warp_row_tiles = int(self.M // m_warp)
         warp_col_tiles = int(self.N // n_warp)
         mfma_emitter = MatrixCoreIntrinEmitter(
@@ -74,6 +77,9 @@ class GemmMFMA(GemmBase):
     ):
         thread_nums = thread_bounds.extent
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_MFMA)
+        assert self.M % m_warp == 0 and self.N % n_warp == 0, (
+            f"Gemm tile {self.M}x{self.N} must be divisible by warp partition {m_warp}x{n_warp}"
+        )
         warp_row_tiles = int(self.M // m_warp)
         warp_col_tiles = int(self.N // n_warp)
         mfma_emitter = MatrixCoreIntrinEmitter(
