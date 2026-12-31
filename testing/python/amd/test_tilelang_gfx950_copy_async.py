@@ -192,6 +192,48 @@ def test_gfx950_copy_async_gemm_pipelined(trans_A, trans_B, k_pack):
     profiler.assert_allclose(ref_program, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "trans_A, trans_B",
+    [
+        (False, False),
+        (False, True),
+        (True, True),
+        (True, False),
+    ],
+)
+@tilelang.testing.requires_gfx950
+def test_gfx950_copy_async_gemm_pipelined_dword(trans_A, trans_B):
+    """Pipelined GEMM (num_stages=2) with 4-byte per-thread cp_async_gs<4> copies must be numerically correct."""
+    prog = _matmul_kernel(
+        128,
+        128,
+        128,
+        32,
+        32,
+        16,
+        trans_A,
+        trans_B,
+        T.float16,
+        T.float32,
+        T.float32,
+        num_stages=2,
+        threads=256,
+        coalesced_width=2,  # 2 fp16 = 4 bytes -> cp_async_gs<4>
+    )
+    kernel = tl.compile(prog, out_idx=[2])
+    assert "cp_async_gs<4>" in kernel.get_kernel_source()
+    profiler = kernel.get_profiler()
+
+    def ref_program(A, B):
+        import torch
+
+        a = A.T.float() if trans_A else A.float()
+        b = B.T.float() if trans_B else B.float()
+        return torch.matmul(a, b)
+
+    profiler.assert_allclose(ref_program, atol=1e-2, rtol=1e-2)
+
+
 # ---------------------------------------------------------------------------
 # Test 4: non-pipelined baseline still correct (num_stages=0)
 # ---------------------------------------------------------------------------
