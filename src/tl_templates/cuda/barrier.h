@@ -12,7 +12,8 @@ TL_DEVICE void mbarrier_init(uint64_t &smem_barrier, uint32_t arrive_count) {
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
   asm volatile("mbarrier.init.shared::cta.b64 [%1], %0;"
                :
-               : "r"(arrive_count), "r"(smem_int_ptr));
+               : "r"(arrive_count), "r"(smem_int_ptr)
+               : "memory");
 }
 
 TL_DEVICE uint32_t mbarrier_try_wait(uint64_t &smem_barrier, int phase_bit) {
@@ -26,7 +27,8 @@ TL_DEVICE uint32_t mbarrier_try_wait(uint64_t &smem_barrier, int phase_bit) {
                "selp.b32 %0, 1, 0, P1; \n\t"
                "}"
                : "=r"(waitComplete)
-               : "r"(smem_int_ptr), "r"(phase_bit));
+               : "r"(smem_int_ptr), "r"(phase_bit)
+               : "memory");
 
   return waitComplete;
 }
@@ -44,7 +46,8 @@ TL_DEVICE void mbarrier_wait(uint64_t &smem_barrier, int phase_bit) {
                "DONE: \n\t"
                "}"
                :
-               : "r"(smem_int_ptr), "r"(phase_bit), "r"(ticks));
+               : "r"(smem_int_ptr), "r"(phase_bit), "r"(ticks)
+               : "memory");
 }
 
 TL_DEVICE void mbarrier_test_wait(uint64_t &smem_barrier, int phase_bit) {
@@ -59,8 +62,10 @@ TL_DEVICE void mbarrier_test_wait(uint64_t &smem_barrier, int phase_bit) {
                            // to save instruction issue slots
       "bra.uni                   LAB_WAIT;\n"
       "DONE:\n"
-      "}\n" ::"r"(smem_int_ptr),
-      "r"(phase_bit));
+      "}\n"
+      :
+      : "r"(smem_int_ptr), "r"(phase_bit)
+      : "memory");
 }
 
 TL_DEVICE bool mbarrier_test_wait(uint64_t &smem_barrier, int phase_bit,
@@ -76,7 +81,8 @@ TL_DEVICE bool mbarrier_test_wait(uint64_t &smem_barrier, int phase_bit,
       "selp.b32 %0, 1, 0, P1; \n\t"
       "}"
       : "=r"(wait_complete)
-      : "r"(smem_int_ptr), "r"(phase_bit), "r"(pred));
+      : "r"(smem_int_ptr), "r"(phase_bit), "r"(pred)
+      : "memory");
   return static_cast<bool>(wait_complete);
 }
 
@@ -84,7 +90,8 @@ TL_DEVICE void mbarrier_arrive(uint64_t &smem_barrier) {
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
                :
-               : "r"(smem_int_ptr));
+               : "r"(smem_int_ptr)
+               : "memory");
 }
 
 TL_DEVICE void mbarrier_arrive(uint64_t &smem_barrier, int cta_id,
@@ -97,7 +104,8 @@ TL_DEVICE void mbarrier_arrive(uint64_t &smem_barrier, int cta_id,
                  "mbarrier.arrive.shared::cluster.b64  _, [remAddr32];\n\t"
                  "}"
                  :
-                 : "r"(smem_int_ptr), "r"(cta_id));
+                 : "r"(smem_int_ptr), "r"(cta_id)
+                 : "memory");
   }
 }
 
@@ -106,7 +114,8 @@ TL_DEVICE void mbarrier_expect_tx(uint64_t &smem_barrier,
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
   asm volatile("mbarrier.expect_tx.shared::cta.b64 [%1], %0;"
                :
-               : "r"(transaction_bytes), "r"(smem_int_ptr));
+               : "r"(transaction_bytes), "r"(smem_int_ptr)
+               : "memory");
 }
 
 TL_DEVICE void mbarrier_arrive_expect_tx(uint64_t &smem_barrier,
@@ -114,7 +123,8 @@ TL_DEVICE void mbarrier_arrive_expect_tx(uint64_t &smem_barrier,
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0;"
                :
-               : "r"(transaction_bytes), "r"(smem_int_ptr));
+               : "r"(transaction_bytes), "r"(smem_int_ptr)
+               : "memory");
 }
 
 TL_DEVICE void mbarrier_arrive_expect_tx(uint64_t &smem_barrier,
@@ -131,7 +141,8 @@ TL_DEVICE void mbarrier_arrive_expect_tx(uint64_t &smem_barrier,
                "}"
                :
                : "r"(smem_int_ptr), "r"(cta_id), "r"(pred),
-                 "r"(transaction_bytes));
+                 "r"(transaction_bytes)
+               : "memory");
 }
 
 template <typename BarrierType = uint64_t>
@@ -144,7 +155,8 @@ TL_DEVICE void mbarrier_cp_async_arrive(BarrierType &smem_mbar) {
   }
   asm volatile("cp.async.mbarrier.arrive.shared::cta.b64 [%0];"
                :
-               : "r"(smem_int_mbar));
+               : "r"(smem_int_mbar)
+               : "memory");
 }
 
 template <typename BarrierType = uint64_t>
@@ -159,12 +171,13 @@ TL_DEVICE void mbarrier_cp_async_arrive_noinc(BarrierType &smem_mbar) {
                "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n\t"
                "}"
                :
-               : "r"(smem_int_mbar));
+               : "r"(smem_int_mbar)
+               : "memory");
 }
 
 template <bool kDependentFalse = false> TL_DEVICE void fence_proxy_async() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("fence.proxy.async.shared::cta;" : :);
+  asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
 #else
   static_assert(kDependentFalse,
                 "tl::fence_proxy_async requires sm_90 or later");
@@ -173,7 +186,7 @@ template <bool kDependentFalse = false> TL_DEVICE void fence_proxy_async() {
 
 template <bool kDependentFalse = false> TL_DEVICE void fence_barrier_init() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("fence.mbarrier_init.release.cluster;" : :);
+  asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
 #else
   static_assert(kDependentFalse,
                 "tl::fence_barrier_init requires sm_90 or later");
@@ -183,7 +196,7 @@ template <bool kDependentFalse = false> TL_DEVICE void fence_barrier_init() {
 // Indicate arrival of warp issuing TMA_STORE
 template <bool kDependentFalse = false> TL_DEVICE void tma_store_arrive() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.commit_group;");
+  asm volatile("cp.async.bulk.commit_group;" : : : "memory");
 #else
   static_assert(kDependentFalse,
                 "tl::tma_store_arrive requires sm_90 or later");
@@ -214,7 +227,8 @@ TL_DEVICE void syncthreads_partial(uint64_t &smem_barrier) {
                "@!P1                      bra.uni LAB_WAIT;\n"
                "}\n"
                :
-               : "r"(smem_int_ptr), "l"(state));
+               : "r"(smem_int_ptr), "l"(state)
+               : "memory");
 }
 } // namespace tl
 
