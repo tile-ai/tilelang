@@ -867,5 +867,155 @@ def test_predicated_dword_async_copy_preserves_adjacent_lds():
     torch.testing.assert_close(output, expected)
 
 
+# ---------------------------------------------------------------------------
+# Fix 10 — src/rocm/codegen/codegen_hip.cc (issue #4206)
+#   Vectorized cast codegen must not cache operand loads across buffer stores.
+# ---------------------------------------------------------------------------
+
+
+def _mutable_fragment_cast_kernel(cast_dtype, lanes):
+    columns = 8 * lanes
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((32, columns), T.float32),
+        B: T.Tensor((32, columns), T.float32),
+    ):
+        with T.Kernel(1, threads=256):
+            fragment = T.alloc_fragment((32, columns), T.float32)
+            T.copy(A, fragment)
+            for i, j in T.Parallel(32, columns):
+                fragment[i, j] = T.cast(T.cast(fragment[i, j], cast_dtype), T.float32)
+            for i, j in T.Parallel(32, columns):
+                fragment[i, j] = fragment[i, j] + 1.0
+            for i, j in T.Parallel(32, columns):
+                fragment[i, j] = fragment[i, j] + 3.0
+            T.copy(fragment, B)
+
+    return main
+
+
+def _assert_hip_cast_reloads_after_store(src_dtype: str, dst_dtype: str, lanes: int, expected_marker: str | None = None):
+    import re
+
+    build = tilelang.tvm.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
+    if build is None:
+        pytest.skip("TileLang was built without the ROCm code generator")
+
+    tirx = tilelang.tvm.tirx
+    a = tirx.decl_buffer((lanes,), src_dtype, name="A")
+    b = tirx.decl_buffer((2 * lanes,), dst_dtype, name="B")
+    idx0 = tirx.Ramp(0, 1, lanes)
+    idx1 = tirx.Ramp(lanes, 1, lanes)
+    converted = tirx.Cast(f"{dst_dtype}x{lanes}", tirx.BufferLoad(a, [idx0]))
+    zero_elem = tirx.IntImm(src_dtype, 0) if "int" in src_dtype else tirx.FloatImm(src_dtype, 0.0)
+    body = tirx.SeqStmt(
+        [
+            tirx.BufferStore(b, converted, [idx0]),
+            tirx.BufferStore(a, tirx.Broadcast(zero_elem, lanes), [idx0]),
+            tirx.BufferStore(b, converted, [idx1]),
+        ]
+    )
+    func = (
+        tirx.PrimFunc([a.data, b.data], body, buffer_map={a.data: a, b.data: b})
+        .with_attr("global_symbol", "cast_reload")
+        .with_attr("calling_conv", tilelang.tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    )
+    target = tilelang.tvm.target.Target({"kind": "hip", "mcpu": "gfx950"})
+    code = build(tilelang.tvm.IRModule({"cast_reload": func}), target).inspect_source()
+    if expected_marker is not None:
+        assert expected_marker in code, code
+
+    # Locate the intervening store to A, then trace a post-store load of A
+    # through intermediate temporaries into the second store to B.
+    store_match = re.search(r"[^;\n]*\bA\b[^;=\n]*=", code)
+    assert store_match is not None, f"Store to A not found in:\n{code}"
+    after_store = code[code.index(";", store_match.start()) + 1 :]
+
+    tainted = set()
+    saw_second_b_store = False
+    for stmt in after_store.split(";"):
+        if "=" not in stmt:
+            continue
+        lhs, rhs = stmt.split("=", 1)
+        rhs_names = set(re.findall(r"\b[A-Za-z_]\w*\b", rhs))
+        if re.search(r"\bB\b", lhs):
+            saw_second_b_store = True
+            assert rhs_names & tainted, f"Second store to B did not consume a post-store reload of A:\n{code}"
+            break
+        # Extract assigned variable identifier (handles plain declarations, field writes, and pointer casts on &var).
+        lhs_vars = [
+            name
+            for name in re.findall(r"\b[A-Za-z_]\w*\b", lhs)
+            if name
+            not in {
+                "uint8_t",
+                "uint1",
+                "uint2",
+                "uint4",
+                "half_t",
+                "half2",
+                "bfloat16_t",
+                "float",
+                "float2",
+                "float4",
+                "double",
+                "double2",
+                "double4",
+                "int",
+                "int2",
+                "int4",
+                "fp4_e2_t",
+                "fp4_e2_2_t",
+                "fp4_e2_4_t",
+                "x",
+                "y",
+                "z",
+                "w",
+            }
+        ]
+        if not lhs_vars:
+            continue
+        dst_var = lhs_vars[-1]
+        if "A" in rhs_names or (rhs_names & tainted):
+            tainted.add(dst_var)
+    assert saw_second_b_store, f"Second store to B not found after store to A:\n{code}"
+
+
+@pytest.mark.parametrize(
+    "src_dtype, dst_dtype, lanes, marker",
+    [
+        # Generic vectorized cast fallback
+        ("float32", "float16", 4, None),
+        ("float32", "bfloat16", 4, None),
+        ("float32", "int32", 4, None),
+        # All 8 gfx950 pairwise FP4 cast paths
+        ("float4_e2m1fn", "float16", 4, "__tl_cvt_fp4x2_to_half2"),
+        ("float4_e2m1fn", "float32", 4, "__tl_cvt_fp4x2_to_float2"),
+        ("float4_e2m1fn", "float64", 4, "__tl_cvt_fp4x2_to_double2"),
+        ("float4_e2m1fn", "bfloat16", 4, "__tl_cvt_fp4x2_to_bfloat162"),
+        ("float16", "float4_e2m1fn", 4, "__tl_cvt_half2_to_fp4x2"),
+        ("float32", "float4_e2m1fn", 4, "__tl_cvt_float2_to_fp4x2"),
+        ("float64", "float4_e2m1fn", 4, "__tl_cvt_double2_to_fp4x2"),
+        ("bfloat16", "float4_e2m1fn", 4, "__tl_cvt_bfloat162_to_fp4x2"),
+    ],
+)
+def test_vectorized_cast_reloads_modified_buffer_in_hip_source(src_dtype, dst_dtype, lanes, marker):
+    _assert_hip_cast_reloads_after_store(src_dtype, dst_dtype, lanes, marker)
+
+
+@tilelang.testing.requires_rocm
+@pytest.mark.parametrize("lanes", [2, 4])
+@pytest.mark.parametrize("cast_dtype", ["float16", "bfloat16", "int32"])
+def test_vectorized_cast_reads_updated_fragment(cast_dtype, lanes):
+    """A vectorized cast must not leave a cached fragment load visible after stores."""
+    columns = 8 * lanes
+    kernel = tilelang.compile(_mutable_fragment_cast_kernel(cast_dtype, lanes), out_idx=[1], target="hip")
+    host = torch.arange(32 * columns, dtype=torch.float32).reshape(32, columns) / 256 - 2 + 0.000213
+    expected = (host.to(getattr(torch, cast_dtype)).float() + 1.0) + 3.0
+    actual = kernel(host.cuda())
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
