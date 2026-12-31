@@ -25,6 +25,11 @@ TIR_DEFINE_TL_BUILTIN(ds_read_tr8_b64)
 TIR_DEFINE_TL_BUILTIN(tvm_mfma).set_num_inputs(12).set_attr<TCallEffectKind>(
     "TCallEffectKind", Integer(CallEffectKind::kOpaque));
 
+TIR_DEFINE_TL_BUILTIN(tvm_mfma_scale)
+    .set_num_inputs(18)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
 TIR_DEFINE_TL_BUILTIN(tvm_mfma_store)
     .set_num_inputs(6)
     .set_attr<TCallEffectKind>("TCallEffectKind",

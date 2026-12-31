@@ -89,12 +89,22 @@ typedef
     __attribute__((__vector_size__(8 * sizeof(short)))) short bfloat16x8_vec;
 
 using int32x4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using int32x8 = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 using int32x16 = __attribute__((__vector_size__(16 * sizeof(int)))) int;
 using float32x4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
 using float32x16 = __attribute__((__vector_size__(16 * sizeof(float)))) float;
 using float32x32 = __attribute__((__vector_size__(32 * sizeof(float)))) float;
 
 using int8x4 = __attribute__((__vector_size__(4 * sizeof(int8_t)))) int8_t;
+
+// Read the 256-bit FP8 operand of the gfx950 scaled MFMA from a byte-aligned
+// local array.  memcpy avoids an under-aligned int32x8 dereference (UB once
+// the fragment lives in scratch) and is free when it is promoted to VGPRs.
+TL_DEVICE int32x8 tl_mfma_fp8_operand(const void *src) {
+  int32x8 result;
+  __builtin_memcpy(&result, src, 32);
+  return result;
+}
 
 // Pack two half_t values.
 TL_DEVICE unsigned __pack_half2(const half_t x, const half_t y) {

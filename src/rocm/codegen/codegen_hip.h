@@ -6,6 +6,7 @@
 #define TVM_TL_TARGET_CODEGEN_HIP_H_
 
 #include "support/check.h"
+#include <tvm/arith/analyzer.h>
 #include <tvm/target/codegen.h>
 #include <tvm/target/target.h>
 #include <tvm/tirx/expr.h>
@@ -92,6 +93,9 @@ private:
   bool enable_fp4_{false};
   // Map from FP4 buffer Var to packed buffer variable name (gfx950)
   std::unordered_map<Var, std::string> fp4_packed_buffers_;
+  // The device function's T.assume conditions in scope (`tl.assume`
+  // attributes): the FP4 vector alignment checks prove with them.
+  arith::Analyzer assume_analyzer_;
   // The size of the barrier array in shared memory
   int barrier_count_ = -1;
   // whether need mma.h
