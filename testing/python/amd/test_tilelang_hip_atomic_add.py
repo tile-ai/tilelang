@@ -65,7 +65,7 @@ def _explicit_vector_atomic_program(
 
 
 def _contended_scalar_atomic_program(dtype: str, offset: int = 0, nthreads: int = 64, use_shared: bool = False):
-    total = offset + 1
+    total = offset + 2
 
     @T.prim_func
     def main(A: T.Tensor((total,), dtype), B: T.Tensor((total,), dtype)):
@@ -103,6 +103,25 @@ def test_hip_auto_vectorized_16bit_atomic_add_codegen(mcpu, dtype):
     )
     assert "AtomicAddx2(" in art.kernel_source
     assert ", 3);" in art.kernel_source
+
+
+@tilelang.testing.requires_rocm(support_required="compile-only")
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype,cast_elem",
+    [
+        (T.float16, T.bfloat16, "(bfloat16_t)"),
+        (T.bfloat16, T.float16, "(half_t)"),
+    ],
+)
+def test_hip_auto_vectorized_mixed_16bit_atomic_add_codegen(src_dtype, dst_dtype, cast_elem):
+    target = {"kind": "hip", "mcpu": "gfx950"}
+    art = tilelang.lower(
+        _auto_vec_atomic_add_program(16, 32, 256, src_dtype, dst_dtype),
+        target=target,
+        enable_device_compile=False,
+    )
+    assert "AtomicAddx2(" in art.kernel_source
+    assert cast_elem in art.kernel_source
 
 
 @tilelang.testing.requires_rocm(support_required="compile-only")
@@ -159,6 +178,8 @@ def test_hip_vector_atomic_headers_compile_across_archs(mcpu):
     [
         (T.float16, T.float16),
         (T.bfloat16, T.bfloat16),
+        (T.float16, T.bfloat16),
+        (T.bfloat16, T.float16),
         (T.float32, T.float16),
         (T.float32, T.bfloat16),
     ],
@@ -231,6 +252,8 @@ def test_hip_explicit_vector_atomic_add_contended_runtime(dtype, lanes, offset, 
 @pytest.mark.parametrize(
     "src_dtype,dst_dtype",
     [
+        (T.float16, T.bfloat16),
+        (T.bfloat16, T.float16),
         (T.float32, T.float16),
         (T.float32, T.bfloat16),
         (T.float16, T.float32),
@@ -270,14 +293,54 @@ def test_hip_contended_scalar_atomic_add_runtime(dtype, offset, use_shared):
     assert "AtomicAdd(" in kernel.get_kernel_source()
 
     torch_dtype = getattr(torch, str(dtype))
-    total = offset + 1
+    total = offset + 2
     step = (1 << 32) if dtype == T.int64 else 1
     init_val = (1 << 40) if dtype == T.int64 else 5
+    neighbor_sentinel = -777 if dtype == T.int64 else -7
     a = torch.full((total,), step, dtype=torch_dtype, device="cuda")
-    b = torch.full((total,), init_val, dtype=torch_dtype, device="cuda")
+    init_b = torch.full((total,), neighbor_sentinel, dtype=torch_dtype, device="cuda")
+    init_b[offset] = init_val
+    b = init_b.clone()
 
     kernel(a, b)
     assert b[offset].item() == init_val + nthreads * step
+    assert torch.equal(b[:offset], init_b[:offset])
+    assert torch.equal(b[offset + 1 :], init_b[offset + 1 :])
+
+
+@tilelang.testing.requires_rocm
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+@pytest.mark.parametrize("use_shared", [False, True])
+def test_hip_adjacent_16bit_lanes_simultaneous_contention(dtype, use_shared):
+    """Threads concurrently updating low and high 16-bit halves of the same
+    32-bit containing word must not lose updates on either lane."""
+    nthreads = 64
+
+    @T.prim_func
+    def main(B: T.Tensor((2,), dtype)):
+        with T.Kernel(1, threads=nthreads):
+            tx = T.get_thread_binding()
+            lane = tx % 2
+            val = T.if_then_else(lane == 0, T.cast(1.5, dtype), T.cast(2.0, dtype))
+            if use_shared:
+                S = T.alloc_shared((2,), dtype)
+                if tx < 2:
+                    S[tx] = B[tx]
+                T.tvm_storage_sync("shared")
+                T.atomic_add(S[lane], val)
+                T.tvm_storage_sync("shared")
+                if tx < 2:
+                    B[tx] = S[tx]
+            else:
+                T.atomic_add(B[lane], val)
+
+    kernel = tilelang.compile(main, target="hip")
+    torch_dtype = getattr(torch, str(dtype))
+    b = torch.tensor([3.0, 5.0], dtype=torch_dtype, device="cuda")
+    kernel(b)
+    # 32 even threads add 1.5 -> 3.0 + 48.0 = 51.0; 32 odd threads add 2.0 -> 5.0 + 64.0 = 69.0.
+    expected = torch.tensor([51.0, 69.0], dtype=torch_dtype, device="cuda")
+    torch.testing.assert_close(b, expected, atol=0, rtol=0)
 
 
 @tilelang.testing.requires_rocm

@@ -77,6 +77,28 @@ std::optional<DataType> GetAccessPtrElementType(const PrimExpr &expr) {
   return std::nullopt;
 }
 
+// HIP erases both float16x2 and bfloat16x2 to uint1 (and float16x4 / bfloat16x4
+// to uint2). When VectorizeLoop forms a vector-valued atomic_addx2/x4 from a
+// mixed-dtype T.atomic_add (e.g. fp16 source into bf16 destination), cast the
+// vector value to the destination element dtype before emitting the call so its
+// packed carrier bits match the destination overload.
+PrimExpr NormalizeAtomicVectorSrc(const PrimExpr &dst_ptr,
+                                  const PrimExpr &src) {
+  if (!src.dtype().is_fixed_length_vector()) {
+    return src;
+  }
+  auto dst_elem_type = GetAccessPtrElementType(dst_ptr);
+  if (!dst_elem_type.has_value()) {
+    return src;
+  }
+  DataType expected =
+      dst_elem_type.value().element_of().with_lanes(src.dtype().lanes());
+  if (src.dtype() == expected) {
+    return src;
+  }
+  return tirx::Cast(expected, src);
+}
+
 // Convert an element-wise vector expression into the scalar expression for a
 // single lane.  In particular, this keeps BufferLoad nodes inside a scalar
 // Select instead of materializing both vector-valued branches before the
@@ -1967,7 +1989,8 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::atomic_addx2_elem_op())) {
     // atomic_addx2_elem_op(dst_ptr, src_ptr[, memory_order])
     std::string dst_ptr = PrintExpr(op->args[0]);
-    std::string src_ptr = PrintExpr(op->args[1]);
+    std::string src_ptr =
+        PrintExpr(NormalizeAtomicVectorSrc(op->args[0], op->args[1]));
     this->PrintIndent();
     this->stream << "AtomicAddx2(" << dst_ptr << ", " << src_ptr;
     if (op->args.size() > 2) {
@@ -1977,8 +2000,10 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::atomic_addx2_ret_elem_op())) {
     // atomic_addx2_ret_elem_op(dst_ptr, src_ptr[, memory_order]) -> returns
     // the previous two values
-    os << "AtomicAddx2Ret(" << PrintExpr(op->args[0]) << ", "
-       << PrintExpr(op->args[1]);
+    std::string dst_ptr = PrintExpr(op->args[0]);
+    std::string src_ptr =
+        PrintExpr(NormalizeAtomicVectorSrc(op->args[0], op->args[1]));
+    os << "AtomicAddx2Ret(" << dst_ptr << ", " << src_ptr;
     if (op->args.size() > 2) {
       os << ", " << PrintExpr(op->args[2]);
     }
@@ -1986,7 +2011,8 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::atomic_addx4_elem_op())) {
     // atomic_addx4_elem_op(dst_ptr, src_ptr[, memory_order])
     std::string dst_ptr = PrintExpr(op->args[0]);
-    std::string src_ptr = PrintExpr(op->args[1]);
+    std::string src_ptr =
+        PrintExpr(NormalizeAtomicVectorSrc(op->args[0], op->args[1]));
     this->PrintIndent();
     this->stream << "AtomicAddx4(" << dst_ptr << ", " << src_ptr;
     if (op->args.size() > 2) {
@@ -1996,8 +2022,10 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::atomic_addx4_ret_elem_op())) {
     // atomic_addx4_ret_elem_op(dst_ptr, src_ptr[, memory_order]) -> returns
     // the previous four values
-    os << "AtomicAddx4Ret(" << PrintExpr(op->args[0]) << ", "
-       << PrintExpr(op->args[1]);
+    std::string dst_ptr = PrintExpr(op->args[0]);
+    std::string src_ptr =
+        PrintExpr(NormalizeAtomicVectorSrc(op->args[0], op->args[1]));
+    os << "AtomicAddx4Ret(" << dst_ptr << ", " << src_ptr;
     if (op->args.size() > 2) {
       os << ", " << PrintExpr(op->args[2]);
     }
