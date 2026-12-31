@@ -86,62 +86,172 @@ struct SharedReduceWarp {
   }
 };
 
+namespace detail {
+
+template <int kWarpSize, class Reducer, int threads, int scale,
+          int thread_offset, int batch_size, int workspace_stride>
+struct AllReduceImpl {
+  static constexpr int kInWarpScale = scale < kWarpSize ? scale : kWarpSize;
+  static constexpr int kCrossScale = scale < kWarpSize ? kWarpSize : scale;
+  static constexpr int kCrossRadix =
+      threads > kCrossScale ? (threads / kCrossScale) : 1;
+  static constexpr int kInWarpLanes = kWarpSize / kInWarpScale;
+  static constexpr int kMergeLanes =
+      kCrossRadix < kInWarpLanes ? kCrossRadix : kInWarpLanes;
+  static constexpr int kItemsPerLane =
+      kCrossRadix > kMergeLanes ? (kCrossRadix / kMergeLanes) : 1;
+
+  using InWarp = AllReduceImpl<kWarpSize, Reducer, kWarpSize, kInWarpScale,
+                               thread_offset, batch_size, workspace_stride>;
+  using CrossWarpInLane =
+      AllReduceImpl<kWarpSize, Reducer, kMergeLanes * kInWarpScale,
+                    kInWarpScale, thread_offset, batch_size, workspace_stride>;
+  using Next = AllReduceImpl<kWarpSize, Reducer, threads / 2, scale,
+                             thread_offset, batch_size, workspace_stride>;
+
+  template <typename T> static TL_DEVICE T Run(T x, T *red_buf = nullptr) {
+    if constexpr (threads == scale) {
+      return x;
+    } else if constexpr (threads > kWarpSize) {
+      const int rel_tid = threadIdx.x - thread_offset;
+      __syncthreads();
+      if constexpr (scale < kWarpSize) {
+        x = InWarp::Run(x);
+        red_buf[rel_tid] = x;
+        __syncthreads();
+        const int lane_in_group = (rel_tid & (kWarpSize - 1)) / kInWarpScale;
+        const int warp_base =
+            (lane_in_group & (kMergeLanes - 1)) * kItemsPerLane;
+        const int group_base = rel_tid & ~(threads - kCrossScale);
+        const int smem_base = group_base + warp_base * kCrossScale;
+        T acc = red_buf[smem_base];
+#pragma unroll 4
+        for (int k = 1; k < kItemsPerLane; ++k) {
+          acc = Reducer()(acc, red_buf[smem_base + k * kCrossScale]);
+        }
+        return CrossWarpInLane::Run(acc);
+      } else {
+        red_buf[rel_tid] = x;
+        __syncthreads();
+        const int base = rel_tid & ~(threads - kCrossScale);
+        T acc = red_buf[base];
+#pragma unroll 4
+        for (int k = 1; k < kCrossRadix; ++k) {
+          acc = Reducer()(acc, red_buf[base + k * kCrossScale]);
+        }
+        return acc;
+      }
+    } else {
+      constexpr int kOffset = threads / 2;
+      x = Reducer()(x, tl::shfl_xor(x, kOffset));
+      if constexpr (kOffset == scale) {
+        return x;
+      } else {
+        return Next::Run(x, red_buf);
+      }
+    }
+  }
+
+  template <typename T>
+  static TL_DEVICE void RunBatch(T *x, T *red_buf = nullptr) {
+    if constexpr (threads == scale) {
+      return;
+    } else if constexpr (threads > kWarpSize) {
+      const int rel_tid = threadIdx.x - thread_offset;
+      __syncthreads();
+      if constexpr (scale < kWarpSize) {
+        InWarp::RunBatch(x);
+#pragma unroll
+        for (int i = 0; i < batch_size; i++) {
+          red_buf[rel_tid + i * workspace_stride] = x[i];
+        }
+        __syncthreads();
+        const int lane_in_group = (rel_tid & (kWarpSize - 1)) / kInWarpScale;
+        const int warp_base =
+            (lane_in_group & (kMergeLanes - 1)) * kItemsPerLane;
+        const int group_base = rel_tid & ~(threads - kCrossScale);
+        const int smem_base = group_base + warp_base * kCrossScale;
+#pragma unroll
+        for (int i = 0; i < batch_size; i++) {
+          T acc = red_buf[smem_base + i * workspace_stride];
+#pragma unroll 4
+          for (int k = 1; k < kItemsPerLane; ++k) {
+            acc = Reducer()(
+                acc,
+                red_buf[smem_base + k * kCrossScale + i * workspace_stride]);
+          }
+          x[i] = acc;
+        }
+        CrossWarpInLane::RunBatch(x);
+      } else {
+#pragma unroll
+        for (int i = 0; i < batch_size; i++) {
+          red_buf[rel_tid + i * workspace_stride] = x[i];
+        }
+        __syncthreads();
+        const int base = rel_tid & ~(threads - kCrossScale);
+#pragma unroll
+        for (int i = 0; i < batch_size; i++) {
+          T acc = red_buf[base + i * workspace_stride];
+#pragma unroll 4
+          for (int k = 1; k < kCrossRadix; ++k) {
+            acc = Reducer()(
+                acc, red_buf[base + k * kCrossScale + i * workspace_stride]);
+          }
+          x[i] = acc;
+        }
+      }
+    } else {
+      constexpr int kOffset = threads / 2;
+#pragma unroll
+      for (int i = 0; i < batch_size; i++) {
+        x[i] = Reducer()(x[i], tl::shfl_xor(x[i], kOffset));
+      }
+      if constexpr (kOffset == scale) {
+        return;
+      } else {
+        Next::RunBatch(x, red_buf);
+      }
+    }
+  }
+};
+
+} // namespace detail
+
 template <class Reducer, int threads, int scale, int thread_offset = 0,
           int batch_size = 1, int workspace_stride = 0>
 struct AllReduce {
-  static_assert(threads == 1024 || threads == 512 || threads == 256 ||
-                threads == 128 || threads == 64 || threads == 32 ||
-                threads == 16 || threads == 8 || threads == 4 || threads == 2);
-  static_assert(threads % scale == 0);
+  static_assert(threads > 0, "tl::AllReduce threads must be positive");
+  static_assert(scale > 0, "tl::AllReduce scale must be positive");
+  static_assert(threads % scale == 0,
+                "tl::AllReduce threads must be divisible by scale");
+  static_assert(((threads / scale) & (threads / scale - 1)) == 0,
+                "AllReduce reduce width (threads / scale) must be a power of "
+                "two");
+  static_assert((scale & (scale - 1)) == 0,
+                "AllReduce scale (thread stride between reduce participants) "
+                "must be a power of two");
 
   // Scalar interface (backward-compatible).
-  template <typename T> static __device__ T run(T x, T *red_buf = nullptr) {
-    constexpr int offset = threads / 2;
-    const int warpSize = __builtin_amdgcn_wavefrontsize();
-
-    if (offset >= warpSize) {
-      __syncthreads();
-      red_buf[threadIdx.x] = x;
-      __syncthreads();
-      x = Reducer()(x, red_buf[threadIdx.x ^ offset]);
-    } else {
-      x = Reducer()(x, tl::shfl_xor(x, offset));
+  template <typename T> static TL_DEVICE T run(T x, T *red_buf = nullptr) {
+    if (__builtin_amdgcn_wavefrontsize() == 32) {
+      return detail::AllReduceImpl<32, Reducer, threads, scale, thread_offset,
+                                   batch_size, workspace_stride>::Run(x,
+                                                                      red_buf);
     }
-    if constexpr (offset == scale) {
-      return x;
-    } else {
-      return AllReduce<Reducer, offset, scale, thread_offset, batch_size,
-                       workspace_stride>::run(x, red_buf);
-    }
+    return detail::AllReduceImpl<64, Reducer, threads, scale, thread_offset,
+                                 batch_size, workspace_stride>::Run(x, red_buf);
   }
 
   // Batch interface (named run_batch to avoid overload-resolution ambiguity).
   template <typename T>
-  static __device__ void run_batch(T *x, T *red_buf = nullptr) {
-    constexpr int offset = threads / 2;
-    const int warpSize = __builtin_amdgcn_wavefrontsize();
-
-    if (offset >= warpSize) {
-      __syncthreads();
-#pragma unroll
-      for (int i = 0; i < batch_size; i++)
-        red_buf[(threadIdx.x - thread_offset) + i * workspace_stride] = x[i];
-      __syncthreads();
-#pragma unroll
-      for (int i = 0; i < batch_size; i++)
-        x[i] =
-            Reducer()(x[i], red_buf[((threadIdx.x - thread_offset) ^ offset) +
-                                    i * workspace_stride]);
+  static TL_DEVICE void run_batch(T *x, T *red_buf = nullptr) {
+    if (__builtin_amdgcn_wavefrontsize() == 32) {
+      detail::AllReduceImpl<32, Reducer, threads, scale, thread_offset,
+                            batch_size, workspace_stride>::RunBatch(x, red_buf);
     } else {
-#pragma unroll
-      for (int i = 0; i < batch_size; i++)
-        x[i] = Reducer()(x[i], tl::shfl_xor(x[i], offset));
-    }
-    if constexpr (offset == scale) {
-      return;
-    } else {
-      AllReduce<Reducer, offset, scale, thread_offset, batch_size,
-                workspace_stride>::run_batch(x, red_buf);
+      detail::AllReduceImpl<64, Reducer, threads, scale, thread_offset,
+                            batch_size, workspace_stride>::RunBatch(x, red_buf);
     }
   }
 };
