@@ -1,3 +1,4 @@
+import pytest
 import tilelang
 from tilelang import tvm as tvm
 import tilelang.testing
@@ -76,6 +77,39 @@ def test_gemm_float16():
 @tilelang.testing.requires_metal
 def test_gemm_int32():
     assert_gemm(1024, 1024, 1024, 16, 16, 16, dtype=T.int32, atol=1)
+
+
+@tilelang.testing.requires_metal
+@pytest.mark.parametrize("num_elems", [2, 8])
+def test_copy_respects_buffer_alignment(num_elems):
+    offset = T.Var("offset", "int32")
+
+    @T.prim_func
+    def copy(
+        src: T.Buffer((num_elems,), "float16", elem_offset=offset, align=2),
+        dst: T.Buffer((num_elems,), "float16", elem_offset=offset, align=2),
+    ):
+        with T.Kernel(1, threads=1):
+            for i in T.Parallel(num_elems):
+                dst[i] = src[i]
+
+    kernel = tilelang.compile(copy, target="metal", target_host="c", execution_backend="tvm_ffi")
+
+    src_base = torch.arange(num_elems + 4, dtype=torch.float16, device="mps") + 1
+    dst_base = torch.full((num_elems + 4,), -1, dtype=torch.float16, device="mps")
+    src_view = src_base[1 : num_elems + 1]
+    dst_view = dst_base[1 : num_elems + 1]
+    assert src_view.data_ptr() % 2 == 0 and src_view.data_ptr() % 16 != 0
+    assert dst_view.data_ptr() % 2 == 0 and dst_view.data_ptr() % 16 != 0
+    src_before = src_base.clone()
+    expected_dst = dst_base.clone()
+    expected_dst[1 : num_elems + 1] = src_view
+
+    kernel(src_view, dst_view)
+    torch.mps.synchronize()
+
+    assert torch.equal(dst_base, expected_dst)
+    assert torch.equal(src_base, src_before)
 
 
 if __name__ == "__main__":

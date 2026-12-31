@@ -34,6 +34,7 @@
 #include "common/loop_vectorization_utils.h"
 #include "support/check.h"
 #include "tir/transforms/ir_utils.h"
+#include <algorithm>
 #include <iostream>
 #include <optional>
 #include <tvm/arith/iter_affine_map.h>
@@ -255,6 +256,7 @@ public:
 
   int Plan(const For &node, bool defer_cast_constraints) {
     Target target = Target::Current(false);
+    is_metal_target_ = target.defined() && TargetIsMetal(target);
     bool verbose = tl_config::VectorizePlannerVerboseEnabled();
 
     vector_load_bits_max_ = initial_vector_size_ = loop_extent_vector_size_ =
@@ -1118,6 +1120,19 @@ private:
 
     int buffer_vec_size = loop_extent_vector_size_;
 
+    // Metal vector pointer types (half2, half4, uint4) carry natural alignment,
+    // and PointerValueTypeRewrite widens parameter types to match access lanes.
+    // Cap access width so emitted pointer alignment never exceeds
+    // data_alignment.
+    if (is_metal_target_ && buffer->data_alignment > 0) {
+      int element_bits = buffer->dtype.bits() * buffer->dtype.lanes();
+      if (element_bits > 0) {
+        int alignment_lanes =
+            std::max(1, (buffer->data_alignment * 8) / element_bits);
+        buffer_vec_size = std::min(buffer_vec_size, alignment_lanes);
+      }
+    }
+
     // Transform indices using layout_map if present
     auto transformed_indices = TransformIndices(indices, buffer);
 
@@ -1233,6 +1248,7 @@ private:
   std::unordered_map<Var, uint8_t, ObjectPtrHash, ObjectPtrEqual>
       visited_binds_;
   bool skip_cast_width_constraints_ = false;
+  bool is_metal_target_ = false;
   bool has_nonlocal_memory_access_ = false;
   int vector_size_ = 128;
   std::vector<BufferVectorInfo> buffer_vector_infos_;
