@@ -3443,7 +3443,14 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToUb(const CallNode *op) {
   ICHECK(unit_flag_ctrl == 0 || unit_flag_ctrl == 2 || unit_flag_ctrl == 3)
       << "PTO L0C->UB MTE unit_flag_ctl must be 0, 2, or 3, got "
       << unit_flag_ctrl;
-  require_zero(11, "quant_pre");
+  const int64_t quant_pre = require_const(11, "quant_pre");
+  ICHECK(quant_pre == 0 || quant_pre == 1 || quant_pre == 16)
+      << "PTO L0C->UB MTE supports quant_pre 0 (no conversion), "
+         "1 (float32-to-float16), or 16 (float32-to-bfloat16), got "
+      << quant_pre;
+  ICHECK(quant_pre == 0 || dual_dst_ctl == 0)
+      << "PTO L0C->UB MTE quant_pre " << quant_pre
+      << " requires a single destination";
   require_zero(12, "relu_pre");
   require_zero(13, "split_en");
   int64_t nz2nd = require_const(14, "NZ2ND_en");
@@ -3484,10 +3491,19 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToUb(const CallNode *op) {
       << "PTO L0C->UB MTE source must use shared.l0c (L0C) storage, got "
          "scope `"
       << src_scope << "`";
-  ICHECK(IsStorageDtypeCompatible(dst_dtype, src_dtype))
-      << "PTO L0C->UB MTE currently supports no-quant copies with matching "
-         "storage dtypes, got source "
-      << src_dtype << " and destination " << dst_dtype;
+  if (quant_pre == 0) {
+    ICHECK(IsStorageDtypeCompatible(dst_dtype, src_dtype))
+        << "PTO L0C->UB MTE quant_pre 0 requires matching storage dtypes, "
+           "got source "
+        << src_dtype << " and destination " << dst_dtype;
+  } else {
+    const DataType expected_dst_dtype =
+        quant_pre == 1 ? DataType::Float(16) : DataType::BFloat(16);
+    ICHECK(IsFloat32(src_dtype) && dst_dtype == expected_dst_dtype)
+        << "PTO L0C->UB MTE quant_pre " << quant_pre
+        << " requires float32 source and " << expected_dst_dtype
+        << " destination, got " << src_dtype << " and " << dst_dtype;
+  }
   ValidateUBCopyLayout_(
       dst_index, dst_dtype, make_const(DataType::Int(32), 1),
       make_const(DataType::Int(32), 0), make_const(DataType::Int(32), 0),
@@ -3509,6 +3525,11 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToUb(const CallNode *op) {
   }
   if (unit_flag_ctrl != 0) {
     stream << ", unit_flag=" << AccStoreUnitFlagArg(unit_flag_ctrl);
+  }
+  if (quant_pre == 1) {
+    stream << ", pre_quant=(pto.f16(1.0), \"f32_f16\")";
+  } else if (quant_pre == 16) {
+    stream << ", pre_quant=(pto.bf16(1.0), \"f32_bf16\")";
   }
   stream << ", layout=\"nz2nd\")\n";
 }
@@ -4746,9 +4767,9 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToGm(const CallNode *op) {
       << "PTO L0C-to-GM expects constant unit_flag_ctrl";
   int64_t quant_pre = 0;
   ICHECK(TryGetConstInt(op->args[10], &quant_pre) &&
-         (quant_pre == 0 || quant_pre == 16))
-      << "PTO L0C-to-GM currently supports quant_pre 0 (no conversion) or "
-         "16 (float32-to-bfloat16), got "
+         (quant_pre == 0 || quant_pre == 1 || quant_pre == 16))
+      << "PTO L0C-to-GM supports quant_pre 0 (no conversion), "
+         "1 (float32-to-float16), or 16 (float32-to-bfloat16), got "
       << op->args[10];
 
   auto check_const = [&](size_t index, int64_t expected, const char *name) {
@@ -4780,7 +4801,9 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToGm(const CallNode *op) {
   if (unit_flag_ctrl != 0) {
     stream << ", unit_flag=" << AccStoreUnitFlagArg(unit_flag_ctrl);
   }
-  if (quant_pre == 16) {
+  if (quant_pre == 1) {
+    stream << ", pre_quant=(pto.f16(1.0), \"f32_f16\")";
+  } else if (quant_pre == 16) {
     stream << ", pre_quant=(pto.bf16(1.0), \"f32_bf16\")";
   }
   stream << ", layout=\"nz2nd\")\n";
