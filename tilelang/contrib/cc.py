@@ -116,7 +116,8 @@ def create_shared(output, objects, options=None, cc=None, cwd=None, ccache_env=N
         The list of additional options string.
 
     cc : Optional[str]
-        The compiler command.
+        The compiler command. On Windows, use a clang-compatible driver
+        (defaults to ``clang``).
 
     cwd : Optional[str]
         The current working directory.
@@ -124,12 +125,10 @@ def create_shared(output, objects, options=None, cc=None, cwd=None, ccache_env=N
     ccache_env : Optional[Dict[str, str]]
         The environment variable for ccache. Set `None` to disable ccache by default.
     """
-    cc = cc or get_cc()
-
     if _is_linux_like():
-        _linux_compile(output, objects, options, cc, cwd, ccache_env, compile_shared=True)
+        _linux_compile(output, objects, options, cc or get_cc(), cwd, ccache_env, compile_shared=True)
     elif _is_windows_like():
-        _windows_compile(output, objects, options, cwd, ccache_env)
+        _windows_compile(output, objects, options, cwd, ccache_env, cc=cc)
     else:
         raise ValueError("Unsupported platform")
 
@@ -197,7 +196,8 @@ def create_executable(output, objects, options=None, cc=None, cwd=None, ccache_e
         The list of additional options string.
 
     cc : Optional[str]
-        The compiler command.
+        The compiler command. On Windows, use a clang-compatible driver
+        (defaults to ``clang``).
 
     cwd : Optional[str]
         The urrent working directory.
@@ -205,12 +205,10 @@ def create_executable(output, objects, options=None, cc=None, cwd=None, ccache_e
     ccache_env : Optional[Dict[str, str]]
         The environment variable for ccache. Set `None` to disable ccache by default.
     """
-    cc = cc or get_cc()
-
     if _is_linux_like():
-        _linux_compile(output, objects, options, cc, cwd, ccache_env)
+        _linux_compile(output, objects, options, cc or get_cc(), cwd, ccache_env)
     elif _is_windows_like():
-        _windows_compile(output, objects, options, cwd, ccache_env)
+        _windows_compile(output, objects, options, cwd, ccache_env, cc=cc)
     else:
         raise ValueError("Unsupported platform")
 
@@ -314,7 +312,11 @@ def cross_compiler(compile_func, options=None, output_format=None, get_target_tr
         Library output format.
 
     get_target_triple: Optional[Callable]
-        Function that can target triple according to dumpmachine option of compiler.
+        Callback returning the target triple. On Windows, if ``compile_func``
+        is a compiler path, the default query runs that driver with
+        ``-dumpmachine`` alone.
+        If options such as ``--target`` change the target, supply a callback
+        that returns the matching triple.
 
     add_files: Optional[List[str]]
         List of paths to additional object, source, library files
@@ -347,6 +349,9 @@ def cross_compiler(compile_func, options=None, output_format=None, get_target_tr
     # handle case where compile_func is the name of the cc
     if isinstance(compile_func, str):
         kwargs = {"cc": compile_func}
+        # On Windows create_shared's default probe may point to cl.exe.
+        if _is_windows_like() and compile_func and get_target_triple is None:
+            get_target_triple = get_target_by_dump_machine(compile_func)
         compile_func = create_shared
 
     def _fcompile(outputs, objects, options=None):
@@ -404,9 +409,9 @@ def _linux_compile(output, objects, options, compile_cmd, cwd=None, ccache_env=N
         raise RuntimeError(msg)
 
 
-def _windows_compile(output, objects, options, cwd=None, ccache_env=None):
-    cmd = ["clang"]
-    cmd += ["-O2"]
+def _windows_compile(output, objects, options, cwd=None, ccache_env=None, *, cc=None):
+    # get_cc() can select cl.exe or clang-cl, which use a different flag syntax.
+    cmd = [cc or "clang", "-O2"]
 
     if output.endswith(".so") or output.endswith(".dll"):
         cmd += ["-shared"]
@@ -431,7 +436,9 @@ def _windows_compile(output, objects, options, cwd=None, ccache_env=None):
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env)
         (out, _) = proc.communicate()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if cc:
+            raise RuntimeError(f"Failed to run Windows compiler {cc!r}: {exc}") from None
         raise RuntimeError(
             "Can not find the LLVM clang for Windows clang.exe)."
             "Make sure it's installed"
