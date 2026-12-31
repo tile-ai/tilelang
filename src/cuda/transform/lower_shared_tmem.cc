@@ -530,11 +530,12 @@ private:
     auto warp_size = TargetCudaGetWarpSize(target_);
     auto thread_var_div_warp_size =
         FloorDiv(thread_var_->var, IntImm(thread_var_->var->dtype, warp_size));
-    new_body.push_back(IfThenElse(EQ(thread_var_div_warp_size, 0),
-                                  init_mtmem_calls_.size() > 1
-                                      ? SeqStmt(init_mtmem_calls_)
-                                      : init_mtmem_calls_.back(),
-                                  Stmt()));
+    new_body.push_back(
+        IfThenElse(EQ(thread_var_div_warp_size,
+                      make_zero(thread_var_div_warp_size.dtype())),
+                   init_mtmem_calls_.size() > 1 ? SeqStmt(init_mtmem_calls_)
+                                                : init_mtmem_calls_.back(),
+                   Stmt()));
     new_body.push_back(
         Evaluate(Call(DataType::Handle(), builtin::tvm_storage_sync(),
                       {StringImm("shared")})));
@@ -544,11 +545,12 @@ private:
         new_body.push_back(
             Evaluate(Call(DataType::Handle(), tl::cluster_sync(), {})));
       }
-      new_body.push_back(IfThenElse(EQ(thread_var_div_warp_size, 0),
-                                    dealloc_tmem_calls_.size() > 1
-                                        ? SeqStmt(dealloc_tmem_calls_)
-                                        : dealloc_tmem_calls_.back(),
-                                    Stmt()));
+      new_body.push_back(IfThenElse(
+          EQ(thread_var_div_warp_size,
+             make_zero(thread_var_div_warp_size.dtype())),
+          dealloc_tmem_calls_.size() > 1 ? SeqStmt(dealloc_tmem_calls_)
+                                         : dealloc_tmem_calls_.back(),
+          Stmt()));
     }
 
     auto block_ptr = block.CopyOnWrite();
