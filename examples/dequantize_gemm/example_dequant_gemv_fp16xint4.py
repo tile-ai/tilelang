@@ -4,7 +4,8 @@ from typing import Optional, Callable, Any
 import torch
 from tilelang import DataType
 from quantize import (
-    _tir_packed_int_to_int_convert,
+    _tir_packed_to_signed_convert,
+    _tir_packed_to_unsigned_convert,
 )
 
 
@@ -38,6 +39,15 @@ def dequantize_gemv(
     storage_nbit = int("".join(c for c in storage_dtype if c.isdigit()))
     num_elems_per_byte = storage_nbit // num_bits
 
+    is_signed = source_format in ("int", T.int)
+    if is_signed:
+        # FP16 LOP3 uses offset binary, e.g. signed int4 is the raw code minus 8.
+        decode = _tir_packed_to_signed_convert(storage_type, storage_nbit)
+    elif source_format in ("uint", T.uint):
+        decode = _tir_packed_to_unsigned_convert(storage_type, storage_nbit)
+    else:
+        raise ValueError(f"Invalid source_format {source_format!r}. Expected 'uint' or 'int'.")
+
     MAX_TRANSACTION_SIZE_IN_BITS = 128
     micro_size_k = MAX_TRANSACTION_SIZE_IN_BITS // DataType(in_dtype).bits
     micro_size_k_compressed = micro_size_k // num_elems_per_byte
@@ -55,6 +65,9 @@ def dequantize_gemv(
 
     import_source: Optional[str] = None
     func_name: str = ""
+    # LOP3 uses bipolar 1-bit values and a bias of 7 for int4 to int8.
+    # Unpack raw codes in those cases and apply the offset explicitly.
+    apply_bias = is_signed and (num_bits == 1 or (num_bits == 4 and in_dtype == T.int8))
     if fast_decoding is True:
         # Lazy import to decrease the startup time
         # as intrin registry may take a while to load
@@ -62,7 +75,7 @@ def dequantize_gemv(
 
         lop3_intrin_info = get_lop3_intrin_group(
             out_dtype=in_dtype,
-            source_format=source_format,
+            source_format="uint" if apply_bias else source_format,
             source_bit=num_bits,
             storage_dtype=storage_dtype,
             with_scaling=with_scaling,
@@ -117,9 +130,12 @@ def dequantize_gemv(
                         T.access_ptr(B_dequantize_local, "w"),
                         dtype=in_dtype,
                     )
+                    if apply_bias:
+                        for ki in T.unroll(micro_size_k):
+                            B_dequantize_local[ki] -= T.cast(1 << (num_bits - 1), in_dtype)
                 else:
                     for ki in T.serial(micro_size_k):
-                        B_dequantize_local[ki] = _tir_packed_int_to_int_convert(storage_type, storage_nbit)(
+                        B_dequantize_local[ki] = decode(
                             num_bits, B_quant_local[ki // num_elems_per_byte], ki % num_elems_per_byte, in_dtype
                         )
 
@@ -192,29 +208,26 @@ def main() -> None:
         with_scaling,
     )
 
-    storage_nbit = int("".join(c for c in storage_dtype if c.isdigit()))
-    num_elems_per_byte = storage_nbit // num_bits
-    A = torch.rand(M, K, dtype=getattr(torch, in_dtype)).cuda()
-    qB = torch.randint(0, 127, (N, K // num_elems_per_byte), dtype=getattr(torch, storage_dtype)).cuda()
-    C = torch.zeros(M, N, dtype=getattr(torch, accum_dtype)).cuda()
+    A = torch.rand((M, K), dtype=getattr(torch, in_dtype), device="cuda")
+    qB = torch.randint(0, 256, (N, K * num_bits // 8), dtype=torch.uint8, device="cuda")
+    C = torch.empty((M, N), dtype=getattr(torch, out_dtype), device="cuda")
+
+    # The reference uses the original byte order, before interleaving for LOP3.
+    shifts = torch.arange(0, 8, num_bits, device="cuda")
+    B = ((qB.unsqueeze(-1) >> shifts) & ((1 << num_bits) - 1)).reshape(N, K).float()
+    if source_format in ("int", T.int):
+        B -= 1 << (num_bits - 1)
+    ref_c = A.float() @ B.T
 
     if fast_decoding:
         from quantize.utils import interleave_weight
 
         qB = interleave_weight(qB, num_bits, in_dtype)
-    kernel(A, qB, C)
+    kernel(A, qB.view(getattr(torch, storage_dtype)), C)
 
-    # int4 reference
-    qB_unsigned = qB.to(torch.uint8)
-    B = torch.stack((qB_unsigned & 0x0F, qB_unsigned >> 4), dim=-1)
-    B = B.reshape(qB.shape[0], qB.shape[1] * 2).to(torch.half)
-
-    # Get Reference Result
-    ref_c = torch.matmul(A, B.T).to(getattr(torch, accum_dtype))
     print("C: ", C)
     print("Ref C: ", ref_c)
-    # doesn't apply scaling, the absolute error is large
-    torch.testing.assert_close(C, ref_c, atol=1e3, rtol=1e-1)
+    torch.testing.assert_close(C.float(), ref_c, atol=1, rtol=2e-3)
 
 
 def run_regression_perf():
