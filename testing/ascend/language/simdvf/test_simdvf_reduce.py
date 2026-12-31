@@ -19,28 +19,31 @@ import torch
 
 import tilelang
 import tilelang.testing
+from testing.ascend._ir import calls
 from tilelang.ascend import language as T
+from tvm import tirx
 
 SHAPES = [(4, 64), (4, 128)]
 ATOL = 1e-3
 
 
-def reduce_kernel(rows, cols, clear=True):
-    """``A(rows, cols) -> S(rows,)`` sum along ``dim=1``.
+def reduce_kernel(rows, cols, clear=True, dtype="float32", dim=1, out_dtype=None):
+    """Sum rows by default, or columns for ``dim=0``.
 
-    ``clear=True`` overwrites ``S`` (``Init`` is ignored); ``clear=False`` accumulates
-    onto it -- ``S[row] = Init[row] + sum(A[row, :])``.
+    ``clear=True`` ignores ``Init``. With ``clear=False``, add the sum to ``Init``.
     """
+    out_size = rows if dim == 1 else cols
+    out_dtype = out_dtype or dtype
 
     @T.prim_func
-    def kernel(A: T.Tensor((rows, cols), "float32"), Init: T.Tensor((rows,), "float32"), S: T.Tensor((rows,), "float32")):
+    def kernel(A: T.Tensor((rows, cols), dtype), Init: T.Tensor((out_size,), out_dtype), S: T.Tensor((out_size,), out_dtype)):
         with T.Kernel(1):
-            a_ub = T.alloc_shared((rows, cols), "float32")
-            s_ub = T.alloc_shared((rows,), "float32")
+            a_ub = T.alloc_shared((rows, cols), dtype)
+            s_ub = T.alloc_shared((out_size,), out_dtype)
             T.copy(A, a_ub)
             T.copy(Init, s_ub)
             with T.SimdVF():
-                T.reduce_sum(a_ub, s_ub, dim=1, clear=clear)
+                T.reduce_sum(a_ub, s_ub, dim=dim, clear=clear)
             T.copy(s_ub, S)
 
     return kernel
@@ -53,6 +56,31 @@ def test_simdvf_reduce_dim1_store(rows, cols):
     stores = [line for line in source.splitlines() if "simd_inst::vsts" in line]
     assert len(stores) == 1, stores
     assert "simd_inst::vsts_1st(" in stores[0], stores[0]
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32"])
+def test_simdvf_reduce_dim1_integer_sum(dtype):
+    artifact = tilelang.lower(reduce_kernel(4, 64, dtype=dtype), target="ascend")
+    (func,) = artifact.device_mod.functions.values()
+    (dup,) = calls(func, "tl.simd.vdup")
+    zero = dup.args[0]
+    assert isinstance(zero, tirx.IntImm) and zero.dtype == dtype and zero.value == 0
+    assert "simd_inst::vcadd(" in artifact.kernel_source
+
+
+@pytest.mark.parametrize(
+    "rows,cols,dtype,dim,out_dtype",
+    [
+        (4, 128, "int16", 1, "int16"),
+        (64, 128, "int32", 0, "int32"),
+        (4, 64, "int32", 1, "float32"),
+    ],
+)
+def test_simdvf_reduce_rejects_unsupported_integer_sum(rows, cols, dtype, dim, out_dtype):
+    kernel = reduce_kernel(rows, cols, dtype=dtype, dim=dim, out_dtype=out_dtype)
+    message = f"requires dim=1 and matching int32 or uint32 input and output, got dim={dim}, {dtype} -> {out_dtype}"
+    with pytest.raises(ValueError, match=message):
+        tilelang.lower(kernel, target="ascend")
 
 
 @tilelang.testing.requires_ascend
