@@ -100,6 +100,33 @@ def test_save_writes_manifest_covering_all_files(cache_dirs, tmp_path):
     assert manifest["files"][cache.kernel_lib_path]["sha256"] == sha256(lib_bytes).hexdigest()
 
 
+def test_save_and_load_round_trips_dynamic_smem_buf(cache_dirs, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    cache = KernelCache()
+    key = "dynamic-smem-round-trip"
+    kernel = _make_fake_kernel(tmp_path)
+    kernel.adapter.dynamic_smem_buf = {"split_kernel": 98304, "combine_kernel": None}
+    cache._save_kernel_to_disk(key, kernel)
+
+    cache_path = Path(cache._get_write_cache_path(key))
+    manifest = json.loads((cache_path / cache.manifest_path).read_text())
+    assert cache.dynamic_smem_buf_path in manifest["files"]
+
+    loaded_kernel = SimpleNamespace(adapter=SimpleNamespace(dynamic_smem_buf={}))
+    monkeypatch.setattr(kernel_cache_mod.JITKernel, "from_database", classmethod(lambda cls, **kwargs: loaded_kernel))
+    loaded = cache._load_kernel_from_disk(
+        key,
+        backend_context=create_backend_context("cuda", execution_backend="tvm_ffi"),
+        out_idx=[0],
+        pass_configs=None,
+        compile_flags=None,
+        func=None,
+    )
+    assert loaded is loaded_kernel
+    assert loaded.adapter.dynamic_smem_buf == {"split_kernel": 98304, "combine_kernel": None}
+
+
 def test_load_preserves_entry_with_truncated_kernel_lib(cache_dirs, tmp_path, monkeypatch):
     cache = KernelCache()
     key = "truncated-lib"

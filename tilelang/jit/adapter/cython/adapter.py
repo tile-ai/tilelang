@@ -103,6 +103,8 @@ class CythonKernelAdapter(BaseKernelAdapter):
     buffer_device_map: dict[tirx.Var, tuple[int, torch.device]] | None = None
     # Pass configs for the compiler
     pass_configs: dict[str, Any] | None = None
+    # Per-device-function dynamic shared memory allocation in bytes
+    dynamic_smem_buf: dict[str, int | None] | None = None
 
     def __init__(
         self,
@@ -160,6 +162,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.wrapper.assign_host_module(host_mod)
         self.wrapper.assign_device_module(device_mod)
         self.host_kernel_source = self.wrapper.wrap(self.get_kernel_source(kernel_only=True))
+        self.dynamic_smem_buf = dict(self.wrapper.dynamic_smem_buf or {})
 
         self.lib_generator.update_lib_code(self.host_kernel_source)
         self.lib_generator.compile_lib()
@@ -212,6 +215,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         device_kernel_source = adapter._set_cached_text_source("device_kernel_source", "_device_kernel_source_path", device_kernel_source)
         adapter.kernel_global_source = device_kernel_source.text  # Set alias for compatibility
         adapter.pass_configs = pass_configs
+        adapter.dynamic_smem_buf = {}
 
         if isinstance(func_or_mod, tirx.PrimFunc):
             adapter.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})

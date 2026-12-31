@@ -55,6 +55,7 @@ class KernelCache:
     kernel_lib_path = "kernel_lib.so"
     params_path = "params.json"
     resource_usage_path = "resource_usage.json"
+    dynamic_smem_buf_path = "dynamic_smem_buf.json"
     manifest_path = "manifest.json"
     cache_root_dir = "kernels"
     staging_root_dir = ".staging"
@@ -721,6 +722,16 @@ class KernelCache:
             if usage:
                 dump_to_file(usage, os.path.join(staging_path, self.resource_usage_path))
 
+            # Persist per-kernel dynamic shared-memory sizes across disk-cache hits
+            dynamic_smem_buf = getattr(kernel.adapter, "dynamic_smem_buf", None) or {}
+            if dynamic_smem_buf:
+                dsb_path = os.path.join(staging_path, self.dynamic_smem_buf_path)
+                KernelCache._safe_write_file(
+                    dsb_path,
+                    "w",
+                    lambda file: json.dump(dynamic_smem_buf, file, indent=2, sort_keys=True),
+                )
+
             # Record every staged file's size and content hash so loads can
             # detect corrupted entries before loading their artifacts.
             self._write_manifest(staging_path)
@@ -854,6 +865,16 @@ class KernelCache:
         ru_path = os.path.join(cache_path, self.resource_usage_path)
         if os.path.exists(ru_path):
             kernel._resource_usage = load_from_file(ru_path)
+        dsb_path = os.path.join(cache_path, self.dynamic_smem_buf_path)
+        if os.path.exists(dsb_path):
+            try:
+                with open(dsb_path) as f:
+                    raw_dsb = json.load(f)
+                parsed_dsb = {str(name): (int(size) if size is not None else None) for name, size in raw_dsb.items()}
+            except Exception as exc:
+                raise ValueError(f"Invalid dynamic shared-memory metadata in kernel cache entry: {cache_path}") from exc
+            if (adapter := getattr(kernel, "adapter", None)) is not None:
+                adapter.dynamic_smem_buf = parsed_dsb
         return kernel
 
     def _clear_disk_cache(self):

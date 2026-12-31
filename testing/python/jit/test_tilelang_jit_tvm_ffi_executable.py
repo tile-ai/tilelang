@@ -271,3 +271,21 @@ def test_manual_out_idx_is_exposed_to_tvm_ffi_lowering_without_mutating_source()
 
     with pytest.raises(ValueError, match="does not match"):
         prepare_tvm_ffi_callee_allocated_outputs(attributed, [0])
+
+
+def test_extract_dynamic_smem_buf_reads_device_module_attrs():
+    param = tirx.Var("x", "handle")
+    with_dyn_smem = tirx.PrimFunc([param], tirx.Evaluate(0)).with_attrs({"global_symbol": "split_kernel", "dyn_shared_memory_buf": 98304})
+    without_dyn_smem = tirx.PrimFunc([param], tirx.Evaluate(0)).with_attr("global_symbol", "combine_kernel")
+    device_mod = tvm.IRModule(
+        {
+            tvm.ir.GlobalVar("split_gv"): with_dyn_smem,
+            tvm.ir.GlobalVar("combine_kernel"): without_dyn_smem,
+        }
+    )
+
+    assert TVMFFIKernelAdapter._extract_dynamic_smem_buf(None) == {}
+    assert TVMFFIKernelAdapter._extract_dynamic_smem_buf(device_mod) == {
+        "split_kernel": 98304,
+        "combine_kernel": None,
+    }

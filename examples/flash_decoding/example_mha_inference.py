@@ -2,12 +2,17 @@ import torch
 import torch.nn.functional as F
 import tilelang
 from tilelang.autotuner import *
+from tilelang.contrib.hip_resource_info import occupancy_report
 import tilelang.language as T
 from functools import partial
 
 num_split = 4
 _KERNEL_THREADS = 128
 _TILE_CANDIDATES = ((128, 64), (64, 64))
+_MAX_ARCH_VGPRS_PER_THREAD = 256
+_CDNA_UNIFIED_VGPRS_PER_SIMD = 512
+_CDNA_SIMDS_PER_CU = 4
+_RDNA_SIMDS_PER_CU = 2
 
 
 @tilelang.jit(out_idx=[3])
@@ -157,17 +162,28 @@ def flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_
     return flashattn_mha_inference
 
 
+def _parse_int_remark(usage, key: str, default: int = 0) -> int:
+    value = usage.extra.get(key)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
 def _max_dynamic_shared_memory(kernel):
     """Return the largest dynamic shared-memory allocation in a compiled module."""
-    allocations = getattr(kernel.adapter, "dynamic_smem_buf", {}).values()
+    allocations = (getattr(kernel.adapter, "dynamic_smem_buf", None) or {}).values()
     return max((int(size) for size in allocations if size is not None), default=0)
 
 
 def _hip_device_limits(target):
-    """Return (smem_cap, reg_cap) in bytes/VGPRs for HIP device 0."""
-    device = tilelang.tvm.runtime.rocm(0)
+    """Return (smem_cap, reg_cap, wave_size, simds_per_cu) for the active HIP device."""
+    device_index = torch.cuda.current_device() if (torch.cuda.is_available() and getattr(torch.version, "hip", None)) else 0
+    device = tilelang.tvm.runtime.rocm(device_index)
     if not device.exist:
-        raise RuntimeError("Cannot find HIP device 0.")
+        raise RuntimeError(f"Cannot find HIP device {device_index}.")
     mcpu = str(target.attrs.get("mcpu", ""))
     reported = device.max_shared_memory_per_block
     gfx950_lds_size = 160 * 1024
@@ -175,19 +191,81 @@ def _hip_device_limits(target):
         smem_cap = gfx950_lds_size
     else:
         smem_cap = reported if reported > 0 else 64 * 1024
-    return smem_cap, 32768
+
+    is_rdna = mcpu.startswith(("gfx10", "gfx11", "gfx12"))
+    reported_wave_size = int(getattr(device, "warp_size", 0) or 0)
+    wave_size = reported_wave_size if reported_wave_size > 0 else (32 if is_rdna else 64)
+    simds_per_cu = _RDNA_SIMDS_PER_CU if is_rdna else _CDNA_SIMDS_PER_CU
+
+    reg_cap = simds_per_cu * _CDNA_UNIFIED_VGPRS_PER_SIMD * wave_size
+    if torch.cuda.is_available() and getattr(torch.version, "hip", None):
+        props = torch.cuda.get_device_properties(device_index)
+        reported_regs = int(getattr(props, "regs_per_block", 0) or getattr(props, "regs_per_multiprocessor", 0) or 0)
+        if reported_regs > 0:
+            reg_cap = reported_regs
+
+    return smem_cap, reg_cap, wave_size, simds_per_cu
+
+
+def _at_arch_vgpr_ceiling(kernel) -> bool:
+    return any(usage.n_regs >= _MAX_ARCH_VGPRS_PER_THREAD for usage in kernel.resource_usage.values())
 
 
 def _fits_current_hip_device(kernel):
     """Check generated HIP resources before attempting a potentially invalid launch."""
-    smem_cap, reg_cap = _hip_device_limits(kernel.target)
+    limits = _hip_device_limits(kernel.target)
+    if len(limits) == 2:
+        smem_cap, reg_cap = limits
+        wave_size, simds_per_cu = 64, _CDNA_SIMDS_PER_CU
+    else:
+        smem_cap, reg_cap, wave_size, simds_per_cu = limits
+
+    dynamic_smem_map = getattr(kernel.adapter, "dynamic_smem_buf", None) or {}
     dynamic_smem = _max_dynamic_shared_memory(kernel)
     if dynamic_smem > smem_cap:
         return False, f"dynamic shared memory {dynamic_smem} exceeds device limit {smem_cap}"
 
+    waves_per_block = (_KERNEL_THREADS + wave_size - 1) // wave_size
     for name, usage in kernel.resource_usage.items():
-        if usage.n_regs and usage.n_regs * _KERNEL_THREADS >= reg_cap:
-            return False, f"{name} uses {usage.n_regs} VGPRs per thread at the device register-file limit"
+        static_smem = _parse_int_remark(usage, "LDS Size [bytes/block]")
+        kernel_dyn_smem = int(dynamic_smem_map.get(name) or 0)
+        total_smem = static_smem + kernel_dyn_smem
+        if total_smem > smem_cap:
+            return False, f"{name} uses {total_smem} bytes of LDS exceeding device limit {smem_cap}"
+
+        if usage.n_spills > 0 or usage.scratch_bytes > 0:
+            return False, f"{name} spills registers to scratch ({usage.n_spills} spills, {usage.scratch_bytes} bytes/lane)"
+
+        if usage.n_regs > _MAX_ARCH_VGPRS_PER_THREAD:
+            return False, f"{name} uses {usage.n_regs} VGPRs per thread exceeding {_MAX_ARCH_VGPRS_PER_THREAD}"
+
+        agprs = _parse_int_remark(usage, "AGPRs")
+        if agprs > 0:
+            aligned_vgprs = ((usage.n_regs + 7) // 8) * 8
+            aligned_agprs = ((agprs + 7) // 8) * 8
+            regs_per_lane = aligned_vgprs + aligned_agprs
+            if regs_per_lane > _CDNA_UNIFIED_VGPRS_PER_SIMD:
+                return (
+                    False,
+                    f"{name} uses {regs_per_lane} unified Arch+Acc VGPRs per lane exceeding {_CDNA_UNIFIED_VGPRS_PER_SIMD}",
+                )
+        else:
+            regs_per_lane = usage.n_regs
+
+        if regs_per_lane * waves_per_block * wave_size > reg_cap:
+            return False, f"{name} uses {regs_per_lane} registers per lane exceeding compute-unit budget {reg_cap}"
+
+        if "Occupancy [waves/SIMD]" in usage.extra:
+            report = occupancy_report(
+                usage,
+                _KERNEL_THREADS,
+                lds_bytes=total_smem,
+                wave_size=wave_size,
+                simds_per_cu=simds_per_cu,
+                lds_bytes_per_cu=smem_cap,
+            )
+            if report.blocks_per_cu < 1:
+                return False, f"{name} cannot fit a {_KERNEL_THREADS}-thread block on one compute unit"
 
     return True, ""
 
@@ -196,10 +274,14 @@ def compile_flashattn_for_current_device(batch, heads, seqlen_q, seqlen_kv, dim,
     """Compile the largest feasible MHA tile for the current device.
 
     CUDA keeps the original 128x64 configuration. HIP candidates are checked
-    against the generated module's actual LDS and VGPR usage before launch so
-    devices with larger resource budgets can retain the larger tile.
+    against the generated module's actual LDS, spill, occupancy, and register
+    usage before launch. Candidates below the 256-ArchVGPR per-thread ceiling
+    are preferred when available (e.g. 64x64 on gfx942), while targets whose
+    software-pipelined candidates all use 256 ArchVGPRs without spilling
+    (e.g. 128x64 on gfx950) retain the largest launchable tile.
     """
     rejected = []
+    fallback = None
     for block_M, block_N in _TILE_CANDIDATES:
         kernel = flashattn(batch, heads, seqlen_q, seqlen_kv, dim, is_causal, block_M, block_N)
         config = {"block_M": block_M, "block_N": block_N}
@@ -207,9 +289,17 @@ def compile_flashattn_for_current_device(batch, heads, seqlen_q, seqlen_kv, dim,
             return kernel, config
 
         fits, reason = _fits_current_hip_device(kernel)
-        if fits:
+        if not fits:
+            rejected.append(f"{block_M}x{block_N}: {reason}")
+            continue
+
+        if not _at_arch_vgpr_ceiling(kernel):
             return kernel, config
-        rejected.append(f"{block_M}x{block_N}: {reason}")
+        if fallback is None:
+            fallback = (kernel, config)
+
+    if fallback is not None:
+        return fallback
 
     details = "; ".join(rejected)
     raise RuntimeError(f"No feasible flash-decoding tile for the current HIP device ({details}).")
