@@ -1,6 +1,7 @@
 """CUDA-specific transformation frontends."""
 
 from .. import _ffi_api
+from .vector_copies import ExposeVectorLoads
 
 
 def AutoWarpSpecialization():
@@ -180,6 +181,7 @@ __all__ = [
     "AnnotateDeviceBoundTmaCopies",
     "AutoWarpSpecialization",
     "AnnotateWarpGroupRegAlloc",
+    "ExposeVectorLoads",
     "FuseMBarrierArriveExpectTx",
     "InjectFenceProxy",
     "InjectTcgen05Fence",
