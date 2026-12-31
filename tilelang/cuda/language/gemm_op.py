@@ -117,9 +117,18 @@ def gemm_blockscaled(
       ``(1,2,1)``.
     - SM120, ``C`` in a fragment: synchronous
       ``mma.sync.m16n8k64.kind::mxf4nvf4.block_scale`` with E2M1 operands,
-      UE4M3 scale factors and FP32 accumulation. A/B and packed scale words
-      reside in shared memory. ``sf_layout`` describes the scale words;
-      this path ignores ``mbar``.
+      UE4M3 scale factors and FP32 accumulation. B resides in shared memory.
+      A and the packed scale words may reside in shared memory or, with
+      rowmajor scales, in full fragments. This path ignores ``mbar``.
+
+    On SM120 with rowmajor scales, SFA and SFB must be packed relative to
+    the current K tile: each uint32 word holds four scales, with the low
+    byte of the first word scaling the tile's first 16 K elements. When
+    ``k_start`` is a multiple of 64, a full-K shared scale buffer can be
+    sliced directly (e.g. ``k_start=ko * 128`` with
+    ``[:, 2 * ko : 2 * ko + 2]`` for ``block_K=128``); for unaligned
+    starts, a packed-word slice alone is not sufficient. For fragment
+    scales, stage the tile's packed words in a full 2D fragment.
 
     Unsupported combinations fail compilation instead of dropping scales.
     Use ``T.tcgen05_gemm_blockscaled`` for explicit asynchronous TCGEN05
@@ -127,7 +136,8 @@ def gemm_blockscaled(
     pin the warp-level path.
 
     Args:
-        A: Left operand tile in shared memory.
+        A: Left operand tile in shared memory (or a full fragment on SM120
+            with ``sf_layout="rowmajor"``).
         B: Right operand tile in shared memory.
         C: Accumulator in tensor memory on SM100 or a fragment on SM120.
         SFA: Scale factors for A.
@@ -141,7 +151,7 @@ def gemm_blockscaled(
         sf_b_granularity_k: K elements covered by one B scale factor.
         mbar: Completion barrier, required by TCGEN05; waited on implicitly.
         use_2cta: Request the 2CTA TCGEN05 variant.
-        sf_layout: SM120 scale layout, ``"rowmajor"`` or
+        sf_layout: SM120 scale layout, ``"rowmajor"`` (default) or
             ``"blockscaled_chunk_kmajor"``.
         annotations: Additional annotations.
     """
@@ -413,12 +423,9 @@ def mma_gemm_blockscaled(
 ) -> tirx.PrimExpr:
     """Explicit SM120 warp-level block-scaled MMA GEMM.
 
-    This is the explicit counterpart of `T.gemm_blockscaled(...)` for the
-    SM120 warp-level path and follows the same scale-factor model: users pass
-    the scale tensors, logical ``k_start``, and K granularity, while the
-    lowering derives the low-level scale addressing. Unlike TCGEN05, this
-    path is synchronous warp-level ``mma.sync`` and does not use tensor memory
-    or mbarriers, so ``C`` must be a fragment.
+    This synchronous warp-level ``mma.sync`` path requires a fragment
+    accumulator. See :func:`gemm_blockscaled` for operand scopes and how to
+    pass each K tile's scale words and ``k_start``.
 
     The current supported instruction is SM120 NVF4:
     ``m16n8k64.kind::mxf4nvf4.block_scale.scale_vec::4X`` with E2M1 operands,
