@@ -155,6 +155,26 @@ def test_half_math_intrinsics(dtype):
         )
 
 
+@tilelang.testing.requires_cuda
+def test_vectorized_float16_tanh_and_pow():
+    @T.prim_func
+    def main(A: T.Tensor((128,), T.float16), B: T.Tensor((128,), T.float16), C: T.Tensor((2, 128), T.float16)):
+        with T.Kernel(1, threads=64):
+            tx = T.get_thread_binding()
+            for j in T.vectorized(2):
+                i = tx * 2 + j
+                C[0, i] = T.tanh(B[i])
+                C[1, i] = T.pow(A[i], B[i])
+
+    kernel = tilelang.compile(main, out_idx=[2], target="cuda")
+    source = kernel.get_kernel_source()
+    assert source.count("htanh(") == source.count("hpow(") == 2
+    a = torch.linspace(0.5, 1.5, 128, device="cuda", dtype=torch.float16)
+    b = torch.linspace(-2, 2, 128, device="cuda", dtype=torch.float16)
+    expected = torch.stack([torch.tanh(b.float()), torch.pow(a.float(), b.float())]).half()
+    torch.testing.assert_close(kernel(a, b), expected, rtol=2e-3, atol=1e-3)
+
+
 # Same bridging as HALF_MATH_OPS, but asin, acos, atanh and acosh have
 # restricted domains, so this group takes inputs of its own. (op, lowered h*
 # intrinsic, torch reference, input index), in the row order
