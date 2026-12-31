@@ -77,13 +77,26 @@ bool CheckWgmma(const GemmNode &op) {
   return false;
 }
 
+bool Use2CtaRequested(const GemmNode &op) {
+  if (auto val = op.annotations_.Get("use_2cta")) {
+    const auto *imm = val.value().as<IntImmNode>();
+    ICHECK(imm) << "use_2cta annotation must be an IntImmNode";
+    return imm->value != 0;
+  }
+  return false;
+}
+
 bool AllowTcgen5Mma(const GemmNode &op, Target target) {
   bool scope_ok = (IsSharedBuffer(op.a_) || IsTmemBuffer(op.a_)) &&
                   IsSharedBuffer(op.b_) && IsTmemBuffer(op.c_);
   if (!TargetIsSm100(target) || !scope_ok)
     return false;
   DataType ab_dtype = IsTmemBuffer(op.a_) ? op.b_->dtype : op.a_->dtype;
-  return GetTCGEN5MMAMeta(op.m_, op.n_, op.k_, ab_dtype, op.c_->dtype).first;
+  bool use_2cta = Use2CtaRequested(op);
+  auto [found, meta] =
+      GetTCGEN5MMAMeta(op.m_, op.n_, op.k_, ab_dtype, op.c_->dtype,
+                       /*disable_2cta=*/!use_2cta);
+  return found && (!use_2cta || meta.enable_2cta);
 }
 
 bool AllowWgmma(const GemmNode &op, int block_size, Target target) {
@@ -114,15 +127,6 @@ bool AllowVoltaMma(const GemmNode &op) {
     return false;
   }
   return op.m_ % 16 == 0 && op.n_ % 16 == 0 && op.k_ % 4 == 0;
-}
-
-bool Use2CtaRequested(const GemmNode &op) {
-  if (auto val = op.annotations_.Get("use_2cta")) {
-    const auto *imm = val.value().as<IntImmNode>();
-    ICHECK(imm) << "use_2cta annotation must be an IntImmNode";
-    return imm->value != 0;
-  }
-  return false;
 }
 
 // Native SM75 mma.sync atoms (see tl_templates/cuda/instruction/mma.h).

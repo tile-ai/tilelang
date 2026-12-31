@@ -116,6 +116,12 @@ class GemmTCGEN5(GemmBase):
 
         k = int(self.chunk)
         mma_emitter.get_tcgen5_mma_meta(int(self.M), int(self.N), k, disable_2cta=not self.use_2cta, disable_ws=not self.tcgen05_allow_ws)
+        if self.use_2cta and not mma_emitter.tcgen05_meta.enable_2cta:
+            raise ValueError(
+                f"use_2cta=True requires a valid 2CTA TCGEN5MMA atom for shape "
+                f"(M={int(self.M)}, N={int(self.N)}, K={k}) and dtypes "
+                f"(A={self.a_dtype}, C={self.accum_dtype}); falling back to 1CTA is invalid."
+            )
 
         if self.is_gemm_ss():
             a_continuity = _shared_layout_continuity(self.A, a_is_k_major, self.K, self.M)
@@ -158,6 +164,12 @@ class GemmTCGEN5(GemmBase):
         k = int(self.chunk)
         mma_emitter.get_tcgen5_mma_meta(int(self.M), int(self.N), k, disable_2cta=not use_2cta)
         enable_2cta = mma_emitter.tcgen05_meta.enable_2cta
+        if use_2cta and not enable_2cta:
+            raise ValueError(
+                f"use_2cta=True requires a valid 2CTA TCGEN5MMA atom for shape "
+                f"(M={int(self.M)}, N={int(self.N)}, K={k}) and dtypes "
+                f"(A={self.a_dtype}, C={self.accum_dtype}); falling back to 1CTA is invalid."
+            )
 
         if self.A.scope() not in {"shared", "shared.dyn", "shared.tmem"}:
             raise ValueError(f"Unsupported A scope for TCGEN5MMA: {self.A.scope()}")
