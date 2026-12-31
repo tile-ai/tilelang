@@ -1,6 +1,5 @@
 #pragma once
 
-#include "atomic.h"
 #include <hip/amd_detail/amd_warp_functions.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -401,3 +400,5 @@ TL_DEVICE bfloat16_t RoundTiesAwayFromZero(bfloat16_t x) {
 }
 
 } // namespace tl
+
+#include "atomic.h"
