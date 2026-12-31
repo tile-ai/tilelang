@@ -48,6 +48,7 @@ private:
   static bool IsGlobalLikeBuffer(const Buffer &buffer);
 
   void HandleTileOp(const TileOperator &tile_op);
+  void VisitLoadAddress(const BufferLoadNode *op);
   void VisitStmt_(const BufferStoreNode *op) final;
   void VisitExpr_(const BufferLoadNode *op) final;
   void VisitExpr_(const CallNode *op) final;
@@ -166,6 +167,10 @@ void BufferRegionCollector::VisitExpr_(const BufferLoadNode *op) {
     // global_a[i], global_b[i]) is a global read
     is_global_read_ = true;
   }
+  VisitLoadAddress(op);
+}
+
+void BufferRegionCollector::VisitLoadAddress(const BufferLoadNode *op) {
   // Address expressions can themselves load a buffer, e.g. A[index[0]].
   // Record those dependencies without classifying the address as copied data.
   bool is_global_read = is_global_read_;
@@ -199,27 +204,30 @@ void BufferRegionCollector::VisitExpr_(const CallNode *op) {
       // because we only care about the buffer itself instead of indices
       reads_.push_back(buffer_region);
     }
-  } else if (op->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(op->args.size(), 3U);
+  } else if (op->op.same_as(tl::region()) || op->op.same_as(tl::access_ptr())) {
+    const bool is_ptr = op->op.same_as(tl::access_ptr());
+    if (is_ptr) {
+      ICHECK_EQ(op->args.size(), 3U);
+    } else {
+      ICHECK_GE(op->args.size(), 2U);
+    }
     const auto *load = op->args[0].as<BufferLoadNode>();
-    ICHECK(load) << "tl.access_ptr base must be a BufferLoad";
-    const BufferRegion buffer_region = BufferRegion::FullRegion(load->buffer);
-    const int access_mask = GetConservativeAccessMask(op->args[2]);
-    // because we only care about the buffer itself instead of indices
-    if (access_mask & kAccessRead) {
-      reads_.push_back(buffer_region);
+    ICHECK(load) << (is_ptr ? "tl.access_ptr base must be a BufferLoad"
+                            : "tl.region base must be a BufferLoad");
+    const AccessRegion access =
+        is_ptr ? AccessRegion{BufferRegion::FullRegion(load->buffer),
+                              GetConservativeAccessMask(op->args[2])}
+               : NormalizeToAccessRegion(GetRef<Call>(op));
+    if (access.access_mask & kAccessRead) {
+      reads_.push_back(access.region);
     }
-    if (access_mask & kAccessWrite) {
-      writes_.push_back(buffer_region);
+    if (access.access_mask & kAccessWrite) {
+      writes_.push_back(access.region);
     }
-    for (const PrimExpr &index : load->indices) {
-      this->VisitExpr(index);
+    VisitLoadAddress(load);
+    for (size_t i = 1; i < op->args.size(); ++i) {
+      this->VisitExpr(op->args[i]);
     }
-    if (load->predicate.defined()) {
-      this->VisitExpr(load->predicate.value());
-    }
-    this->VisitExpr(op->args[1]);
-    this->VisitExpr(op->args[2]);
   } else if (op->op.same_as(builtin::tvm_access_ptr())) {
     const VarNode *buffer_var = op->args[1].as<VarNode>();
     ICHECK(buffer_var);
@@ -682,26 +690,34 @@ public:
     return scalar_def_to_stmt;
   }
 
+  bool HasBufferConflict(const Array<BufferRegion> &writer_regions,
+                         const Array<BufferRegion> &consumer_regions) const {
+    for (const BufferRegion &write : writer_regions) {
+      for (const BufferRegion &target : consumer_regions) {
+        if (PipelineRegionsMayConflict(write, target, thread_domains_)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool HasBufferDependency(const PipelineStageInfo &writer,
+                           const PipelineStageInfo &reader) const {
+    return HasBufferConflict(writer.writes, reader.reads);
+  }
+
   std::vector<int> FindBufferProducerIndices(
       int consumer_idx,
-      const std::vector<PipelineStageInfo> &pipeline_stage_infos) const {
+      const std::vector<PipelineStageInfo> &pipeline_stage_infos,
+      bool include_waw = false) const {
     std::vector<int> producer_indices;
     const auto &consumer = pipeline_stage_infos[consumer_idx];
     for (int producer_idx = 0; producer_idx < consumer_idx; ++producer_idx) {
       const auto &producer = pipeline_stage_infos[producer_idx];
-      bool conflicts = false;
-      for (const BufferRegion &write : producer.writes) {
-        for (const BufferRegion &read : consumer.reads) {
-          if (PipelineRegionsMayConflict(write, read, thread_domains_)) {
-            conflicts = true;
-            break;
-          }
-        }
-        if (conflicts) {
-          break;
-        }
-      }
-      if (conflicts) {
+      if (HasBufferDependency(producer, consumer) ||
+          (include_waw &&
+           HasBufferConflict(producer.writes, consumer.writes))) {
         producer_indices.push_back(producer_idx);
       }
     }
@@ -733,9 +749,25 @@ public:
         pipeline_stage_infos->size());
     std::deque<std::pair<int, int>> worklist;
 
+    // A later write may supply an operand of the next iteration's copy.
+    auto has_loop_carried_read = [&](int reader_idx) {
+      return std::any_of(pipeline_stage_infos->begin() + reader_idx + 1,
+                         pipeline_stage_infos->end(),
+                         [&](const PipelineStageInfo &writer) {
+                           return HasBufferDependency(
+                               writer, (*pipeline_stage_infos)[reader_idx]);
+                         });
+    };
+
     for (int i = 0; i < static_cast<int>(pipeline_stage_infos->size()); ++i) {
       const auto &pinfo = (*pipeline_stage_infos)[i];
-      if (pinfo.IsCopyStage() && pinfo.IsLastUseStmtIndexValid()) {
+      if (!pinfo.IsCopyStage()) {
+        continue;
+      }
+      if (has_loop_carried_read(i)) {
+        return false;
+      }
+      if (pinfo.IsLastUseStmtIndexValid()) {
         anchor_candidates[i].insert(pinfo.last_use_stmt_index);
         worklist.emplace_back(i, pinfo.last_use_stmt_index);
       }
@@ -746,6 +778,10 @@ public:
       if (producer.IsTmaCopy()) {
         // A stage-0 consumer needs an explicit wait that this schedule cannot
         // insert. Let the ordinary sequential lowering provide that wait.
+        return false;
+      }
+      if (anchor_candidates[producer_idx].empty() &&
+          has_loop_carried_read(producer_idx)) {
         return false;
       }
       if (!producer.IsCopyStage()) {
@@ -767,8 +803,8 @@ public:
           return false;
         }
       }
-      for (int producer_idx :
-           FindBufferProducerIndices(consumer_idx, *pipeline_stage_infos)) {
+      for (int producer_idx : FindBufferProducerIndices(
+               consumer_idx, *pipeline_stage_infos, /*include_waw=*/true)) {
         if (!relax_producer(producer_idx, root_anchor)) {
           return false;
         }
@@ -1188,9 +1224,9 @@ private:
     // replacing it with their direct consumer.
     AnalyzeCopyLastUse(&pipeline_stage_infos);
 
-    // Follow scalar use-def and buffer RAW edges in one backward worklist.
-    // This reaches mixed chains such as buffer store -> Bind -> copy and keeps
-    // every transitive producer in the same first-stage scheduling group.
+    // Follow scalar use-def and buffer RAW/WAW edges in one backward worklist.
+    // This reaches mixed chains such as buffer store -> Bind -> copy and
+    // earlier destination writes, keeping every transitive producer in stage 0.
     if (!PropagateProducersForCopy(&pipeline_stage_infos)) {
       For sequential = GetRef<For>(loop);
       sequential.CopyOnWrite()->annotations.erase("num_stages");
