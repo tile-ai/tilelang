@@ -69,6 +69,31 @@ void FlattenSeqStmt(const Stmt &s, Array<Stmt> *out) {
   }
 }
 
+// Buffer versioning and producer classification both need to see the copies.
+class ExpandUnitCopyLoops : public StmtMutator {
+  Stmt VisitStmt_(const ForNode *op) final {
+    bool outer = in_pipeline_;
+    in_pipeline_ = outer || op->annotations.count("num_stages");
+    Stmt stmt = StmtMutator::VisitStmt_(op);
+    in_pipeline_ = outer;
+    const auto *loop = stmt.as<ForNode>();
+    if (!in_pipeline_ || loop->kind != ForKind::kUnrolled ||
+        !is_one(loop->extent)) {
+      return stmt;
+    }
+    Array<Stmt> body;
+    FlattenSeqStmt(loop->body, &body);
+    for (const auto &s : body) {
+      if (!ParseOperator(s).as<CopyNode>()) {
+        return stmt;
+      }
+    }
+    return Substitute(loop->body, {{loop->loop_var, loop->min}});
+  }
+
+  bool in_pipeline_{false};
+};
+
 /// Annotation key marking that this function was transformed by the tiled WS
 /// pass, so downstream passes can skip redundant transformations.
 static constexpr const char *kTiledWSApplied = "tl_tiled_ws_applied";
@@ -2643,6 +2668,7 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
     // Keep the original so we can fall back if the WS rewriter doesn't fire
     // (e.g. non-tile-op consumers in the loop body).
     PrimFunc original_f = f;
+    f.CopyOnWrite()->body = ExpandUnitCopyLoops()(f->body);
     f = ApplyMultiVersionBufferRewriter(std::move(f));
     PrimFunc result = ProducerConsumerWSRewriter::Substitute(std::move(f));
     if (!result->HasNonzeroAttr(kTiledWSApplied)) {

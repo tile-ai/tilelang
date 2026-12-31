@@ -10,7 +10,7 @@ from tilelang.layout import make_swizzled_layout
 from tilelang.backend.target import determine_target
 
 
-def matmul_pipelined(M, N, K, block_M, block_K, block_N, num_stages, dtype="float16", threads=128):
+def matmul_pipelined(M, N, K, block_M, block_K, block_N, num_stages, dtype="float16", threads=128, unroll_copies=False):
     """A simple pipelined GEMM using T.copy + T.gemm tile ops."""
 
     @T.prim_func
@@ -30,8 +30,13 @@ def matmul_pipelined(M, N, K, block_M, block_K, block_N, num_stages, dtype="floa
             T.clear(C_local)
 
             for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
-                T.copy(A[by * block_M, ko * block_K], A_shared)
-                T.copy(B[ko * block_K, bx * block_N], B_shared)
+                if unroll_copies:
+                    for _ in T.unroll(1):
+                        T.copy(A[by * block_M, ko * block_K], A_shared)
+                        T.copy(B[ko * block_K, bx * block_N], B_shared)
+                else:
+                    T.copy(A[by * block_M, ko * block_K], A_shared)
+                    T.copy(B[ko * block_K, bx * block_N], B_shared)
                 T.gemm(A_shared, B_shared, C_local)
 
             T.copy(C_local, C[by * block_M, bx * block_N])
@@ -443,6 +448,20 @@ def test_tiled_ws_places_producer_in_first_warp_group():
 
     assert branch < producer_tma < consumer_branch < consumer_gemm
     assert "if 128 <= tx:" not in script
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_unrolled_copies():
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+
+    def lower(unroll_copies):
+        func = matmul_pipelined(1024, 1024, 1024, 128, 32, 128, num_stages=3, unroll_copies=unroll_copies)
+        return tilelang.lower(func, target=target, enable_device_compile=False).kernel_source
+
+    src = lower(True)
+    assert "warpgroup_reg_alloc" in src
+    assert src.count("tma_load") == 2
+    assert src == lower(False)
 
 
 @tilelang.testing.requires_cuda
