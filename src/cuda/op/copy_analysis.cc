@@ -389,9 +389,29 @@ bool CanProveCopyInBounds(const CopyNode &op, arith::Analyzer *analyzer) {
          CanProveRegionInBounds(op.dst, op.dst_range, analyzer);
 }
 
+// On SM100 a load that signals a cluster barrier is a 2-CTA load: the
+// descriptor path lowers it to tl::tma_load_2sm, so both CTAs complete CTA 0's
+// barrier, and CTA 0 expects the bytes of both CTAs. The 1D bulk load has no
+// cta_group::2 form and completes only the issuing CTA's own barrier, so it
+// must not be selected for such a load.
+bool SignalsSm100ClusterBarrier(const CopyNode &op, Target target) {
+  if (!TargetIsSm100(target)) {
+    return false;
+  }
+  if (auto barrier = op.annotations.Get("barrier")) {
+    if (auto bl = barrier->as<BufferLoadNode>()) {
+      return bl->buffer.scope() == "shared.cluster_barrier";
+    }
+  }
+  return false;
+}
+
 bool CheckBulkLoad1D(const CopyNode &op, Target target,
                      const LayoutMap &layout_map, arith::Analyzer *analyzer,
                      bool emit_diagnostics) {
+  if (SignalsSm100ClusterBarrier(op, target)) {
+    return false;
+  }
   if (!CheckBulkLoad(op, target, analyzer, false, emit_diagnostics)) {
     return false;
   }
