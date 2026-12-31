@@ -92,8 +92,9 @@ __device__ __forceinline__ void store_mma_f32(float *dst, int stride,
     unsigned i = lane + j * 32;
     unsigned row = i / (2 * Groups);
     unsigned swizzled = i ^ (2 * ((row % 8) % Groups));
-    reinterpret_cast<float4 *>(dst + static_cast<long long>(row) * row_stride)
-        [i % (2 * Groups)] = static_cast<float4 *>(scratch)[swizzled];
+    reinterpret_cast<float4 *>(dst + static_cast<long long>(row) *
+                                         row_stride)[i % (2 * Groups)] =
+        static_cast<float4 *>(scratch)[swizzled];
   }
   if constexpr (!SingleUse)
     __syncwarp();
