@@ -107,12 +107,16 @@ struct Constr {
     kBindRange,
   } kind;
   bool is_assume = false;
+  // Assertions constrain successful execution without partitioning
+  // participants.
+  bool is_assertion = false;
   tirx::Var var;
   PrimExpr value;
   Range range;
 
-  Constr(PrimExpr constr, bool is_assume = false)
-      : kind(kConstr), value(constr), is_assume(is_assume) {};
+  Constr(PrimExpr constr, bool is_assume = false, bool is_assertion = false)
+      : kind(kConstr), value(constr), is_assume(is_assume),
+        is_assertion(is_assertion) {};
   Constr(tirx::Var var, PrimExpr val)
       : kind(kBindValue), var(var), value(val) {};
   Constr(tirx::Var var, Range range)
@@ -129,6 +133,7 @@ struct Constr {
     case kConstr:
       os << "kConstr";
       os << ", is_assume=" << (is_assume ? "true" : "false");
+      os << ", is_assertion=" << (is_assertion ? "true" : "false");
       os << ", value=" << value;
       break;
     case kBindValue:
@@ -170,7 +175,7 @@ struct Constr {
   Constr Substitute(ffi::Map<tirx::Var, PrimExpr> subs) const {
     switch (kind) {
     case kConstr:
-      return Constr(tirx::Substitute(value, subs), is_assume);
+      return Constr(tirx::Substitute(value, subs), is_assume, is_assertion);
     case kBindValue:
     case kBindRange: {
       auto it = subs.find(var);
@@ -178,7 +183,8 @@ struct Constr {
           it == subs.end() ? var.get() : (*it).second.as<tirx::VarNode>();
       // A bind remapped onto a non-variable is only expressible as a predicate.
       if (new_var == nullptr)
-        return Constr(tirx::Substitute(ToGenericConstr(), subs), is_assume);
+        return Constr(tirx::Substitute(ToGenericConstr(), subs), is_assume,
+                      is_assertion);
       if (kind == kBindValue)
         return Constr(ffi::GetRef<tirx::Var>(new_var),
                       tirx::Substitute(value, subs));
@@ -397,8 +403,8 @@ struct ConstrSet {
     ConstrSet out;
     out.constrs_.reserve(constrs_.size());
     for (const Constr &c : constrs_)
-      out.constrs_.push_back(
-          Constr(c.FreshenReads().ToGenericConstr(), c.is_assume));
+      out.constrs_.push_back(Constr(c.FreshenReads().ToGenericConstr(),
+                                    c.is_assume, c.is_assertion));
     return out;
   }
 
@@ -514,7 +520,7 @@ public:
         // untracked here.
         if (tirx::SideEffect(assert_stmt->condition) <=
             tirx::CallEffectKind::kPure) {
-          constr_stack_.emplace_back(assert_stmt->condition);
+          constr_stack_.emplace_back(assert_stmt->condition, false, true);
         }
       }
     }
