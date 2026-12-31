@@ -915,6 +915,8 @@ private:
             pipeline->scope->pipeline_depth.find(pipeline->allocation->data);
         vit != pipeline->scope->pipeline_depth.end())
       annotated = vit->second;
+    bool has_producer = false;
+    bool has_consumer = false;
     const BufferUses &uses = buffer_uses_.at(pipeline->allocation->data);
     for (const SchedOp *op : uses.writers) {
       if (!op->parent->IsNestedIn(pipeline->scope)) {
@@ -922,15 +924,42 @@ private:
         guarded_writer = guarded_writer || op->guarded;
         continue;
       }
+      bool in_inner = inner_scope && op->parent->IsNestedIn(inner_scope);
+      if (in_inner ? inner_scope->PlacedIn(pipeline->producer)
+                   : RoleOf(*op) == pipeline->producer) {
+        has_producer = true;
+      }
       loop_carried = loop_carried || RoleOf(*op) == pipeline->consumer;
       // A write inside a deeper binding's scope cycles that binding's
       // slot; skipping it cannot skew this ring's versions.
-      if (!(inner_scope && op->parent->IsNestedIn(inner_scope)))
+      if (!in_inner)
         guarded_writer = guarded_writer || op->guarded;
     }
     for (const SchedOp *op : uses.readers) {
-      if (op->parent->IsNestedIn(pipeline->scope))
-        loop_carried = loop_carried || RoleOf(*op) == pipeline->producer;
+      if (!op->parent->IsNestedIn(pipeline->scope))
+        continue;
+      bool in_inner = inner_scope && op->parent->IsNestedIn(inner_scope);
+      if (in_inner ? inner_scope->PlacedIn(pipeline->consumer)
+                   : RoleOf(*op) == pipeline->consumer) {
+        has_consumer = true;
+      }
+      loop_carried = loop_carried || RoleOf(*op) == pipeline->producer;
+    }
+    if (!has_producer) {
+      LOG(WARNING) << "AutoWarpSpecialization skipped: storage '"
+                   << pipeline->name << "' in scope '"
+                   << ScopeName(pipeline->scope)
+                   << "' has no write by producer role "
+                   << RoleName(pipeline->producer);
+      return false;
+    }
+    if (!has_consumer) {
+      LOG(WARNING) << "AutoWarpSpecialization skipped: storage '"
+                   << pipeline->name << "' in scope '"
+                   << ScopeName(pipeline->scope)
+                   << "' has no read by consumer role "
+                   << RoleName(pipeline->consumer);
+      return false;
     }
     if (annotated)
       pipeline->depth = static_cast<int>(*annotated);
