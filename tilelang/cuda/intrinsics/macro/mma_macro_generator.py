@@ -176,7 +176,7 @@ class TensorCoreIntrinEmitter:
     def _initialize_mma_prefix(self, k_dim: int = 16):
         if k_dim == 4:
             # fp64
-            self.mma_prefix = "m8n8k4"
+            self.mma_prefix = "m16n8k4" if self.M_DIM == 16 else "m8n8k4"
         elif k_dim == 8:
             # typically used for tfloat32
             self.mma_prefix = "m16n8k8"
@@ -202,8 +202,7 @@ class TensorCoreIntrinEmitter:
     def _initialize_micro_size(self, m_dim: int = 16, k_dim: int = 16):
         warp_row_tiles = self.warp_row_tiles
         warp_col_tiles = self.warp_col_tiles
-        if k_dim == 4:
-            assert m_dim == 8, f"For fp64 MMA, m_dim must be 8, got {m_dim}"
+        if k_dim == 4 and m_dim == 8:
             self.n_dim = 8
             self.micro_size_y = 8
             self.warp_rows = warp_row_tiles // m_dim
@@ -242,8 +241,7 @@ class TensorCoreIntrinEmitter:
             return self.thread_var
 
     def _use_fp64_store_index_map(self) -> bool:
-        # m8n8 MMA atoms produce two C registers and share the FP64 lane map.
-        return DataType(self.accum_dtype).bits == 64 or self.local_size_out == 2
+        return self.local_size_out == 2
 
     def get_store_index_map(self, inverse: bool = False) -> IndexMap:
         warp_size, local_size_c = self.WARP_SIZE, self.local_size_out
@@ -292,9 +290,9 @@ class TensorCoreIntrinEmitter:
             warp_row_tiles = self.warp_row_tiles
             warp_rows = self.warp_rows
             chunk = self.chunk
-            micro_size_x = self.micro_size_x  # 8
-            micro_size_k = self.micro_size_k  # 4
-            local_size_a = self.local_size_a  # 1
+            micro_size_x = self.micro_size_x  # 8 (SM80) or 16 (SM90+)
+            micro_size_k = self.micro_size_k  # 4 (SM80) or 4/8/16 (SM90+)
+            local_size_a = self.local_size_a  # 1 (SM80) or 2/4/8 (SM90+)
             a_transposed = self.a_transposed
 
             thread_binding = self.get_thread_binding()
@@ -317,12 +315,13 @@ class TensorCoreIntrinEmitter:
                 for i in T.serial(warp_rows):
                     wi = warp_m * warp_row_tiles + i * micro_size_x
                     wk = rk * chunk + ki * micro_size_k
-                    mi = tx // micro_size_k
-                    mk = tx % micro_size_k
-                    if a_transposed:
-                        A_local_buf[i * local_size_a] = A_buf[tuple(A_other) + (A_base0 + wk + mk, A_base1 + wi + mi)]
-                    else:
-                        A_local_buf[i * local_size_a] = A_buf[tuple(A_other) + (A_base0 + wi + mi, A_base1 + wk + mk)]
+                    for local_id in T.serial(local_size_a):
+                        mi = 8 * (local_id % 2) + (tx // 4)
+                        mk = 4 * (local_id // 2) + (tx % 4)
+                        if a_transposed:
+                            A_local_buf[i * local_size_a + local_id] = A_buf[tuple(A_other) + (A_base0 + wk + mk, A_base1 + wi + mi)]
+                        else:
+                            A_local_buf[i * local_size_a + local_id] = A_buf[tuple(A_other) + (A_base0 + wi + mi, A_base1 + wk + mk)]
 
             return _warp_ld_a_fp64(A_local_buf, A_region, ki, thread_binding, rk)
 
@@ -407,9 +406,10 @@ class TensorCoreIntrinEmitter:
             warp_col_tiles = self.warp_col_tiles
             warp_cols = self.warp_cols
             chunk = self.chunk
-            micro_size_y = self.micro_size_y  # 8
-            micro_size_k = self.micro_size_k  # 4
-            local_size_b = self.local_size_b  # 1
+            micro_size_y = self.micro_size_y  # 8 or 16
+            micro_size_k = self.micro_size_k  # 4 (SM80) or 4/8/16 (SM90+)
+            local_size_b = self.local_size_b
+            k_elems = micro_size_k // 4
             b_transposed = self.b_transposed
             thread_binding = self.get_thread_binding()
 
@@ -432,12 +432,13 @@ class TensorCoreIntrinEmitter:
                 for j in T.serial(warp_cols):
                     wi = warp_n * warp_col_tiles + j * micro_size_y
                     wk = rk * chunk + ki * micro_size_k
-                    mi = tx // micro_size_k
-                    mk = tx % micro_size_k
-                    if b_transposed:
-                        B_local_buf[j * local_size_b] = B_buf[tuple(B_other) + (B_base0 + wi + mi, B_base1 + wk + mk)]
-                    else:
-                        B_local_buf[j * local_size_b] = B_buf[tuple(B_other) + (B_base0 + wk + mk, B_base1 + wi + mi)]
+                    for local_id in T.serial(local_size_b):
+                        mi = 8 * (local_id // k_elems) + (tx // 4)
+                        mk = 4 * (local_id % k_elems) + (tx % 4)
+                        if b_transposed:
+                            B_local_buf[j * local_size_b + local_id] = B_buf[tuple(B_other) + (B_base0 + wi + mi, B_base1 + wk + mk)]
+                        else:
+                            B_local_buf[j * local_size_b + local_id] = B_buf[tuple(B_other) + (B_base0 + wk + mk, B_base1 + wi + mi)]
 
             return _warp_ld_b_fp64(B_local_buf, B_region, ki, thread_binding, rk)
 
@@ -729,7 +730,18 @@ class TensorCoreIntrinEmitter:
         # then rs also can represent a transposed basic layout
         transform_func_sr_a: Callable = None
         transform_func_sr_b: Callable = None
-        if dtype_bits == 32:
+        if dtype_bits == 64:
+            k_elems = self.micro_size_k // 4
+
+            def _fp64_sr_a(i, j):
+                return 4 * (i % 8) + (j % 4), 2 * (j // 4) + (i // 8)
+
+            def _fp64_sr_b(i, j):
+                return 4 * (i % 8) + (j % 4), k_elems * (i // 8) + (j // 4)
+
+            transform_func_sr_a = _fp64_sr_a
+            transform_func_sr_b = _fp64_sr_b
+        elif dtype_bits == 32:
             transform_func_sr_a = shared_16x8_to_mma_32x4_layout_sr_a
             transform_func_sr_b = shared_16x8_to_mma_32x4_layout_sr_b
         elif dtype_bits == 16:
