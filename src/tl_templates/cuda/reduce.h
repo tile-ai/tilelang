@@ -465,6 +465,28 @@ TL_DEVICE T warp_reduce(T value, ReduceOp op) {
   }
 #endif
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if __CUDA_ARCH__ < 1000
+  // Map negative floats in reverse bit order and positives in natural
+  // order. This lets one signed integer REDUX replace five shuffle steps.
+  if constexpr (std::is_same_v<T, float> && (std::is_same_v<ReduceOp, MaxOp> ||
+                                             std::is_same_v<ReduceOp, MinOp>)) {
+    // Adding negative zero honors --ftz and preserves the sign of zero.
+    int bits = __float_as_int(__fadd_rn(value, -0.0f));
+    int key = bits ^ ((bits >> 31) & 0x7fffffff);
+    constexpr bool is_max = std::is_same_v<ReduceOp, MaxOp>;
+    // Put NaNs beyond every number, including infinities. Both extreme
+    // keys decode to a NaN, so a warp of NaNs also produces a NaN.
+    constexpr int missing = is_max ? (-2147483647 - 1) : 2147483647;
+    if ((bits & 0x7fffffff) > 0x7f800000)
+      key = missing;
+    if constexpr (is_max) {
+      key = __reduce_max_sync(mask, key);
+    } else {
+      key = __reduce_min_sync(mask, key);
+    }
+    return __int_as_float(key ^ ((key >> 31) & 0x7fffffff));
+  }
+#endif
   if constexpr (std::is_integral_v<T> && sizeof(T) <= 4) {
     using ReduceType =
         std::conditional_t<std::is_same_v<T, uint32_t>, uint32_t, int32_t>;
