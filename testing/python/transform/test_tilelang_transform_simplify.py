@@ -50,6 +50,35 @@ def test_stmt_simplify():
     assert isinstance(body.body, tvm.tirx.BufferStore)
 
 
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_simplify_bitwise_tile_indices(dtype):
+    bx, i, x = (tirx.Var(name, dtype) for name in ("bx", "i", "x"))
+    base = bx * 512
+    offset = base + i
+
+    def module(index):
+        loop = tirx.For(i, 0, 512, tirx.ForKind.PARALLEL, tirx.Evaluate(index))
+        return tvm.IRModule.from_expr(tirx.PrimFunc([x], tirx.For(bx, 0, 4, tirx.ForKind.SERIAL, loop)))
+
+    simplify_and_compare(module(base | i), module(offset))
+    simplify_and_compare(module(i | base), module(offset))
+    simplify_and_compare(module(offset & 511), module(i))
+    simplify_and_compare(module(511 & offset), module(i))
+    simplify_and_compare(module((bx * 1024 + i) & 511), module(i))
+    simplify_and_compare(module((x * 4096 + 2048) | (i * 4 + bx)), module(x * 4096 + i * 4 + bx + 2048))
+    simplify_and_compare(module((i * 3) & 511), module((i * 3) % 512))
+    for index in [(bx * 256) | i, (bx * 513) | i, offset & 510, offset & tirx.max_value(dtype), x & 511, base | x]:
+        mod = module(index)
+        simplify_and_compare(mod, mod)
+
+
+def test_simplify_boolean_bitwise_ops():
+    a, b = tirx.Var("a", "bool"), tirx.Var("b", "bool")
+    for expr in [a & b, a | b]:
+        mod = tvm.IRModule.from_expr(tirx.PrimFunc([a, b], tirx.Evaluate(expr)))
+        simplify_and_compare(mod, mod)
+
+
 def test_thread_extent_simplify():
     A, C = buffer_pair()
     n = te.size_var("n")

@@ -11,9 +11,11 @@
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/buffer.h>
 #include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <cstdint>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -501,6 +503,45 @@ private:
 
   private:
     using StmtExprMutator::VisitExpr_;
+
+    bool CanAddWithoutCarry(const PrimExpr &base, const PrimExpr &offset) {
+      auto bound = analyzer_->const_int_bound(offset);
+      if (bound->min_value < 0) {
+        return false;
+      }
+      auto set = analyzer_->modular_set(base);
+      // The lowest set bit of coeff | base gives their common power-of-two
+      // alignment.
+      uint64_t bits = set->coeff | set->base;
+      return static_cast<uint64_t>(bound->max_value) < (bits & -bits);
+    }
+
+    PrimExpr VisitExpr_(const CallNode *op) final {
+      PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+      if (!IsIndexType(op->dtype) || op->args.size() != 2) {
+        return expr;
+      }
+      const auto *call = expr.as<CallNode>();
+      const auto &a = call->args[0];
+      const auto &b = call->args[1];
+      if (call->op.same_as(builtin::bitwise_or()) &&
+          (CanAddWithoutCarry(a, b) || CanAddWithoutCarry(b, a))) {
+        return a + b;
+      }
+      if (call->op.same_as(builtin::bitwise_and())) {
+        bool mask_first = is_const_int(a);
+        const auto *mask = as_const_int(mask_first ? a : b);
+        const auto &value = mask_first ? b : a;
+        // The divisor mask + 1 must fit in the index type.
+        if (mask && *mask > 0 &&
+            *mask < Downcast<IntImm>(max_value(op->dtype))->value &&
+            (*mask & (*mask + 1)) == 0 &&
+            analyzer_->CanProveGreaterEqual(value, 0)) {
+          return floormod(value, make_const(op->dtype, *mask + 1));
+        }
+      }
+      return expr;
+    }
 
     PrimExpr VisitExpr_(const FloorDivNode *op) final {
       PrimExpr expr = StmtExprMutator::VisitExpr_(op);

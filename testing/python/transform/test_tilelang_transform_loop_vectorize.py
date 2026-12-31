@@ -454,6 +454,21 @@ def test_large_int32_affine_index_under_int64_cast_does_not_abort():
     _run_layout_inference(main)
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    "size, index", [(2048, lambda bx, i: (bx * 512) | i), (512, lambda bx, i: (bx * 512 + i) & 511)], ids=["or", "and"]
+)
+def test_bitwise_parallel_index_vectorizes(size, index):
+    @T.prim_func
+    def main(A: T.Tensor((size,), T.float32), B: T.Tensor((2048,), T.float32)):
+        with T.Kernel(4, threads=128) as bx:
+            for i in T.Parallel(512):
+                B[bx * 512 + i] = A[index(bx, i)] * 2.0 + 1.0
+
+    source = tl.lower(main, target=_TARGET, enable_device_compile=False).kernel_source
+    assert source.count("float4") == 9
+
+
 def test_large_offset_unit_stride_remains_vectorizable():
     """Analysis-only int64 promotion must preserve unit-stride Ramp detection."""
     extent = 4
