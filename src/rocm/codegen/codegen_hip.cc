@@ -1155,6 +1155,15 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
   if (from_ty.is_scalar())
     return CodeGenC::VisitExpr_(op, os);
 
+  std::string sret = name_supply_->FreshName("_");
+  this->PrintIndent();
+  this->PrintType(target_ty, stream);
+  stream << ' ' << sret << ";\n";
+  // A cast must not cache a buffer load across later stores to that buffer.
+  // Materialize it once for this conversion without adding an SSA cache entry.
+  std::string src = name_supply_->FreshName("cast_src");
+  PrintSSAAssign(src, PrintExpr(op->value), from_ty);
+
   // ---------------------------------------------------------------------------
   // Vectorized FP4 <-> float/half/bfloat16 conversions (gfx950 only).
   // These use the pair-wise helpers from hip_fp4.h.  We process two lanes at a
@@ -1170,11 +1179,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
 
   // FP4 -> float16 : use __tl_cvt_fp4x2_to_half2 per 2-element pair
   if (from_ty.is_float4_e2m1fn() && target_ty.is_float16() && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     // Iterate over pairs: src is stored as fp4_e2_{lanes}_t; we access the
     // packed byte for each pair via reinterpret as uint8_t array.
     // Materialize the uint1 result into a local variable to avoid taking the
@@ -1195,11 +1199,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
   // FP4 -> float32 : use __tl_cvt_fp4x2_to_float2 per 2-element pair
   if (from_ty.is_float4_e2m1fn() && target_ty.is_float() &&
       target_ty.bits() == 32 && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream val;
       val << "__tl_cvt_fp4x2_to_float2(((uint8_t*)&(" << src << "))[" << i / 2
@@ -1217,11 +1216,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
   // FP4 -> double : use __tl_cvt_fp4x2_to_double2 per 2-element pair
   if (from_ty.is_float4_e2m1fn() && target_ty.is_float() &&
       target_ty.bits() == 64 && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream val;
       val << "__tl_cvt_fp4x2_to_double2(((uint8_t*)&(" << src << "))[" << i / 2
@@ -1238,11 +1232,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
 
   // FP4 -> bfloat16 : use __tl_cvt_fp4x2_to_bfloat162 per 2-element pair
   if (from_ty.is_float4_e2m1fn() && target_ty.is_bfloat16() && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream val;
       val << "__tl_cvt_fp4x2_to_bfloat162(((uint8_t*)&(" << src << "))["
@@ -1261,11 +1250,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
 
   // float16 -> FP4
   if (from_ty.is_float16() && target_ty.is_float4_e2m1fn() && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream h0, h1;
       PrintVecElemLoad(src, from_ty, i, h0);
@@ -1285,11 +1269,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
   // float32 -> FP4
   if (from_ty.is_float() && from_ty.bits() == 32 &&
       target_ty.is_float4_e2m1fn() && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream f0, f1;
       PrintVecElemLoad(src, from_ty, i, f0);
@@ -1306,11 +1285,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
   // double -> FP4
   if (from_ty.is_float() && from_ty.bits() == 64 &&
       target_ty.is_float4_e2m1fn() && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream d0, d1;
       PrintVecElemLoad(src, from_ty, i, d0);
@@ -1326,11 +1300,6 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
 
   // bfloat16 -> FP4
   if (from_ty.is_bfloat16() && target_ty.is_float4_e2m1fn() && fp4_pair_cast) {
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(target_ty, stream);
-    stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream b0, b1;
       PrintVecElemLoad(src, from_ty, i, b0);
@@ -1349,21 +1318,14 @@ void CodeGenTileLangHIP::VisitExpr_(const CastNode *op, std::ostream &os) {
 
   // We could emit make_float4 like calls, but the emitted code looks
   // too compact to read. Emit this as vectorized unary ops.
-  std::string sret = name_supply_->FreshName("_");
-  this->PrintIndent();
-  this->PrintType(target_ty, stream);
-  stream << ' ' << sret << ";\n";
-  {
-    std::string src = SSAGetID(PrintExpr(op->value), from_ty);
-    for (int i = 0, lanes = from_ty.lanes(); i < lanes; ++i) {
-      std::ostringstream val;
-      val << "(";
-      PrintType(target_ty.element_of(), val);
-      val << ")(";
-      PrintVecElemLoad(src, from_ty, i, val);
-      val << ")";
-      PrintVecElemStore(sret, target_ty, i, val.str());
-    }
+  for (int i = 0, lanes = from_ty.lanes(); i < lanes; ++i) {
+    std::ostringstream val;
+    val << "(";
+    PrintType(target_ty.element_of(), val);
+    val << ")(";
+    PrintVecElemLoad(src, from_ty, i, val);
+    val << ")";
+    PrintVecElemStore(sret, target_ty, i, val.str());
   }
   os << sret;
 }

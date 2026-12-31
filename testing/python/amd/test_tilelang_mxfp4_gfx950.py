@@ -350,5 +350,115 @@ def test_get_mxfp_intrin_group_returns_ptx_for_cuda():
     assert "prmt.b32" in src, "Expected PTX asm in CUDA source"
 
 
+# ---------------------------------------------------------------------------
+# Test 7: Vectorized FP4 <-> {fp16, fp32, fp64, bf16} casts reload mutated
+#         fragments instead of reusing stale SSA-cached loads (issue #4206)
+# ---------------------------------------------------------------------------
+
+
+@tilelang.testing.requires_gfx950
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="PyTorch packed FP4 dtype is unavailable")
+@pytest.mark.parametrize(
+    "dst_dtype, helper",
+    [
+        ("float16", "__tl_cvt_fp4x2_to_half2"),
+        ("float32", "__tl_cvt_fp4x2_to_float2"),
+        ("float64", "__tl_cvt_fp4x2_to_double2"),
+        ("bfloat16", "__tl_cvt_fp4x2_to_bfloat162"),
+    ],
+)
+def test_fp4_widen_cast_reloads_after_fragment_store(dst_dtype, helper):
+    """Widening a mutated FP4 fragment must observe the overwritten FP4 values."""
+    # Two elements per thread keeps even float64 (double2, 128-bit) flat in the
+    # kernel scope rather than wrapped in a sub-loop that would pop SSA state.
+    M, N = 32, 16
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), T.float4_e2m1fn),
+        B: T.Tensor((M, N), T.float4_e2m1fn),
+        C: T.Tensor((M, N), dst_dtype),
+    ):
+        with T.Kernel(1, threads=256):
+            frag = T.alloc_fragment((M, N), T.float4_e2m1fn)
+            acc = T.alloc_fragment((M, N), dst_dtype)
+            T.copy(A, frag)
+            for i, j in T.Parallel(M, N):
+                acc[i, j] = T.cast(frag[i, j], dst_dtype)
+            T.copy(B, frag)
+            for i, j in T.Parallel(M, N):
+                acc[i, j] = acc[i, j] + T.cast(frag[i, j], dst_dtype)
+            T.copy(acc, C)
+
+    kernel = tilelang.compile(main, target=_hip_target())
+    assert helper in kernel.get_kernel_source()
+
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+    torch.manual_seed(0)
+    codes_a = torch.randint(0, 16, (M, N), dtype=torch.uint8)
+    codes_b = torch.randint(0, 16, (M, N), dtype=torch.uint8)
+    packed_a = (codes_a[:, 0::2] | (codes_a[:, 1::2] << 4)).cuda()
+    packed_b = (codes_b[:, 0::2] | (codes_b[:, 1::2] << 4)).cuda()
+
+    torch_dtype = getattr(torch, dst_dtype)
+    expected = lut[codes_a.long()].to(torch_dtype) + lut[codes_b.long()].to(torch_dtype)
+    out = torch.empty((M, N), dtype=torch_dtype, device="cuda")
+    kernel(packed_a.view(torch.float4_e2m1fn_x2), packed_b.view(torch.float4_e2m1fn_x2), out)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_gfx950
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="PyTorch packed FP4 dtype is unavailable")
+@pytest.mark.parametrize(
+    "src_dtype, helper",
+    [
+        ("float16", "__tl_cvt_half2_to_fp4x2"),
+        ("float32", "__tl_cvt_float2_to_fp4x2"),
+        ("float64", "__tl_cvt_double2_to_fp4x2"),
+        ("bfloat16", "__tl_cvt_bfloat162_to_fp4x2"),
+    ],
+)
+def test_fp4_narrow_cast_reloads_after_fragment_store(src_dtype, helper):
+    """Narrowing a fragment to FP4 before and after updating it must reflect the update."""
+    M, N = 32, 16
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), src_dtype),
+        Out0: T.Tensor((M, N), T.float4_e2m1fn),
+        Out1: T.Tensor((M, N), T.float4_e2m1fn),
+    ):
+        with T.Kernel(1, threads=256):
+            frag = T.alloc_fragment((M, N), src_dtype)
+            fp4_frag = T.alloc_fragment((M, N), T.float4_e2m1fn)
+            T.copy(A, frag)
+            for i, j in T.Parallel(M, N):
+                fp4_frag[i, j] = T.cast(frag[i, j], T.float4_e2m1fn)
+            T.copy(fp4_frag, Out0)
+            for i, j in T.Parallel(M, N):
+                frag[i, j] = frag[i, j] + T.cast(1.0, src_dtype)
+            for i, j in T.Parallel(M, N):
+                fp4_frag[i, j] = T.cast(frag[i, j], T.float4_e2m1fn)
+            T.copy(fp4_frag, Out1)
+
+    kernel = tilelang.compile(main, target=_hip_target())
+    assert helper in kernel.get_kernel_source()
+
+    # Choose inputs from {0.0, 0.5, 1.0, 2.0, 3.0} so both x and x + 1.0 are exact E2M1 values.
+    exact_choices = torch.tensor([0.0, 0.5, 1.0, 2.0, 3.0], dtype=torch.float32)
+    torch.manual_seed(1)
+    vals0 = exact_choices[torch.randint(0, len(exact_choices), (M, N))]
+    vals1 = vals0 + 1.0
+    exp0 = torch.tensor(list(_fp4_encode(vals0.flatten().tolist())), dtype=torch.uint8).reshape(M, N // 2)
+    exp1 = torch.tensor(list(_fp4_encode(vals1.flatten().tolist())), dtype=torch.uint8).reshape(M, N // 2)
+
+    torch_dtype = getattr(torch, src_dtype)
+    out0 = torch.zeros((M, N // 2), dtype=torch.uint8, device="cuda")
+    out1 = torch.zeros((M, N // 2), dtype=torch.uint8, device="cuda")
+    kernel(vals0.to(torch_dtype).cuda(), out0.view(torch.float4_e2m1fn_x2), out1.view(torch.float4_e2m1fn_x2))
+    torch.testing.assert_close(out0.cpu(), exp0, rtol=0, atol=0)
+    torch.testing.assert_close(out1.cpu(), exp1, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
