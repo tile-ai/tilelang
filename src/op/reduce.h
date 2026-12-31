@@ -148,6 +148,15 @@ struct ReduceImpl {
 
 void RegisterReduceImpl(ReduceImpl impl);
 
+using ReduceFragmentCheck = bool (*)(const ReduceOpNode &op,
+                                     const Fragment &src_layout,
+                                     const Fragment &red_layout,
+                                     const Range &thread_bounds, Target target);
+
+/// Enable dst-to-src inference for the ReduceImpl with this exact predicate.
+bool RegisterReduceFragmentCheck(ReduceTargetPredicate match_target,
+                                 ReduceFragmentCheck check);
+
 /// Wrapper class for reduction operations
 class ReduceOp : public TileOperator {
 public:

@@ -388,6 +388,127 @@ def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
     )
 
 
+@pytest.mark.parametrize(
+    "arch, threads, excluded, group_stride, expected",
+    [
+        pytest.param("sm_75", 128, (0, 0), 0, None, id="partial_fragment"),
+        pytest.param("sm_75", 128, (64, 128), 0, None, id="partial_block"),
+        pytest.param("sm_75", 128, (64, 96), 64, None, id="skipped_warp"),
+        pytest.param("sm_75", 192, (0, 0), 128, None, id="missing_middle_group"),
+        pytest.param("sm_75", 128, (0, 0), 64, "tl::AllReduce<tl::SumOp, 64, 1, 0>::run", id="full_block"),
+        pytest.param("sm_80", 128, (64, 96), 64, None, id="named_barrier_skipped_warp"),
+        pytest.param("sm_80", 128, (0, 0), 0, "tl::NamedBarrier<64>", id="named_barrier"),
+    ],
+)
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_barrier(arch, threads, excluded, group_stride, expected):
+    if expected is None:
+        with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+            _lower_reverse_reduce(arch, threads, excluded, group_stride)
+    else:
+        assert expected in _lower_reverse_reduce(arch, threads, excluded, group_stride)
+
+
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_warp_participation():
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (16, 32), replicate=32)
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (0, 0), replicate=16)
+    # Two adjacent 16-thread groups cover a full warp.
+    assert "tl::AllReduce<tl::SumOp, 16," in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=16, replicate=16)
+    assert "tl::AllReduce<tl::SumOp, 32," in _lower_reverse_reduce("sm_80", 128, (0, 0), replicate=32)
+    assert "tl::AllReduce<" not in _lower_reverse_reduce("sm_80", 128, (16, 32), replicate=1)
+
+
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_serial_loop_participation():
+    # Only the first 64 threads reach the second barrier.
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2 - tx // 64)
+    # The Reduce call cannot see a possible early exit later in the loop.
+    with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+        _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64, loop_extent=lambda tx: 2)
+    assert "tl::NamedBarrier<128>" in _lower_reverse_reduce("sm_80", 128, (0, 0), group_stride=64)
+
+
+@pytest.mark.parametrize("case", ["partial_batch", "partial_warp_batch", "full_batch", "shared_src", "while", "break", "multi_dim"])
+@tilelang.testing.requires_cuda
+def test_reverse_reduce_collective_participation(case):
+    nx = {"partial_batch": 96, "partial_warp_batch": 48}.get(case, 128)
+    ny = 2 if case == "multi_dim" else 1
+    replicate = 32 if case == "partial_warp_batch" else 64
+    groups = nx // replicate
+    batch = 2 if case.endswith("_batch") else 1
+
+    @T.prim_func
+    def main(x: T.Tensor((ny, 4, 64), "float32"), out: T.Tensor((ny, 4), "float32"), other: T.Tensor((4,), "float32")):
+        with T.Kernel(1, threads=(nx, ny)):
+            tx, ty = T.get_thread_binding(), T.get_thread_binding(1)
+            src = T.alloc_fragment((4, 64), "float32")
+            dst = T.alloc_fragment((4,), "float32")
+            T.annotate_layout(
+                {dst: T.Fragment(dst.shape, forward_fn=lambda i, rep: (i % groups * replicate + rep, i // groups), replicate=replicate)}
+            )
+            for i, j in T.Parallel(4, 64):
+                src[i, j] = x[ty, i, j]
+            if case == "while":
+                k = T.alloc_local((1,), "int32")
+                k[0] = 0
+                while k[0] < 2 - tx // 64:
+                    T.reduce_sum(src, dst, dim=1)
+                    k[0] += 1
+            elif case == "break":
+                for _ in T.serial(2):
+                    T.reduce_sum(src, dst, dim=1)
+                    if tx >= 64:
+                        break
+            else:
+                T.reduce_sum(src, dst, dim=1, batch=batch)
+            T.copy(dst, out[ty, :])
+            if case == "shared_src":
+                # The first reduction has already inferred the shared input.
+                dst2 = T.alloc_fragment((4,), "float32")
+                if tx < 64 or tx >= 96:
+                    T.reduce_max(src, dst2, dim=1)
+                    T.copy(dst2, other)
+
+    target = {"kind": "cuda", "arch": "sm_75" if case in ("partial_batch", "full_batch") else "sm_80"}
+    with tvm.transform.PassContext(), tvm.target.Target(target):
+        if case == "full_batch":
+            assert "::run_batch" in tilelang.lower(main, target=target).kernel_source
+        else:
+            with pytest.raises(tvm.error.InternalError, match="no available layout found"):
+                tilelang.lower(main, target=target)
+
+
+def _lower_reverse_reduce(arch, threads, excluded, group_stride=0, replicate=64, loop_extent=lambda tx: 1):
+    # Annotate only dst to force reverse inference. A zero stride uses one group.
+    groups = 2 if group_stride else 1
+    begin, end = excluded
+
+    @T.prim_func
+    def main(x: T.Tensor((4, 64), "float32"), out: T.Tensor((4,), "float32")):
+        with T.Kernel(1, threads=threads):
+            src = T.alloc_fragment((4, 64), "float32")
+            dst = T.alloc_fragment((4,), "float32")
+            layout = T.Fragment(dst.shape, forward_fn=lambda i, rep=0: (i % groups * group_stride + rep, i // groups), replicate=replicate)
+            T.annotate_layout({dst: layout})
+            tx = T.get_thread_binding()
+            if tx < begin or tx >= end:
+                # Keep the barrier and shuffle probes outside a device loop.
+                extent = loop_extent(tx)
+                for k in (0,) if isinstance(extent, int) and extent == 1 else T.serial(extent):
+                    for i, j in T.Parallel(4, 64):
+                        src[i, j] = x[i, j] + k
+                    T.reduce_sum(src, dst, dim=1)
+                    T.copy(dst, out)
+
+    target = {"kind": "cuda", "arch": arch}
+    with tvm.transform.PassContext(), tvm.target.Target(target):
+        return tilelang.lower(main, target=target).kernel_source
+
+
 @tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_reduce_partial_thread_barrier_ignores_large_unused_layout_dimension():
     """Barrier resolution enumerates CTA threads, not layout coordinates."""

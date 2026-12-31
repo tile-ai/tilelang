@@ -176,6 +176,8 @@ struct LayoutInferArgs {
   // the vectorizer's width; scalar reducer-root attempts pass one. This is
   // a search option, not operator state or a constraint on inferred layouts.
   int candidate_vector_size_limit = 0;
+
+  bool is_fallback = false;
 };
 
 class TileOperator;

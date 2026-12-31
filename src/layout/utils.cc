@@ -47,6 +47,98 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
       ->BindThreadRange(src_layout->ThreadRange());
 }
 
+Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
+                                             const Array<PrimExpr> &src_shape,
+                                             int reduce_dim, DataType src_dtype,
+                                             int64_t max_vector_bits) {
+  ICHECK_GE(reduce_dim, 0) << "ReduceOp: reduction axis must be non-negative";
+  ICHECK_LT(reduce_dim, src_shape.size())
+      << "ReduceOp: reduction axis exceeds the source shape rank";
+
+  auto dst_rep_expr = dst_layout->ReplicateExtent();
+  auto src_dim_expr = src_shape[reduce_dim];
+
+  auto r_ptr = as_const_int(dst_rep_expr);
+  auto e_ptr = as_const_int(src_dim_expr);
+
+  if (!r_ptr || !e_ptr) {
+    return std::nullopt;
+  }
+
+  auto e = *e_ptr;
+  auto r = *r_ptr;
+
+  if (e <= 0 || r <= 0 || e % r != 0) {
+    return std::nullopt;
+  }
+
+  auto chunk = e / r;
+
+  Array<Var> src_vars = MakeLayoutVars(src_shape.size());
+  Array<PrimExpr> dst_args;
+
+  bool is_keepdim = src_shape.size() == dst_layout->InputDim();
+  if (is_keepdim) {
+    if (!is_one(dst_layout->InputShape()[reduce_dim])) {
+      return std::nullopt;
+    }
+  } else if (dst_layout->InputDim() + 1 != src_shape.size()) {
+    return std::nullopt;
+  }
+
+  arith::Analyzer analyzer;
+  for (int i = 0; i < static_cast<int>(src_shape.size()); ++i) {
+    if (i != reduce_dim) {
+      if (!analyzer.CanProveEqual(src_shape[i],
+                                  dst_layout->InputShape()[dst_args.size()])) {
+        return std::nullopt;
+      }
+      dst_args.push_back(src_vars[i]);
+    } else if (is_keepdim) {
+      dst_args.push_back(make_zero(src_vars[i].dtype()));
+    }
+  }
+
+  Var reduce_var = src_vars[reduce_dim];
+  DataType index_dtype = reduce_var.dtype();
+
+  bool is_innermost = true;
+  for (size_t i = static_cast<size_t>(reduce_dim) + 1; i < src_shape.size();
+       ++i) {
+    is_innermost &= is_one(src_shape[i]);
+  }
+
+  int64_t vec = 1;
+  int64_t elem_bits =
+      (src_dtype.is_bool() ? 8 : static_cast<int64_t>(src_dtype.bits())) *
+      src_dtype.lanes();
+  if (is_innermost && elem_bits > 0) {
+    while (vec * 2 * elem_bits <= max_vector_bits && chunk % (vec * 2) == 0) {
+      vec *= 2;
+    }
+  }
+
+  PrimExpr rep = FloorMod(FloorDiv(reduce_var, make_const(index_dtype, vec)),
+                          make_const(index_dtype, r));
+  PrimExpr thread = dst_layout->ForwardThread(dst_args, rep);
+
+  try {
+    Fragment src_layout(src_shape, src_vars, /*forward_index=*/{}, thread,
+                        /*replicate_size=*/Integer(1),
+                        /*replicate_var=*/std::nullopt);
+
+    if (dst_layout->ThreadRange().defined()) {
+      src_layout = src_layout->BindThreadRange(dst_layout->ThreadRange());
+    }
+    if (!src_layout->DetectInjective()->errors.empty()) {
+      return std::nullopt;
+    }
+    return src_layout;
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+
 std::optional<int64_t> EvaluateConstantInteger(const PrimExpr &expr) {
   if (const int64_t *constant = as_const_int(expr)) {
     return *constant;
