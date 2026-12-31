@@ -50,9 +50,6 @@
 #define half _Float16
 #define __float2half_rn(x) half(x)
 
-#define hpow __ocml_pown_f16
-#define hsqrt __ocml_sqrt_f16
-
 using float16_t = _Float16;
 using float16x2 =
     __attribute__((__vector_size__(2 * sizeof(float16_t)))) float16_t;
@@ -179,6 +176,286 @@ __device__ __forceinline__ float16_t __habs(float16_t a) {
   float16_t result;
   __builtin_memcpy(&result, &bits, sizeof(result));
   return result;
+}
+
+// 16-bit math bridges for HIPMath's lowered h* names.
+// Scalar float16 uses half_t (_Float16), vectorized float16 lane loads extract
+// __half from half2, and scalar/vectorized bfloat16 use bfloat16_t
+// (hip_bfloat16). Because ROCm headers overload hexp/hlog/... for __half and
+// __hip_bfloat16 simultaneously, calling them with half_t or bfloat16_t is
+// ambiguous without exact overloads, and ops outside <hip/hip_fp16.h> have no
+// 16-bit overloads at all.
+#define TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hname, f32_fn)                   \
+  TL_DEVICE half_t hname(half_t x) {                                           \
+    return static_cast<__half_raw>(hname(__half{__half_raw{x}})).data;         \
+  }                                                                            \
+  TL_DEVICE bfloat16_t hname(bfloat16_t x) {                                   \
+    return bfloat16_t(f32_fn(static_cast<float>(x)));                          \
+  }
+
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hexp, expf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hexp2, exp2f)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hexp10, exp10f)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hlog, logf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hlog2, log2f)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hlog10, log10f)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hsin, sinf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hcos, cosf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hsqrt, sqrtf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hrsqrt, rsqrtf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hfloor, floorf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hceil, ceilf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(hrint, nearbyintf)
+TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH(htrunc, truncf)
+
+#undef TL_HIP_DEFINE_NATIVE_16BIT_UNARY_MATH
+
+// Function templates for __half defer to any non-template __half overload that
+// a ROCm toolkit header may provide while still matching vectorized half2 lanes
+// when the header omits the op.
+#define TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hname, f32_fn)                      \
+  TL_DEVICE half_t hname(half_t x) {                                           \
+    return static_cast<half_t>(f32_fn(static_cast<float>(x)));                 \
+  }                                                                            \
+  TL_DEVICE bfloat16_t hname(bfloat16_t x) {                                   \
+    return bfloat16_t(f32_fn(static_cast<float>(x)));                          \
+  }                                                                            \
+  template <typename = void> TL_DEVICE __half hname(__half x) {                \
+    return __float2half(f32_fn(__half2float(x)));                              \
+  }
+
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(htan, tanf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hsinh, sinhf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hcosh, coshf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(htanh, tanhf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hatan, atanf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(herf, erff)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hnearbyint, nearbyintf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hasin, asinf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hacos, acosf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hasinh, asinhf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hacosh, acoshf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hatanh, atanhf)
+TL_HIP_DEFINE_F32_16BIT_UNARY_MATH(hlog1p, log1pf)
+
+#undef TL_HIP_DEFINE_F32_16BIT_UNARY_MATH
+
+TL_DEVICE half_t hpow(half_t x, half_t y) {
+  return static_cast<half_t>(
+      powf(static_cast<float>(x), static_cast<float>(y)));
+}
+TL_DEVICE bfloat16_t hpow(bfloat16_t x, bfloat16_t y) {
+  return bfloat16_t(powf(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename = void> TL_DEVICE __half hpow(__half x, __half y) {
+  return __float2half(powf(__half2float(x), __half2float(y)));
+}
+
+TL_DEVICE half_t hfmod(half_t x, half_t y) {
+  return static_cast<half_t>(
+      fmodf(static_cast<float>(x), static_cast<float>(y)));
+}
+TL_DEVICE bfloat16_t hfmod(bfloat16_t x, bfloat16_t y) {
+  return bfloat16_t(fmodf(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename = void> TL_DEVICE __half hfmod(__half x, __half y) {
+  return __float2half(fmodf(__half2float(x), __half2float(y)));
+}
+
+template <typename T> TL_DEVICE half_t hatan2(half_t x, T y) {
+  return static_cast<half_t>(
+      atan2f(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename T> TL_DEVICE bfloat16_t hatan2(bfloat16_t x, T y) {
+  return bfloat16_t(atan2f(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename T> TL_DEVICE __half hatan2(__half x, T y) {
+  return __float2half(atan2f(__half2float(x), static_cast<float>(y)));
+}
+
+template <typename T> TL_DEVICE half_t hhypot(half_t x, T y) {
+  return static_cast<half_t>(
+      hypotf(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename T> TL_DEVICE bfloat16_t hhypot(bfloat16_t x, T y) {
+  return bfloat16_t(hypotf(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename T> TL_DEVICE __half hhypot(__half x, T y) {
+  return __float2half(hypotf(__half2float(x), static_cast<float>(y)));
+}
+
+TL_DEVICE half_t hldexp(half_t x, int n) {
+  return static_cast<half_t>(ldexpf(static_cast<float>(x), n));
+}
+TL_DEVICE bfloat16_t hldexp(bfloat16_t x, int n) {
+  return bfloat16_t(ldexpf(static_cast<float>(x), n));
+}
+template <typename = void> TL_DEVICE __half hldexp(__half x, int n) {
+  return __float2half(ldexpf(__half2float(x), n));
+}
+
+namespace tl_hip_math_detail {
+
+TL_DEVICE uint16_t raw_bits16(half_t x) {
+  uint16_t u;
+  __builtin_memcpy(&u, &x, sizeof(u));
+  return u;
+}
+TL_DEVICE uint16_t raw_bits16(__half x) { return __half_as_ushort(x); }
+TL_DEVICE uint16_t raw_bits16(bfloat16_t x) {
+  return static_cast<uint16_t>(x.data);
+}
+
+TL_DEVICE half_t half_t_from_bits16(uint16_t u) {
+  half_t x;
+  __builtin_memcpy(&x, &u, sizeof(x));
+  return x;
+}
+TL_DEVICE __half half_from_bits16(uint16_t u) { return __ushort_as_half(u); }
+TL_DEVICE bfloat16_t bfloat16_from_bits16(uint16_t u) {
+  bfloat16_t x;
+  x.data = u;
+  return x;
+}
+
+TL_DEVICE uint16_t sign_mask16(half_t y) { return raw_bits16(y) & 0x8000u; }
+TL_DEVICE uint16_t sign_mask16(__half y) { return raw_bits16(y) & 0x8000u; }
+TL_DEVICE uint16_t sign_mask16(bfloat16_t y) { return raw_bits16(y) & 0x8000u; }
+TL_DEVICE uint16_t sign_mask16(float y) {
+  uint32_t u;
+  __builtin_memcpy(&u, &y, sizeof(u));
+  return static_cast<uint16_t>((u >> 16) & 0x8000u);
+}
+TL_DEVICE uint16_t sign_mask16(double y) {
+  uint64_t u;
+  __builtin_memcpy(&u, &y, sizeof(u));
+  return static_cast<uint16_t>((u >> 48) & 0x8000u);
+}
+
+TL_DEVICE uint64_t f32_bits_to_f64_bits(uint32_t u) {
+  const uint64_t sign = static_cast<uint64_t>(u & 0x80000000u) << 32;
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  const uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    return sign | (0x7FFull << 52) | (static_cast<uint64_t>(mant) << 29);
+  }
+  if (exp == 0) {
+    if (mant == 0) {
+      return sign;
+    }
+    const int shift = __builtin_clz(mant) - 8;
+    const uint64_t exp64 = static_cast<uint64_t>(897 - shift);
+    const uint64_t frac23 = static_cast<uint64_t>((mant << shift) & 0x7FFFFFu);
+    return sign | (exp64 << 52) | (frac23 << 29);
+  }
+  return sign | ((static_cast<uint64_t>(exp) + 896ull) << 52) |
+         (static_cast<uint64_t>(mant) << 29);
+}
+
+TL_DEVICE uint64_t f16_bits_to_f64_bits(uint16_t u) {
+  const uint64_t sign = static_cast<uint64_t>(u & 0x8000u) << 48;
+  const uint32_t exp = (u >> 10) & 0x1Fu;
+  const uint32_t mant = u & 0x3FFu;
+  if (exp == 0x1Fu) {
+    return sign | (0x7FFull << 52) | (static_cast<uint64_t>(mant) << 42);
+  }
+  if (exp == 0) {
+    if (mant == 0) {
+      return sign;
+    }
+    const int shift = __builtin_clz(mant) - 21;
+    const uint64_t exp64 = static_cast<uint64_t>(1009 - shift);
+    const uint64_t frac10 = static_cast<uint64_t>((mant << shift) & 0x3FFu);
+    return sign | (exp64 << 52) | (frac10 << 42);
+  }
+  return sign | ((static_cast<uint64_t>(exp) + 1008ull) << 52) |
+         (static_cast<uint64_t>(mant) << 42);
+}
+
+TL_DEVICE uint64_t to_f64_bits(half_t y) {
+  return f16_bits_to_f64_bits(raw_bits16(y));
+}
+TL_DEVICE uint64_t to_f64_bits(__half y) {
+  return f16_bits_to_f64_bits(raw_bits16(y));
+}
+TL_DEVICE uint64_t to_f64_bits(bfloat16_t y) {
+  return f32_bits_to_f64_bits(static_cast<uint32_t>(raw_bits16(y)) << 16);
+}
+TL_DEVICE uint64_t to_f64_bits(float y) {
+  uint32_t u;
+  __builtin_memcpy(&u, &y, sizeof(u));
+  return f32_bits_to_f64_bits(u);
+}
+TL_DEVICE uint64_t to_f64_bits(double y) {
+  uint64_t u;
+  __builtin_memcpy(&u, &y, sizeof(u));
+  return u;
+}
+
+TL_DEVICE uint16_t nextafter_bits16(uint16_t ux, uint64_t bx, uint64_t by) {
+  constexpr uint64_t kAbsMask = 0x7FFFFFFFFFFFFFFFull;
+  constexpr uint64_t kInfBits = 0x7FF0000000000000ull;
+  const uint64_t ax = bx & kAbsMask;
+  const uint64_t ay = by & kAbsMask;
+  if (ax > kInfBits || ay > kInfBits) {
+    return 0x7FFFu;
+  }
+  const uint16_t y_sign16 = static_cast<uint16_t>((by >> 48) & 0x8000u);
+  if ((ax | ay) == 0) {
+    return y_sign16;
+  }
+  if (bx == by) {
+    return ux;
+  }
+  if (ax == 0) {
+    return static_cast<uint16_t>(y_sign16 | 0x0001u);
+  }
+  const bool x_neg = (bx >> 63) != 0;
+  const bool y_neg = (by >> 63) != 0;
+  const bool y_gt_x =
+      (x_neg != y_neg) ? x_neg : (x_neg ? (ay < ax) : (ay > ax));
+  const bool step_away = x_neg ? !y_gt_x : y_gt_x;
+  return static_cast<uint16_t>(step_away ? (ux + 1u) : (ux - 1u));
+}
+
+} // namespace tl_hip_math_detail
+
+template <typename T> TL_DEVICE half_t hcopysign(half_t x, T y) {
+  const uint16_t bits = (tl_hip_math_detail::raw_bits16(x) & 0x7FFFu) |
+                        tl_hip_math_detail::sign_mask16(y);
+  return tl_hip_math_detail::half_t_from_bits16(bits);
+}
+template <typename T> TL_DEVICE bfloat16_t hcopysign(bfloat16_t x, T y) {
+  const uint16_t bits = (tl_hip_math_detail::raw_bits16(x) & 0x7FFFu) |
+                        tl_hip_math_detail::sign_mask16(y);
+  return tl_hip_math_detail::bfloat16_from_bits16(bits);
+}
+template <typename T> TL_DEVICE __half hcopysign(__half x, T y) {
+  const uint16_t bits = (tl_hip_math_detail::raw_bits16(x) & 0x7FFFu) |
+                        tl_hip_math_detail::sign_mask16(y);
+  return tl_hip_math_detail::half_from_bits16(bits);
+}
+
+template <typename T> TL_DEVICE half_t hnextafter(half_t x, T y) {
+  const uint16_t ux = tl_hip_math_detail::raw_bits16(x);
+  const uint16_t out = tl_hip_math_detail::nextafter_bits16(
+      ux, tl_hip_math_detail::to_f64_bits(x),
+      tl_hip_math_detail::to_f64_bits(y));
+  return tl_hip_math_detail::half_t_from_bits16(out);
+}
+template <typename T> TL_DEVICE bfloat16_t hnextafter(bfloat16_t x, T y) {
+  const uint16_t ux = tl_hip_math_detail::raw_bits16(x);
+  const uint16_t out = tl_hip_math_detail::nextafter_bits16(
+      ux, tl_hip_math_detail::to_f64_bits(x),
+      tl_hip_math_detail::to_f64_bits(y));
+  return tl_hip_math_detail::bfloat16_from_bits16(out);
+}
+template <typename T> TL_DEVICE __half hnextafter(__half x, T y) {
+  const uint16_t ux = tl_hip_math_detail::raw_bits16(x);
+  const uint16_t out = tl_hip_math_detail::nextafter_bits16(
+      ux, tl_hip_math_detail::to_f64_bits(x),
+      tl_hip_math_detail::to_f64_bits(y));
+  return tl_hip_math_detail::half_from_bits16(out);
 }
 
 namespace tl {
