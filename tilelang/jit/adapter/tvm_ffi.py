@@ -441,18 +441,6 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
 
         return func
 
-    @staticmethod
-    def _extract_dynamic_smem_buf(device_mod: tvm.IRModule | None) -> dict[str, int | None]:
-        if device_mod is None:
-            return {}
-        dynamic_smem_buf_map: dict[str, int | None] = {}
-        for g_var, func in device_mod.functions.items():
-            attrs = getattr(func, "attrs", None)
-            function_name = str(attrs["global_symbol"]) if attrs is not None and "global_symbol" in attrs else g_var.name_hint
-            dynamic_smem_buf = int(attrs["dyn_shared_memory_buf"]) if attrs is not None and "dyn_shared_memory_buf" in attrs else None
-            dynamic_smem_buf_map[function_name] = dynamic_smem_buf
-        return dynamic_smem_buf_map
-
     @classmethod
     def from_database(
         cls,

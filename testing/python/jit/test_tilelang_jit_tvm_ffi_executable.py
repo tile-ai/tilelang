@@ -275,11 +275,16 @@ def test_manual_out_idx_is_exposed_to_tvm_ffi_lowering_without_mutating_source()
 
 def test_extract_dynamic_smem_buf_reads_device_module_attrs():
     param = tirx.Var("x", "handle")
+    dyn_n = tirx.Var("n", "int32")
     with_dyn_smem = tirx.PrimFunc([param], tirx.Evaluate(0)).with_attrs({"global_symbol": "split_kernel", "dyn_shared_memory_buf": 98304})
+    with_symbolic_smem = tirx.PrimFunc([param], tirx.Evaluate(0)).with_attrs(
+        {"global_symbol": "symbolic_kernel", "dyn_shared_memory_buf": dyn_n * 4}
+    )
     without_dyn_smem = tirx.PrimFunc([param], tirx.Evaluate(0)).with_attr("global_symbol", "combine_kernel")
     device_mod = tvm.IRModule(
         {
             tvm.ir.GlobalVar("split_gv"): with_dyn_smem,
+            tvm.ir.GlobalVar("symbolic_gv"): with_symbolic_smem,
             tvm.ir.GlobalVar("combine_kernel"): without_dyn_smem,
         }
     )
@@ -287,5 +292,6 @@ def test_extract_dynamic_smem_buf_reads_device_module_attrs():
     assert TVMFFIKernelAdapter._extract_dynamic_smem_buf(None) == {}
     assert TVMFFIKernelAdapter._extract_dynamic_smem_buf(device_mod) == {
         "split_kernel": 98304,
+        "symbolic_kernel": None,
         "combine_kernel": None,
     }

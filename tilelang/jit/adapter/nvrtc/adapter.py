@@ -79,7 +79,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         self.wrapper.assign_host_module(host_mod)
         self.wrapper.assign_device_module(device_mod)
         wrapper_result = self.wrapper.wrap(device_kernel_source)
-        self.dynamic_smem_buf = dict(self.wrapper.dynamic_smem_buf or {})
+        self.dynamic_smem_buf = self._extract_dynamic_smem_buf(device_mod)
         self.host_func = wrapper_result["host_func"]
         self.function_names = wrapper_result["function_names"]
 

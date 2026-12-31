@@ -162,7 +162,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         self.wrapper.assign_host_module(host_mod)
         self.wrapper.assign_device_module(device_mod)
         self.host_kernel_source = self.wrapper.wrap(self.get_kernel_source(kernel_only=True))
-        self.dynamic_smem_buf = dict(self.wrapper.dynamic_smem_buf or {})
+        self.dynamic_smem_buf = self._extract_dynamic_smem_buf(device_mod)
 
         self.lib_generator.update_lib_code(self.host_kernel_source)
         self.lib_generator.compile_lib()

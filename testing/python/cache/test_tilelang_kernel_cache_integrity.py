@@ -104,6 +104,14 @@ def test_save_and_load_round_trips_dynamic_smem_buf(cache_dirs, tmp_path, monkey
     from types import SimpleNamespace
 
     cache = KernelCache()
+    # Kernels without static dynamic shared memory (all None) must not emit an extra sidecar file.
+    no_smem_key = "no-dynamic-smem"
+    no_smem_kernel = _make_fake_kernel(tmp_path)
+    no_smem_kernel.adapter.dynamic_smem_buf = {"main_kernel": None}
+    cache._save_kernel_to_disk(no_smem_key, no_smem_kernel)
+    no_smem_path = Path(cache._get_write_cache_path(no_smem_key))
+    assert not (no_smem_path / cache.dynamic_smem_buf_path).exists()
+
     key = "dynamic-smem-round-trip"
     kernel = _make_fake_kernel(tmp_path)
     kernel.adapter.dynamic_smem_buf = {"split_kernel": 98304, "combine_kernel": None}

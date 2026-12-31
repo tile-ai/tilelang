@@ -724,7 +724,7 @@ class KernelCache:
 
             # Persist per-kernel dynamic shared-memory sizes across disk-cache hits
             dynamic_smem_buf = getattr(kernel.adapter, "dynamic_smem_buf", None) or {}
-            if dynamic_smem_buf:
+            if any(size is not None for size in dynamic_smem_buf.values()):
                 dsb_path = os.path.join(staging_path, self.dynamic_smem_buf_path)
                 KernelCache._safe_write_file(
                     dsb_path,
