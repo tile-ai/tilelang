@@ -1681,3 +1681,87 @@ def test_reduce_batch_keeps_shared_memory_before_its_workspace():
     expected_canary = torch.full((512,), 123.0, device="cuda")
     torch.testing.assert_close(canary, expected_canary)
     assert torch.all(canary[256:] == 123.0), "the batched all-reduce wrote before its own workspace, into the canary"
+
+
+def _make_allreduce_in_if_shared_kernel():
+    """Shared-memory allreduce (threads=(2, 16)) inside `if`, read after it."""
+
+    @T.prim_func
+    def allreduce_in_if(A: T.Tensor((32,), "float32"), C: T.Tensor((2,), "float32"), flag: T.int32):
+        with T.Kernel(1, threads=(2, 16)):
+            tn = T.get_thread_binding(0)
+            tk = T.get_thread_binding(1)
+            red = T.alloc_local((1,), "float32")
+            red[0] = 0.0
+            if flag > 0:
+                acc = T.alloc_var("float32")
+                acc = A[tn * 16 + tk]
+                with T.attr(
+                    T.comm_reducer(lambda x, y: x + y, [T.cast(0, "float32")]),
+                    "reduce_scope",
+                    T.reinterpret(T.uint64(0), dtype="handle"),
+                ):
+                    T.evaluate(T.tvm_thread_allreduce(T.uint32(1), acc, True, red[0], tk, dtype="handle"))
+            if tk == 0:
+                C[tn] = red[0]
+
+    return allreduce_in_if
+
+
+def _make_allreduce_in_if_warp_kernel():
+    """Warp-shuffle allreduce (threads=16) inside `if`, read after it."""
+
+    @T.prim_func
+    def allreduce_in_if(A: T.Tensor((16,), "float32"), C: T.Tensor((1,), "float32"), flag: T.int32):
+        with T.Kernel(1, threads=16):
+            tk = T.get_thread_binding(0)
+            red = T.alloc_local((1,), "float32")
+            red[0] = 0.0
+            if flag > 0:
+                acc = T.alloc_var("float32")
+                acc = A[tk]
+                with T.attr(
+                    T.comm_reducer(lambda x, y: x + y, [T.cast(0, "float32")]),
+                    "reduce_scope",
+                    T.reinterpret(T.uint64(0), dtype="handle"),
+                ):
+                    T.evaluate(T.tvm_thread_allreduce(T.uint32(1), acc, True, red[0], tk, dtype="handle"))
+            if tk == 0:
+                C[0] = red[0]
+
+    return allreduce_in_if
+
+
+def _block_end_line(lines, start):
+    depth = 0
+    for idx in range(start, len(lines)):
+        depth += lines[idx].count("{") - lines[idx].count("}")
+        if depth == 0:
+            return idx
+    raise AssertionError("unterminated block starting at line {}".format(start))
+
+
+@pytest.mark.parametrize("make_kernel", [_make_allreduce_in_if_shared_kernel, _make_allreduce_in_if_warp_kernel])
+def test_allreduce_in_conditional_block_writeback(make_kernel):
+    """The allreduce result must not live only in a temporary declared inside `if`.
+
+    A read of the destination after the `if` closes has to stay on the
+    destination buffer; the temporary used by the reduction must not be
+    referenced outside the block that declares it.
+    """
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    with target:
+        artifact = tilelang.lower(make_kernel(), target=target)
+    source = artifact.kernel_source
+
+    lines = source.splitlines()
+    if_starts = [idx for idx, line in enumerate(lines) if re.search(r"if \(.*flag.*\) \{", line)]
+    assert len(if_starts) == 1, source
+    if_start = if_starts[0]
+    if_end = _block_end_line(lines, if_start)
+
+    inside = "\n".join(lines[if_start:if_end + 1])
+    outside = "\n".join(lines[if_end + 1:])
+    assert "red_buf" in inside, source
+    assert "red_buf" not in outside, source
+    assert "red[0]" in outside, source
