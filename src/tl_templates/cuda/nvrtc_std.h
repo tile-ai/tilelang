@@ -216,6 +216,25 @@ template <class T, unsigned I = 0>
 inline constexpr size_t extent_v = extent<T, I>::value;
 } // namespace std
 
+// Standalone NVRTC kernels may use this shim without a CUDA include path.
+#if __has_include(<cuda/std/limits>)
+#include <cuda/std/limits>
+
+namespace cutlass::platform {
+template <class T> struct numeric_limits;
+} // namespace cutlass::platform
+
+namespace std {
+// CUTLASS exposes its half_t and bfloat16_t limits only in cutlass::platform
+// under NVRTC. This header precedes CUTLASS, so defer lookup until use.
+template <class T>
+struct numeric_limits
+    : conditional_t<cuda::std::numeric_limits<T>::is_specialized,
+                    cuda::std::numeric_limits<T>,
+                    cutlass::platform::numeric_limits<T>> {};
+} // namespace std
+#endif
+
 // Programmatic dependent launch. CUDA 13's cuda_device_runtime_api.h cannot be
 // compiled by NVRTC: it needs types from driver_types.h, whose body is skipped
 // when NVRTC defines __CUDACC_RTC_MINIMAL__. Both entry points are a single PTX

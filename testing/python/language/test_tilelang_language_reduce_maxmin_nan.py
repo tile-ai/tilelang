@@ -178,6 +178,56 @@ def test_reduce_absmax_clear_false_nan_propagate():
         assert not math.isnan(out.float().item())
 
 
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@pytest.mark.parametrize(("shape", "threads"), [((64,), 32), ((64, 64), 128)], ids=["1d", "2d"])
+@pytest.mark.parametrize("clear", [True, False], ids=["clear", "accumulate"])
+@pytest.mark.parametrize(
+    ("dtype", "nan_propagate"),
+    [(T.float16, False), (T.float16, True), (T.bfloat16, False), (T.bfloat16, True), (T.float32, False), (T.int32, False)],
+)
+def test_reduce_max_min_nvrtc(shape, threads, clear, dtype, nan_propagate):
+    """GH-4425: NVRTC must compile the same reduction identities as NVCC."""
+    pytest.importorskip("cuda.bindings.nvrtc")
+    out_shape = shape[:-1] or (1,)
+
+    @T.prim_func
+    def kernel(a: T.Tensor(shape, dtype), lo: T.Tensor(out_shape, dtype), hi: T.Tensor(out_shape, dtype)):
+        with T.Kernel(1, threads=threads):
+            src = T.alloc_fragment(shape, dtype)
+            lower = T.alloc_fragment(out_shape, dtype)
+            upper = T.alloc_fragment(out_shape, dtype)
+            T.copy(a, src)
+            if not clear:
+                T.fill(lower, 0)
+                T.fill(upper, 0)
+            T.reduce_min(src, lower, clear=clear, nan_propagate=nan_propagate)
+            T.reduce_max(src, upper, clear=clear, nan_propagate=nan_propagate)
+            T.copy(lower, lo)
+            T.copy(upper, hi)
+
+    nvrtc = tilelang.compile(kernel, out_idx=[1, 2], target="cuda", execution_backend="nvrtc")
+    cython = tilelang.compile(kernel, out_idx=[1, 2], target="cuda", execution_backend="cython")
+
+    # Positive and negative rows make the zero seed observable for both ops.
+    rows = torch.arange(1, 65, device="cuda", dtype=getattr(torch, dtype)).repeat(64, 1)
+    rows[1].neg_()
+    limits = torch.finfo(rows.dtype) if rows.is_floating_point() else torch.iinfo(rows.dtype)
+    rows[2, 0], rows[2, -1] = limits.min, limits.max
+    if rows.is_floating_point():
+        rows[3].fill_(-torch.inf)
+        rows[4].fill_(torch.inf)
+        rows[5, 7] = torch.nan
+        rows[6].fill_(-0.0)
+        rows[7].fill_(torch.nan)
+
+    inputs = rows[:8] if len(shape) == 1 else [rows]
+    for x in inputs:
+        for actual, expected in zip(nvrtc(x), cython(x), strict=True):
+            # Compare the raw bits, including NaN payloads and signed zero.
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 @pytest.mark.parametrize("reduce_fn", [T.reduce_max, T.reduce_min, T.reduce_absmax])
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32, T.float64, T.int32])
 @pytest.mark.parametrize("clear", [False, True])
