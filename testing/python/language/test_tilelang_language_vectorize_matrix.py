@@ -18,6 +18,7 @@ import torch
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang import tvm
 
 MATRIX_DTYPES = [
     "float4_e2m1fn",
@@ -72,6 +73,47 @@ def _matrix_kernel(dtype, op, disable_256):
 @pytest.mark.parametrize("width", ["128", "256"])
 def test_vectorize_matrix_compiles(dtype, op, width):
     _matrix_kernel(dtype, op, disable_256=(width == "128"))
+
+
+def _sigmoid_kernel(dtype):
+    @T.prim_func
+    def kern(src: T.Tensor((128, 128), dtype), dst: T.Tensor((128, 128), dtype)):
+        with T.Kernel(1, threads=256):
+            for row, col in T.Parallel(128, 128):
+                dst[row, col] = T.sigmoid(src[row, col])
+
+    return kern
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("arch", ["sm_100", "sm_120"])
+def test_bf16_sigmoid_lowers_at_256_bits(arch):
+    """bfloat16 sigmoid over global memory only, lowered for sm_100+.
+
+    Unconstrained, the loop takes 16 lanes (256 bits). The expansion of
+    sigmoid made after vectorization evaluates the exp in float32 of the same
+    lane count, and the CUDA code generator has no 16-lane float32 type
+    (#4473).
+    """
+    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    with tilelang.testing.without_kernel_cache(), target:
+        source = tilelang.lower(_sigmoid_kernel("bfloat16"), target=target).kernel_source
+    # Eight lanes per thread and iteration: one 16-byte load and eight float32 exps.
+    assert "*(uint4*)(src + " in source
+    assert source.count("expf(") == 8
+
+
+@tilelang.testing.requires_cuda_compute_version_ge(10)
+def test_bf16_sigmoid_numeric_at_256_bits():
+    """Run the bfloat16 sigmoid of test_bf16_sigmoid_lowers_at_256_bits on
+    sm_100+, where the loop keeps eight lanes for that float32 exp."""
+    with tilelang.testing.without_kernel_cache():
+        kernel = tilelang.compile(_sigmoid_kernel("bfloat16"))
+    src = torch.randn(128, 128, device="cuda").to(torch.bfloat16)
+    dst = torch.empty_like(src)
+    kernel(src, dst)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(dst.float(), torch.sigmoid(src.float()), rtol=2**-7, atol=0)
 
 
 def _pred_copy_kernel(dtype):
