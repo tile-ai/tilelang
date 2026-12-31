@@ -1,3 +1,6 @@
+import re
+
+import pytest
 from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang.language as T
@@ -107,6 +110,39 @@ def run_gemm(
         return C
 
     profiler.assert_allclose(ref_program, atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("num_stages", [1, 2, 3, 4])
+def test_pipelined_alloc_var(num_stages):
+    import torch
+
+    @T.prim_func
+    def main(X: T.Tensor((4, 32), T.int32), Idx: T.Tensor((8,), T.int32), Out: T.Tensor((8, 32), T.int32)):
+        with T.Kernel(1, threads=32):
+            X_shared = T.alloc_shared((32,), T.int32)
+            kk = T.alloc_var(T.int32)
+            for k in T.Pipelined(8, num_stages=num_stages):
+                kk = Idx[k]
+                T.copy(X[kk, 0], X_shared, disable_tma=True)
+                for i in T.Parallel(32):
+                    Out[k, i] = X_shared[i] * (kk + 1)
+
+    kernel = tilelang.compile(main, target="cuda", out_idx=[-1])
+    # The copy and the later multiply must see the same index even after the pipeline wraps.
+    x = torch.arange(4 * 32, dtype=torch.int32, device="cuda").view(4, 32)
+    idx = torch.tensor([2, 0, 3, 1, 3, 2, 1, 0], dtype=torch.int32, device="cuda")
+    torch.testing.assert_close(kernel(x, idx), x[idx] * (idx[:, None] + 1), rtol=0, atol=0)
+
+    source = kernel.get_kernel_source()
+    if num_stages == 1:
+        assert "int kk =" in source
+        assert "kk[" not in source
+    else:
+        assert f"int kk[{num_stages}]" in source
+        stage_ref = r"\bkk\[[^]]*\bk\b[^]]*\]"
+        assert re.search(rf"{stage_ref} = Idx\[", source)
+        assert re.search(rf"{stage_ref} \+ 1", source)
 
 
 def test_pipeline_order_stage():
