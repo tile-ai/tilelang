@@ -181,6 +181,117 @@ __device__ __forceinline__ float16_t __habs(float16_t a) {
   return result;
 }
 
+// Bit-preserving __shfl* overloads for TileLang's half_t (_Float16),
+// bfloat16_t (hip_bfloat16), uint1 (packed bfloat16x2 / float16x2), and
+// float2. ROCm headers only overload __shfl* for __half and __hip_bfloat16,
+// leaving half_t ambiguous, bfloat16_t widening through float, and uint1 /
+// float2 unsupported.
+#define TL_DEFINE_HIP_16BIT_SHFL_OVERLOADS(TYPE)                               \
+  static_assert(sizeof(TYPE) == sizeof(uint16_t),                              \
+                "Expected 16-bit shuffle type");                               \
+  TL_DEVICE TYPE __shfl(TYPE value, int src_lane, int width = warpSize) {      \
+    uint16_t raw = 0;                                                          \
+    __builtin_memcpy(&raw, &value, sizeof(raw));                               \
+    uint16_t ret = static_cast<uint16_t>(                                      \
+        __shfl(static_cast<unsigned int>(raw), src_lane, width));              \
+    TYPE result;                                                               \
+    __builtin_memcpy(&result, &ret, sizeof(result));                           \
+    return result;                                                             \
+  }                                                                            \
+  TL_DEVICE TYPE __shfl_xor(TYPE value, int lane_mask, int width = warpSize) { \
+    uint16_t raw = 0;                                                          \
+    __builtin_memcpy(&raw, &value, sizeof(raw));                               \
+    uint16_t ret = static_cast<uint16_t>(                                      \
+        __shfl_xor(static_cast<unsigned int>(raw), lane_mask, width));         \
+    TYPE result;                                                               \
+    __builtin_memcpy(&result, &ret, sizeof(result));                           \
+    return result;                                                             \
+  }                                                                            \
+  TL_DEVICE TYPE __shfl_down(TYPE value, unsigned int delta,                   \
+                             int width = warpSize) {                           \
+    uint16_t raw = 0;                                                          \
+    __builtin_memcpy(&raw, &value, sizeof(raw));                               \
+    uint16_t ret = static_cast<uint16_t>(                                      \
+        __shfl_down(static_cast<unsigned int>(raw), delta, width));            \
+    TYPE result;                                                               \
+    __builtin_memcpy(&result, &ret, sizeof(result));                           \
+    return result;                                                             \
+  }                                                                            \
+  TL_DEVICE TYPE __shfl_up(TYPE value, unsigned int delta,                     \
+                           int width = warpSize) {                             \
+    uint16_t raw = 0;                                                          \
+    __builtin_memcpy(&raw, &value, sizeof(raw));                               \
+    uint16_t ret = static_cast<uint16_t>(                                      \
+        __shfl_up(static_cast<unsigned int>(raw), delta, width));              \
+    TYPE result;                                                               \
+    __builtin_memcpy(&result, &ret, sizeof(result));                           \
+    return result;                                                             \
+  }
+
+TL_DEFINE_HIP_16BIT_SHFL_OVERLOADS(half_t)
+TL_DEFINE_HIP_16BIT_SHFL_OVERLOADS(bfloat16_t)
+
+#undef TL_DEFINE_HIP_16BIT_SHFL_OVERLOADS
+
+TL_DEVICE uint1 __shfl(uint1 value, int src_lane, int width = warpSize) {
+  return uint1{__shfl(value.x, src_lane, width)};
+}
+
+TL_DEVICE uint1 __shfl_xor(uint1 value, int lane_mask, int width = warpSize) {
+  return uint1{__shfl_xor(value.x, lane_mask, width)};
+}
+
+TL_DEVICE uint1 __shfl_down(uint1 value, unsigned int delta,
+                            int width = warpSize) {
+  return uint1{__shfl_down(value.x, delta, width)};
+}
+
+TL_DEVICE uint1 __shfl_up(uint1 value, unsigned int delta,
+                          int width = warpSize) {
+  return uint1{__shfl_up(value.x, delta, width)};
+}
+
+static_assert(sizeof(float2) == sizeof(unsigned long long),
+              "Expected 64-bit float2");
+
+TL_DEVICE float2 __shfl(float2 value, int src_lane, int width = warpSize) {
+  unsigned long long raw = 0;
+  __builtin_memcpy(&raw, &value, sizeof(raw));
+  raw = __shfl(raw, src_lane, width);
+  float2 result;
+  __builtin_memcpy(&result, &raw, sizeof(result));
+  return result;
+}
+
+TL_DEVICE float2 __shfl_xor(float2 value, int lane_mask, int width = warpSize) {
+  unsigned long long raw = 0;
+  __builtin_memcpy(&raw, &value, sizeof(raw));
+  raw = __shfl_xor(raw, lane_mask, width);
+  float2 result;
+  __builtin_memcpy(&result, &raw, sizeof(result));
+  return result;
+}
+
+TL_DEVICE float2 __shfl_down(float2 value, unsigned int delta,
+                             int width = warpSize) {
+  unsigned long long raw = 0;
+  __builtin_memcpy(&raw, &value, sizeof(raw));
+  raw = __shfl_down(raw, delta, width);
+  float2 result;
+  __builtin_memcpy(&result, &raw, sizeof(result));
+  return result;
+}
+
+TL_DEVICE float2 __shfl_up(float2 value, unsigned int delta,
+                           int width = warpSize) {
+  unsigned long long raw = 0;
+  __builtin_memcpy(&raw, &value, sizeof(raw));
+  raw = __shfl_up(raw, delta, width);
+  float2 result;
+  __builtin_memcpy(&result, &raw, sizeof(result));
+  return result;
+}
+
 namespace tl {
 
 // Scalar max/min. The float/double overloads use the fmax/fmin builtins so
@@ -320,72 +431,27 @@ template <typename T> TL_DEVICE bool All(T *a, int size) {
   return true;
 }
 
-// TODO(gong): support shfl_sync(rocm 7.1.1 provide shfl_sync)
-// shfl_sync func
-template <typename T> TL_DEVICE T shfl_xor(T val, int delta) {
-  return __shfl_xor(val, delta);
+// Warp shuffle wrappers forwarding optional logical warp width.
+// Narrow 16-bit and packed vector carriers resolve through the bit-preserving
+// __shfl* overloads above (and fp8_e4_t / fp8_e5_t via hip_fp8.h).
+template <typename T>
+TL_DEVICE T shfl_xor(T val, int lane_mask, int width = warpSize) {
+  return __shfl_xor(val, lane_mask, width);
 }
 
-template <typename T> TL_DEVICE T shfl_down(T val, int delta) {
-  return __shfl_down(val, delta);
+template <typename T>
+TL_DEVICE T shfl_down(T val, int delta, int width = warpSize) {
+  return __shfl_down(val, static_cast<unsigned int>(delta), width);
 }
 
-template <typename T> TL_DEVICE T shfl_up(T val, int delta) {
-  return __shfl_up(val, delta);
+template <typename T>
+TL_DEVICE T shfl_up(T val, int delta, int width = warpSize) {
+  return __shfl_up(val, static_cast<unsigned int>(delta), width);
 }
 
-template <typename T> TL_DEVICE T shfl(T val, int srcLane) {
-  return __shfl(val, srcLane);
-}
-
-// specialize half_t
-template <> TL_DEVICE half_t shfl_xor(half_t val, int delta) {
-  float f = static_cast<float>(val);
-  float r = __shfl_xor(f, delta);
-  return half_t(r);
-}
-
-template <> TL_DEVICE half_t shfl_down(half_t val, int delta) {
-  float f = static_cast<float>(val);
-  float r = __shfl_down(f, delta);
-  return half_t(r);
-}
-
-template <> TL_DEVICE half_t shfl_up(half_t val, int delta) {
-  float f = static_cast<float>(val);
-  float r = __shfl_up(f, delta);
-  return half_t(r);
-}
-
-template <> TL_DEVICE half_t shfl(half_t val, int srcLane) {
-  float f = static_cast<float>(val);
-  float r = __shfl(f, srcLane);
-  return half_t(r);
-}
-
-// specialize bfloat16_t
-template <> TL_DEVICE bfloat16_t shfl_xor(bfloat16_t val, int laneMask) {
-  float f = static_cast<float>(val);
-  float r = __shfl_xor(f, laneMask);
-  return bfloat16_t(r);
-}
-
-template <> TL_DEVICE bfloat16_t shfl_down(bfloat16_t val, int delta) {
-  float f = static_cast<float>(val);
-  float r = __shfl_down(f, delta);
-  return bfloat16_t(r);
-}
-
-template <> TL_DEVICE bfloat16_t shfl_up(bfloat16_t val, int delta) {
-  float f = static_cast<float>(val);
-  float r = __shfl_up(f, delta);
-  return bfloat16_t(r);
-}
-
-template <> TL_DEVICE bfloat16_t shfl(bfloat16_t val, int srcLane) {
-  float f = static_cast<float>(val);
-  float r = __shfl(f, srcLane);
-  return bfloat16_t(r);
+template <typename T>
+TL_DEVICE T shfl(T val, int src_lane, int width = warpSize) {
+  return __shfl(val, src_lane, width);
 }
 
 TL_DEVICE half_t RoundTiesAwayFromZero(half_t x) {
