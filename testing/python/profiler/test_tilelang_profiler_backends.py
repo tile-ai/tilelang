@@ -1,7 +1,9 @@
 from functools import partial
 from inspect import Parameter, signature
 import runpy
+import struct
 import sys
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -37,6 +39,66 @@ def test_msprof_module_only_contains_timing_implementation():
     assert callable(msprof.bench_with_msprof)
     assert not hasattr(msprof, "do_bench")
     assert not hasattr(msprof, "_do_bench_impl")
+
+
+def _bench_msprof(tmp_path, monkeypatch, *, detailed):
+    from tilelang.profiler import msprof
+
+    npu = MagicMock()
+    npu.profiler.profile.return_value.__enter__.return_value.prof_if.prof_path = tmp_path
+    monkeypatch.setitem(sys.modules, "torch_npu", npu)
+    monkeypatch.setitem(sys.modules, "torch_npu.profiler", npu.profiler)
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    monkeypatch.setattr(msprof, "_flush_cache", lambda cache: None)
+    return msprof.bench_with_msprof(lambda: None, torch.empty(0), n_repeat=2, detailed=detailed)
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_msprof_times_each_launch_once(tmp_path, monkeypatch, detailed):
+    def record(task, aiv, start, end):
+        return struct.pack("<16Q", task << 32, end - start, int(aiv) << 32, *([0] * 11), start, end)
+
+    # Task 1 replays at [10, 50] and [90, 120]. Task 65537 shares its low 16 bits.
+    (tmp_path / "ffts_profile.data.0.slice_0").write_bytes(
+        record(1, False, 10, 20) + record(65537, False, 20, 30) + record(1, False, 109, 120)
+    )
+    (tmp_path / "ffts_profile.data.0.slice_1").write_bytes(record(1, True, 90, 115) + record(65537, True, 5, 15) + record(1, True, 14, 50))
+    # Two replays of the same vector task with overlapping subcores.
+    (tmp_path / "task_track.slice_0").write_bytes(struct.pack("<8Q", 0, 0, 0, 3 << 32, 0, 42, 0, 0))
+    (tmp_path / "hash_dic.slice_0").write_text("42:vector_only\n")
+    (tmp_path / "ffts_profile.data.0.slice_2").write_bytes(
+        record(3, True, 200, 220) + record(3, True, 205, 225) + record(3, True, 300, 320) + record(3, True, 305, 325)
+    )
+
+    result = _bench_msprof(tmp_path, monkeypatch, detailed=detailed)
+    expected_ns = (40 + 30 + 25 + 2 * 25) / 2
+    if detailed:
+        assert result.dur_ns == expected_ns
+        assert result.aic_total_cycles == (10 + 11 + 10) // 2
+        assert result.aiv_total_cycles == (36 + 25 + 10 + 4 * 20) // 2
+    else:
+        assert result == expected_ns / 1e6
+
+
+def test_msprof_averages_cycles_after_summing_kernels(tmp_path, monkeypatch):
+    def launch(task, start, aic, aiv):
+        # Only the first kernel uses the MAD and vector pipes.
+        mad, vec = (aic, aiv) if task == 1 else (0, 0)
+        aic_record = struct.pack("<16Q", task << 32, aic, 0, 0, 0, mad, *([0] * 8), start, start + 10)
+        aiv_record = struct.pack("<16Q", task << 32, aiv, 1 << 32, 0, vec, *([0] * 9), start, start + 10)
+        return aic_record + aiv_record
+
+    (tmp_path / "hash_dic.slice_0").write_text("1:first\n2:second\n")
+    (tmp_path / "task_track.slice_0").write_bytes(b"".join(struct.pack("<8Q", 0, 0, 0, task << 32, 0, task, 0, 0) for task in (1, 2)))
+    (tmp_path / "ffts_profile.data.0.slice_0").write_bytes(
+        launch(1, 0, 10, 20) + launch(2, 20, 20, 30) + launch(1, 100, 11, 21) + launch(2, 120, 21, 31)
+    )
+
+    result = _bench_msprof(tmp_path, monkeypatch, detailed=True)
+    assert result.aic_total_cycles == 31
+    assert result.aiv_total_cycles == 51
+    assert result.aic_mad == pytest.approx(21 / 62)
+    assert result.aiv_vec == pytest.approx(41 / 102)
 
 
 def test_common_entry_does_not_import_msprof(monkeypatch):

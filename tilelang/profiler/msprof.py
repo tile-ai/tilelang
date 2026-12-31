@@ -10,6 +10,23 @@ import torch
 from .torch_bench import _flush_cache
 
 
+def _ffts_duration_ns(intervals: list[tuple[int, int, bool]]) -> int:
+    # Ascend 950 reports one AIC and one AIV context per mixed launch.
+    # Graph replays reuse task IDs, so pair the contexts in execution order.
+    intervals.sort()
+    aic = [(start, end) for start, end, is_aiv in intervals if not is_aiv]
+    aiv = [(start, end) for start, end, is_aiv in intervals if is_aiv]
+    if aic and len(aic) == len(aiv):
+        return sum(max(c_end, v_end) - min(c_start, v_start) for (c_start, c_end), (v_start, v_end) in zip(aic, aiv))
+
+    # For parallel subcores or incomplete pairs, count only the covered time.
+    duration = last_end = 0
+    for start, end, _ in intervals:
+        duration += max(0, end - max(start, last_end))
+        last_end = max(last_end, end)
+    return duration
+
+
 def bench_with_msprof(
     fn: Callable,
     cache: torch.Tensor,
@@ -154,7 +171,7 @@ def bench_with_msprof(
     def _nop_trace_ready(_prof):
         pass
 
-    def _parse_ffts_profile(prof_path: Path, n_repeat: int):
+    def _parse_ffts_profile(prof_path: Path):
         hash_to_name: dict[int, str] = {}
         for f in prof_path.rglob("*hash_dic.slice_*"):
             if f.name.endswith(".done"):
@@ -171,20 +188,21 @@ def bench_with_msprof(
                     except ValueError:
                         pass
 
-        seq_to_name: dict[int, str] = {}
+        task_id_to_name: dict[int, str] = {}
         for f in prof_path.rglob("*task_track.slice_*"):
             if f.name.endswith(".done"):
                 continue
             data = f.read_bytes()
             for i in range(len(data) // 64):
                 vals = struct.unpack_from("<8q", data, i * 64)
-                seq = (vals[3] >> 32) & 0xFFFF
+                task_id = (vals[3] >> 32) & 0xFFFFFFFF
                 name_hash = vals[5]
                 if name_hash != 0:
-                    seq_to_name[seq] = hash_to_name.get(name_hash, f"<unknown {name_hash}>")
+                    task_id_to_name[task_id] = hash_to_name.get(name_hash, f"<unknown {name_hash}>")
 
         aic_records: dict[str, list[dict[str, float]]] = defaultdict(list)
         aiv_records: dict[str, list[dict[str, float]]] = defaultdict(list)
+        intervals: dict[str, dict[tuple[Path, int], list[tuple[int, int, bool]]]] = defaultdict(lambda: defaultdict(list))
         for f in prof_path.rglob("ffts_profile*"):
             if f.name.endswith(".done") or f.stat().st_size == 0:
                 continue
@@ -194,13 +212,13 @@ def bench_with_msprof(
                 total_cycles = vals[1]
                 if total_cycles == 0:
                     continue
-                seq = (vals[0] >> 32) & 0xFFFF
+                task_id = (vals[0] >> 32) & 0xFFFFFFFF
                 is_aiv = vals[2] >= (1 << 31)
-                dur_ns = float(vals[15] - vals[14])
-                name = seq_to_name.get(seq, "<unknown>")
+                name = task_id_to_name.get(task_id, "<unknown>")
+                # AIC and AIV share a 32-bit task ID on Ascend 950, even across file slices.
+                intervals[name][f.parent, task_id].append((vals[14], vals[15], is_aiv))
                 metrics = {
-                    "dur_ns": dur_ns,
-                    "total_cycles": float(total_cycles),
+                    "total_cycles": total_cycles,
                     "vec": vals[4] / total_cycles,
                     "mad": vals[5] / total_cycles,
                     "scalar": vals[6] / total_cycles,
@@ -218,19 +236,18 @@ def bench_with_msprof(
         for name in set(aic_records.keys()) | set(aiv_records.keys()):
             aic_list = aic_records.get(name, [])
             aiv_list = aiv_records.get(name, [])
-            dur_list = aic_list or aiv_list
             n_aic = len(aic_list) or 1
             n_aiv = len(aiv_list) or 1
             profiles[name] = KernelProfile(
-                dur_ns=sum(m["dur_ns"] for m in dur_list) / n_repeat,
-                aic_total_cycles=int(sum(m["total_cycles"] for m in aic_list) / n_repeat),
+                dur_ns=sum(_ffts_duration_ns(spans) for spans in intervals[name].values()),
+                aic_total_cycles=int(sum(m["total_cycles"] for m in aic_list)),
                 aic_mad=sum(m["mad"] for m in aic_list) / n_aic,
                 aic_scalar=sum(m["scalar"] for m in aic_list) / n_aic,
                 aic_mte1=sum(m["mte1"] for m in aic_list) / n_aic,
                 aic_mte2=sum(m["mte2"] for m in aic_list) / n_aic,
                 aic_mte3=sum(m["mte3"] for m in aic_list) / n_aic,
                 aic_fixpipe=sum(m["fixpipe"] for m in aic_list) / n_aic,
-                aiv_total_cycles=int(sum(m["total_cycles"] for m in aiv_list) / n_repeat),
+                aiv_total_cycles=int(sum(m["total_cycles"] for m in aiv_list)),
                 aiv_vec=sum(m["vec"] for m in aiv_list) / n_aiv,
                 aiv_scalar=sum(m["scalar"] for m in aiv_list) / n_aiv,
                 aiv_mte2=sum(m["mte2"] for m in aiv_list) / n_aiv,
@@ -264,12 +281,16 @@ def bench_with_msprof(
             torch.npu.synchronize()
             prof.step()
 
-        kernel_profiles = _parse_ffts_profile(Path(prof.prof_if.prof_path), n_repeat)
+        kernel_profiles = _parse_ffts_profile(Path(prof.prof_if.prof_path))
 
     if not kernel_profiles:
         raise RuntimeError("No profiled kernels were recorded.")
 
+    # Keep full cycle counts for pipe weighting and truncate only the combined averages.
     profile = _sum_profiles(list(kernel_profiles.values()))
+    profile.dur_ns /= n_repeat
+    profile.aic_total_cycles //= n_repeat
+    profile.aiv_total_cycles //= n_repeat
     if detailed:
         return profile
     return profile.dur_ns / 1e6
