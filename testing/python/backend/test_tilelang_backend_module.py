@@ -125,10 +125,12 @@ def test_create_backend_context_binds_compile_state():
         context.target = tvm.target.Target("llvm")
 
 
-def test_backend_toolchain_stamp_supports_zero_and_two_arg_callables():
+def test_backend_toolchain_stamp_supports_zero_two_and_three_arg_callables():
     cpu_backend = get_backend("cpu")
     target = tvm.target.Target("c")
+    assert cpu_backend.get_toolchain_stamp("cython", {}) is None
     spec = cpu_backend.execution_backends[0]
+    llvm_spec = next(candidate for candidate in cpu_backend.execution_backends if candidate.name == "tvm_ffi")
 
     zero_arg = replace(cpu_backend, name="unit-zero", toolchain_stamp=lambda: {"cc": "1.0"})
     assert BackendContext(zero_arg, target, target, spec).toolchain_stamp({"k": 1}) == {"cc": "1.0"}
@@ -140,5 +142,17 @@ def test_backend_toolchain_stamp_supports_zero_and_two_arg_callables():
     )
     assert BackendContext(two_arg, target, target, spec).toolchain_stamp({"k": 7}) == {"backend": spec.name, "k": "7"}
 
-    with pytest.raises(ValueError, match="0 or 2 positional arguments"):
+    # Target-aware stamps can scope a toolchain to the targets that use it.
+    three_arg = replace(
+        cpu_backend,
+        name="unit-three",
+        toolchain_stamp=lambda backend, cfg, target: {"backend": backend, "kind": target.kind.name} if target.kind.name == "c" else None,
+    )
+    assert BackendContext(three_arg, tvm.target.Target("c"), target, spec).toolchain_stamp({}) == {
+        "backend": spec.name,
+        "kind": "c",
+    }
+    assert BackendContext(three_arg, tvm.target.Target("llvm"), target, llvm_spec).toolchain_stamp({}) is None
+
+    with pytest.raises(ValueError, match="0, 2 or 3 positional arguments"):
         replace(cpu_backend, name="unit-bad", toolchain_stamp=lambda _only_one: {})  # type: ignore[arg-type]

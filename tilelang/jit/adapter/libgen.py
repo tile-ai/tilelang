@@ -174,18 +174,16 @@ class LibraryGenerator:
             libpath = src.name.replace(".cpp", ".so")
 
             command = [get_cplus_compiler(), "-std=c++17", "-fPIC", "-shared", src.name]
-            command += [
-                "-I" + TILELANG_TEMPLATE_PATH,
-            ]
             command += get_compile_flags(target, self.pass_configs, execution_backend="cython")
         else:
             raise ValueError(f"Unsupported target: {target}")
 
-        command += [
-            "-I" + TILELANG_TEMPLATE_PATH,
-        ]
-
-        command += [item for item in extra_compile_options if item not in command]
+        command.append("-I" + TILELANG_TEMPLATE_PATH)
+        # CPU options are ordered: a caller can restore a default after a function annotation.
+        if is_cpu_target(target):
+            command += extra_compile_options
+        else:
+            command += [item for item in extra_compile_options if item not in command]
 
         command += ["-o", libpath]
 

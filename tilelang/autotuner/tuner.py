@@ -382,6 +382,30 @@ class AutoTuner:
             "compile_args": hash(self.compile_args),
             "profile_args": hash(self.profile_args),
         }
+        # The autotuner loads the winning shared library directly, bypassing KernelCache.
+        args = self.compile_args
+        target = args.target
+        kind = target.kind.name if isinstance(target, Target) else target.get("kind") if isinstance(target, dict) else target
+        if kind == "c":
+            from tilelang.backend import get_backend
+
+            cpu = get_backend("cpu")
+            target = Target(target)
+            # Candidate overrides can enable or disable OpenMP independently of the global defaults.
+            seen_configs = set()
+            stamps = []
+            for config in self.configs:
+                effective = self._merge_pass_configs_into_compile_args(config.get("pass_configs"))
+                pass_configs = effective.pass_configs or {}
+                identity = _normalize_value(pass_configs, sort_dict_items=True)
+                if identity in seen_configs:
+                    continue
+                seen_configs.add(identity)
+                stamp = cpu.get_toolchain_stamp(effective.execution_backend, pass_configs, target)
+                if stamp is not None and stamp not in stamps:
+                    stamps.append(stamp)
+            if stamps:
+                key_data["toolchain"] = stamps
         # Sort keys to ensure consistency
         key_string = json.dumps(key_data, sort_keys=True)
         return hashlib.sha256(key_string.encode()).hexdigest()
