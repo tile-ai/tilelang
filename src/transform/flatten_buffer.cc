@@ -230,7 +230,11 @@ private:
   }
 
   bool NeedsInt64Promotion(const PrimExpr &index) {
-    DataType dtype = index->dtype;
+    return NeedsInt64Promotion(index, index->dtype);
+  }
+
+  // Whether `index` may fall outside the range of the narrow int `dtype`.
+  bool NeedsInt64Promotion(const PrimExpr &index, DataType dtype) {
     if (!dtype.is_int() || dtype.bits() >= 64) {
       return false;
     }
@@ -248,8 +252,40 @@ private:
     auto flattened_indices = buffer->ElemOffset(indices);
     Array<PrimExpr> safe_indices;
     Int64Promoter promoter;
-    for (const auto &index : flattened_indices) {
-      if (NeedsInt64Promotion(index)) {
+    // ElemOffset folds constant terms in the index dtype, so a constant offset
+    // past e.g. INT32_MAX has already wrapped here, and promoting the wrapped
+    // result keeps the wrong value. Flatten the int64-promoted indices as well
+    // and use them when the real offset does not fit in the narrowest dtype
+    // ElemOffset multiplies in (of the indices and shape/strides; elem_offset
+    // is only added and may be wider): any partial product of that dtype may
+    // have wrapped. The buffer's own shape, strides and elem_offset are
+    // promoted as well, so no narrow product is computed first and widened
+    // afterwards.
+    int arith_bits = 0;
+    for (const auto &exprs :
+         {indices, buffer->strides.empty() ? buffer->shape : buffer->strides}) {
+      for (const PrimExpr &expr : exprs) {
+        int bits = expr.dtype().bits();
+        arith_bits = arith_bits ? std::min(arith_bits, bits) : bits;
+      }
+    }
+    auto promote = [&](const PrimExpr &expr) { return promoter(expr); };
+    Buffer wide_buffer = buffer;
+    BufferNode *wide_node = wide_buffer.CopyOnWrite();
+    wide_node->shape = buffer->shape.Map(promote);
+    wide_node->strides = buffer->strides.Map(promote);
+    if (buffer->elem_offset.defined()) {
+      wide_node->elem_offset = promoter(buffer->elem_offset);
+    }
+    Array<PrimExpr> wide_indices =
+        wide_buffer->ElemOffset(indices.Map(promote));
+    for (size_t i = 0; i < flattened_indices.size(); i++) {
+      const PrimExpr &index = flattened_indices[i];
+      DataType arith_dtype =
+          arith_bits ? index.dtype().with_bits(arith_bits) : index.dtype();
+      if (NeedsInt64Promotion(wide_indices[i], arith_dtype)) {
+        safe_indices.push_back(wide_indices[i]);
+      } else if (NeedsInt64Promotion(index)) {
         safe_indices.push_back(promoter(index));
       } else {
         safe_indices.push_back(index);
