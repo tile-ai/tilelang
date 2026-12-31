@@ -52,6 +52,44 @@ def test_dma_read_requires_a_completion_edge_before_reuse(release):
     assert _may_alias(after, a, b) == (release in ("MTE3_MTE2", "PIPE_ALL"))
 
 
+@pytest.mark.parametrize("condition_form", ["then", "else", "nested"])
+@pytest.mark.parametrize("read_before_b", [False, True], ids=["overlapping", "separated"])
+def test_condition_read_participates_in_buffer_lifetime(condition_form, read_before_b):
+    gm = tirx.decl_buffer((64,), "float32", name="gm")
+    a = tirx.decl_buffer((64,), "float32", name="a", scope="shared.dyn")
+    b = tirx.decl_buffer((64,), "float32", name="b", scope="shared.dyn")
+    predicate = a[0] > 0
+    output = tirx.BufferStore(gm, tirx.const(1.0, "float32"), [0])
+    if condition_form == "else":
+        branch = tirx.IfThenElse(predicate, tirx.Evaluate(0), output)
+    else:
+        branch = tirx.IfThenElse(predicate, output, None)
+        if condition_form == "nested":
+            branch = tirx.IfThenElse(gm[1] > 0, branch, None)
+    condition = tirx.SBlock([], [], [], "SIMT_VF", branch)
+
+    # Keep execution pipes explicit, independently of the VECTOR scalar-access
+    # classification. The only read of a is in the branch predicate.
+    body = [_load(gm, a), *_flags("MTE2_V")]
+    if read_before_b:
+        body.append(condition)
+    body += [*_flags("V_MTE2"), _load(gm, b), *_flags("MTE2_V")]
+    if not read_before_b:
+        body.append(condition)
+    body += [*_flags("MTE2_MTE3"), _store(b, gm)]
+
+    thread = tirx.IterVar(None, tirx.Var("bx", "int32"), tirx.IterVar.ThreadIndex, "blockIdx.x")
+    before = _module([a, b], body, gm)
+    before = tvm.IRModule({"main": tirx.PrimFunc([gm.data], tirx.AttrStmt(thread, "thread_extent", 1, before["main"].body))})
+    after = transform.InferBufferAliases()(before)
+    assert _may_alias(after, a, b) == read_before_b
+
+    merged = transform.MergeUBAllocations(align_bytes=32)(after)
+    (arena,) = nodes(merged, tirx.AllocBuffer)
+    arena_bytes = tvm.arith.Analyzer().simplify(arena.buffer.shape[0])
+    assert int(arena_bytes) == (256 if read_before_b else 512)
+
+
 @pytest.mark.parametrize("release_pipe", ["S_MTE2", "V_MTE2"])
 def test_pad_value_operand_is_scalar_even_inside_vector_block(release_pipe):
     gm = tirx.decl_buffer((64,), "float32", name="gm")
