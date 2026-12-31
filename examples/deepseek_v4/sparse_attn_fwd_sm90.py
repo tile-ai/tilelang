@@ -36,8 +36,14 @@ def sparse_attn_fwd(
     num_stages=2,
     threads=256,
     dtype: T.dtype = T.bfloat16,
+    use_topk_lengths=False,
 ):
-    assert topk % block_N == 0, "topk must be divisible by block_N for now"
+    """With use_topk_lengths, pass int32 [batch, seq_len] prefix lengths after Sinks.
+
+    Entries past the prefix are ignored. Within it, -1 denotes padding.
+    An empty selection attends only to the sink and returns zero.
+    Keep the fixed-length kernel for full or nearly full rows.
+    """
 
     if sm_scale is None:
         sm_scale = (1.0 / dim) ** 0.5
@@ -50,7 +56,10 @@ def sparse_attn_fwd(
     accum_dtype = T.float32
 
     BI = block_N
-    NI = T.ceildiv(topk, BI)
+    padded_topk = ((topk + BI - 1) // BI) * BI
+    # Staging the indices avoids repeating the length check across the head
+    # dimension. Cap the extra shared memory at 8 KiB per CTA.
+    stage_indices = use_topk_lengths and padded_topk <= 2048
 
     if heads > 64:
         assert heads % 64 == 0, "head_kv should be a multiple of 64"
@@ -67,6 +76,7 @@ def sparse_attn_fwd(
         TopkIndices: T.Tensor(idx_shape, T.int32),
         Output: T.Tensor(o_shape, dtype),
         Sinks: T.Tensor([heads], dtype),
+        TopkLengths: T.Tensor([batch, seq_len], T.int32) if use_topk_lengths else None,
     ):
         with T.Kernel(REPLICATE_H, seq_len, batch, threads=threads) as (h_block, seq_idx, by):
             h_start = h_block * H_per_block
@@ -92,15 +102,25 @@ def sparse_attn_fwd(
             T.fill(logsum, 0)
             T.fill(scores_max, -(2**30))  # avoid -inf - inf to cause nan
 
-            for i_i in T.Pipelined(NI, num_stages=num_stages):
-                # Valid mask: skip padding indices (-1)
+            # Bound both the loop and the final tile by the active prefix. The last
+            # tile can contain stale, otherwise valid indices from a longer request.
+            length = T.min(T.max(TopkLengths[by, seq_idx], 0), topk) if use_topk_lengths else topk
+            if stage_indices:
+                active = T.alloc_shared([padded_topk], T.int32)
+                for col in T.Parallel(padded_topk):
+                    active[col] = T.if_then_else(col < length, TopkIndices[by, seq_idx, col], -1)
+
+            for i_i in T.Pipelined(T.ceildiv(length, BI), num_stages=num_stages):
                 for bi_i in T.Parallel(BI):
-                    idx = TopkIndices[by, seq_idx, i_i * BI + bi_i]
+                    col = i_i * BI + bi_i
+                    idx = active[col] if stage_indices else T.if_then_else(col < length, TopkIndices[by, seq_idx, col], -1)
                     mask[bi_i] = idx >= 0
 
                 # Gather KV block using indices
                 for bi_i, d_i in T.Parallel(BI, dim):
-                    idx = TopkIndices[by, seq_idx, i_i * BI + bi_i]
+                    col = i_i * BI + bi_i
+                    idx = active[col] if stage_indices else T.if_then_else(col < length, TopkIndices[by, seq_idx, col], -1)
+                    # TileLang predicates the KV gather and zero fills negative indices.
                     KV_shared[bi_i, d_i] = KV[by, idx, d_i]
 
                 # Initialize scores with mask
@@ -165,6 +185,7 @@ def torch_sparse_attention(
     attn_sink: torch.Tensor,  # [h]
     topk_idxs: torch.Tensor,  # [b, s, topk] int32
     softmax_scale: float,
+    topk_lengths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Reference: gather KV by indices, compute attention with sink."""
     batch, seq_len, heads, dim = q.shape
@@ -172,11 +193,16 @@ def torch_sparse_attention(
 
     # Expand KV to [b, s, skv, d] and gather by indices -> [b, s, topk, d]
     kv_expanded = kv[:, None, :, :].expand(batch, seq_len, -1, dim)
-    idx_expanded = topk_idxs[:, :, :, None].expand(batch, seq_len, topk, dim).long()
+    valid = topk_idxs >= 0
+    if topk_lengths is not None:
+        valid &= torch.arange(topk, device=q.device) < topk_lengths[..., None]
+    idx_expanded = topk_idxs.masked_fill(~valid, 0).long()[..., None].expand(batch, seq_len, topk, dim)
     gathered_kv = torch.gather(kv_expanded, 2, idx_expanded)
+    gathered_kv.masked_fill_(~valid[..., None], 0)
 
     # Scores: [b, s, h, topk]
     scores = torch.einsum("bmhd,bmtd->bmht", q.float(), gathered_kv.float()) * softmax_scale
+    scores.masked_fill_(~valid[:, :, None, :], -torch.inf)
 
     # Concatenate sink and softmax
     sink = attn_sink[None, None, :, None].expand(batch, seq_len, heads, 1)
