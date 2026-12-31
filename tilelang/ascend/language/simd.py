@@ -1040,6 +1040,8 @@ def vci(index, dtype_str: DType, order="INC_ORDER"):
     dst[lane] = index + lane (INC_ORDER) / index - lane (DEC_ORDER).
     dtype_str is the destination vector element type (e.g. "int32", "float32").
     """
+    if not isinstance(order, str) or order not in ("INC_ORDER", "DEC_ORDER"):
+        raise ValueError(f"T.simd.vci: `order` must be INC_ORDER or DEC_ORDER, got {order!r}")
     vec_dtype = _vec_dtype(dtype_str)
     return tirx.call_intrin(vec_dtype, _Op("tl.simd.vci"), index, order)
 
