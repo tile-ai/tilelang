@@ -16,32 +16,45 @@ def get_configs():
 @tilelang.autotune(configs=get_configs())
 @tilelang.jit
 def tl_topk(logits, topk, blk_m, threads=128):
+    """Return the top-k logits and their indices for each row.
+
+    NaN logits are unsupported and can produce out-of-range indices.
+    Negative infinity (``-inf``) is supported, even for an entire row.
+    """
     M, N = T.const("M, N")
     dtype = T.float32
 
     logits: T.Tensor([M, N], dtype)
     topk_gates = T.empty([M, topk], dtype)
     topk_indices = T.empty([M, topk], T.int32)
+    assert 0 <= topk <= N, "topk must be between 0 and the number of columns"
 
     with T.Kernel(T.ceildiv(M, blk_m), threads=threads) as bx:
         logits_frag = T.alloc_fragment([blk_m, N], dtype=dtype)
+        remaining_idx = T.alloc_fragment([blk_m, N], T.int32)
         max_val = T.alloc_fragment([blk_m], dtype=dtype)
-        expand_max_idx = T.alloc_fragment([blk_m, N], T.int32)
+        candidate_idx = T.alloc_fragment([blk_m, N], T.int32)
         max_idx = T.alloc_fragment([blk_m], T.int32)
 
         T.copy(logits[bx * blk_m, 0], logits_frag)
+        for i, j in T.Parallel(blk_m, N):
+            remaining_idx[i, j] = j
 
-        for k in T.serial(topk):
-            T.fill(expand_max_idx, -1)
+        # Partially unroll the default six selections without expanding large K.
+        for k in T.unroll(topk, annotations={"pragma_unroll_factor": 3}) if topk <= 8 else T.serial(topk):
             T.reduce_max(logits_frag, max_val, dim=1, clear=True)
 
             for i, j in T.Parallel(blk_m, N):
-                expand_max_idx[i, j] = T.if_then_else(max_val[i] == logits_frag[i, j], j, expand_max_idx[i, j])
+                candidate_idx[i, j] = T.if_then_else(max_val[i] == logits_frag[i, j], remaining_idx[i, j], N)
 
-            T.reduce_max(expand_max_idx, max_idx, dim=1, clear=True)
+            # Choose the smallest remaining column among tied maxima.
+            T.reduce_min(candidate_idx, max_idx, dim=1, clear=True)
 
+            # N excludes the selected column even when the remaining maximum is -inf.
             for i, j in T.Parallel(blk_m, N):
-                logits_frag[i, j] = T.if_then_else(max_val[i] == logits_frag[i, j], -10000.0, logits_frag[i, j])
+                if j == max_idx[i]:
+                    logits_frag[i, j] = -T.infinity(dtype)
+                    remaining_idx[i, j] = N
 
             for i in T.Parallel(blk_m):
                 topk_gates[bx * blk_m + i, k] = max_val[i]
@@ -63,10 +76,12 @@ def validate_topk(logits, topk, blk_m, threads=None):
         kwargs["threads"] = threads
 
     tl_gates, tl_indices = tl_topk(logits, topk, **kwargs)
-    torch_gates, torch_indices = ref_program(logits, topk)
+    torch_gates, _ = ref_program(logits, topk)
+    # torch.topk does not guarantee a stable order for ties.
+    expected_indices = logits.argsort(dim=1, descending=True, stable=True)[:, :topk]
 
-    torch.testing.assert_close(tl_gates, torch_gates)
-    torch.testing.assert_close(tl_indices, torch_indices)
+    torch.testing.assert_close(tl_gates, torch_gates, atol=0, rtol=0)
+    torch.testing.assert_close(tl_indices, expected_indices.int())
     return tl_gates, tl_indices
 
 
@@ -102,12 +117,7 @@ def run_regression_perf(argv=None):
 
     logits = torch.rand((M, N), device="cuda", dtype=torch.float32)
 
-    tl_gates, tl_indices = tl_topk(logits, topk, blk_m=blk_m)
-
-    torch_gates, torch_indices = ref_program(logits, topk)
-
-    torch.testing.assert_close(tl_gates, torch_gates)
-    torch.testing.assert_close(tl_indices, torch_indices)
+    validate_topk(logits, topk, blk_m)
 
     from tilelang.profiler import do_bench
 
