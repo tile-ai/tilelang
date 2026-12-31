@@ -109,51 +109,43 @@ TL_DEVICE void async_buffer_load_dwordx4_v(void *smem, int32x4_t rsrc,
 
 template <int N>
 TL_DEVICE void cp_async_gs(void *lds_base_ptr, void const *global_base_ptr) {
+  static_assert(N == 16 || N == 8 || N == 4);
+  // NOTE: AMDGCN direct-to-LDS buffer loads (buffer_load_dword{,x4} ... lds)
+  // latch one wave-uniform LDS base in m0 via readfirstlane(lds_base_ptr) and
+  // write lane l to m0 + l * N, and make_wave_buffer_resource latches one
+  // wave-uniform global base via readfirstlane(((const int32_t
+  // *)global_base_ptr)
+  // - threadIdx.x). Swizzled LDS layouts and 2-D strided global tiles violate
+  // both wave-linearity requirements, so use per-lane loads/stores across all
+  // transfer widths. Callers with a known wave-linear layout may still invoke
+  // async_buffer_load_dword{,x4}_v directly.
   if constexpr (N == 16) {
-    // NOTE: the gfx950 buffer_load_dwordx4 ... lds path requires the per-thread
-    // LDS destination address to be exactly base + threadIdx.x * 16 bytes
-    // (i.e. no swizzling).  The pipeline-planning pass generates swizzled LDS
-    // layouts that violate this constraint, so we always use the synchronous
-    // uint4 store here.  The T.async_copy path (called with a known-linear LDS
-    // layout) may still use the fast async path via async_buffer_load_dwordx4_v
-    // directly.
     *(uint4 *)lds_base_ptr = *(const uint4 *)global_base_ptr;
   } else if constexpr (N == 8) {
     *(uint2 *)lds_base_ptr = *(const uint2 *)global_base_ptr;
   } else if constexpr (N == 4) {
-    async_buffer_load_dword_v(
-        lds_base_ptr,
-        make_wave_buffer_resource(((const int32_t *)global_base_ptr) -
-                                  threadIdx.x),
-        threadIdx.x * N /*assume 4 bytes*/);
+    *(u32 *)lds_base_ptr = *(const u32 *)global_base_ptr;
   }
 }
 
 template <int N>
 TL_DEVICE void cp_async_gs_conditional(void *lds_base_ptr,
                                        void const *global_base_ptr, bool cond) {
+  static_assert(N == 16 || N == 8 || N == 4);
+  // NOTE: in addition to the swizzled-LDS and strided-global constraints above,
+  // diverging on `if (cond)` before readfirstlane(lds_base_ptr) latches the
+  // first active lane's LDS pointer into m0 whenever lane 0 of a wavefront is
+  // predicated off, shifting every active lane's LDS destination and writing
+  // past the end of the shared tile. Use per-lane conditional stores across all
+  // transfer widths.
   if constexpr (N == 16) {
-    // NOTE: same reasoning as cp_async_gs above — the pipeline-planning pass
-    // generates swizzled LDS layouts that are incompatible with the gfx950
-    // buffer_load_dwordx4 ... lds path (which requires a linear, un-swizzled
-    // destination).  Use the synchronous uint4 path here as well so that
-    // cp_async_wait (which issues s_waitcnt vmcnt) correctly synchronises the
-    // data before the consumer MFMA reads it.
     *(uint4 *)lds_base_ptr =
         cond ? *(const uint4 *)global_base_ptr : make_uint4(0, 0, 0, 0);
   } else if constexpr (N == 8) {
     *(uint2 *)lds_base_ptr =
         cond ? *(const uint2 *)global_base_ptr : make_uint2(0, 0);
-  } else {
-    if (cond) {
-      async_buffer_load_dword_v(
-          lds_base_ptr,
-          make_wave_buffer_resource(((const int32_t *)global_base_ptr) -
-                                    threadIdx.x),
-          threadIdx.x * N /*assume 4 bytes*/);
-    } else {
-      *(u32 *)lds_base_ptr = 0;
-    }
+  } else if constexpr (N == 4) {
+    *(u32 *)lds_base_ptr = cond ? *(const u32 *)global_base_ptr : u32(0);
   }
 }
 
