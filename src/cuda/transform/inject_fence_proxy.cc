@@ -17,19 +17,17 @@
 #include <cstdint>
 #include <utility>
 
-#include "runtime/thread_storage_scope.h"
 #include "tir/transforms/ir_utils.h"
 
 #include "backend/common/target_utils.h"
 #include "cuda/op/builtin.h"
+#include "cuda/transform/shared_memory_proxy_utils.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using runtime::StorageRank;
-using runtime::StorageScope;
 using tvm::transform::PassContext;
 
 namespace {
@@ -89,142 +87,22 @@ inline bool IsFenceProxyAsyncCall(const CallNode *call) {
   return call && call->op.same_as(fence_proxy_async());
 }
 
-// Identify async intrinsics emitted by TileLang or TVM that require a fence
-// when they follow generic proxies.
-bool IsAsyncIntrinsic(const CallNode *call) {
-  if (call == nullptr) {
-    return false;
-  }
-
-  // TileLang async intrinsics
-  if (call->op.same_as(tma_load()) || call->op.same_as(tma_load_im2col()) ||
-      call->op.same_as(tma_load_multicast()) || call->op.same_as(tma_store()) ||
-      call->op.same_as(tma_load_gather4()) ||
-      call->op.same_as(tma_store_scatter4()) ||
-      call->op.same_as(ptx_wgmma_ss()) || call->op.same_as(ptx_wgmma_rs()) ||
-      call->op.same_as(ptx_wgmma_sp_ss()) ||
-      call->op.same_as(ptx_wgmma_sp_rs()) ||
-      call->op.same_as(ptx_tcgen05_mma_ss()) ||
-      call->op.same_as(ptx_tcgen05_mma_blockscaled_ss()) ||
-      call->op.same_as(ptx_tcgen05_mma_ts())) {
-    return true;
-  }
-
-  // PTX async copy intrinsics on SM90+ (cp.async.bulk family).
-  if (call->op.same_as(builtin::ptx_cp_async_bulk())) {
-    return true;
-  }
-
-  return false;
-}
-
-inline bool IsSharedPointerVar(const VarNode *var) {
-  if (var == nullptr) {
-    return false;
-  }
-  const auto *ptr_type = var->type_annotation.as<PointerTypeNode>();
-  if (ptr_type == nullptr) {
-    return false;
-  }
-  auto scope = StorageScope::Create(ptr_type->storage_scope);
-  return scope.rank == StorageRank::kShared;
-}
-
-inline bool ExprContainsSharedPointerVar(const PrimExpr &expr) {
-  bool has_shared = false;
-  PostOrderVisit(expr, [&](const ObjectRef &node) {
-    if (has_shared) {
-      return;
-    }
-    if (const auto *var = node.as<VarNode>()) {
-      if (IsSharedPointerVar(var)) {
-        has_shared = true;
-      }
-    }
-  });
-  return has_shared;
-}
-
-// Some "generic proxy" shared-memory stores are expressed as opaque calls
-// (e.g. call_extern) that take pointers into shared memory via tvm_access_ptr
-// or address_of.  Recognize these so we do not accidentally treat them as async
-// and miss a required fence before the next async-proxy op.
-bool CallMayWriteSharedMemory(const CallNode *call) {
-  if (call == nullptr) {
-    return false;
-  }
-
-  bool writes_shared = false;
-  PostOrderVisit(GetRef<Call>(call), [&](const ObjectRef &node) {
-    if (writes_shared) {
-      return;
-    }
-    const auto *c = node.as<CallNode>();
-    if (c == nullptr) {
-      return;
-    }
-
-    if (c->op.same_as(builtin::tvm_access_ptr())) {
-      // tvm_access_ptr(dtype, base_ptr, offset, extent, rw_mask)
-      if (c->args.size() != 5) {
-        // Unexpected signature; be conservative if we still see a shared base.
-        if (c->args.size() >= 2 && ExprContainsSharedPointerVar(c->args[1])) {
-          writes_shared = true;
-        }
-        return;
-      }
-
-      if (!ExprContainsSharedPointerVar(c->args[1])) {
-        return;
-      }
-
-      // rw_mask: read(1), write(2), read/write(3).
-      const auto *mask_imm = c->args[4].as<IntImmNode>();
-      if (mask_imm == nullptr) {
-        // Unknown mask; could include writes.
-        writes_shared = true;
-        return;
-      }
-      if (mask_imm->value & 2) {
-        writes_shared = true;
-      }
-      return;
-    }
-
-    if (c->op.same_as(builtin::address_of())) {
-      // address_of(BufferLoad(...)) returns a pointer that may be used for a
-      // write in an opaque call.
-      if (c->args.size() != 1) {
-        return;
-      }
-      const auto *load = c->args[0].as<BufferLoadNode>();
-      if (load == nullptr) {
-        return;
-      }
-      auto scope = StorageScope::Create(GetPtrStorageScope(load->buffer->data));
-      if (scope.rank == StorageRank::kShared) {
-        writes_shared = true;
-      }
-      return;
-    }
-  });
-
-  return writes_shared;
-}
-
 ProxyEvent ClassifyCallProxyEvent(const CallNode *call) {
   if (IsFenceProxyAsyncCall(call)) {
     return ProxyEvent::kNeutral;
   }
-  if (IsAsyncIntrinsic(call)) {
+  if (IsAsyncProxyOp(call)) {
     return ProxyEvent::kAsync;
   }
-  if (CallMayWriteSharedMemory(call)) {
+  // PTX cp.async (SM80+) operates in the generic proxy (unlike cp.async.bulk /
+  // TMA in the async proxy), so it requires fence.proxy.async before WGMMA /
+  // TCGEN05 / TMA ops.
+  if (IsPtxCpAsyncCall(call) || CallMayWriteGenericShared(call)) {
     return ProxyEvent::kGeneric;
   }
 
   // Default: unknown/external ops do not affect proxy state. If you introduce a
-  // new async-proxy intrinsic, add it to IsAsyncIntrinsic.
+  // new async-proxy intrinsic, add it to IsAsyncProxyOp.
   return ProxyEvent::kNone;
 }
 
@@ -240,9 +118,7 @@ ProxyEventSummary SummarizeProxyEvents(const Stmt &stmt) {
       return;
     }
     if (const auto *store = node.as<BufferStoreNode>()) {
-      auto scope =
-          StorageScope::Create(GetPtrStorageScope(store->buffer->data));
-      if (scope.rank == StorageRank::kShared) {
+      if (IsSharedDataStorageScope(GetPtrStorageScope(store->buffer->data))) {
         summary.has_generic = true;
       }
       return;
@@ -385,8 +261,7 @@ private:
 
   Stmt VisitStmt_(const BufferStoreNode *op) final {
     Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    auto scope = StorageScope::Create(GetPtrStorageScope(op->buffer->data));
-    if (scope.rank == StorageRank::kShared) {
+    if (IsSharedDataStorageScope(GetPtrStorageScope(op->buffer->data))) {
       current_state_ = ProxyStateSet::Generic();
     }
     return stmt;
