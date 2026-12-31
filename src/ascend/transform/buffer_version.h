@@ -40,6 +40,12 @@ constexpr const char *kBufferVersionsMap = "tl.buffer_versions_map";
 /*! \brief Manual-version annotation and physical-version staging key. */
 constexpr const char *kManualMultiBuffer = "tl.manual_multi_buffer";
 
+// Compact bit pitch of an explicitly version-shaped UB view. Zero denotes a
+// count-only or noncompact manual layout; absent entries are legacy/automatic.
+constexpr const char *kManualMultiBufferSlotBits =
+    "tl.manual_multi_buffer_slot_bits";
+using ManualBufferSlotBitsMap = ffi::Map<tirx::Var, PrimExpr>;
+
 /*! \brief Loop-local list of storage Vars eligible for automatic versioning. */
 constexpr const char *kMultiBufferEligible = "multi_buffer_eligible";
 

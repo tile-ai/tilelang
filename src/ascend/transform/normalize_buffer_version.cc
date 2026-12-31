@@ -62,14 +62,19 @@ private:
         << "' is compiler-internal and must not be provided by the frontend";
 
     auto staged = block->annotations.Get(kManualMultiBuffer);
-    if (!staged.has_value()) {
+    auto slot_bits = block->annotations.Get(kManualMultiBufferSlotBits);
+    if (!staged.has_value() && !slot_bits.has_value()) {
       return block;
     }
 
     ffi::Map<ffi::String, ffi::Any> annotations = block->annotations;
     annotations.erase(kManualMultiBuffer);
+    annotations.erase(kManualMultiBufferSlotBits);
 
-    BufferVersionMap staged_versions = staged.value().cast<BufferVersionMap>();
+    BufferVersionMap staged_versions;
+    if (staged.has_value()) {
+      staged_versions = staged.value().cast<BufferVersionMap>();
+    }
     for (const auto &[_, version] : staged_versions) {
       ICHECK_GT(version, 0) << "'" << kManualMultiBuffer
                             << "' values must be positive version counts";
@@ -81,6 +86,11 @@ private:
       writer->body =
           AttrStmt(std::move(staged_versions), tl::attr::kBufferVersion,
                    Integer(1), std::move(writer->body));
+    }
+    if (slot_bits.has_value()) {
+      writer->body = AttrStmt(slot_bits.value().cast<ManualBufferSlotBitsMap>(),
+                              kManualMultiBufferSlotBits, Integer(1),
+                              std::move(writer->body));
     }
     return block;
   }

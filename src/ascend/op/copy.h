@@ -12,6 +12,9 @@
 #define TVM_TL_ASCEND_OP_COPY_H_
 
 #include "../../op/copy.h"
+#include "ub_version_layout.h"
+
+#include <optional>
 
 #include <tvm/ir/cow.h>
 
@@ -36,6 +39,8 @@ public:
   // Canonical allocation buffer selected from alloc_l0*_sf's IR binding.
   // Leading indices already include any materialized physical versions.
   Optional<Buffer> mx_sf_data;
+  // Supplied by LowerTileOp before coalescing GM/UB regions.
+  std::optional<UBVersionLayout> ub_version_layout;
   PrimExpr unit_flag_ctl;          // "unit_flag_ctrl", defaults to 0
   PrimExpr sub_blockid;            // "sub_blockid", defaults to 0
   Optional<Integer> l2_cache_ctrl; // "l2_cache_ctrl"; defaults differ per path

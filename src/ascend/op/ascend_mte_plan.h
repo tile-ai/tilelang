@@ -11,6 +11,7 @@
 #define TVM_TL_ASCEND_OP_ASCEND_MTE_PLAN_H_
 
 #include "support/check.h"
+#include "ub_version_layout.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
@@ -195,6 +196,62 @@ struct StridedLayout {
     return StridedLayout{std::move(result), offset, elem_bits};
   }
 };
+
+// Convert only the UB geometry to physical element strides. Keep the base
+// logical: RewriteAscendBufferVersionLayout relocates all access pointers.
+// A dense alias can hide the version dimension, so recover whole slots before
+// PlanMTECopy coalesces either endpoint.
+inline StridedLayout PlanVersionedUBRegion(const StridedLayout &region,
+                                           const UBVersionLayout &layout,
+                                           arith::Analyzer *analyzer) {
+  DataType dtype = region.offset.dtype();
+  auto index = [&](PrimExpr x) {
+    return x.dtype() == dtype ? x : cast(dtype, x);
+  };
+  PrimExpr slot = index(layout.compact_slot_bits);
+  PrimExpr pitch = index(layout.aligned_slot_bits);
+  PrimExpr bits = make_const(dtype, region.elem_bits);
+  PrimExpr inner =
+      indexmod(region.offset * bits - index(layout.storage_base_bits), slot);
+  StridedLayout result = region.RemoveUnitModes(analyzer);
+  if (result.modes.empty())
+    return region;
+  PrimExpr span = bits;
+  for (Mode &mode : result.modes) {
+    PrimExpr step = index(mode.stride) * bits;
+    if (analyzer->CanProveEqual(indexmod(step, slot), 0)) {
+      PrimExpr physical = indexdiv(step, slot) * pitch;
+      TVM_FFI_CHECK(analyzer->CanProveEqual(indexmod(physical, bits), 0),
+                    ValueError)
+          << "UB version stride cannot be expressed in DMA elements";
+      mode.stride = analyzer->Simplify(indexdiv(physical, bits));
+    } else {
+      span = span + (index(mode.size) - 1) * step;
+    }
+  }
+  if (analyzer->CanProve(inner + span <= slot)) {
+    return result;
+  }
+  // A contiguous run of complete slots, including dynamic row counts.
+  auto dense = region.Coalesce(analyzer);
+  TVM_FFI_CHECK(dense.modes.size() == 1 &&
+                    analyzer->CanProveEqual(dense.modes[0].stride, 1) &&
+                    analyzer->CanProveEqual(inner, 0) &&
+                    analyzer->CanProveEqual(
+                        indexmod(index(dense.modes[0].size) * bits, slot), 0) &&
+                    analyzer->CanProveEqual(indexmod(slot, bits), 0) &&
+                    analyzer->CanProveEqual(indexmod(pitch, bits), 0),
+                ValueError)
+      << "DMA crosses a 32-byte-aligned version slot or cannot be proven "
+         "to fit: inner_bits="
+      << inner << ", span_bits=" << span << ", compact_slot_bits=" << slot;
+  PrimExpr count = indexdiv(index(dense.modes[0].size) * bits, slot);
+  result.modes = {
+      {analyzer->Simplify(indexdiv(slot, bits)), make_const(dtype, 1), -1},
+      {analyzer->Simplify(count), analyzer->Simplify(indexdiv(pitch, bits)),
+       -1}};
+  return result;
+}
 
 /// Normalize a buffer region to the 2D geometry supported by one MTE copy.
 ///

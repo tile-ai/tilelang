@@ -96,6 +96,22 @@ public:
         }
         if (!mapped.empty())
           annotations.Set(key, mapped);
+      } else if (key == kManualMultiBufferSlotBits) {
+        ManualBufferSlotBitsMap mapped;
+        for (const auto &[storage, bits] :
+             value.cast<ManualBufferSlotBitsMap>()) {
+          if (projector.varying_.count(storage)) {
+            for (int p = 0; p < projector.count_; ++p)
+              if (active(storage, p))
+                mapped.Set(projector.VarFor(storage, p),
+                           Rewriter(&projector, p)
+                               .RewriteMetadata(bits)
+                               .cast<PrimExpr>());
+          } else {
+            mapped.Set(storage, bits);
+          }
+        }
+        annotations.Set(key, mapped);
       } else if (auto versions = value.try_cast<BufferVersionMap>()) {
         BufferVersionMap mapped;
         for (const auto &[storage, versions_count] : versions.value()) {

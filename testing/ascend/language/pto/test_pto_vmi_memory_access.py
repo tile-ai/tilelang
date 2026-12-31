@@ -547,7 +547,7 @@ def _versioned_cross_slot_kernel():
 
 @pytest.mark.pto
 def test_versioned_explicit_cross_slot_descriptor_is_still_rejected():
-    with pytest.raises(tvm.error.TVMError, match="crosses a 32-byte-aligned version slot"):
+    with pytest.raises(ValueError, match="crosses a 32-byte-aligned version slot"):
         _lower_pto(_versioned_cross_slot_kernel())
 
 

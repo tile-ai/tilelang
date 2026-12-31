@@ -1,9 +1,11 @@
 """Ascend storage placement, multi-buffer versions and scheduling capacity annotations."""
 
+from tvm import arith
 from tvm.tirx import IntImm
 from tvm.tirx.script.builder.ir import sblock_attr
 
 from tilelang.language.annotations import _normalize_layout_map
+from tilelang.utils.language import bits_product
 
 _VALID_MEMORY_SCOPES = ("shared", "shared.l1", "shared.l0c", "shared.l0a", "shared.l0b")
 
@@ -211,7 +213,9 @@ def annotate_manual_multi_buffer(*items):
     The per-buffer version count ``N`` is used as the ring size / the upper bound
     on the cross-iteration distance the analysis searches for — it does NOT
     reshape or reallocate the buffer and does NOT assume the version index lives
-    in dimension 0. Each positional argument is either:
+    in dimension 0. A dense bare-buffer UB ring has its physical version slots
+    aligned to 32 bytes during lowering, including when it is a view of a flat
+    allocation. Each positional argument is either:
 
     - a bare buffer: ``N`` defaults to its leading dimension ``buffer.shape[0]``
       (which must then be a compile-time constant) — the common
@@ -240,10 +244,14 @@ def annotate_manual_multi_buffer(*items):
         return n
 
     _buffer_versions_map = {}
+    slot_bits = {}
+    analyzer = arith.Analyzer()
     for item in items:
         if isinstance(item, dict):
             for buffer, num_versions in item.items():
                 _buffer_versions_map[buffer.data] = _as_count(num_versions, buffer)
+                if buffer.scope() in ("shared", "shared.dyn"):
+                    slot_bits[buffer.data] = IntImm("int32", 0)
             continue
         buffer = item
         shape0 = buffer.shape[0]
@@ -253,7 +261,19 @@ def annotate_manual_multi_buffer(*items):
                 f"to infer N for buffer {buffer}; pass {{buffer: N}} to specify it explicitly"
             )
         _buffer_versions_map[buffer.data] = _as_count(shape0, buffer)
-    return sblock_attr({"tl.manual_multi_buffer": _buffer_versions_map})
+        if buffer.scope() in ("shared", "shared.dyn"):
+            # Preserve the compact slot size before lowering erases the view.
+            # Explicitly strided/nonzero-offset views retain their manual layout.
+            compact = analyzer.can_prove_equal(buffer.elem_offset, 0)
+            stride = 1
+            for extent, actual_stride in zip(reversed(buffer.shape), reversed(buffer.strides)):
+                compact = compact and (analyzer.can_prove_equal(extent, 1) or analyzer.can_prove_equal(actual_stride, stride))
+                stride *= extent
+            slot_bits[buffer.data] = bits_product(list(buffer.shape)[1:], buffer.dtype) if compact else IntImm("int32", 0)
+    annotations = {"tl.manual_multi_buffer": _buffer_versions_map}
+    if slot_bits:
+        annotations["tl.manual_multi_buffer_slot_bits"] = slot_bits
+    return sblock_attr(annotations)
 
 
 def annotate_unlimit_memory(*scopes: str):
