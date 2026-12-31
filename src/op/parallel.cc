@@ -570,6 +570,10 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
   }
 
   PrimExpr loop_thread_extent = loop_layout_->ThreadExtent();
+  CHECK(!loop_thread_extent.dtype().is_handle(), ValueError)
+      << "Cannot determine the thread extent for this T.Parallel loop. "
+         "Use affine indices for thread-distributed fragments.\n"
+      << root_;
 
   auto block_size = layout_args.thread_bounds->extent;
   if (loop_layout_.defined()) {

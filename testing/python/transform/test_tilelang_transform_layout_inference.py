@@ -110,6 +110,23 @@ def test_loop_tail_split(block_M, block_N, block_K, threads, vec_load_b, dtype):
         # tvm.ir.assert_structural_equal(mod, ref_mod)
 
 
+def test_parallel_fragment_bitmask():
+    def lower(mask):
+        @T.prim_func
+        def main(A: T.Tensor((128,), T.float16), B: T.Tensor((128,), T.float16)):
+            with T.Kernel(1, threads=128):
+                tmp = T.alloc_fragment((128,), T.float16)
+                T.copy(A, tmp)
+                for i in T.Parallel(128):
+                    B[i] = tmp[i & mask]
+
+        return tl.lower(main, target=auto_target, enable_device_compile=False)
+
+    assert lower(127).kernel_source
+    with pytest.raises(ValueError, match="thread extent"):
+        lower(125)
+
+
 def test_register_count_is_default_layout_cost_model():
     @T.prim_func
     def main(
