@@ -18,6 +18,7 @@ from . import codegen, execution_backend, pipeline
 # nvcc spellings that clang rejects. A kernel written for both vendors may carry
 # them, so they are dropped here instead of failing the HIP build.
 _NVCC_ONLY_FLAGS = frozenset({"--use_fast_math", "-use_fast_math", "--extra-device-vectorization", "-extra-device-vectorization"})
+_HIP_FAST_MATH_FLAGS = ("-ffast-math", "-fno-finite-math-only")
 
 
 def hip_compile_flags(flags):
@@ -41,15 +42,22 @@ def tilelang_callback_hip_compile(code, target, pass_config=None):
     """Compile generated HIP source into an HSACO binary."""
 
     cfg = pass_config or {}
+    options = [
+        "-std=c++17",
+        "-I" + TILELANG_TEMPLATE_PATH,
+        *hip_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
+    ]
+    if bool(cfg.get(PassConfigKey.TL_ENABLE_FAST_MATH, False)):
+        # Clang's blanket fast-math mode assumes NaN/Inf never occur, while
+        # CUDA's --use_fast_math does not. Attention kernels use -Inf for
+        # masking, so restore those semantics after enabling the remaining
+        # fast-math optimizations.
+        options.extend(_HIP_FAST_MATH_FLAGS)
     return hipcc.compile_hip(
         code,
         target_format="hsaco",
         arch=target_get_mcpu(target),
-        options=[
-            "-std=c++17",
-            "-I" + TILELANG_TEMPLATE_PATH,
-            *hip_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
-        ],
+        options=options,
         verbose=False,
     )
 
