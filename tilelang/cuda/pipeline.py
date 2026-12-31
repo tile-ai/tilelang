@@ -287,9 +287,8 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)
 
-    # @CUDA-specific
-    # Transform threadblock to persistent threadblock
-    mod = tilelang.cuda.transform.PersistThreadblock()(mod)
+    # Grid-wide synchronization requires a cooperative kernel launch.
+    mod = tilelang.transform.AnnotateCooperativeLaunch()(mod)
 
     return mod
 

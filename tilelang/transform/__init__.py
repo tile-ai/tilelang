@@ -422,6 +422,21 @@ def LowerDeviceKernelLaunch():
     return _ffi_api.LowerDeviceKernelLaunch()  # type: ignore
 
 
+def AnnotateCooperativeLaunch():
+    """Mark kernels containing ``T.sync_grid`` for cooperative launch.
+
+    Both CUDA and ROCm require a cooperative kernel launch for a grid-wide
+    barrier. This pass records that requirement on the device PrimFunc so the
+    runtime selects the cooperative launch API.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.AnnotateCooperativeLaunch()  # type: ignore
+
+
 def CanonicalizeLegacyReducer():
     """Rewrite legacy (v1) reducer syntax into first-class reducer v2 ops.
 
