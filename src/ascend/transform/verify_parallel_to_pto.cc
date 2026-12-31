@@ -607,11 +607,30 @@ private:
           CheckOneOp("vdiv", div->dtype, div->a, div->b);
           return;
         }
+        if (const auto *div = e.as<FloorDivNode>()) {
+          check(div->a);
+          check(div->b);
+          CheckOneOp("vfloordiv", div->dtype, div->a, div->b);
+          return;
+        }
+        if (const auto *mod = e.as<FloorModNode>()) {
+          check(mod->a);
+          check(mod->b);
+          CheckOneOp("vfloormod", mod->dtype, mod->a, mod->b);
+          return;
+        }
         if (const auto *cast = e.as<CastNode>()) {
           check(cast->value);
           return;
         }
         if (const auto *call = e.as<CallNode>()) {
+          if (pto_analysis::GetPtoBitOp(GetRef<Call>(call)) !=
+              pto_analysis::PtoBitOp::kNone) {
+            for (const PrimExpr &arg : call->args) {
+              check(arg);
+            }
+            return;
+          }
           if (auto call_op = call->op.as<Op>()) {
             const std::string &name = call_op.value()->name;
             if (name == "tirx.fabs" || name == "tirx.exp" ||
