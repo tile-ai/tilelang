@@ -92,8 +92,10 @@ class PassConfigKey(StrEnum):
 
     TL_ENABLE_FAST_MATH = "tl.enable_fast_math"
     """
-        Enable fast math optimization. Default: False
-        if enabled, --use_fast_math will be passed to nvcc
+        Enable fast math optimization. Default: False.
+        When enabled, nvcc receives --use_fast_math. On AscendC and PTO,
+        SIMT FP32 T.sqrt preserves subnormal inputs by default. Enabling
+        fast math selects native sqrt, which may flush these inputs to zero.
     """
 
     TL_PTXAS_REGISTER_USAGE_LEVEL = "tl.ptxas_register_usage_level"

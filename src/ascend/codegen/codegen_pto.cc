@@ -7488,15 +7488,17 @@ bool CodeGenTileLangPTO::TryEmitUnaryMath_(const std::string &name,
   struct UnaryMathForm {
     const char *function;
     bool reciprocal; // emit (1.0 / fn(x)) instead of fn(x)
+    const char *precise_simt_f32{nullptr};
   };
+  static constexpr UnaryMathForm kSqrt{"pto.sqrt(", false, "tl.simt_sqrtf("};
   static const std::unordered_map<std::string, UnaryMathForm> kForms = {
       {"expf", {"pto.exp(", false}},
       {"tirx.exp", {"pto.exp(", false}},
       {"logf", {"pto.log(", false}},
       {"tirx.log", {"pto.log(", false}},
-      {"sqrt", {"pto.sqrt(", false}},
-      {"sqrtf", {"pto.sqrt(", false}},
-      {"tirx.sqrt", {"pto.sqrt(", false}},
+      {"sqrt", kSqrt},
+      {"sqrtf", kSqrt},
+      {"tirx.sqrt", kSqrt},
       {"rsqrt", {"pto.sqrt(", true}},
       {"rsqrtf", {"pto.sqrt(", true}},
       {"tirx.rsqrt", {"pto.sqrt(", true}},
@@ -7525,7 +7527,11 @@ bool CodeGenTileLangPTO::TryEmitUnaryMath_(const std::string &name,
         << "PTO scalar " << name
         << " currently supports scalar f16, f32, and bf16, got " << dtype;
   }
-  const UnaryMathForm &form = it->second;
+  UnaryMathForm form = it->second;
+  if (inside_simtvf_body_ && !enable_fast_math_ && form.precise_simt_f32 &&
+      dtype.element_of() == DataType::Float(32)) {
+    form.function = form.precise_simt_f32;
+  }
   std::string value = PrintExpr_(arg);
   // PTO's packed unary micro-ops omit f32x2. Scalarize these operations just
   // like min/max above so PTOAS receives only supported scalar f32 ops.

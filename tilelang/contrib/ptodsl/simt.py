@@ -145,6 +145,16 @@ def scalar_rsqrt(value):
     return 1.0 / pto.sqrt(value)
 
 
+def simt_sqrtf(value):
+    """Scale positive FP32 subnormals into the normal range as in SIMD vsqrt."""
+    from .common import wrap_const
+
+    value = wrap_const(value, pto.f32)
+    scale = (value > 0.0) & (value < 2.0**-126)
+    root = pto.sqrt(pto.select(scale, value * 2.0**24, value))
+    return pto.select(scale, root * 2.0**-12, root)
+
+
 _scalar_select = _scalar.select
 
 

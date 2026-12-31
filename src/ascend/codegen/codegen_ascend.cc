@@ -3818,7 +3818,7 @@ void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
                                             std::ostream &os) {
   DataType ret_dtype = GetRuntimeDataType(ret_type);
   // LowerIntrin names float32 sqrt "sqrtf" in every execution domain.
-  // Select the scalar-core implementation using the existing VF context.
+  // Choose the implementation before scalarizing any vector lanes.
   if (IsOutsideVF() && ret_dtype == DataType::Float(32) &&
       global_symbol == "sqrtf") {
     global_symbol = "AscendC::Std::sqrt";
@@ -3828,6 +3828,10 @@ void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
       decl_stream << "#include <utils/std/cmath.h>\n";
       has_ascend_std_math_included_ = true;
     }
+  } else if (IsInsideSimtVF() && !enable_fast_math_ &&
+             ret_dtype.element_of() == DataType::Float(32) &&
+             global_symbol == "sqrtf") {
+    global_symbol = "tl::simt_sqrtf";
   }
   if (ret_dtype.is_fixed_length_vector()) {
     ValidateGenericVectorType("external call", ret_dtype);
