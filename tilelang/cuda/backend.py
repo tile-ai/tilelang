@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from functools import cache
+from pathlib import Path
 
 from tvm import tirx
 
@@ -72,6 +74,28 @@ def _cuda_compiler_module(execution_backend: str = "tvm_ffi", pass_config: Mappi
     raise ValueError(f"Unsupported CUDA compiler {compiler!r}; expected 'nvcc' or 'nvrtc'")
 
 
+@cache
+def _template_stamp(root: str) -> str:
+    # Source checkouts can update templates without rebuilding libtilelang.
+    # Cache metadata once per process, like the native library stamp.
+    directory = Path(root) / "tl_templates" / "cuda"
+    if not directory.is_dir():
+        return ""
+    entries = []
+    for path in sorted(directory.rglob("*")):
+        if path.is_file():
+            info = path.stat()
+            entries.append(f"{path.relative_to(directory)}:{info.st_mtime_ns}:{info.st_size}")
+    return "|".join(entries)
+
+
+def _toolchain_stamp(compiler_module):
+    stamp = dict(compiler_module.toolchain_stamp())
+    if nvcc.TILELANG_TEMPLATE_PATH:
+        stamp["cuda_headers"] = _template_stamp(nvcc.TILELANG_TEMPLATE_PATH)
+    return stamp
+
+
 def tilelang_callback_cuda_compile(code, target, pass_config=None):
     from tilelang.cache.cuda_binary_cache import CUDABinaryCache
 
@@ -114,7 +138,7 @@ def tilelang_callback_cuda_compile(code, target, pass_config=None):
         target_code=target_code_list,
         compile_format=compile_format,
         options=options,
-        toolchain=compiler_module.toolchain_stamp(),
+        toolchain=_toolchain_stamp(compiler_module),
     )
     cached_binary = CUDABinaryCache.load(cache_key, compile_format)
     if cached_binary is not None:
@@ -139,7 +163,7 @@ BACKEND = register_backend(
             )
         },
         execution_backends=execution_backend.CUDA_EXECUTION_BACKENDS,
-        toolchain_stamp=lambda backend, cfg: _cuda_compiler_module(backend, cfg).toolchain_stamp(),
+        toolchain_stamp=lambda backend, cfg: _toolchain_stamp(_cuda_compiler_module(backend, cfg)),
         host_codegens=STANDARD_HOST_CODEGENS,
         callbacks={
             "tilelang_callback_cuda_validate": tilelang_callback_cuda_validate,

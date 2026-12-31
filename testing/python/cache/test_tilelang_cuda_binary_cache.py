@@ -457,3 +457,64 @@ def test_binary_cache_multiple_roots(monkeypatch, tmp_path, cache_type):
     assert (roots[0] / relative).read_bytes() == b"new"
     assert not (roots[1] / relative).exists()
     assert not (roots[2] / relative).exists()
+
+
+def test_cuda_binary_cache_invalidates_on_template_header_change(monkeypatch, tmp_path):
+    _set_cache_dirs(monkeypatch, tmp_path)
+    from tilelang.cuda import backend as cuda_backend
+
+    tmpl_root = tmp_path / "src"
+    hdr_dir = tmpl_root / "tl_templates" / "cuda"
+    hdr_dir.mkdir(parents=True)
+    hdr = hdr_dir / "sample.h"
+    hdr.write_text("#pragma once\n// v1\n")
+
+    monkeypatch.setattr(env, "TILELANG_KERNEL_CACHE_USE_LIB_STAMP", "0")
+    monkeypatch.setattr(cuda_backend.nvcc, "get_nvcc_version", lambda: (13, 0, 88))
+    monkeypatch.setattr(cuda_backend.nvcc, "TILELANG_TEMPLATE_PATH", str(tmpl_root))
+    cuda_backend._template_stamp.cache_clear()
+
+    compile_calls = []
+
+    def fake_compile_cuda(code, target_format, arch, options=None, verbose=False):
+        compile_calls.append(code)
+        return bytearray(b"fake-cubin")
+
+    monkeypatch.setattr(cuda_backend.nvcc, "compile_cuda", fake_compile_cuda)
+
+    target = Target({"kind": "cuda", "arch": "sm_90a"})
+    source = 'extern "C" __global__ void kernel() {}'
+
+    try:
+        stamp_v1 = cuda_backend.BACKEND.toolchain_stamp("tvm_ffi", {})
+        assert "cuda_headers" in stamp_v1 and "sample.h:" in stamp_v1["cuda_headers"]
+
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+        assert len(compile_calls) == 1
+
+        # Simulate a new process after a same-size edit with a distinct mtime.
+        hdr.write_text("#pragma once\n// v2\n")
+        prev_mtime_ns = hdr.stat().st_mtime_ns
+        os.utime(hdr, ns=(prev_mtime_ns, prev_mtime_ns + 1_000_000))
+        cuda_backend._template_stamp.cache_clear()
+
+        stamp_v2 = cuda_backend.BACKEND.toolchain_stamp("tvm_ffi", {})
+        assert stamp_v2["cuda_headers"] != stamp_v1["cuda_headers"]
+
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+        assert len(compile_calls) == 2
+
+        # Also verify size-changing edits invalidate the cache even if mtime is unchanged.
+        v2_mtime_ns = hdr.stat().st_mtime_ns
+        hdr.write_text("#pragma once\n// v3 with longer content\n")
+        os.utime(hdr, ns=(v2_mtime_ns, v2_mtime_ns))
+        cuda_backend._template_stamp.cache_clear()
+
+        stamp_v3 = cuda_backend.BACKEND.toolchain_stamp("tvm_ffi", {})
+        assert stamp_v3["cuda_headers"] != stamp_v2["cuda_headers"]
+
+        cuda_backend.tilelang_callback_cuda_compile(source, target)
+        assert len(compile_calls) == 3
+    finally:
+        cuda_backend._template_stamp.cache_clear()
