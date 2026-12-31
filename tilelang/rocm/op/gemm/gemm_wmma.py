@@ -22,6 +22,9 @@ class GemmWMMA(GemmBase):
 
     def _make_emitter(self, target: Target, thread_nums: int, thread_var=None) -> WMMAIntrinEmitter:
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_WMMA)
+        assert self.M % m_warp == 0 and self.N % n_warp == 0, (
+            f"Gemm tile {self.M}x{self.N} must be divisible by warp partition {m_warp}x{n_warp}"
+        )
         warp_row_tiles = int(self.M // m_warp)
         warp_col_tiles = int(self.N // n_warp)
         return WMMAIntrinEmitter(

@@ -78,8 +78,8 @@ class MatrixCoreIntrinEmitter:
         b_transposed: bool = False,
         block_row_warps: int = 2,
         block_col_warps: int = 2,
-        warp_row_tiles: int = 8,
-        warp_col_tiles: int = 8,
+        warp_row_tiles: int = 16,
+        warp_col_tiles: int = 16,
         chunk: int = 16,
         reduce_k: int = 1,
         num_elems_per_byte: int = 1,
@@ -115,6 +115,12 @@ class MatrixCoreIntrinEmitter:
         self._initialize_is_m_first(is_m_first)
         self._initialize_b_preshuffle(b_preshuffle)
 
+        assert warp_row_tiles >= self.micro_size_x and warp_row_tiles % self.micro_size_x == 0, (
+            f"warp_row_tiles ({warp_row_tiles}) must be a positive multiple of micro_size_x ({self.micro_size_x})"
+        )
+        assert warp_col_tiles >= self.micro_size_y and warp_col_tiles % self.micro_size_y == 0, (
+            f"warp_col_tiles ({warp_col_tiles}) must be a positive multiple of micro_size_y ({self.micro_size_y})"
+        )
         self.warp_rows = warp_row_tiles // self.micro_size_x
         self.warp_cols = warp_col_tiles // self.micro_size_y
         self.reduce_k = reduce_k
@@ -809,8 +815,8 @@ class MatrixCorePreshuffleIntrinEmitter(MatrixCoreIntrinEmitter):
         b_transposed: bool = False,
         block_row_warps: int = 2,
         block_col_warps: int = 2,
-        warp_row_tiles: int = 8,
-        warp_col_tiles: int = 8,
+        warp_row_tiles: int = 16,
+        warp_col_tiles: int = 16,
         chunk: int = 16,
         reduce_k: int = 1,
         num_elems_per_byte: int = 1,

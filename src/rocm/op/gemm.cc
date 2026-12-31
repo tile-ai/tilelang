@@ -65,56 +65,64 @@ ComputeDefaultWarpPartition(const GemmWarpPolicyNode &policy, int M, int N,
       << kMPerWarp << "x" << kNPerWarp << ", so this tile allows at most "
       << max_warps << ". Use fewer threads or a larger tile.";
 
+  auto is_valid = [&](int m, int n) {
+    return m * n == num_warps && M % (m * kMPerWarp) == 0 &&
+           N % (n * kNPerWarp) == 0;
+  };
+
+  bool found = false;
   if (policy.IsFullRow()) {
-    m_warp = num_warps;
-    n_warp = 1;
-    if (M % (m_warp * kMPerWarp) != 0) {
-      int max_m_warps = M / kMPerWarp;
-      m_warp = max_m_warps;
-      n_warp = num_warps / m_warp;
-      if (n_warp == 0)
-        n_warp = 1;
+    for (int m = num_warps; m >= 1; m--) {
+      if (num_warps % m != 0 || !is_valid(m, num_warps / m))
+        continue;
+      m_warp = m;
+      n_warp = num_warps / m;
+      found = true;
+      break;
     }
   } else if (policy.IsFullCol()) {
-    m_warp = 1;
-    n_warp = num_warps;
-    if (N % (n_warp * kNPerWarp) != 0) {
-      int max_n_warps = N / kNPerWarp;
-      n_warp = max_n_warps;
-      m_warp = num_warps / n_warp;
-      if (m_warp == 0)
-        m_warp = 1;
+    for (int n = num_warps; n >= 1; n--) {
+      if (num_warps % n != 0 || !is_valid(num_warps / n, n))
+        continue;
+      n_warp = n;
+      m_warp = num_warps / n;
+      found = true;
+      break;
     }
   } else if (policy.IsSquare()) {
-    int max_m_warps = M / kMPerWarp;
     float ideal_ratio = N > 0 ? static_cast<float>(M) / N : 1.0f;
 
-    int best_m = 1;
-    int best_n = 1;
     float best_balance = std::numeric_limits<float>::max();
-    for (int m = 1; m <= max_m_warps && m <= num_warps; m++) {
+    for (int m = 1; m <= num_warps; m++) {
+      if (num_warps % m != 0)
+        continue;
       int n = num_warps / m;
+      if (!is_valid(m, n))
+        continue;
 
       float m_per_warp = static_cast<float>(M) / (m * kMPerWarp);
       float n_per_warp = static_cast<float>(N) / (n * kNPerWarp);
-      if (m_per_warp < 1 || n_per_warp < 1)
-        continue;
-      if (m * n != num_warps)
-        continue;
-
       float balance = std::abs(m_per_warp / n_per_warp - ideal_ratio);
       if (balance < best_balance) {
         best_balance = balance;
-        best_m = m;
-        best_n = n;
+        m_warp = m;
+        n_warp = n;
+        found = true;
       }
     }
-
-    m_warp = best_m;
-    n_warp = best_n;
   } else {
-    ICHECK(0) << "Unknown GemmWarpPolicy";
+    LOG(FATAL) << "Unknown GemmWarpPolicy";
   }
+
+  CHECK(found, ValueError)
+      << "No valid warp partition for T.gemm: M=" << M << ", N=" << N
+      << " cannot be evenly covered by " << num_warps << " wavefronts (policy="
+      << (policy.IsFullRow()   ? "FullRow"
+          : policy.IsFullCol() ? "FullCol"
+                               : "Square")
+      << "). Each wavefront must own a multiple of " << kMPerWarp
+      << " rows and " << kNPerWarp
+      << " columns; adjust `threads` or the block tile shape.";
 
   ICHECK(m_warp * n_warp == num_warps)
       << "m_warp * n_warp must equal num_warps, m_warp: " << m_warp
