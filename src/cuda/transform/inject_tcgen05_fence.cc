@@ -98,6 +98,7 @@ bool IsTcgen05OrTmemCall(const CallNode *call) {
   return call->op.same_as(ptx_tcgen05_mma_ss()) ||
          call->op.same_as(ptx_tcgen05_mma_ts()) ||
          call->op.same_as(ptx_tcgen05_mma_blockscaled_ss()) ||
+         call->op.same_as(ptx_tcgen05_cp_warpx4()) ||
          call->op.same_as(tcgen05_ld()) || call->op.same_as(tcgen05_st()) ||
          call->op.same_as(tcgen05_mma_arrive()) ||
          call->op.same_as(ptx_init_tensor_memory()) ||
@@ -211,15 +212,18 @@ inline void AppendFlattened(Array<Stmt> *out, const Stmt &stmt) {
 class Tcgen05FenceRewriter : public StmtExprMutator {
 public:
   Stmt VisitStmt_(const SeqStmtNode *op) final {
-    bool saved_in_seq = in_seq_rewrite_;
-    in_seq_rewrite_ = true;
-
     Array<Stmt> mutated_children;
     for (const Stmt &stmt : op->seq) {
-      mutated_children.push_back(VisitStmt(stmt));
+      if (IsSharedStorageSync(GetEvaluateCall(stmt))) {
+        // Direct storage-sync children are wrapped below so adjacent manual
+        // fences in the same SeqStmt are deduplicated. Nested control-flow
+        // subtrees must still visit normally so single-statement syncs inside
+        // IfThenElse / For / LetStmt are wrapped.
+        mutated_children.push_back(stmt);
+      } else {
+        mutated_children.push_back(VisitStmt(stmt));
+      }
     }
-
-    in_seq_rewrite_ = saved_in_seq;
 
     Array<Stmt> flat_seq;
     for (const Stmt &stmt : mutated_children) {
@@ -273,9 +277,6 @@ public:
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
     Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    if (in_seq_rewrite_) {
-      return stmt;
-    }
     const auto *call = GetEvaluateCall(stmt);
     if (IsSharedStorageSync(call)) {
       return SeqStmt(
@@ -283,9 +284,6 @@ public:
     }
     return stmt;
   }
-
-private:
-  bool in_seq_rewrite_{false};
 };
 
 } // namespace
