@@ -53,6 +53,14 @@ def test_ascend_simd_pair_validates_dtypes_and_index():
         ascend_simd.pair_get(pair, 2)
 
 
+def test_ascend_simd_vci_order():
+    assert ascend_simd.vci(0, "int32").args[1].value == "INC_ORDER"
+    assert ascend_simd.vci(0, "int32", order="DEC_ORDER").args[1].value == "DEC_ORDER"
+
+    with pytest.raises(ValueError, match="INC_ORDER.*DEC_ORDER.*DESC"):
+        ascend_simd.vci(0, "int32", order="DESC")
+
+
 def test_ascend_simd_vexpdif_rejects_widening_form():
     src0 = tirx.Var("src0", "float16x128")
     src1 = tirx.Var("src1", "float16x128")
