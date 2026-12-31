@@ -47,39 +47,51 @@ def _collect_layout_map(func: tirx.PrimFunc) -> dict[str, object]:
     return layouts
 
 
-def _collect_index_call_ops(func: tirx.PrimFunc) -> set[str]:
+def _collect_call_ops_in_expr(expr) -> set[str]:
     ops: set[str] = set()
 
-    def collect_expr(expr):
-        def visit_expr(node):
-            if isinstance(node, tirx.Call) and hasattr(node.op, "name"):
-                ops.add(node.op.name)
+    def visit_expr(node):
+        if isinstance(node, tirx.Call) and hasattr(node.op, "name"):
+            ops.add(node.op.name)
 
-        post_order_visit(expr, visit_expr)
+    post_order_visit(expr, visit_expr)
+    return ops
+
+
+def _collect_index_call_ops(func: tirx.PrimFunc) -> set[str]:
+    ops: set[str] = set()
 
     def visit(node):
         if isinstance(node, (tirx.BufferLoad, tirx.BufferStore)):
             for idx in node.indices:
-                collect_expr(idx)
+                ops.update(_collect_call_ops_in_expr(idx))
 
     post_order_visit(func.body, visit)
     return ops
 
 
-def _collect_value_call_ops(func: tirx.PrimFunc) -> set[str]:
-    ops: set[str] = set()
+def _collect_store_ops_by_buffer(
+    func: tirx.PrimFunc,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Collect (value_call_ops, load_index_call_ops) keyed by destination buffer name."""
+    value_ops: dict[str, set[str]] = {}
+    load_index_ops: dict[str, set[str]] = {}
 
     def visit(node):
         if isinstance(node, tirx.BufferStore):
+            name = node.buffer.name
+            value_ops.setdefault(name, set()).update(_collect_call_ops_in_expr(node.value))
+            idx_set = load_index_ops.setdefault(name, set())
 
-            def visit_val(expr):
-                if isinstance(expr, tirx.Call) and hasattr(expr.op, "name"):
-                    ops.add(expr.op.name)
+            def visit_load(sub):
+                if isinstance(sub, tirx.BufferLoad):
+                    for idx in sub.indices:
+                        idx_set.update(_collect_call_ops_in_expr(idx))
 
-            post_order_visit(node.value, visit_val)
+            post_order_visit(node.value, visit_load)
 
     post_order_visit(func.body, visit)
-    return ops
+    return value_ops, load_index_ops
 
 
 def _make_mhc_stage0_prim_func(
@@ -248,14 +260,16 @@ def test_bitwise_normalizer_preserves_data_ops_and_non_affine_indices():
         mod = tilelang.transform.MaterializeKernelLaunch()(mod)
         mod = tilelang.transform.LayoutInference()(mod)
 
-    val_ops = _collect_value_call_ops(mod["main"])
-    assert "tirx.shift_left" in val_ops
-    assert "tirx.bitwise_or" in val_ops
-
-    idx_ops = _collect_index_call_ops(mod["main"])
-    assert "tirx.bitwise_xor" in idx_ops
-    assert "tirx.bitwise_or" in idx_ops
-    assert "tirx.shift_left" in idx_ops
+    val_ops_by_buf, load_idx_ops_by_buf = _collect_store_ops_by_buffer(mod["main"])
+    assert set(val_ops_by_buf) == {"out_val", "out_xor", "out_overlap", "out_neg"}
+    # Data-path bitwise ops on out_val (no BufferLoad inside store.value) must stay bitwise.
+    assert not load_idx_ops_by_buf["out_val"]
+    assert "tirx.shift_left" in val_ops_by_buf["out_val"]
+    assert "tirx.bitwise_or" in val_ops_by_buf["out_val"]
+    # Non-affine and guarded buffer indices must remain untouched in each respective store.
+    assert "tirx.bitwise_xor" in load_idx_ops_by_buf["out_xor"]
+    assert "tirx.bitwise_or" in load_idx_ops_by_buf["out_overlap"]
+    assert "tirx.shift_left" in load_idx_ops_by_buf["out_neg"]
 
 
 def test_bitwise_normalizer_guards_left_shift_overflow_boundaries():
