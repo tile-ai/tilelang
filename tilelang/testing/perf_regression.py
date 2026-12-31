@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -89,21 +90,18 @@ def _should_run_case(name: str, display_name: str, filters: Sequence[str]) -> bo
 def process_func(func: Callable[..., float], name: str | None = None, /, **kwargs: Any) -> None:
     """Execute a single perf function and record its latency.
 
-    `func` is expected to return a positive latency scalar (seconds or ms; we
+    `func` is expected to return a finite positive latency scalar (seconds or ms; we
     treat it as an opaque number, only ratios matter for regression).
     """
     result_name = getattr(func, "__module__", "<unknown>") if name is None else name
     if result_name.startswith("regression_"):
         result_name = result_name[len("regression_") :]
-    latency = float(func(**kwargs))
-    _iter = 0
-    while latency <= 0.0 and _iter < _MAX_RETRY_NUM:
+    for _ in range(_MAX_RETRY_NUM + 1):
         latency = float(func(**kwargs))
-        _iter += 1
-    if latency <= 0.0:
-        warnings.warn(f"{result_name} has latency {latency} <= 0. Please verify the profiling results.", RuntimeWarning, 1)
-        return
-    _RESULTS.append(PerfResult(name=result_name, latency=latency, case=_CURRENT_CASE))
+        if math.isfinite(latency) and latency > 0.0:
+            _RESULTS.append(PerfResult(name=result_name, latency=latency, case=_CURRENT_CASE))
+            return
+    warnings.warn(f"{result_name} has invalid latency {latency}. Please verify the profiling results.", RuntimeWarning, 1)
 
 
 def regression(prefixes: Sequence[str] = ("regression_",), verbose: bool = True) -> None:
