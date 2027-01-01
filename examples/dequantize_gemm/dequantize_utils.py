@@ -75,12 +75,15 @@ def torch_convert(tensor, scale_size=None, Scale=None):
     f4 = torch.stack((tensor & 0x0F, tensor >> 4), dim=-1)
     f4 = f4.reshape(N, K * 2).to(torch.int16)
     sign = (f4 >> 3) * -32768
-    exponent = ((f4 & 6) >> 1) + 126
+    e_f4 = (f4 & 6) >> 1
+    is_zero = (f4 & 7) == 0
+    exponent = e_f4 + 126
     if scale_size is not None:
         assert Scale is not None
         scale_idx = torch.arange(K * 2, device=tensor.device) // scale_size
         exponent = torch.clamp(exponent + Scale[:, scale_idx].to(torch.int16), max=255)
-    mantissa = (f4 & 1) << 6
+    exponent = torch.where(is_zero, torch.zeros_like(exponent), exponent)
+    mantissa = torch.where(e_f4 == 0, torch.zeros_like(e_f4), f4 & 1) << 6
     return (sign + (exponent << 7) + mantissa).view(torch.bfloat16)
 
 

@@ -61,12 +61,15 @@ def _tir_u8_to_f4_to_bf16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, sca
     f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
     s = f4 >> tirx.const(3, T.uint16)
     e_f4 = (f4 & tirx.const(6, T.uint16)) >> tirx.const(1, T.uint16)
+    zero_u16 = tirx.const(0, T.uint16)
+    is_zero = (f4 & tirx.const(7, T.uint16)) == zero_u16
     # Exponential bias between f4 and bf16 is 2^(8-1) - 2^(2-1) = 126
     e_bf16 = e_f4 + tirx.const(126, T.uint16)
     # Scale is the exponential part, within the representation of uint8
     # Clamp the scaled exponent to the maximum value representable in 8 bits.
     e_bf16 = T.min(e_bf16 + T.cast(scale, T.uint16), tirx.const((1 << 8) - 1, T.uint16))
-    m_f4 = f4 & tirx.const(1, T.uint16)
+    e_bf16 = tirx.Select(is_zero, zero_u16, e_bf16)
+    m_f4 = tirx.Select(e_f4 == zero_u16, zero_u16, f4 & tirx.const(1, T.uint16))
     val_bf16 = tirx.reinterpret(T.bfloat16,
                                ((((s << tirx.const(8, T.uint16)) | e_bf16) << tirx.const(7, T.uint16))
                                 | (m_f4 << tirx.const(6, T.uint16))).astype(T.uint16))
