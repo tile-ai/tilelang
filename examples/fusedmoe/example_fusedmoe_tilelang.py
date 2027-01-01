@@ -403,14 +403,13 @@ class MoE(nn.Module):
             )
 
             # Scatter reduce
-            self.expert_cache = torch.scatter_reduce(
+            routed_output = torch.scatter_reduce(
                 self.expert_cache,
                 0,
                 self.stacked_expert_tokens_idxs.view(-1, 1).repeat(1, x_flat.shape[-1]),
                 self.expert_output_routed,
                 reduce="sum",
-            )
-            routed_output = self.expert_cache.view(*orig_shape)
+            ).view(*orig_shape)
 
         with torch.cuda.stream(shared_stream):
             self.shared_kernel(
