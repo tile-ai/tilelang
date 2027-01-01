@@ -912,6 +912,301 @@ def test_tiled_ws_wide_linear_smem_three_stages():
     _run_wide_linear_reduce(kernel, 48, 2, 768, "float32")
 
 
+def _shared_epilogue_read_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            for i, j in T.Parallel(128, 128):
+                C_l[i, j] = C_l[i, j] + T.cast(A_s[i, j % 32], T.float32)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_preloop_write_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(A_s)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_postloop_write_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            for i, j in T.Parallel(128, 32):
+                A_s[i, j] = T.cast(C_l[i, j], T.float16)
+            for i, j in T.Parallel(128, 32):
+                C_l[i, j] = T.cast(A_s[i, j], T.float32)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_conflicting_stages_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            for k in T.Pipelined(4, num_stages=3):
+                T.copy(A[by * 128, (k + 4) * 32], A_s)
+                T.copy(B[(k + 4) * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_epilogue_read_explicit_schedule_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2, order=[0, 1, 2], stage=[0, 0, 1]):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            for i, j in T.Parallel(128, 128):
+                C_l[i, j] = C_l[i, j] + T.cast(A_s[i, j % 32], T.float32)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_epilogue_view_read_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            A_alias = T.view(A_s, shape=(128, 32))
+            for i, j in T.Parallel(128, 128):
+                C_l[i, j] = C_l[i, j] + T.cast(A_alias[i, j % 32], T.float32)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_epilogue_reshape_read_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            A_alias = T.reshape(A_s, (128, 32))
+            for i, j in T.Parallel(128, 128):
+                C_l[i, j] = C_l[i, j] + T.cast(A_alias[i, j % 32], T.float32)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+def _shared_read_in_unselected_pipelined_loop_kernel():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256, 256), T.float16),
+        B: T.Tensor((256, 256), T.float16),
+        D: T.Tensor((128, 256), T.float16),
+        C: T.Tensor((256, 256), T.float16),
+    ):
+        with T.Kernel(2, 2, threads=128) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            D_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(8, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            for k2 in T.Pipelined(4, num_stages=2):
+                T.copy(D[k2 * 32, bx * 128], D_s)
+                T.gemm(A_s, D_s, C_l)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_declines_escaping_shared_buffer_compile():
+    """Regression test for #5386: shared buffers accessed outside T.Pipelined
+    or across loops with conflicting num_stages must fall back cleanly instead
+    of crashing in MultiVersionBufferRewriter or leaving rank-mismatched IR."""
+    from tvm.target import Target
+
+    cases = [
+        _shared_epilogue_read_kernel(),
+        _shared_preloop_write_kernel(),
+        _shared_postloop_write_kernel(),
+        _shared_conflicting_stages_kernel(),
+        _shared_epilogue_read_explicit_schedule_kernel(),
+        _shared_read_in_unselected_pipelined_loop_kernel(),
+        _shared_epilogue_view_read_kernel(),
+        _shared_epilogue_reshape_read_kernel(),
+    ]
+    for arch in ("sm_90", "sm_100", "sm_120"):
+        target = Target({"kind": "cuda", "arch": arch})
+        for func in cases:
+            with tvm.transform.PassContext(opt_level=3, config={"tl.disable_warp_specialized": False}), target:
+                art = tilelang.lower(func, target=target, enable_device_compile=False)
+            src = str(art.kernel_source)
+            assert "tl::tma_load(" not in src
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+def test_tiled_ws_shared_epilogue_read_correctness():
+    """Verify live numerical parity for #5386 on Hopper/Blackwell."""
+    import torch
+
+    torch.manual_seed(0)
+    A = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    B = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    C = torch.empty(256, 256, device="cuda", dtype=torch.float16)
+    kernel = tilelang.compile(_shared_epilogue_read_kernel(), target="cuda")
+    assert "tl::tma_load(" not in kernel.get_kernel_source()
+    kernel(A, B, C)
+    a_last = A[:, 7 * 32 : 8 * 32].float().repeat(1, 8)
+    ref = (A.float() @ B.float() + a_last).half()
+    torch.testing.assert_close(C, ref, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+def test_tiled_ws_shared_epilogue_alias_read_correctness():
+    """Post-loop reads through a view or reshape must see the final pipeline stage."""
+    import torch
+
+    torch.manual_seed(0)
+    A = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    B = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    a_last = A[:, 7 * 32 : 8 * 32].float().repeat(1, 8)
+    ref = (A.float() @ B.float() + a_last).half()
+    for func in (_shared_epilogue_view_read_kernel(), _shared_epilogue_reshape_read_kernel()):
+        C = torch.empty(256, 256, device="cuda", dtype=torch.float16)
+        kernel = tilelang.compile(func, target="cuda")
+        assert "tl::tma_load(" not in kernel.get_kernel_source()
+        kernel(A, B, C)
+        torch.testing.assert_close(C, ref, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+def test_tiled_ws_shared_epilogue_read_explicit_schedule_correctness():
+    """Explicit order/stage annotations must be stripped on fallback so
+    post-loop reads see the final tile rather than a stale pipeline slot."""
+    import torch
+
+    torch.manual_seed(0)
+    A = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    B = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    C = torch.empty(256, 256, device="cuda", dtype=torch.float16)
+    kernel = tilelang.compile(_shared_epilogue_read_explicit_schedule_kernel(), target="cuda")
+    assert "tl::tma_load(" not in kernel.get_kernel_source()
+    kernel(A, B, C)
+    a_last = A[:, 7 * 32 : 8 * 32].float().repeat(1, 8)
+    ref = (A.float() @ B.float() + a_last).half()
+    torch.testing.assert_close(C, ref, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+def test_tiled_ws_shared_read_in_unselected_pipelined_loop_correctness():
+    """A versioned buffer read in another T.Pipelined loop that did not select
+    it must decline WS and preserve sequential final-tile semantics."""
+    import torch
+
+    torch.manual_seed(0)
+    A = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    B = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    D = torch.randn(128, 256, device="cuda", dtype=torch.float16)
+    C = torch.empty(256, 256, device="cuda", dtype=torch.float16)
+    kernel = tilelang.compile(_shared_read_in_unselected_pipelined_loop_kernel(), target="cuda")
+    assert "tl::tma_load(" not in kernel.get_kernel_source()
+    kernel(A, B, D, C)
+    a_last = A[:, 7 * 32 : 8 * 32].float()
+    d_sum = sum(D[k2 * 32 : (k2 + 1) * 32, :].float() for k2 in range(4))
+    ref = (A.float() @ B.float() + a_last @ d_sum).half()
+    torch.testing.assert_close(C, ref, rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     test_tiled_ws_skips_device_bound_tma_descriptor_base()
     test_tiled_ws_places_producer_in_first_warp_group()
@@ -930,3 +1225,8 @@ if __name__ == "__main__":
     test_tiled_ws_multi_versioned_wide_linear_smem_keeps_tma()
     test_tiled_ws_wide_linear_smem_multi_way_box_split()
     test_tiled_ws_wide_linear_smem_three_stages()
+    test_tiled_ws_declines_escaping_shared_buffer_compile()
+    test_tiled_ws_shared_epilogue_read_correctness()
+    test_tiled_ws_shared_epilogue_alias_read_correctness()
+    test_tiled_ws_shared_epilogue_read_explicit_schedule_correctness()
+    test_tiled_ws_shared_read_in_unselected_pipelined_loop_correctness()
