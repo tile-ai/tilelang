@@ -35,6 +35,7 @@
 #include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
 #include "transform/common/pipeline_utils.h"
+#include "transform/common/workspace.h"
 #include "transform/loop_partition.h"
 
 #include "ascend/transform/buffer_addresses.h"
@@ -1208,22 +1209,6 @@ private:
       bind_var_to_expr.Set(var, expr);
     }
 
-    AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
-                                                         DataType dtype) {
-      auto workspace =
-          decl_buffer({PrimExpr(num_elem)}, dtype, "workspace", "shared.dyn");
-      // Record workspace under the innermost block scope so its lifetime
-      // covers the statements that requested it and does not sink into
-      // subsequently created inner blocks (e.g., GEMM macro blocks).
-      if (!workspace_stack_.empty()) {
-        workspace_stack_.back().push_back(workspace);
-      } else {
-        // Fallback: create a temporary frame (should be rare)
-        workspace_stack_.emplace_back(Array<Buffer>{workspace});
-      }
-      return workspace.access_ptr(kAccessReadWrite);
-    };
-
     AllocMBarrierCallback mbarrier_callback =
         [this](int arrive_count, std::optional<std::string> name) -> int {
       if (!mbarrier_buffer_.defined()) {
@@ -1263,7 +1248,8 @@ private:
                                      : loop_mbar_phase_stack_.back();
     lower_args.mbarrier_buffer = &mbarrier_buffer_;
     lower_args.cluster_size = cluster_size_;
-    lower_args.add_workspace = add_workspace_callback;
+    lower_args.alloc_shared_workspace =
+        MakeSharedWorkspaceAllocator(workspace_stack_, target_, analyzer_);
     lower_args.alloc_mbarrier = mbarrier_callback;
     lower_args.update_barrier_arrive = barrier_arrive_callback;
     lower_args.require_smem_alignment = require_smem_alignment_callback;

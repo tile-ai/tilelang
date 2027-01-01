@@ -436,6 +436,28 @@ struct ConstrSet {
     Populate(analyzer);
     return analyzer.CanProve(expr);
   }
+  bool CanProveBlockUniform(const PrimExpr &expr,
+                            const ffi::Array<tirx::Var> &thread_vars) const {
+    if (thread_vars.empty()) {
+      return true;
+    }
+    ffi::Map<tirx::Var, PrimExpr> sub1, sub2;
+    for (const auto &var : thread_vars) {
+      sub1.Set(var, tirx::Var(var->name_hint + "<T1>", var.dtype()));
+      sub2.Set(var, tirx::Var(var->name_hint + "<T2>", var.dtype()));
+    }
+    ConstrSet c1 = RenameFrom("<T1>", sub1, std::nullopt, false);
+    ConstrSet c2 = RenameFrom("<T2>", sub2, std::nullopt, false);
+    arith::Analyzer analyzer;
+    c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
+    PrimExpr lhs = tirx::Substitute(expr, sub1);
+    PrimExpr rhs = tirx::Substitute(expr, sub2);
+    if (expr.dtype().is_bool()) {
+      return analyzer.CanProve(tirx::Or(
+          tirx::And(lhs, rhs), tirx::And(tirx::Not(lhs), tirx::Not(rhs))));
+    }
+    return analyzer.CanProve(lhs == rhs);
+  }
   template <typename... Args> void AddConstr(Args... args) {
     constrs_.push_back(Constr(args...));
   }

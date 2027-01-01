@@ -43,6 +43,10 @@ public:
   //     copy's SIMT loop nest.
 
   mutable ParallelOp par_op_; // Optional associated parallelization operator
+  // Set during InferLevel::kCommon when both endpoints of an eligible
+  // fragment->fragment copy are already anchored in layout_map, so kFree does
+  // not reject the copy while unanchored copies still align in kFree.
+  mutable bool deferred_common_both_mapped_{false};
 
   // Non-final so dialects can extend the copy with typed backend state
   // (e.g. AscendCopyNode in src/ascend/op/copy.h).

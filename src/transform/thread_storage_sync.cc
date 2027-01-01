@@ -898,30 +898,13 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
    * reverse.
    */
   bool IsBlockUniformCondition(const PrimExpr &condition) {
-    Map<Var, PrimExpr> sub1, sub2;
+    Array<Var> thread_vars;
     for (const auto &iv : env_threads_) {
-      if (runtime::ThreadScope::Create(iv->thread_tag).rank != 1)
-        continue;
-      sub1.Set(iv->var, Var(iv->var->name_hint + "<T1>", iv->var.dtype()));
-      sub2.Set(iv->var, Var(iv->var->name_hint + "<T2>", iv->var.dtype()));
+      if (runtime::ThreadScope::Create(iv->thread_tag).rank == 1) {
+        thread_vars.push_back(iv->var);
+      }
     }
-    if (sub1.empty()) {
-      // Nothing is indexed by a thread, so the condition cannot diverge.
-      return true;
-    }
-    ConstrSet cset = GetConstrSet();
-    ConstrSet c1 =
-        cset.RenameFrom("<T1>", sub1, std::nullopt, /*rename_ranges=*/false);
-    ConstrSet c2 =
-        cset.RenameFrom("<T2>", sub2, std::nullopt, /*rename_ranges=*/false);
-    arith::Analyzer analyzer;
-    c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
-    PrimExpr lhs = Substitute(condition, sub1);
-    PrimExpr rhs = Substitute(condition, sub2);
-    // Spelled out rather than as an equality so that it stays a boolean query.
-    PrimExpr agree = tirx::Or(tirx::And(lhs, rhs),
-                              tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
-    return analyzer.CanProve(agree);
+    return GetConstrSet().CanProveBlockUniform(condition, thread_vars);
   }
 
   /*! \brief Return whether every hardware warp agrees on \p condition. */

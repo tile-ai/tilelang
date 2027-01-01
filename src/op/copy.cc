@@ -30,6 +30,171 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
+namespace {
+
+bool IsRelayoutEligibleFragmentCopy(const CopyNode &op, const Target &target) {
+  return target.defined() && target->GetTargetDeviceType() != kDLCPU &&
+         IsFragmentBuffer(op.src) && IsFragmentBuffer(op.dst) &&
+         !op.annotations.count(attr::kParallelLoopLayout);
+}
+
+bool FragmentThreadsContainedIn(const Fragment &frag,
+                                const Range &thread_bounds,
+                                arith::Analyzer *analyzer) {
+  Range frag_range = frag->ThreadRange();
+  PrimExpr frag_min = frag_range.defined()
+                          ? frag_range->min
+                          : make_zero(thread_bounds->min.dtype());
+  PrimExpr frag_ext =
+      frag_range.defined() ? frag_range->extent : frag->ThreadExtent();
+  return analyzer->CanProve(frag_min >= thread_bounds->min &&
+                            frag_min + frag_ext <=
+                                thread_bounds->min + thread_bounds->extent);
+}
+
+bool CanRelayoutFragmentCopy(const CopyNode &op, const LowerArgs &lower_args,
+                             arith::Analyzer *analyzer) {
+  if (!IsRelayoutEligibleFragmentCopy(op, lower_args.target) ||
+      op.src->dtype != op.dst->dtype || !lower_args.is_block_uniform ||
+      lower_args.alloc_shared_workspace == nullptr ||
+      lower_args.has_multi_dim_thread_block || lower_args.in_divergent_branch) {
+    return false;
+  }
+  if (auto pass_ctx = tvm::transform::PassContext::Current();
+      pass_ctx->GetConfig<Bool>(kDisableThreadStorageSync, Bool(false))
+          .value()
+          ->value) {
+    return false;
+  }
+  auto src_it = lower_args.layout_map.find(op.src);
+  auto dst_it = lower_args.layout_map.find(op.dst);
+  if (src_it == lower_args.layout_map.end() ||
+      dst_it == lower_args.layout_map.end()) {
+    return false;
+  }
+  auto src_frag = (*src_it).second.as<Fragment>();
+  auto dst_frag = (*dst_it).second.as<Fragment>();
+  if (!src_frag.has_value() || !dst_frag.has_value()) {
+    return false;
+  }
+  // Both owners must agree on the slice, including offsets and extents
+  // expressed through Bind aliases.
+  for (const auto &ranges : {op.src_range, op.dst_range}) {
+    for (const Range &r : ranges) {
+      if (!lower_args.is_block_uniform(r->min) ||
+          !lower_args.is_block_uniform(r->extent)) {
+        return false;
+      }
+    }
+  }
+  // Every source element in op.src_range (including extent-1 sliced dims) must
+  // be provably in-bounds of op.src: an out-of-bounds fragment coordinate has
+  // no owning thread in src_frag to write a fill value into the staging buffer.
+  if (op.src_range.size() != op.src->shape.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < op.src_range.size(); ++i) {
+    const Range &r = op.src_range[i];
+    if (!analyzer->CanProve(r->min >= 0 &&
+                            r->min + r->extent <= op.src->shape[i])) {
+      return false;
+    }
+  }
+  // Every source- and destination-owning thread must participate in the
+  // staging exchange; otherwise a partial-thread branch (e.g. if tx < 32 on
+  // 64-thread fragments) would leave staging slots uninitialized.
+  return FragmentThreadsContainedIn(src_frag.value(), lower_args.thread_bounds,
+                                    analyzer) &&
+         FragmentThreadsContainedIn(dst_frag.value(), lower_args.thread_bounds,
+                                    analyzer);
+}
+
+// Choose a byte-addressable (>= 8-bit) staging dtype that preserves vector
+// lanes and avoids sub-byte non-atomic read-modify-write races.
+DataType SelectStagingDType(DataType dtype) {
+  if (dtype.bits() >= 8) {
+    return dtype;
+  }
+  if (dtype.is_int()) {
+    return DataType::Int(8, dtype.lanes());
+  }
+  if (dtype.is_uint() || dtype.is_bool()) {
+    return DataType::UInt(8, dtype.lanes());
+  }
+  return DataType::Float(16, dtype.lanes());
+}
+
+// Lower a fragment->fragment copy whose endpoints hold incompatible thread
+// mappings by bouncing through a dynamic shared-memory staging buffer.
+// Downstream MergeSharedMemoryAllocations reuses this buffer with other
+// shared.dyn allocations, and ThreadSync inserts the barrier between the two
+// halves. Future intra-warp shuffle planners (#5275) can plug in ahead of
+// this shared-bounce fallback without changing LayoutInference or LowerTileOp.
+Stmt LowerFragmentRelayout(const CopyNode &op, const LowerArgs &lower_args,
+                           arith::Analyzer *analyzer) {
+  ICHECK(lower_args.alloc_shared_workspace != nullptr)
+      << "Cannot stage fragment->fragment copy without alloc_shared_workspace";
+  // The original fragment->fragment copy iterates over op.src_range
+  // (src_level == dst_level -> base_is_src == true). Size the staging buffer
+  // to op.src_range and clamp each non-1 destination extent to the matching
+  // source extent so both halves share the exact same iteration domain while
+  // preserving each endpoint's starting offset and bounds predicate.
+  Array<PrimExpr> staging_shape;
+  Array<Range> staging_range;
+  staging_shape.reserve(op.src_range.size());
+  staging_range.reserve(op.src_range.size());
+  for (const Range &r : op.src_range) {
+    staging_shape.push_back(r->extent);
+    staging_range.push_back(
+        Range::FromMinExtent(make_zero(r->extent.dtype()), r->extent));
+  }
+
+  Array<Range> aligned_dst_range;
+  aligned_dst_range.reserve(op.dst_range.size());
+  size_t src_dim = 0;
+  for (const Range &r : op.dst_range) {
+    if (is_one(r->extent)) {
+      aligned_dst_range.push_back(r);
+      continue;
+    }
+    while (src_dim < op.src_range.size() &&
+           is_one(op.src_range[src_dim]->extent)) {
+      ++src_dim;
+    }
+    ICHECK_LT(src_dim, op.src_range.size())
+        << "Destination range has more non-1 dimensions than source range";
+    aligned_dst_range.push_back(
+        Range::FromMinExtent(r->min, op.src_range[src_dim]->extent));
+    ++src_dim;
+  }
+
+  DataType staging_dtype = SelectStagingDType(op.src->dtype);
+  Buffer staging = lower_args.alloc_shared_workspace(
+      staging_shape, staging_dtype, "copy_staging");
+
+  auto make_half = [](const Buffer &src, const Array<Range> &src_range,
+                      const Buffer &dst, const Array<Range> &dst_range) {
+    auto node = make_object<CopyNode>();
+    node->src = src;
+    node->dst = dst;
+    node->src_range = src_range;
+    node->dst_range = dst_range;
+    node->SetAccessRegions({{BufferRegion(src, src_range), kAccessRead},
+                            {BufferRegion(dst, dst_range), kAccessWrite}});
+    return Copy(node);
+  };
+
+  Copy to_shared = make_half(op.src, op.src_range, staging, staging_range);
+  Copy from_shared =
+      make_half(staging, staging_range, op.dst, aligned_dst_range);
+  Stmt stmt_to_shared = LowerNormalCopy(*to_shared.get(), lower_args, analyzer);
+  Stmt stmt_from_shared =
+      LowerNormalCopy(*from_shared.get(), lower_args, analyzer);
+  return SeqStmt({stmt_to_shared, stmt_from_shared});
+}
+
+} // namespace
+
 Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
                      arith::Analyzer *analyzer) {
   bool is_cpu_target = lower_args.target->GetTargetDeviceType() == kDLCPU;
@@ -71,16 +236,24 @@ Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
     return vectorized_thread_loop;
   }
 
+  bool can_relayout = CanRelayoutFragmentCopy(op, lower_args, analyzer);
   std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                     InferLevel::kFree};
-  for (auto level : levels) {
-    par_op->InferLayout({lower_args.target,
-                         lower_args.thread_bounds,
-                         lower_args.layout_map,
-                         analyzer,
-                         lower_args.buffer_remap,
-                         {}},
-                        level);
+  try {
+    for (auto level : levels) {
+      par_op->InferLayout({lower_args.target,
+                           lower_args.thread_bounds,
+                           lower_args.layout_map,
+                           analyzer,
+                           lower_args.buffer_remap,
+                           {}},
+                          level);
+    }
+  } catch (const LayoutConflictException &) {
+    if (!can_relayout) {
+      throw;
+    }
+    return LowerFragmentRelayout(op, lower_args, analyzer);
   }
   auto loop_layout = par_op->GetLoopLayout();
   return LowerParallelLoop(
@@ -557,6 +730,27 @@ LayoutMap CopyNode::InferLayout(const LayoutInferArgs &layout_args,
 
 LayoutMap CopyNode::InferSIMTLayout(const LayoutInferArgs &layout_args,
                                     InferLevel level) const {
+  if (IsRelayoutEligibleFragmentCopy(*this, layout_args.target)) {
+    if (level == InferLevel::kCommon) {
+      // Defer fragment->fragment propagation until strict-anchored T.gemm /
+      // T.Parallel / T.reduce chains settle so propagation order cannot
+      // trigger spurious downstream conflicts.
+      if (layout_args.layout_map.count(src) &&
+          layout_args.layout_map.count(dst)) {
+        deferred_common_both_mapped_ = true;
+      }
+      return {};
+    }
+    if (level == InferLevel::kFree && deferred_common_both_mapped_) {
+      // Both endpoints were already anchored by strict/common inference; do
+      // not fail if they disagree. LowerNormalCopy keeps the direct register
+      // copy when compatible and falls back to LowerFragmentRelayout otherwise.
+      // When at least one endpoint was unanchored after kCommon, fall through
+      // so kFree still aligns them to avoid unnecessary staging (and to keep
+      // targets where staging is disabled, e.g. 2D blocks, compiling).
+      return {};
+    }
+  }
   if (!par_op_.defined()) {
     arith::Analyzer analyzer;
     par_op_ = ParallelOp(MakeSIMTLoop(&analyzer));
