@@ -5,7 +5,7 @@ import tilelang.language as T
 @tilelang.jit
 def matmul(A, B, C, block_M, block_N, block_K, split_k, dtype=T.float16, accum_dtype=T.float32, out_dtype=T.float32):
     M, N, K = T.const("M, N, K")
-    splitK = K // split_k
+    tiles_per_split = T.ceildiv(K, split_k * block_K)
 
     A: T.Tensor((M, K), dtype)
     B: T.Tensor((K, N), dtype)
@@ -17,13 +17,16 @@ def matmul(A, B, C, block_M, block_N, block_K, split_k, dtype=T.float16, accum_d
         C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
 
         T.clear(C_local)
-        for ko in T.Pipelined(T.ceildiv(splitK, block_K), num_stages=0):
-            T.copy(A[by * block_M, bz * splitK + ko * block_K], A_shared)
-            T.copy(B[bz * splitK + ko * block_K, bx * block_N], B_shared)
-            T.gemm(A_shared, B_shared, C_local)
+        for ko in T.Pipelined(tiles_per_split, num_stages=0):
+            k_offset = (bz * tiles_per_split + ko) * block_K
+            if k_offset < K:
+                T.copy(A[by * block_M, k_offset], A_shared)
+                T.copy(B[k_offset, bx * block_N], B_shared)
+                T.gemm(A_shared, B_shared, C_local)
 
-        for i, j in T.Parallel(block_M, block_N):
-            T.atomic_add(C[by * block_M + i, bx * block_N + j], C_local[i, j])
+        if bz * tiles_per_split * block_K < K:
+            for i, j in T.Parallel(block_M, block_N):
+                T.atomic_add(C[by * block_M + i, bx * block_N + j], C_local[i, j])
 
 
 def main():
