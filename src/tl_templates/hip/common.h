@@ -252,17 +252,6 @@ template <typename T> TL_DEVICE __half hpow(__half x, T y) {
   return __float2half(powf(__half2float(x), static_cast<float>(y)));
 }
 
-template <typename T> TL_DEVICE half_t hfmod(half_t x, T y) {
-  return static_cast<half_t>(
-      fmodf(static_cast<float>(x), static_cast<float>(y)));
-}
-template <typename T> TL_DEVICE bfloat16_t hfmod(bfloat16_t x, T y) {
-  return bfloat16_t(fmodf(static_cast<float>(x), static_cast<float>(y)));
-}
-template <typename T> TL_DEVICE __half hfmod(__half x, T y) {
-  return __float2half(fmodf(__half2float(x), static_cast<float>(y)));
-}
-
 template <typename T> TL_DEVICE half_t hatan2(half_t x, T y) {
   return static_cast<half_t>(
       atan2f(static_cast<float>(x), static_cast<float>(y)));
@@ -290,14 +279,56 @@ namespace tl_hip_math_detail {
 template <typename I, std::enable_if_t<std::is_integral_v<I>, int> = 0>
 TL_DEVICE int clamp_ldexp_exp(I n) {
   if constexpr (std::is_signed_v<I>) {
-    if (n < static_cast<I>(-2048)) {
+    const int64_t wide = static_cast<int64_t>(n);
+    if (wide < -2048) {
       return -2048;
     }
+    if (wide > 2048) {
+      return 2048;
+    }
+    return static_cast<int>(wide);
+  } else {
+    const uint64_t wide = static_cast<uint64_t>(n);
+    return wide > 2048u ? 2048 : static_cast<int>(wide);
   }
-  if (n > static_cast<I>(2048)) {
-    return 2048;
+}
+
+template <typename T> TL_DEVICE float fmod16_to_f32(float xf, T y) {
+  using RawT = std::remove_cv_t<T>;
+  if constexpr (std::is_same_v<RawT, double>) {
+    return static_cast<float>(fmod(static_cast<double>(xf), y));
+  } else if constexpr (std::is_integral_v<RawT>) {
+    uint64_t abs_y = 0ull;
+    if constexpr (std::is_signed_v<RawT>) {
+      abs_y = y < static_cast<RawT>(0) ? (0ull - static_cast<uint64_t>(y))
+                                       : static_cast<uint64_t>(y);
+    } else {
+      abs_y = static_cast<uint64_t>(y);
+    }
+    if (abs_y == 0ull || !isfinite(xf)) {
+      return fmodf(xf, 0.0f);
+    }
+    if (abs_y <= (1ull << 53)) {
+      return static_cast<float>(
+          fmod(static_cast<double>(xf), static_cast<double>(abs_y)));
+    }
+    uint32_t x_bits = 0u;
+    __builtin_memcpy(&x_bits, &xf, sizeof(x_bits));
+    const int exp = static_cast<int>((x_bits >> 23) & 0xFFu) - 127;
+    if (exp < 53) {
+      return xf;
+    }
+    const uint64_t mant24 =
+        (1ull << 23) | static_cast<uint64_t>(x_bits & 0x7FFFFFu);
+    uint64_t rem = mant24 % abs_y;
+    const int shift = exp - 23;
+    for (int b = 0; b < shift; ++b) {
+      rem = (rem >= abs_y - rem) ? (rem - (abs_y - rem)) : (rem + rem);
+    }
+    return copysignf(static_cast<float>(rem), xf);
+  } else {
+    return fmodf(xf, static_cast<float>(y));
   }
-  return static_cast<int>(n);
 }
 
 TL_DEVICE uint16_t raw_bits16(half_t x) {
@@ -465,6 +496,18 @@ TL_DEVICE uint16_t nextafter_bits16(uint16_t ux, uint64_t bx, uint64_t by) {
 }
 
 } // namespace tl_hip_math_detail
+
+template <typename T> TL_DEVICE half_t hfmod(half_t x, T y) {
+  return static_cast<half_t>(
+      tl_hip_math_detail::fmod16_to_f32(static_cast<float>(x), y));
+}
+template <typename T> TL_DEVICE bfloat16_t hfmod(bfloat16_t x, T y) {
+  return bfloat16_t(
+      tl_hip_math_detail::fmod16_to_f32(static_cast<float>(x), y));
+}
+template <typename T> TL_DEVICE __half hfmod(__half x, T y) {
+  return __float2half(tl_hip_math_detail::fmod16_to_f32(__half2float(x), y));
+}
 
 template <typename I, std::enable_if_t<std::is_integral_v<I>, int> = 0>
 TL_DEVICE half_t hldexp(half_t x, I n) {

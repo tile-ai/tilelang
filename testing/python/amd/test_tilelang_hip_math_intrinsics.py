@@ -672,8 +672,11 @@ def test_hip_half_mixed_integer_and_float_binary_operands(dtype):
     def main(
         X: T.Tensor((n,), dtype),
         Y64: T.Tensor((n,), T.int64),
+        D64: T.Tensor((n,), T.float64),
         E64: T.Tensor((n,), T.int64),
-        Out: T.Tensor((6, n), dtype),
+        E8: T.Tensor((n,), T.int8),
+        EU8: T.Tensor((n,), T.uint8),
+        Out: T.Tensor((10, n), dtype),
     ):
         with T.Kernel(1, threads=64):
             for i in T.Parallel(n):
@@ -683,20 +686,28 @@ def test_hip_half_mixed_integer_and_float_binary_operands(dtype):
                 Out[3, i] = T.nextafter(X[i], Y64[i])
                 Out[4, i] = T.fmod(X[i], 2.5)
                 Out[5, i] = T.ldexp(X[i], E64[i])
+                Out[6, i] = T.ldexp(X[i], E8[i])
+                Out[7, i] = T.ldexp(X[i], EU8[i])
+                Out[8, i] = T.call_intrin(dtype, "tirx.fmod", X[i], D64[i])
+                Out[9, i] = T.call_intrin(dtype, "tirx.fmod", X[i], Y64[i])
 
     kernel = tilelang.compile(main, target="hip")
 
-    vals = [0.0, -0.0, 1.0, -1.0, 2.75, -2.75, 5.25, -5.25] + [1.5] * 8
+    vals = [0.0, -0.0, 1.0, -1.0, 2.75, -2.75, 5.25, -5.25] + [1.0] * 8
     x = torch.tensor(vals, device="cuda", dtype=torch_dtype)
-    y64 = torch.tensor([-2, -1, 0, 1, 2, 3, -5, 5] + [0] * 8, device="cuda", dtype=torch.int64)
+    y64 = torch.tensor([-2, -1, 1, 2, 2, 3, -5, 5] + [3] * 8, device="cuda", dtype=torch.int64)
+    d64 = torch.tensor([2.5] * 8 + [1.0 + 2.0**-30] * 8, device="cuda", dtype=torch.float64)
     e64 = torch.tensor([1, -1, 2, -2, 1 << 40, -(1 << 40), 0, 3] + [0] * 8, device="cuda", dtype=torch.int64)
+    e8 = torch.tensor([1, -1, 2, -2, 3, -3, 0, 1] * 2, device="cuda", dtype=torch.int8)
+    eu8 = torch.tensor([1, 2, 3, 0, 1, 2, 3, 4] * 2, device="cuda", dtype=torch.uint8)
     if dtype == T.bfloat16:
         two_pow_54 = float(1 << 54)
-        x[8:11] = torch.tensor([two_pow_54, two_pow_54, two_pow_54], device="cuda", dtype=torch_dtype)
-        y64[8:11] = torch.tensor([(1 << 54) - 1, 1 << 54, (1 << 54) + 1], device="cuda", dtype=torch.int64)
+        x[8:12] = torch.tensor([two_pow_54, two_pow_54, two_pow_54, float(1 << 25)], device="cuda", dtype=torch_dtype)
+        y64[8:12] = torch.tensor([(1 << 54) - 1, 1 << 54, (1 << 54) + 1, (1 << 25) + 1], device="cuda", dtype=torch.int64)
+        d64[8:12] = torch.tensor([float(1 << 55)] * 4, device="cuda", dtype=torch.float64)
 
-    out = torch.empty((6, n), device="cuda", dtype=torch_dtype)
-    kernel(x, y64, e64, out)
+    out = torch.empty((10, n), device="cuda", dtype=torch_dtype)
+    kernel(x, y64, d64, e64, e8, eu8, out)
 
     ref_neg = torch.copysign(x, torch.full_like(x, -1.0))
     ref_pos = torch.copysign(x, torch.full_like(x, 1.0))
@@ -712,6 +723,8 @@ def test_hip_half_mixed_integer_and_float_binary_operands(dtype):
     neg_inf = torch.full_like(x, float("-inf"))
     ref_next_y64 = x.clone()
     ref_ldexp = x.clone()
+    ref_fmod_d64 = x.clone()
+    ref_fmod_y64 = x.clone()
     for idx in range(n):
         xf = float(x[idx])
         yi = int(y64[idx])
@@ -730,11 +743,24 @@ def test_hip_half_mixed_integer_and_float_binary_operands(dtype):
             scaled = math.copysign(float("inf"), xf)
         ref_ldexp[idx] = torch.tensor(scaled, device="cuda", dtype=torch_dtype)
 
+        rem_d = math.fmod(xf, float(d64[idx]))
+        abs_rem_i = abs(frac_x) % abs(yi)
+        rem_i = math.copysign(float(abs_rem_i), xf)
+        ref_fmod_d64[idx] = torch.tensor(rem_d, device="cuda", dtype=torch_dtype)
+        ref_fmod_y64[idx] = torch.tensor(rem_i, device="cuda", dtype=torch_dtype)
+
     assert torch.equal(out[3].view(torch.int16), ref_next_y64.view(torch.int16))
 
     ref_fmod = torch.fmod(x.float(), 2.5).to(torch_dtype)
     torch.testing.assert_close(out[4].float(), ref_fmod.float(), atol=1e-2, rtol=1e-2)
     assert torch.equal(out[5].view(torch.int16), ref_ldexp.view(torch.int16))
+
+    ref_ldexp_i8 = torch.ldexp(x.float(), e8.to(torch.int32)).to(torch_dtype)
+    ref_ldexp_u8 = torch.ldexp(x.float(), eu8.to(torch.int32)).to(torch_dtype)
+    assert torch.equal(out[6].view(torch.int16), ref_ldexp_i8.view(torch.int16))
+    assert torch.equal(out[7].view(torch.int16), ref_ldexp_u8.view(torch.int16))
+    assert torch.equal(out[8].view(torch.int16), ref_fmod_d64.view(torch.int16))
+    assert torch.equal(out[9].view(torch.int16), ref_fmod_y64.view(torch.int16))
 
 
 if __name__ == "__main__":
