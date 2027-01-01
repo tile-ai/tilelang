@@ -137,6 +137,8 @@ struct HIPFastMathTan : public HIPMath {
       default:
         return "";
       }
+    } else if (t.is_bfloat16()) {
+      return std::string("h") + name;
     }
     return "";
   }
@@ -175,6 +177,21 @@ static PrimExpr DispatchHIPWarpActiveMask(const PrimExpr &e) {
   const CallNode *call = e.as<CallNode>();
   ICHECK(call != nullptr);
   return Call(call->dtype, Op::Get("tirx.hip.__activemask"), {});
+}
+
+static PrimExpr DispatchHIPIsFinite(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  ICHECK(call != nullptr);
+  ICHECK_EQ(call->args.size(), 1U);
+
+  DataType arg_elem = call->args[0].dtype().element_of();
+  if (arg_elem.is_float() && (arg_elem.bits() == 32 || arg_elem.bits() == 64)) {
+    ffi::Array<PrimExpr> new_args = {StringImm("isfinite"), call->args[0]};
+    return Call(call->dtype, builtin::call_pure_extern(), new_args,
+                call->annotations);
+  }
+
+  return e;
 }
 
 template <typename T> static PrimExpr DispatchHIPShuffle(const PrimExpr &e) {
@@ -336,6 +353,57 @@ TVM_REGISTER_OP("tirx.tvm_warp_activemask")
 TVM_REGISTER_OP("tirx.fmod")
     .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
                                DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.rsqrt")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.asin")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.acos")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.asinh")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.acosh")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.atanh")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.log1p")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.atan2")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.hypot")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.copysign")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.ldexp")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.nextafter")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                               DispatchPureExternScalarized<HIPMath>);
+
+TVM_REGISTER_OP("tirx.isfinite")
+    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", DispatchHIPIsFinite);
 
 // Register low-level builtin ops.
 TVM_REGISTER_OP("tirx.hip.__shfl_sync")
