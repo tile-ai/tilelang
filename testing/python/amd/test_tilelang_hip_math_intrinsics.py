@@ -623,9 +623,18 @@ def test_hip_explicit_vector_intrin_lowering():
     c = (idx * 0.0625 + 0.75).to(torch.float16)
     g = (idx * 0.03125 + 1.0).to(torch.float16)
     e = ((idx % 5) - 2).to(torch.int32)
-    w = c.float() + 0.01
+    w = torch.where((idx % 3) == 0, c.float() - 0.01, torch.where((idx % 3) == 1, c.float(), c.float() + 0.01))
     out = torch.empty((16, 64), device="cuda", dtype=torch.float16)
     kernel(a, c, g, e, w, out)
+
+    wide_c = c.double()
+    wide_w = w.double()
+    step_dir = torch.where(
+        wide_c < wide_w,
+        torch.full_like(c, float("inf")),
+        torch.full_like(c, float("-inf")),
+    )
+    nextafter_ref = torch.where(wide_c == wide_w, c, torch.nextafter(c, step_dir))
 
     refs = [
         torch.rsqrt(c.float()).to(torch.float16),
@@ -641,12 +650,91 @@ def test_hip_explicit_vector_intrin_lowering():
         torch.fmod(c.float(), a.float()).to(torch.float16),
         torch.atan2(a.float(), c.float()).to(torch.float16),
         torch.hypot(a.float(), c.float()).to(torch.float16),
-        torch.copysign(c.float(), a.float()).to(torch.float16),
+        torch.copysign(c, a),
         torch.ldexp(c.float(), e).to(torch.float16),
-        torch.nextafter(c, torch.full_like(c, float("inf"))),
+        nextafter_ref,
     ]
-    for row, ref in enumerate(refs):
-        torch.testing.assert_close(out[row].float(), ref.float(), atol=2e-2, rtol=2e-2)
+    for row in range(13):
+        torch.testing.assert_close(out[row].float(), refs[row].float(), atol=2e-2, rtol=2e-2)
+    for row in (13, 14, 15):
+        assert torch.equal(out[row].view(torch.int16), refs[row].view(torch.int16))
+
+
+@tilelang.testing.requires_rocm
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+def test_hip_half_mixed_integer_and_float_binary_operands(dtype):
+    """Ensure 16-bit binary math bridges compile and execute accurately when
+    TIR leaves integer or float32 second operands unpromoted."""
+    n = 16
+    torch_dtype = dtype.as_torch()
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((n,), dtype),
+        Y64: T.Tensor((n,), T.int64),
+        E64: T.Tensor((n,), T.int64),
+        Out: T.Tensor((6, n), dtype),
+    ):
+        with T.Kernel(1, threads=64):
+            for i in T.Parallel(n):
+                Out[0, i] = T.copysign(X[i], -1)
+                Out[1, i] = T.copysign(X[i], 0)
+                Out[2, i] = T.nextafter(X[i], 0)
+                Out[3, i] = T.nextafter(X[i], Y64[i])
+                Out[4, i] = T.fmod(X[i], 2.5)
+                Out[5, i] = T.ldexp(X[i], E64[i])
+
+    kernel = tilelang.compile(main, target="hip")
+
+    vals = [0.0, -0.0, 1.0, -1.0, 2.75, -2.75, 5.25, -5.25] + [1.5] * 8
+    x = torch.tensor(vals, device="cuda", dtype=torch_dtype)
+    y64 = torch.tensor([-2, -1, 0, 1, 2, 3, -5, 5] + [0] * 8, device="cuda", dtype=torch.int64)
+    e64 = torch.tensor([1, -1, 2, -2, 1 << 40, -(1 << 40), 0, 3] + [0] * 8, device="cuda", dtype=torch.int64)
+    if dtype == T.bfloat16:
+        two_pow_54 = float(1 << 54)
+        x[8:11] = torch.tensor([two_pow_54, two_pow_54, two_pow_54], device="cuda", dtype=torch_dtype)
+        y64[8:11] = torch.tensor([(1 << 54) - 1, 1 << 54, (1 << 54) + 1], device="cuda", dtype=torch.int64)
+
+    out = torch.empty((6, n), device="cuda", dtype=torch_dtype)
+    kernel(x, y64, e64, out)
+
+    ref_neg = torch.copysign(x, torch.full_like(x, -1.0))
+    ref_pos = torch.copysign(x, torch.full_like(x, 1.0))
+    ref_next_zero = torch.nextafter(x, torch.zeros_like(x))
+    assert torch.equal(out[0].view(torch.int16), ref_neg.view(torch.int16))
+    assert torch.equal(out[1].view(torch.int16), ref_pos.view(torch.int16))
+    assert torch.equal(out[2].view(torch.int16), ref_next_zero.view(torch.int16))
+
+    from fractions import Fraction
+    import math
+
+    pos_inf = torch.full_like(x, float("inf"))
+    neg_inf = torch.full_like(x, float("-inf"))
+    ref_next_y64 = x.clone()
+    ref_ldexp = x.clone()
+    for idx in range(n):
+        xf = float(x[idx])
+        yi = int(y64[idx])
+        frac_x = Fraction(xf)
+        if frac_x == yi:
+            ref_next_y64[idx] = torch.tensor(0.0 if yi == 0 else xf, device="cuda", dtype=torch_dtype)
+        elif frac_x < yi:
+            ref_next_y64[idx] = torch.nextafter(x[idx : idx + 1], pos_inf[idx : idx + 1])[0]
+        else:
+            ref_next_y64[idx] = torch.nextafter(x[idx : idx + 1], neg_inf[idx : idx + 1])[0]
+
+        ei = int(e64[idx])
+        try:
+            scaled = math.ldexp(xf, ei)
+        except OverflowError:
+            scaled = math.copysign(float("inf"), xf)
+        ref_ldexp[idx] = torch.tensor(scaled, device="cuda", dtype=torch_dtype)
+
+    assert torch.equal(out[3].view(torch.int16), ref_next_y64.view(torch.int16))
+
+    ref_fmod = torch.fmod(x.float(), 2.5).to(torch_dtype)
+    torch.testing.assert_close(out[4].float(), ref_fmod.float(), atol=1e-2, rtol=1e-2)
+    assert torch.equal(out[5].view(torch.int16), ref_ldexp.view(torch.int16))
 
 
 if __name__ == "__main__":
