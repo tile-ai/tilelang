@@ -1108,3 +1108,33 @@ def test_pipeline_planning_waits_before_dependent_copy():
     anno = _collect_pipeline_loop_annotations(mod["main"])[0]
     assert [int(v) for v in anno["software_pipeline_async_producers"]] == [1, 0, 0]
     tl.transform.InjectSoftwarePipeline()(mod)
+
+
+@pytest.mark.parametrize(
+    ("stages", "error"),
+    [
+        (2, None),
+        (tvm.tirx.IntImm("int32", 3), None),
+        ("invalid", "must be an integer"),
+        (True, "must be an integer"),
+        (0, "is out of range"),
+        (1 << 33, "is out of range"),
+    ],
+)
+def test_pipeline_planning_serial_num_stages_annotation(stages, error):
+    @T.prim_func
+    def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=32):
+            buf = T.alloc_shared((32,), T.float32)
+            for k in T.serial(4, annotations={"num_stages": stages}):
+                T.copy(A[k * 32 : (k + 1) * 32], buf)
+                T.copy(buf, B[k * 32 : (k + 1) * 32])
+
+    if error is not None:
+        with pytest.raises(Exception, match=f"num_stages annotation {error}"):
+            _run_pipeline_planning(before, sm80_target)
+        return
+
+    mod = _run_pipeline_planning(before, sm80_target)
+    (annotations,) = _collect_pipeline_loop_annotations(mod["main"])
+    assert int(annotations["tl_pipelined_num_stages"]) == int(stages)

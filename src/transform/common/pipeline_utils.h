@@ -12,6 +12,9 @@
 #define TVM_TL_TRANSFORM_COMMON_PIPELINE_UTILS_H_
 
 #include "support/check.h"
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/cast.h>
 #include <tvm/s_tir/stmt.h>
@@ -174,6 +177,27 @@ PipelineRegionsMayConflict(const BufferRegion &lhs, const BufferRegion &rhs,
 // ---------------------------------------------------------------------------
 
 /*!
+ * \brief Parse a "num_stages" annotation value stored as either an IntImm or a
+ *        raw FFI integer (for example from T.serial(..., annotations=...)).
+ */
+inline std::optional<int64_t>
+TryParseNumStagesAnnotation(const ffi::Any &anno) {
+  if (const auto *imm = anno.as<IntImmNode>()) {
+    if (imm->dtype.is_bool()) {
+      return std::nullopt;
+    }
+    return imm->value;
+  }
+  if (anno.type_index() == ffi::TypeIndex::kTVMFFIBool) {
+    return std::nullopt;
+  }
+  if (auto value = anno.try_cast<int64_t>()) {
+    return *value;
+  }
+  return std::nullopt;
+}
+
+/*!
  * \brief Extract the pipeline stage count from a For loop's annotations.
  *
  * Checks (in order):
@@ -185,13 +209,19 @@ PipelineRegionsMayConflict(const BufferRegion &lhs, const BufferRegion &rhs,
  */
 inline ffi::Optional<Integer> GetPipelineNumStages(const ForNode *loop) {
   if (auto num_stages = loop->annotations.Get("num_stages")) {
-    if (const auto *imm = num_stages->as<IntImmNode>()) {
-      return Integer(static_cast<int>(imm->value));
+    if (auto value = TryParseNumStagesAnnotation(num_stages.value())) {
+      if (*value >= std::numeric_limits<int>::min() &&
+          *value <= std::numeric_limits<int>::max()) {
+        return Integer(static_cast<int>(*value));
+      }
     }
   }
   if (auto num_stages = loop->annotations.Get("tl_pipelined_num_stages")) {
-    if (const auto *imm = num_stages->as<IntImmNode>()) {
-      return Integer(static_cast<int>(imm->value));
+    if (auto value = TryParseNumStagesAnnotation(num_stages.value())) {
+      if (*value >= std::numeric_limits<int>::min() &&
+          *value <= std::numeric_limits<int>::max()) {
+        return Integer(static_cast<int>(*value));
+      }
     }
   }
   if (auto stages_anno =
