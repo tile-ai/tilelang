@@ -67,17 +67,25 @@ static int {0}_set_dynamic_smem(int smem_bytes) {{
         snprintf(error_buf, ERROR_BUF_SIZE, "Failed to get the current device: %s", cudaGetErrorString(query));
         return -1;
     }}
-    static std::atomic<int> {0}_last_smem_bytes[64];
-    if (device >= 0 && device < 64 && {0}_last_smem_bytes[device].load(std::memory_order_relaxed) == smem_bytes) {{
+    if (device >= 0 && device < 64) {{
+        static std::mutex {0}_smem_mutexes[64];
+        static int {0}_last_smem_bytes[64];
+        std::lock_guard<std::mutex> lock({0}_smem_mutexes[device]);
+        if ({0}_last_smem_bytes[device] == smem_bytes) {{
+            return 0;
+        }}
+        cudaError_t result = cudaFuncSetAttribute({0}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+        if (result != cudaSuccess) {{
+            snprintf(error_buf, ERROR_BUF_SIZE, "Failed to set the allowed dynamic shared memory size to %d with error: %s", smem_bytes, cudaGetErrorString(result));
+            return -1;
+        }}
+        {0}_last_smem_bytes[device] = smem_bytes;
         return 0;
     }}
     cudaError_t result = cudaFuncSetAttribute({0}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     if (result != cudaSuccess) {{
         snprintf(error_buf, ERROR_BUF_SIZE, "Failed to set the allowed dynamic shared memory size to %d with error: %s", smem_bytes, cudaGetErrorString(result));
         return -1;
-    }}
-    if (device >= 0 && device < 64) {{
-        {0}_last_smem_bytes[device].store(smem_bytes, std::memory_order_relaxed);
     }}
     return 0;
 }}
@@ -642,7 +650,12 @@ class TLCUDASourceWrapper:
                 call_str += self.get_dynamic_smem_call(function_name)
             elif dynamic_smem_buf is not None:
                 setters += PREDEF_ATTRIBUTE_SET_SYMBOLIC_DYNAMIC_MEMORY.format(function_name)
-        return "#include <algorithm>\n#include <atomic>\n" + PREDEF_ERROR_BUF.format() + setters + PREDEF_INIT_BODY.format(call_str)
+        return (
+            "#include <algorithm>\n#include <atomic>\n#include <mutex>\n"
+            + PREDEF_ERROR_BUF.format()
+            + setters
+            + PREDEF_INIT_BODY.format(call_str)
+        )
 
     def get_dynamic_smem_call(self, function_name: str, smem_str: str | int | None = None) -> str:
         """Code raising `function_name`'s dynamic shared memory limit on the current device."""
