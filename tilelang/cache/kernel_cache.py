@@ -864,7 +864,10 @@ class KernelCache:
         # Optional resource usage is absent in older and non-HIP entries.
         ru_path = os.path.join(cache_path, self.resource_usage_path)
         if os.path.exists(ru_path):
-            kernel._resource_usage = load_from_file(ru_path)
+            try:
+                kernel._resource_usage = load_from_file(ru_path)
+            except Exception as exc:
+                raise ValueError(f"Invalid resource-usage metadata in kernel cache entry: {cache_path}") from exc
         dsb_path = os.path.join(cache_path, self.dynamic_smem_buf_path)
         if os.path.exists(dsb_path):
             try:
@@ -954,11 +957,13 @@ class KernelCache:
     def _verify_cache_dir_integrity(self, cache_path: str) -> bool:
         """Check a cache entry against its manifest.
 
-        Every listed file must match its recorded size; the required binary
-        artifacts (e.g. kernel_lib.so, params.json) must also match their
-        recorded content hash. Source files are size-checked only so disk
-        cache hits keep deferring source reads. Returns False for entries
-        whose manifest is unreadable or that do not cover the required files.
+        Every listed file must match its recorded size; required binary
+        artifacts (e.g. kernel_lib.so, params.json) and eagerly loaded
+        metadata sidecars (e.g. dynamic_smem_buf.json, resource_usage.json)
+        must also match their recorded content hash. Source files are
+        size-checked only so disk cache hits keep deferring source reads.
+        Returns False for entries whose manifest is unreadable, omit required
+        files, or contain unmanifested metadata sidecars.
         """
         manifest_file = os.path.join(cache_path, self.manifest_path)
         try:
@@ -970,12 +975,17 @@ class KernelCache:
         required_names = {os.path.basename(path) for path in self._get_required_files(cache_path)}
         if not required_names.issubset(files):
             return False
+        sidecar_names = {self.dynamic_smem_buf_path, self.resource_usage_path}
+        for sidecar_name in sidecar_names:
+            if sidecar_name not in files and os.path.lexists(os.path.join(cache_path, sidecar_name)):
+                return False
+        hashed_names = required_names | sidecar_names
         for name, meta in entries:
             path = os.path.join(cache_path, name)
             try:
                 if os.path.getsize(path) != meta["size"]:
                     return False
-                if name in required_names and KernelCache._hash_file(path) != meta["sha256"]:
+                if name in hashed_names and KernelCache._hash_file(path) != meta["sha256"]:
                     return False
             except (OSError, KeyError, TypeError):
                 return False

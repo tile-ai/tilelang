@@ -378,7 +378,7 @@ class TLCUDASourceWrapper:
             grid_str = (
                 f"dim3({self._pythonic_expr(grid_info[0])}, {self._pythonic_expr(grid_info[1])}, {self._pythonic_expr(grid_info[2])})"
             )
-            smem_str = 0 if dynamic_smem_buf is None else dynamic_smem_buf
+            smem_str = 0 if dynamic_smem_buf is None else self._pythonic_expr(dynamic_smem_buf)
             init_l2_persistent_map = self.generate_l2_persistent_map(function_name)
             kernel_launch_code += init_l2_persistent_map
             kernel_launch_code += self.get_dynamic_smem_call(function_name)
@@ -515,7 +515,8 @@ class TLCUDASourceWrapper:
             if "use_cooperative_groups" in attrs:
                 use_cooperative_groups = attrs["use_cooperative_groups"]
             if "dyn_shared_memory_buf" in attrs:
-                dynamic_smem_buf = int(attrs["dyn_shared_memory_buf"])
+                raw_smem = attrs["dyn_shared_memory_buf"]
+                dynamic_smem_buf = int(raw_smem) if isinstance(raw_smem, (int, tvm.tirx.IntImm)) else raw_smem
             if "thread_extent" in attrs:
                 # Extract block and grid sizes from thread extents
                 thread_extent = attrs["thread_extent"]
@@ -603,14 +604,14 @@ class TLCUDASourceWrapper:
         setters = ""
         call_str = ""
         for function_name, dynamic_smem_buf in self.dynamic_smem_buf.items():
-            if dynamic_smem_buf is not None:
+            if isinstance(dynamic_smem_buf, int):
                 setters += PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY.format(function_name, dynamic_smem_buf)
                 call_str += self.get_dynamic_smem_call(function_name)
         return "#include <atomic>\n" + PREDEF_ERROR_BUF.format() + setters + PREDEF_INIT_BODY.format(call_str)
 
     def get_dynamic_smem_call(self, function_name: str) -> str:
         """Code raising `function_name`'s dynamic shared memory limit on the current device."""
-        if self.dynamic_smem_buf.get(function_name) is None:
+        if not isinstance(self.dynamic_smem_buf.get(function_name), int):
             return ""
         return PREDEF_CALL_SET_DYNAMIC_MEMORY.format(function_name)
 
@@ -759,7 +760,7 @@ class TLHIPSourceWrapper(TLCUDASourceWrapper):
         call_str = """"""
         # If dynamic shared memory buffer is specified, prepare the cudaFuncSetAttribute call
         for function_name, dynamic_smem_buf in self.dynamic_smem_buf.items():
-            if dynamic_smem_buf is not None:
+            if isinstance(dynamic_smem_buf, int):
                 # Format the cudaFuncSetAttribute call for dynamic shared memory
                 call_str += PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY_HIP.format(function_name, dynamic_smem_buf)
         # Format the initialization function using the call_str
@@ -1064,7 +1065,7 @@ class TLAscendSourceWrapper(TLCUDASourceWrapper):
             declaration = self.get_declaration(code[func_decl_pos:])
             brace_pos = code.index("{", func_decl_pos)  # noqa: F841
 
-            smem_str = 0 if dynamic_smem_buf is None else dynamic_smem_buf
+            smem_str = 0 if dynamic_smem_buf is None else self._pythonic_expr(dynamic_smem_buf)
 
             args_list = parse_function_call_args(declaration, function_args, function_params, {}, {})
             assert len(function_params) == len(args_list), (

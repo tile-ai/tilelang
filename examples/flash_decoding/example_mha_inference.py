@@ -200,9 +200,9 @@ def _hip_device_limits(target):
     reg_cap = simds_per_cu * _CDNA_UNIFIED_VGPRS_PER_SIMD * wave_size
     if torch.cuda.is_available() and getattr(torch.version, "hip", None):
         props = torch.cuda.get_device_properties(device_index)
-        reported_regs = int(getattr(props, "regs_per_block", 0) or getattr(props, "regs_per_multiprocessor", 0) or 0)
+        reported_regs = int(getattr(props, "regs_per_multiprocessor", 0) or getattr(props, "regs_per_block", 0) or 0)
         if reported_regs > 0:
-            reg_cap = reported_regs
+            reg_cap = max(reg_cap, reported_regs)
 
     return smem_cap, reg_cap, wave_size, simds_per_cu
 
@@ -213,12 +213,7 @@ def _at_arch_vgpr_ceiling(kernel) -> bool:
 
 def _fits_current_hip_device(kernel):
     """Check generated HIP resources before attempting a potentially invalid launch."""
-    limits = _hip_device_limits(kernel.target)
-    if len(limits) == 2:
-        smem_cap, reg_cap = limits
-        wave_size, simds_per_cu = 64, _CDNA_SIMDS_PER_CU
-    else:
-        smem_cap, reg_cap, wave_size, simds_per_cu = limits
+    smem_cap, reg_cap, wave_size, simds_per_cu = _hip_device_limits(kernel.target)
 
     dynamic_smem_map = getattr(kernel.adapter, "dynamic_smem_buf", None) or {}
     dynamic_smem = _max_dynamic_shared_memory(kernel)
@@ -241,16 +236,17 @@ def _fits_current_hip_device(kernel):
 
         agprs = _parse_int_remark(usage, "AGPRs")
         if agprs > 0:
-            aligned_vgprs = ((usage.n_regs + 7) // 8) * 8
-            aligned_agprs = ((agprs + 7) // 8) * 8
-            regs_per_lane = aligned_vgprs + aligned_agprs
+            # AMDHSA aligns amdhsa_accum_offset (the ArchVGPR boundary) to 4 VGPRs
+            # (minimum 4) and allocates the combined Arch+Acc total in 8-VGPR granules.
+            accum_offset = max(4, ((usage.n_regs + 3) // 4) * 4)
+            regs_per_lane = ((accum_offset + agprs + 7) // 8) * 8
             if regs_per_lane > _CDNA_UNIFIED_VGPRS_PER_SIMD:
                 return (
                     False,
                     f"{name} uses {regs_per_lane} unified Arch+Acc VGPRs per lane exceeding {_CDNA_UNIFIED_VGPRS_PER_SIMD}",
                 )
         else:
-            regs_per_lane = usage.n_regs
+            regs_per_lane = ((usage.n_regs + 7) // 8) * 8 if usage.n_regs > 0 else 0
 
         if regs_per_lane * waves_per_block * wave_size > reg_cap:
             return False, f"{name} uses {regs_per_lane} registers per lane exceeding compute-unit budget {reg_cap}"

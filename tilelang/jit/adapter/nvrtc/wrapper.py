@@ -438,7 +438,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             # Tuples, also for a kernel with a single argument.
             arg_names = "(" + "".join(f"{arg[0]}, " for arg in call_args) + ")"
             arg_types = "(" + "".join(f"{arg[1]}, " for arg in call_args) + ")"
-            smem_str = 0 if dynamic_smem_buf is None else dynamic_smem_buf
+            smem_str = 0 if dynamic_smem_buf is None else self._pythonic_expr(dynamic_smem_buf)
 
             # Generate L2 persistent map initialization for this function
             init_l2_persistent_map = self.generate_l2_persistent_map(function_name)

@@ -295,3 +295,54 @@ def test_extract_dynamic_smem_buf_reads_device_module_attrs():
         "symbolic_kernel": None,
         "combine_kernel": None,
     }
+
+
+def test_source_wrappers_handle_symbolic_dynamic_shared_memory():
+    import tilelang
+    import tilelang.language as T
+    from tilelang.jit.adapter.nvrtc.wrapper import TLNVRTCSourceWrapper
+    from tilelang.jit.adapter.wrapper import TLCUDASourceWrapper, TLHIPSourceWrapper
+
+    length = T.dynamic("len", dtype=T.int32)
+
+    @T.prim_func
+    def symbolic_smem(x: T.Tensor[(length,), T.int32]):
+        with T.Kernel(1, threads=64):
+            shared = T.alloc_shared((length,), dtype=T.int32)
+            T.copy(x, shared)
+            T.copy(shared, x)
+
+    if tvm.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is not None:
+        hip_target = tvm.target.Target({"kind": "hip", "mcpu": "gfx950"})
+        hip_art = tilelang.lower(symbolic_smem, target=hip_target, enable_device_compile=False)
+        hip_wrapper = TLHIPSourceWrapper(
+            scheduled_ir_module=tvm.IRModule({"main": symbolic_smem}),
+            source=hip_art.kernel_source,
+            target=hip_target,
+            device_mod=hip_art.device_mod,
+            host_mod=hip_art.host_mod,
+        )
+        assert "hipFuncSetAttribute" not in hip_wrapper.lib_code
+        assert "len * 4" in hip_wrapper.lib_code
+
+    if tvm.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True) is not None:
+        cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+        cuda_art = tilelang.lower(symbolic_smem, target=cuda_target, enable_device_compile=False)
+        cuda_wrapper = TLCUDASourceWrapper(
+            scheduled_ir_module=tvm.IRModule({"main": symbolic_smem}),
+            source=cuda_art.kernel_source,
+            target=cuda_target,
+            device_mod=cuda_art.device_mod,
+            host_mod=cuda_art.host_mod,
+        )
+        assert "cudaFuncAttributeMaxDynamicSharedMemorySize" not in cuda_wrapper.lib_code
+        assert "config.dynamicSmemBytes = len * 4;" in cuda_wrapper.lib_code
+
+        nvrtc_wrapper = TLNVRTCSourceWrapper(
+            scheduled_ir_module=tvm.IRModule({"main": symbolic_smem}),
+            source=cuda_art.kernel_source,
+            target=cuda_target,
+            device_mod=cuda_art.device_mod,
+            host_mod=cuda_art.host_mod,
+        )
+        assert "* 4" in nvrtc_wrapper.host_func

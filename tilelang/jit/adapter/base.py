@@ -39,6 +39,7 @@ def output_allocation_stream(stream: int, device: torch.device) -> torch.cuda.St
 
 class BaseKernelAdapter(ABC):
     func: Callable | None = None
+    dynamic_smem_buf: dict[str, int | None] | None = None
 
     def __init__(self, mod, params: list[KernelParam], result_idx: int | list[int] | None) -> None:
         self.mod = mod
@@ -154,6 +155,11 @@ class BaseKernelAdapter(ABC):
 
     @staticmethod
     def _extract_dynamic_smem_buf(device_mod: Any) -> dict[str, int | None]:
+        """Extract static per-kernel dynamic shared-memory byte sizes from ``device_mod``.
+
+        Kernels without dynamic shared memory or with runtime-symbolic ``PrimExpr``
+        byte sizes map to ``None``.
+        """
         if device_mod is None:
             return {}
         from tvm import tirx

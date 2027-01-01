@@ -1,3 +1,5 @@
+import json
+import subprocess
 import sys
 from functools import partial
 from pathlib import Path
@@ -7,7 +9,6 @@ import pytest
 
 import tilelang
 import tilelang.testing
-from tilelang.cache.kernel_cache import KernelCache
 from tilelang.contrib.hip_resource_info import KernelResourceUsage
 
 
@@ -72,6 +73,25 @@ def test_hip_resource_check_enforces_lds_spills_and_unified_vgprs(monkeypatch):
     fits, reason = mha._fits_current_hip_device(spilling)
     assert not fits
     assert "spills" in reason
+
+    # AMDHSA aligns amdhsa_accum_offset to 4 VGPRs and the combined Arch+Acc total to 8 VGPRs:
+    # align8(align4(252) + 257) = align8(509) = 512 fits, while align8(align4(253) + 257) = align8(513) = 520 fails.
+    exact_unified_vgpr_boundary = _fake_hip_kernel(
+        "gfx950",
+        {"split": 49152},
+        {"split": _usage(252, agprs=257, occupancy=1)},
+    )
+    fits, reason = mha._fits_current_hip_device(exact_unified_vgpr_boundary)
+    assert fits, reason
+
+    over_accum_offset_boundary = _fake_hip_kernel(
+        "gfx950",
+        {"split": 49152},
+        {"split": _usage(253, agprs=257, occupancy=1)},
+    )
+    fits, reason = mha._fits_current_hip_device(over_accum_offset_boundary)
+    assert not fits
+    assert "520 unified" in reason
 
     over_unified_vgprs = _fake_hip_kernel(
         "gfx942",
@@ -150,17 +170,19 @@ def test_mha_flash_decoding_selects_launchable_tile():
         assert config == {"block_M": 128, "block_N": 64}
 
     if tilelang.env.is_cache_enabled():
-        KernelCache()._memory_cache.clear()
-        cached_kernel, cached_config = mha.compile_flashattn_for_current_device(
-            batch,
-            heads,
-            query_length,
-            kv_length,
-            head_dim,
-            False,
+        probe = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(_EXAMPLE_DIR)!r})\n"
+            "import example_mha_inference as mha\n"
+            f"k, cfg = mha.compile_flashattn_for_current_device({batch}, {heads}, {query_length}, {kv_length}, {head_dim}, False)\n"
+            "assert k.artifact is None, 'Expected warm disk-cache hit without recompilation'\n"
+            "print(json.dumps({'config': cfg, 'dyn_smem': k.adapter.dynamic_smem_buf, 'max_dyn_smem': mha._max_dynamic_shared_memory(k)}))\n"
         )
-        assert cached_config == config
-        assert mha._max_dynamic_shared_memory(cached_kernel) == mha._max_dynamic_shared_memory(kernel)
+        proc = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert payload["config"] == config
+        assert payload["dyn_smem"] == kernel.adapter.dynamic_smem_buf
+        assert payload["max_dyn_smem"] == mha._max_dynamic_shared_memory(kernel)
 
     profiler = kernel.get_profiler(tensor_supply_type=tilelang.TensorSupplyType.Normal)
     profiler.assert_allclose(partial(mha.ref_program, causal=False), rtol=1e-2, atol=1e-2)
