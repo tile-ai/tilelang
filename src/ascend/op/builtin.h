@@ -378,6 +378,16 @@ TVM_DLL const Op &ascend_load_cb_sf();
 TVM_DLL const Op &ascend_copy_matrix_cc_to_ub();
 
 /*!
+ * \brief Ascend copy matrix from CC (L0C) to CBuf (L1) via FixPipe.
+ *
+ * ascend_copy_matrix_cc_to_cbuf(dst, src, n_size, m_size,
+ * loop_dst_stride, loop_src_stride, unit_flag_ctl, quant_pre, relu_pre,
+ * split_en, NZ2ND_en, NZ2DN_en, clip_relu_pre)
+ *
+ */
+TVM_DLL const Op &ascend_copy_matrix_cc_to_cbuf();
+
+/*!
  * \brief Ascend DMA copy from UBuf to CBuf (L1).
  *
  * ascend_copy_ubuf_to_cbuf(dst, src, sub_blockid, burst_num, burst_len,

@@ -131,6 +131,21 @@ static int GetCCQuantPre(DataType src_dtype, DataType dst_dtype) {
   return 0; // NoQuant
 }
 
+static bool IsSupportedL0CToL1DTypePair(DataType src_dtype,
+                                        DataType dst_dtype) {
+  if (src_dtype.is_float() && src_dtype.bits() == 32) {
+    return (dst_dtype.is_float() && dst_dtype.bits() == 32) ||
+           dst_dtype.is_float16() || dst_dtype.is_bfloat16() ||
+           (dst_dtype.is_float() && dst_dtype.bits() == 8) ||
+           (dst_dtype.is_int() &&
+            (dst_dtype.bits() == 8 || dst_dtype.bits() == 4));
+  }
+  if (src_dtype.is_int() && src_dtype.bits() == 32) {
+    return dst_dtype.is_int() && dst_dtype.bits() == 32;
+  }
+  return false;
+}
+
 void CheckCompactL0Region(const Buffer &buffer, const Array<Range> &ranges,
                           arith::Analyzer *analyzer,
                           const std::string &description) {
@@ -814,6 +829,131 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                  zero,   // wino_post_en
                  zero,   // broadcast_en
                  zero}); // NZ2DN_en
+  } else if (dma_path == DMAPath::kL0CToL1) {
+    TVM_FFI_CHECK(op.dual_dst_ctl == 0, ValueError)
+        << "Ascend L0C->L1 copy does not support dual_dst_ctl != 0, got "
+        << op.dual_dst_ctl << ".";
+    TVM_FFI_CHECK(IsSupportedL0CToL1DTypePair(op.src->dtype, op.dst->dtype),
+                  ValueError)
+        << "Ascend L0C->L1 copy does not support dtype pair " << op.src->dtype
+        << " -> " << op.dst->dtype << ".";
+    StridedLayout src_layout = NormalizeTrailingMTE2DLayout(
+        op.src, src_range, analyzer, "Ascend L0C->L1 source");
+    Optional<Layout> l1_layout = FindLayoutForBuffer(T.layout_map, op.dst);
+    bool nz_output =
+        l1_layout.defined() && IsAscendFractalLayout(l1_layout.value());
+    StridedLayout dst_layout =
+        nz_output
+            ? NormalizeTrailingMTE2DLayout(op.dst, dst_range, analyzer,
+                                           "Ascend NZ L0C->L1 destination")
+            : NormalizeMTE2DLayout(op.dst, dst_range, analyzer,
+                                   "Ascend L0C->L1 destination");
+    const Mode &src_inner = src_layout.modes[0];
+    const Mode &src_row = src_layout.modes[1];
+    const Mode &dst_inner = dst_layout.modes[0];
+    const Mode &dst_row = dst_layout.modes[1];
+    AscendFractalLayoutInfo info;
+    AscendFractalRegionInfo compact_src_region;
+    PrimExpr dst_row_stride = cast(DataType::Int(32), dst_row.stride);
+
+    CheckCompactL0Region(op.src, src_range, analyzer,
+                         "Ascend L0C->L1 compact source");
+    Optional<Layout> compact_src_layout =
+        FindLayoutForBuffer(T.layout_map, op.src);
+    ICHECK(compact_src_layout.defined() &&
+           TryExtractAscendFractalLayout(compact_src_layout.value(), op.src,
+                                         &info))
+        << "L0C->L1 copy expects a canonical Ascend L0C layout on source "
+        << op.src->name;
+    ICHECK(TryExtractAscendFractalRegion(compact_src_layout.value(), src_range,
+                                         &compact_src_region))
+        << "Failed to map L0C->L1 source region through layout for buffer "
+        << op.src->name;
+    PrimExpr loop_src_stride =
+        compact_src_region.outer1->extent * info.row_frac;
+    if (op.l0_pitch.defined()) {
+      PrimExpr compact_pitch = op.l0_pitch.value();
+      With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      TVM_FFI_CHECK(
+          analyzer->CanProve(compact_src_region.outer1->extent <=
+                             compact_pitch) &&
+              analyzer->CanProve(compact_pitch <= info.outer1,
+                                 arith::ProofStrength::kSymbolicBound),
+          ValueError)
+          << "Ascend L0C copy l0_pitch must cover the source region and fit "
+             "capacity";
+      loop_src_stride = compact_pitch * info.row_frac;
+    }
+
+    bool destination_exceeds_source =
+        analyzer->CanProve(dst_inner.size > src_inner.size) ||
+        analyzer->CanProve(dst_row.size > src_row.size);
+    ICHECK(!destination_exceeds_source)
+        << "Ascend L0C->L1 destination region must fit inside the source tile, "
+           "got source "
+        << src_row.size << "x" << src_inner.size << " and destination "
+        << dst_row.size << "x" << dst_inner.size << ".";
+    PrimExpr copy_inner = dst_inner.size;
+    PrimExpr copy_rows = dst_row.size;
+
+    bool split_en = false;
+    if (nz_output) {
+      AscendFractalLayoutInfo dst_info;
+      ICHECK(
+          TryExtractAscendFractalLayout(l1_layout.value(), op.dst, &dst_info));
+      bool is_32bit_dst = op.dst->dtype.bits() == 32;
+      bool c0_is_16 = analyzer->CanProveEqual(dst_info.c0, 16);
+      bool c0_is_8 = is_32bit_dst && analyzer->CanProveEqual(dst_info.c0, 8);
+      TVM_FFI_CHECK(dst_info.c0_axis == LogicalAxis::kCol &&
+                        dst_info.row16_axis == LogicalAxis::kRow &&
+                        (c0_is_16 || c0_is_8),
+                    ValueError)
+          << "Ascend NZ L0C->L1 requires 16-column NZ panels (or 8-column "
+             "channel-split panels for 32-bit destinations) on "
+          << op.dst->name << ".";
+      split_en = c0_is_8;
+      if (!op.dst->strides.empty()) {
+        PrimExpr stride = I(1);
+        for (int i = static_cast<int>(op.dst->shape.size()) - 1; i >= 0; --i) {
+          TVM_FFI_CHECK(analyzer->CanProveEqual(op.dst->shape[i], 1) ||
+                            analyzer->CanProveEqual(op.dst->strides[i], stride),
+                        ValueError)
+              << "Ascend NZ L0C->L1 requires dense logical strides; express "
+                 "padding in the L1 buffer shape instead of explicit strides.";
+          stride = stride * op.dst->shape[i];
+        }
+      }
+      With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      TVM_FFI_CHECK(
+          analyzer->CanProveEqual(FloorMod(dst_range.back()->min, I(16)), 0) &&
+              analyzer->CanProveEqual(FloorMod(dst_inner.size, I(16)), 0) &&
+              analyzer->CanProveEqual(FloorMod(copy_inner, I(16)), 0),
+          ValueError)
+          << "Ascend NZ L0C->L1 requires a destination column origin and "
+             "copy widths aligned to 16 elements; got "
+          << dst_range.back() << " and source width " << copy_inner << ".";
+      // NZ pitch advances between panels, in destination elements.
+      // Use the allocation's physical shape, not this copy's row extent.
+      Array<PrimExpr> physical_shape = l1_layout.value()->OutputShape();
+      dst_row_stride = I(1);
+      for (size_t i = physical_shape.size() - 3; i < physical_shape.size(); ++i)
+        dst_row_stride = dst_row_stride * physical_shape[i];
+    }
+    PrimExpr unit_flag_ctl_val = cast(DataType::Int(32), op.unit_flag_ctl);
+    call = Call(DataType::Void(), ascend_copy_matrix_cc_to_cbuf(),
+                {dst_ptr,
+                 src_ptr,
+                 copy_inner,
+                 copy_rows,
+                 dst_row_stride,
+                 loop_src_stride,
+                 unit_flag_ctl_val,
+                 I(GetCCQuantPre(op.src->dtype, op.dst->dtype)), // quant_pre
+                 zero,                                           // relu_pre
+                 I(split_en ? 1 : 0),                            // split_en
+                 I(nz_output ? 0 : 1),                           // NZ2ND_en
+                 zero,                                           // NZ2DN_en
+                 zero}); // clip_relu_pre
   } else if (dma_path == DMAPath::kUBToL1) {
     ICHECK(!op.nd2nz)
         << "Ascend nd2nz UB->L1 copy must be emitted directly from the Python "
@@ -1237,10 +1377,11 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
     TVM_FFI_CHECK(path == ascend::DMAPath::kL1ToL0A ||
                       path == ascend::DMAPath::kL1ToL0B ||
                       path == ascend::DMAPath::kL0CToUB ||
+                      path == ascend::DMAPath::kL0CToL1 ||
                       path == ascend::DMAPath::kL0CToGM,
                   ValueError)
         << "Ascend copy l0_pitch is supported only for L1->L0A/L0B and "
-           "L0C->UB/GM";
+           "L0C->UB/L1/GM";
   }
   node->pad_value = std::nullopt;
   if (auto val = node->annotations.Get("pad_value")) {

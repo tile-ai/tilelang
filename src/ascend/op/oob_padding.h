@@ -41,6 +41,7 @@ enum class DMAPath {
   kL1ToL0ASF,
   kL1ToL0BSF,
   kL0CToUB,
+  kL0CToL1,
   kUBToL1,
   kL0CToGM,
 };

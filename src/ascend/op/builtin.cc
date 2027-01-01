@@ -450,6 +450,11 @@ TIR_DEFINE_TL_BUILTIN(ascend_copy_matrix_cc_to_ub)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+TIR_DEFINE_TL_BUILTIN(ascend_copy_matrix_cc_to_cbuf)
+    .set_num_inputs(13)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
 TIR_DEFINE_TL_BUILTIN(ascend_copy_ubuf_to_cbuf)
     .set_num_inputs(7)
     .set_attr<TCallEffectKind>("TCallEffectKind",

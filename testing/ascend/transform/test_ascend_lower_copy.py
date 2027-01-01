@@ -245,6 +245,72 @@ def test_fix_nz_rejects_noncompact_logical_strides():
         _lower(src, dst, layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_l0c_layout(dst)})
 
 
+@pytest.mark.parametrize("dtype,quant_pre", [("bfloat16", 16), ("float16", 1)])
+def test_l0c_to_l1_nz_uses_panel_pitch_and_slice_origin(dtype, quant_pre):
+    src = tirx.decl_buffer((32, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((2, 64, 96), dtype, name="dst", scope="shared.l1")
+    after = _lower(
+        src,
+        dst,
+        dst_region=_region(dst, [1, 32, 64], [1, 16, 16]),
+        layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_major_k_layout(dst)},
+        unit_flag_ctrl=3,
+    )
+    (copy,) = calls(after, "tl.ascend_copy_matrix_cc_to_cbuf")
+    _equal(copy.args[2:11], [64, 32, 64 * 16, 32, 3, quant_pre, 0, 0, 0])
+    _equal([copy.args[0].args[2]], [64 * 96 + 64 * 16 + 16 * 16])
+
+
+@pytest.mark.parametrize(
+    "layout_fn,expected_split,expected_pitch",
+    [(make_ascend_major_k_layout, 1, 32 * 8), (make_ascend_l0c_layout, 0, 32 * 16)],
+    ids=["channel-split-c0-8", "l0c-panel-c0-16"],
+)
+def test_l0c_to_l1_nz_float32_panel_modes(layout_fn, expected_split, expected_pitch):
+    src = tirx.decl_buffer((32, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "float32", name="dst", scope="shared.l1")
+    after = _lower(src, dst, layouts={src: make_ascend_l0c_layout(src), dst: layout_fn(dst)})
+    (copy,) = calls(after, "tl.ascend_copy_matrix_cc_to_cbuf")
+    _equal(copy.args[2:11], [64, 32, expected_pitch, 32, 0, 0, 0, expected_split, 0])
+
+
+def test_l0c_to_l1_nd_output_uses_row_stride():
+    src = tirx.decl_buffer((32, 64), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "bfloat16", name="dst", scope="shared.l1", strides=(80, 1))
+    after = _lower(src, dst, layouts={src: make_ascend_l0c_layout(src)})
+    (copy,) = calls(after, "tl.ascend_copy_matrix_cc_to_cbuf")
+    _equal(copy.args[2:11], [64, 32, 80, 32, 0, 16, 0, 0, 1])
+
+
+@pytest.mark.parametrize("column,width", [(8, 32), (0, 24)])
+def test_l0c_to_l1_nz_rejects_partial_column_panels(column, width):
+    src = tirx.decl_buffer((32, width), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "bfloat16", name="dst", scope="shared.l1")
+    with pytest.raises(ValueError, match="aligned to 16 elements"):
+        _lower(
+            src,
+            dst,
+            dst_region=_region(dst, [32, width], [0, column]),
+            layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_major_k_layout(dst)},
+        )
+
+
+def test_l0c_to_l1_rejects_unsupported_dtype_and_dual_dst():
+    src = tirx.decl_buffer((32, 64), "float32", name="src", scope="shared.l0c")
+    dst_i32 = tirx.decl_buffer((32, 64), "int32", name="dst", scope="shared.l1")
+    with pytest.raises(ValueError, match="does not support dtype pair"):
+        _lower(src, dst_i32, layouts={src: make_ascend_l0c_layout(src), dst_i32: make_ascend_major_k_layout(dst_i32)})
+
+    dst_bf16 = tirx.decl_buffer((32, 64), "bfloat16", name="dst", scope="shared.l1")
+    with pytest.raises(ValueError, match="does not support dual_dst_ctl"):
+        _lower(
+            src,
+            dst_bf16,
+            layouts={src: make_ascend_l0c_layout(src), dst_bf16: make_ascend_major_k_layout(dst_bf16)},
+            annotations={"dual_dst_ctl": 1},
+        )
+
+
 @pytest.mark.parametrize("scope", ["shared.l1", "shared.dyn"])
 def test_nonrepresentable_dma_geometry_is_rejected(scope):
     src = tirx.decl_buffer((2, 3, 4), "bfloat16", name="src", strides=(20, 5, 1) if scope == "shared.l1" else (14, 4, 1))
@@ -401,10 +467,13 @@ def test_explicit_l0_pitch_controls_offsets_and_keeps_plane_capacity(v_layout, o
         ("shared.l0c.dyn", "global", 4),
         ("shared.l0c.dyn", "shared", 4),
         ("shared.l0c.dyn", "shared.dyn", 4),
+        ("shared.l0c", "shared.l1", 4),
         ("shared.l0c", "global", 1),
         ("shared.l0c", "global", 5),
         ("shared.l0c", "shared", 1),
         ("shared.l0c", "shared", 5),
+        ("shared.l0c", "shared.l1", 1),
+        ("shared.l0c", "shared.l1", 5),
     ],
 )
 def test_l0c_copy_explicit_pitch_covers_region_and_fits_capacity(src_scope, dst_scope, pitch):
@@ -418,8 +487,14 @@ def test_l0c_copy_explicit_pitch_covers_region_and_fits_capacity(src_scope, dst_
         with pytest.raises(ValueError, match="l0_pitch must cover the source region and fit capacity"):
             lower()
     else:
-        (drain,) = calls(lower(), "tl.ascend_copy_matrix_cc_to_gm" if dst_scope == "global" else "tl.ascend_copy_matrix_cc_to_ub")
-        _equal([drain.args[6]], [64])
+        if dst_scope == "global":
+            op_name, stride_idx = "tl.ascend_copy_matrix_cc_to_gm", 6
+        elif dst_scope == "shared.l1":
+            op_name, stride_idx = "tl.ascend_copy_matrix_cc_to_cbuf", 5
+        else:
+            op_name, stride_idx = "tl.ascend_copy_matrix_cc_to_ub", 6
+        (drain,) = calls(lower(), op_name)
+        _equal([drain.args[stride_idx]], [64])
 
 
 def test_explicit_dynamic_l0_pitch_maps_each_iteration_independently():

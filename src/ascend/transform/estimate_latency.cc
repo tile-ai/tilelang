@@ -396,6 +396,7 @@ private:
     kL1ToBt,    // MTE1
     kL1ToFpBuf, // MTE1
     kL0cToUb,   // Fixpipe
+    kL0cToL1,   // Fixpipe
     kL0cToGm,   // Fixpipe
   };
 
@@ -423,6 +424,7 @@ private:
     case AscendPath::kL1ToFpBuf:
       return params_.l1_to_fp_buf_bandwidth;
     case AscendPath::kL0cToUb:
+    case AscendPath::kL0cToL1:
       return params_.fixpipe_bandwidth;
     case AscendPath::kL0cToGm:
       return params_.fixpipe_bandwidth;
@@ -585,6 +587,7 @@ private:
     case AscendPath::kL1ToL0Sf:
       return params_.mte1_sf_base_latency;
     case AscendPath::kL0cToUb:
+    case AscendPath::kL0cToL1:
       return params_.fixpipe_base_latency;
     case AscendPath::kL0cToGm:
       return params_.fixpipe_l0c_to_gm_base_latency;
@@ -654,6 +657,8 @@ private:
       }
       if (s == "global")
         return AscendPath::kL0cToGm;
+      if (s == "shared.l1" || s == "shared.l1.dyn")
+        return AscendPath::kL0cToL1;
       if (s == "shared" || s == "shared.dyn")
         return AscendPath::kL0cToUb;
     }
@@ -685,6 +690,8 @@ private:
       return AscendPath::kL1ToFpBuf;
     if (src == "shared.l0c" && (dst == "shared" || dst == "shared.dyn"))
       return AscendPath::kL0cToUb;
+    if (src == "shared.l0c" && (dst == "shared.l1" || dst == "shared.l1.dyn"))
+      return AscendPath::kL0cToL1;
     if (src == "shared.l0c" && dst == "global")
       return AscendPath::kL0cToGm;
     return AscendPath::kUnknown;
@@ -790,6 +797,7 @@ private:
         cost.override_cycles += params_.mte1_sf_issue_overhead +
                                 safe_div_ceil(ii_bytes, BandwidthForPath(path));
       } else if ((path == AscendPath::kL0cToUb ||
+                  path == AscendPath::kL0cToL1 ||
                   path == AscendPath::kL0cToGm) &&
                  ii_bytes > 0) {
         // A dual copy can be limited by either the shared FixPipe endpoint

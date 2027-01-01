@@ -482,7 +482,8 @@ private:
           (IsL0ABuffer(copy->dst) || IsL0BBuffer(copy->dst) ||
            IsL0SFBuffer(copy->dst)))
         return NormalizeL0Copy_(call);
-      if (IsL0CBuffer(copy->src) && IsSharedBuffer(copy->dst))
+      if (IsL0CBuffer(copy->src) &&
+          (IsSharedBuffer(copy->dst) || IsL1Buffer(copy->dst)))
         return NormalizeFixpipeCopy_(call);
       if (!IsGlobalBuffer(copy->src) || !IsL1Buffer(copy->dst) ||
           !buffers_.count(copy->dst))

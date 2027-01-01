@@ -1541,6 +1541,28 @@ void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallNode *op) {
                  {op->args[9]}});
 }
 
+void CodeGenTileLangAscend::EmitL0cToCbufCopy_(const CallNode *op) {
+  ICHECK_EQ(op->args.size(), 13)
+      << "tl.ascend_copy_matrix_cc_to_cbuf expects exactly 13 arguments";
+
+  PrintIndent();
+  stream << "asc_set_l0c_copy_nz_para(1, 0, 0);\n";
+  EmitCApiCall_("asc_copy_l0c2l1",
+                {{op->args[0]},
+                 {op->args[1]},
+                 {op->args[2]},
+                 {op->args[3]},
+                 {op->args[4]},
+                 {op->args[5]},
+                 {op->args[6], "static_cast<asc_unit_flag_mode>(", ")"},
+                 {op->args[7], "static_cast<asc_quant_mode>(", ")"},
+                 {op->args[8], "static_cast<asc_relu_pre_mode>(", ")"},
+                 {op->args[9]},
+                 {op->args[10]},
+                 {op->args[11]},
+                 {op->args[12]}});
+}
+
 void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallNode *op) {
   ICHECK_EQ(op->args.size(), 25)
       << "tl.ascend_copy_matrix_cc_to_gm expects exactly 25 arguments";
@@ -1790,6 +1812,8 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
     EmitMxSfLoad_(op, op->op.same_as(tl::ascend_load_ca_sf()));
   } else if (op->op.same_as(tl::ascend_copy_matrix_cc_to_ub())) {
     EmitL0cToUbufCopy_(op);
+  } else if (op->op.same_as(tl::ascend_copy_matrix_cc_to_cbuf())) {
+    EmitL0cToCbufCopy_(op);
   } else if (op->op.same_as(tl::ascend_copy_matrix_cc_to_gm())) {
     EmitL0cToGmCopy_(op);
   } else if (op->op.same_as(tl::ascend_copy_ubuf_to_cbuf())) {
