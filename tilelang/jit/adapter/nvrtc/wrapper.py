@@ -292,6 +292,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             self._TYPE_MAP,
             ignore_cast=True,
             floor_div_op="//",
+            expression_style="python",
             var_name_map=getattr(self, "_argument_names", None),
         )
 

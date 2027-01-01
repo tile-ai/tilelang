@@ -315,15 +315,24 @@ def test_source_wrappers_handle_symbolic_dynamic_shared_memory():
     if tvm.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is not None:
         hip_target = tvm.target.Target({"kind": "hip", "mcpu": "gfx950"})
         hip_art = tilelang.lower(symbolic_smem, target=hip_target, enable_device_compile=False)
+        hip_select_device_mod = tvm.IRModule(
+            {
+                g_var: func.with_attr(
+                    "dyn_shared_memory_buf",
+                    tirx.Select(func.params[1] > 64, tirx.Max(func.params[1] * 4, 512), 256),
+                )
+                for g_var, func in hip_art.device_mod.functions.items()
+            }
+        )
         hip_wrapper = TLHIPSourceWrapper(
             scheduled_ir_module=tvm.IRModule({"main": symbolic_smem}),
             source=hip_art.kernel_source,
             target=hip_target,
-            device_mod=hip_art.device_mod,
+            device_mod=hip_select_device_mod,
             host_mod=hip_art.host_mod,
         )
         assert "hipFuncSetAttribute" not in hip_wrapper.lib_code
-        assert "len * 4" in hip_wrapper.lib_code
+        assert "(len > 64 ? std::max<int>(len * 4, 512) : 256)" in hip_wrapper.lib_code
 
     if tvm.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True) is not None:
         cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
@@ -335,14 +344,37 @@ def test_source_wrappers_handle_symbolic_dynamic_shared_memory():
             device_mod=cuda_art.device_mod,
             host_mod=cuda_art.host_mod,
         )
-        assert "cudaFuncAttributeMaxDynamicSharedMemorySize" not in cuda_wrapper.lib_code
-        assert "config.dynamicSmemBytes = len * 4;" in cuda_wrapper.lib_code
+        init_section, call_section = cuda_wrapper.lib_code.split('extern "C" TL_EXPORT int call(')
+        init_body = init_section.split('extern "C" TL_EXPORT int init() {')[1]
+        assert "symbolic_smem_kernel_set_dynamic_smem" not in init_body
+        assert "cudaFuncAttributeMaxDynamicSharedMemorySize" in init_section
+        assert "symbolic_smem_kernel_set_dynamic_smem(len * 4)" in call_section
+        assert "config.dynamicSmemBytes = len * 4;" in call_section
+
+        select_device_mod = tvm.IRModule(
+            {
+                g_var: func.with_attr(
+                    "dyn_shared_memory_buf",
+                    tirx.Select(func.params[1] > 64, tirx.Max(func.params[1] * 4, 512), 256),
+                )
+                for g_var, func in cuda_art.device_mod.functions.items()
+            }
+        )
+        cuda_select_wrapper = TLCUDASourceWrapper(
+            scheduled_ir_module=tvm.IRModule({"main": symbolic_smem}),
+            source=cuda_art.kernel_source,
+            target=cuda_target,
+            device_mod=select_device_mod,
+            host_mod=cuda_art.host_mod,
+        )
+        assert "(len > 64 ? std::max<int>(len * 4, 512) : 256)" in cuda_select_wrapper.lib_code
 
         nvrtc_wrapper = TLNVRTCSourceWrapper(
             scheduled_ir_module=tvm.IRModule({"main": symbolic_smem}),
             source=cuda_art.kernel_source,
             target=cuda_target,
-            device_mod=cuda_art.device_mod,
+            device_mod=select_device_mod,
             host_mod=cuda_art.host_mod,
         )
-        assert "* 4" in nvrtc_wrapper.host_func
+        assert "(max((_tl_arg_1) * 4, 512) if (_tl_arg_1) > 64 else 256)" in nvrtc_wrapper.host_func
+        compile(nvrtc_wrapper.host_func, "<nvrtc_symbolic_smem>", "exec")
