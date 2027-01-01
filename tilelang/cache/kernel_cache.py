@@ -55,6 +55,7 @@ class KernelCache:
     kernel_lib_path = "kernel_lib.so"
     params_path = "params.json"
     resource_usage_path = "resource_usage.json"
+    dynamic_smem_buf_path = "dynamic_smem_buf.json"
     manifest_path = "manifest.json"
     cache_root_dir = "kernels"
     staging_root_dir = ".staging"
@@ -721,6 +722,16 @@ class KernelCache:
             if usage:
                 dump_to_file(usage, os.path.join(staging_path, self.resource_usage_path))
 
+            # Persist per-kernel dynamic shared-memory sizes across disk-cache hits
+            dynamic_smem_buf = getattr(kernel.adapter, "dynamic_smem_buf", None) or {}
+            if any(size is not None for size in dynamic_smem_buf.values()):
+                dsb_path = os.path.join(staging_path, self.dynamic_smem_buf_path)
+                KernelCache._safe_write_file(
+                    dsb_path,
+                    "w",
+                    lambda file: json.dump(dynamic_smem_buf, file, indent=2, sort_keys=True),
+                )
+
             # Record every staged file's size and content hash so loads can
             # detect corrupted entries before loading their artifacts.
             self._write_manifest(staging_path)
@@ -853,7 +864,20 @@ class KernelCache:
         # Optional resource usage is absent in older and non-HIP entries.
         ru_path = os.path.join(cache_path, self.resource_usage_path)
         if os.path.exists(ru_path):
-            kernel._resource_usage = load_from_file(ru_path)
+            try:
+                kernel._resource_usage = load_from_file(ru_path)
+            except Exception as exc:
+                raise ValueError(f"Invalid resource-usage metadata in kernel cache entry: {cache_path}") from exc
+        dsb_path = os.path.join(cache_path, self.dynamic_smem_buf_path)
+        if os.path.exists(dsb_path):
+            try:
+                with open(dsb_path) as f:
+                    raw_dsb = json.load(f)
+                parsed_dsb = {str(name): (int(size) if size is not None else None) for name, size in raw_dsb.items()}
+            except Exception as exc:
+                raise ValueError(f"Invalid dynamic shared-memory metadata in kernel cache entry: {cache_path}") from exc
+            if (adapter := getattr(kernel, "adapter", None)) is not None:
+                adapter.dynamic_smem_buf = parsed_dsb
         return kernel
 
     def _clear_disk_cache(self):
@@ -933,11 +957,13 @@ class KernelCache:
     def _verify_cache_dir_integrity(self, cache_path: str) -> bool:
         """Check a cache entry against its manifest.
 
-        Every listed file must match its recorded size; the required binary
-        artifacts (e.g. kernel_lib.so, params.json) must also match their
-        recorded content hash. Source files are size-checked only so disk
-        cache hits keep deferring source reads. Returns False for entries
-        whose manifest is unreadable or that do not cover the required files.
+        Every listed file must match its recorded size; required binary
+        artifacts (e.g. kernel_lib.so, params.json) and eagerly loaded
+        metadata sidecars (e.g. dynamic_smem_buf.json, resource_usage.json)
+        must also match their recorded content hash. Source files are
+        size-checked only so disk cache hits keep deferring source reads.
+        Returns False for entries whose manifest is unreadable, omit required
+        files, or contain unmanifested metadata sidecars.
         """
         manifest_file = os.path.join(cache_path, self.manifest_path)
         try:
@@ -949,12 +975,17 @@ class KernelCache:
         required_names = {os.path.basename(path) for path in self._get_required_files(cache_path)}
         if not required_names.issubset(files):
             return False
+        sidecar_names = {self.dynamic_smem_buf_path, self.resource_usage_path}
+        for sidecar_name in sidecar_names:
+            if sidecar_name not in files and os.path.lexists(os.path.join(cache_path, sidecar_name)):
+                return False
+        hashed_names = required_names | sidecar_names
         for name, meta in entries:
             path = os.path.join(cache_path, name)
             try:
                 if os.path.getsize(path) != meta["size"]:
                     return False
-                if name in required_names and KernelCache._hash_file(path) != meta["sha256"]:
+                if name in hashed_names and KernelCache._hash_file(path) != meta["sha256"]:
                     return False
             except (OSError, KeyError, TypeError):
                 return False

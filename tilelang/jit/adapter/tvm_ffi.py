@@ -72,6 +72,8 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
     device_mod: tvm.IRModule | None = None
     # rt_mod
     rt_mod: tvm.runtime.Module | None = None
+    # Per-device-function dynamic shared memory allocation in bytes
+    dynamic_smem_buf: dict[str, int | None] | None = None
     # Maps symbolic variables to their corresponding buffer and shape indices
     dynamic_symbolic_map: dict[tirx.Var, tuple[int, int, int, int]] | None = None
 
@@ -136,6 +138,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         self.host_mod = host_mod
         self.device_mod = device_mod
         self.rt_mod = rt_mod
+        self.dynamic_smem_buf = self._extract_dynamic_smem_buf(device_mod)
         self.verbose = verbose
         self.pass_configs = pass_configs
         self.compile_flags = compile_flags
@@ -476,6 +479,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         adapter.libpath = kernel_lib_path
         adapter.kernel_global_source = device_kernel_source.text
         adapter.rt_mod = None
+        adapter.dynamic_smem_buf = {}
         adapter.executable = runtime.load_module(kernel_lib_path)
         adapter._ffi_callee_allocated_output_abi = adapter._uses_ffi_callee_allocated_output_abi()
         adapter.dynamic_symbolic_map = None if adapter._ffi_callee_allocated_output_abi else adapter._process_dynamic_symbolic()

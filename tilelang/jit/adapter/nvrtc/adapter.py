@@ -27,6 +27,7 @@ if is_nvrtc_available:
 class NVRTCKernelAdapter(BaseKernelAdapter):
     pymodule = None
     kernels: dict[str, Any]
+    dynamic_smem_buf: dict[str, int | None] | None = None
 
     def __init__(
         self,
@@ -78,6 +79,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         self.wrapper.assign_host_module(host_mod)
         self.wrapper.assign_device_module(device_mod)
         wrapper_result = self.wrapper.wrap(device_kernel_source)
+        self.dynamic_smem_buf = self._extract_dynamic_smem_buf(device_mod)
         self.host_func = wrapper_result["host_func"]
         self.function_names = wrapper_result["function_names"]
 
@@ -117,6 +119,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         host_kernel_source = adapter._set_cached_text_source("host_func", "_host_kernel_source_path", host_kernel_source)
         adapter.host_kernel_source = host_kernel_source.text
         adapter._set_cached_text_source("device_kernel_source", "_device_kernel_source_path", device_kernel_source)
+        adapter.dynamic_smem_buf = {}
 
         if isinstance(func_or_mod, tirx.PrimFunc):
             adapter.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
