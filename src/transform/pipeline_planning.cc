@@ -8,6 +8,7 @@
 #include <tvm/runtime/logging.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/target/target.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt.h>
@@ -20,6 +21,7 @@
 
 #include "../op/builtin.h"
 #include "../op/copy.h"
+#include "../op/gemm.h"
 #include "../op/operator.h"
 #include "../op/parallel.h"
 #include "../op/utils.h"
@@ -431,6 +433,12 @@ struct PipelineStageInfo {
   int last_use_stmt_index =
       -1; // Initialized to -1, indicating no consumers found yet
   int direct_copy_last_use_stmt_index = -1;
+  // Barriers that an asynchronous MMA of this statement (a tcgen05 gemm with
+  // `mbar`) arrives on once it has finished reading its shared operands.
+  std::vector<BufferLoad> async_read_barriers;
+  // Barriers whose phase this statement always waits on
+  // (`mbarrier_wait_parity` outside any condition).
+  std::vector<BufferLoad> waited_barriers;
 
 public:
   bool IsFirstStage() const { return copy_stage || producer_for_copy; }
@@ -438,6 +446,58 @@ public:
   bool IsTmaCopy() const { return tma_copy; }
   bool IsProducerForCopy() const { return producer_for_copy; }
   bool IsLastUseStmtIndexValid() const { return last_use_stmt_index != -1; }
+};
+
+/*!
+ * \brief The barrier elements a statement always waits on
+ * (`mbarrier_wait_parity`).
+ *
+ * A wait under an `if`, a `while`, a predicated block or a loop that may run
+ * zero times may not execute, so it is not collected: it cannot stand for the
+ * completion of an asynchronous MMA.
+ */
+class UnconditionalWaitCollector : public StmtExprVisitor {
+public:
+  static std::vector<BufferLoad> Collect(const Stmt &stmt) {
+    UnconditionalWaitCollector collector;
+    collector(stmt);
+    return std::move(collector.waits_);
+  }
+
+private:
+  void VisitStmt_(const IfThenElseNode *op) final { Guarded(op); }
+  void VisitStmt_(const WhileNode *op) final { Guarded(op); }
+  void VisitStmt_(const ForNode *op) final {
+    const auto *extent = op->extent.as<IntImmNode>();
+    if (extent != nullptr && extent->value > 0) {
+      StmtExprVisitor::VisitStmt_(op);
+    } else {
+      Guarded(op);
+    }
+  }
+  void VisitStmt_(const SBlockRealizeNode *op) final {
+    if (is_one(op->predicate)) {
+      StmtExprVisitor::VisitStmt_(op);
+    } else {
+      Guarded(op);
+    }
+  }
+  void VisitExpr_(const CallNode *op) final {
+    if (guard_depth_ == 0 && op->op.same_as(mbarrier_wait_parity())) {
+      if (const auto *load = op->args[0].as<BufferLoadNode>()) {
+        waits_.push_back(GetRef<BufferLoad>(load));
+      }
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+  template <typename Node> void Guarded(const Node *op) {
+    ++guard_depth_;
+    StmtExprVisitor::VisitStmt_(op);
+    --guard_depth_;
+  }
+
+  int guard_depth_ = 0;
+  std::vector<BufferLoad> waits_;
 };
 
 class PipelineStageAnalyzer {
@@ -665,7 +725,89 @@ public:
         }
       }
       pinfo.direct_copy_last_use_stmt_index = pinfo.last_use_stmt_index;
+      ExtendLastUseToAsyncReadCompletion(*pipeline_stage_infos, &pinfo);
     }
+  }
+
+  /*!
+   * \brief Keep a copy's buffer live until its asynchronous readers finish.
+   *
+   * A tcgen05 gemm with `mbar` still reads its shared operands after the
+   * statement issuing it; they are released only by the matching
+   * `mbarrier_wait_parity`. Anchoring the next copy at the gemm would schedule
+   * it before that wait, overwriting a stage the MMA may still be reading.
+   * The copy is anchored at the last later wait on the same barrier element
+   * instead; if there is none, the last use is left unchanged. The direct
+   * last use (the cp.async wait point) stays at the gemm.
+   */
+  void ExtendLastUseToAsyncReadCompletion(
+      const std::vector<PipelineStageInfo> &pipeline_stage_infos,
+      PipelineStageInfo *pinfo) const {
+    const int num_stmts = static_cast<int>(pipeline_stage_infos.size());
+    for (int i = pinfo->original_stmt_index + 1; i < num_stmts; ++i) {
+      const PipelineStageInfo &reader = pipeline_stage_infos[i];
+      if (reader.async_read_barriers.empty() ||
+          !ReadsAnyWrite(reader, pinfo->writes)) {
+        continue;
+      }
+      for (const BufferLoad &barrier : reader.async_read_barriers) {
+        // If several later statements wait on this barrier, the MMA's own
+        // completion may be observed by any of them, so take the last.
+        for (int j = num_stmts - 1; j > i; --j) {
+          const auto &waited = pipeline_stage_infos[j].waited_barriers;
+          if (std::any_of(waited.begin(), waited.end(),
+                          [&](const BufferLoad &w) {
+                            return IsSameBarrier(barrier, w);
+                          })) {
+            pinfo->last_use_stmt_index =
+                std::max(pinfo->last_use_stmt_index, j);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  /*!
+   * \brief Whether \p a and \p b name the same mbarrier.
+   *
+   * Requires the same barrier buffer and structurally equal indices. An index
+   * that reads memory (e.g. `mbar[sel[0]]`) may change between the arrive
+   * and the wait, so it never matches.
+   */
+  static bool IsSameBarrier(const BufferLoad &a, const BufferLoad &b) {
+    if (!a->buffer->data.same_as(b->buffer->data) ||
+        a->indices.size() != b->indices.size()) {
+      return false;
+    }
+    auto reads_memory = [](const PrimExpr &expr) {
+      bool found = false;
+      PostOrderVisit(expr, [&](const ObjectRef &node) {
+        if (node.as<BufferLoadNode>()) {
+          found = true;
+        }
+      });
+      return found;
+    };
+    for (size_t k = 0; k < a->indices.size(); ++k) {
+      if (reads_memory(a->indices[k]) ||
+          !ExprDeepEqual()(a->indices[k], b->indices[k])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool ReadsAnyWrite(const PipelineStageInfo &reader,
+                     const Array<BufferRegion> &writes) const {
+    for (const BufferRegion &read : reader.reads) {
+      for (const BufferRegion &write : writes) {
+        if (PipelineRegionsMayConflict(write, read, thread_domains_)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   using ScalarDefMap =
@@ -988,6 +1130,22 @@ public:
     pinfo.tma_copy = pure_copy_stage && !pinfo.conditional_execution &&
                      collector.GetTmaCopyPattern();
     ClassifyCopyLikeStage(block->body, &pinfo);
+    PostOrderVisit(block->body, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (call == nullptr) {
+        return;
+      }
+      auto tile_op = ParseOperator(GetRef<Call>(call));
+      if (!tile_op.defined()) {
+        return;
+      }
+      if (const auto *gemm = tile_op.as<GemmNode>()) {
+        if (gemm->mbar_.defined()) {
+          pinfo.async_read_barriers.push_back(gemm->mbar_);
+        }
+      }
+    });
+    pinfo.waited_barriers = UnconditionalWaitCollector::Collect(block->body);
     return pinfo;
   }
 
