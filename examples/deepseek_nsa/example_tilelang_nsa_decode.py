@@ -31,6 +31,8 @@ def native_sparse_attention(
     batch, seq_len, heads = T.const("batch, seq_len, heads")
     if scale is None:
         scale = (1.0 / dim) ** 0.5 * 1.44269504  # log2(e)
+    else:
+        scale = scale * 1.44269504  # log2(e)
     head_kv = heads // groups
     # Modified shapes for inference (q has seq_len=1)a
     q_shape = [batch, 1, heads, dim]  # Changed seq_len to 1
@@ -90,30 +92,40 @@ def native_sparse_attention(
         # Main attention computation loop over selected blocks
         for i in T.Pipelined(NS, num_stages=num_stages):
             i_s = BlockIndices[i_b, 0, i_h, i] * BS  # Get block offset
-            if i_s >= 0:  # Skip invalid/padding blocks
+            if i_s >= 0 and i_s < seq_len:  # Skip invalid/padding blocks
                 # Load current key block to shared memory
                 T.copy(K[i_b, i_s : i_s + BS, i_h, :], K_shared)
 
                 # Compute QK^T attention scores
-                T.clear(acc_s)
+                if i_s + BS > seq_len:
+                    for i, j in T.Parallel(G, BS):
+                        acc_s[i, j] = T.if_then_else(i_s + j < seq_len, 0, -T.infinity(acc_s.dtype))
+                else:
+                    T.clear(acc_s)
                 T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
 
                 # Online softmax with numerical stability
-                # 1. Compute max for scaling
-                # 2. Compute exponentials and sum
-                # 3. Maintain running logsum for normalization
+                # 1. Update running max and rescaling factor
+                # 2. Compute exponentials and update running denominator
+                # 3. Rescale accumulated output before accumulating new values
                 T.copy(scores_max, scores_max_prev)
                 T.fill(scores_max, -T.infinity(accum_dtype))
                 T.reduce_max(acc_s, scores_max, dim=1, clear=True)
+                for i in T.Parallel(G):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
 
                 for i in T.Parallel(G):
-                    scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                    scores_scale[i] = T.exp2((scores_max_prev[i] - scores_max[i]) * scale)
                 for i, j in T.Parallel(G, BS):
-                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                    acc_s[i, j] = T.exp2((acc_s[i, j] - scores_max[i]) * scale)
                 T.reduce_sum(acc_s, scores_sum, dim=1)
                 for i in T.Parallel(G):
                     logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
                 T.copy(acc_s, acc_s_cast)
+
+                # Rescale accumulated output
+                for i, j in T.Parallel(G, BV):
+                    acc_o[i, j] *= scores_scale[i]
 
                 # Accumulate attention-weighted values
                 T.copy(V[i_b, i_s : i_s + BS, i_h, i_v * BV : (i_v + 1) * BV], V_shared)
@@ -121,7 +133,7 @@ def native_sparse_attention(
 
         # Final normalization and output
         for i, j in T.Parallel(G, BV):
-            acc_o[i, j] /= logsum[i]  # Normalize by logsum
+            acc_o[i, j] = T.if_then_else(logsum[i] > 0, acc_o[i, j] / logsum[i], 0)
         T.copy(acc_o, O_shared)
         T.copy(O_shared, Output[i_b, 0, i_h * G : (i_h + 1) * G, i_v * BV : (i_v + 1) * BV])  # Changed i_t to 0
 
