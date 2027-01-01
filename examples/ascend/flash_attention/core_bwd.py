@@ -5,7 +5,7 @@ then one frontend-staged AutoSchedule KV-centric mixed kernel. The mixed
 kernel fuses all five backward GEMMs, accumulates dK/dV privately, and
 atomically reduces BF16 dQ directly through FixPipe. Q/dO use four L1
 versions; P/dS and the Vector intermediates use two. Both kernels are non-causal
-and require 128x128 tiles with ``head_dim == 128``.
+and use 128x128 tiles with ``head_dim == 128``, including partial final tiles.
 """
 
 import math
@@ -25,8 +25,8 @@ def flash_attention_bwd_preprocess(q_len, head_dim=128):
 
     assert D == 128
     assert BR == 128
-    assert q_len % BR == 0
-    NUM_Q_TILES = q_len // BR
+    assert q_len > 0
+    NUM_Q_TILES = (q_len + BR - 1) // BR
 
     @T.prim_func
     def main(
@@ -88,15 +88,16 @@ def flash_attention_bwd_fused_dq_atomic_staged(
     grad_dtype = "bfloat16"
     accum_dtype = "float32"
     assert D == 128, "The backward SIMD packing path requires head_dim == 128."
-    assert q_len % BR == 0
-    assert kv_len % BC == 0
+    assert q_len > 0 and kv_len > 0
     scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
-    NUM_Q_TILES = q_len // BR
-    NUM_KV_TILES = kv_len // BC
+    NUM_Q_TILES = (q_len + BR - 1) // BR
+    NUM_KV_TILES = (kv_len + BC - 1) // BC
+    Q_HAS_TAIL = q_len % BR != 0
+    KV_HAS_TAIL = kv_len % BC != 0
     assert NUM_Q_TILES >= 3, "Backward requires at least three query tiles."
 
     @T.macro
-    def pack_p_ds(S_ub, dP_ub, lse_ub, delta_ub, P_nz_ub, dS_nz_ub):
+    def pack_p_ds(mt, kv, sid, S_ub, dP_ub, lse_ub, delta_ub, P_nz_ub, dS_nz_ub):
         with T.SimdVF(latency=706):
             full = S.pset(32, "PAT_ALL")
             b16 = S.pset(16, "PAT_VL128")
@@ -110,6 +111,15 @@ def flash_attention_bwd_fused_dq_atomic_staged(
             )
             lse_even, lse_odd = S.vld2(lse_ub[0], "DINTLV_B32")
             delta_even, delta_odd = S.vld2(delta_ub[0], "DINTLV_B32")
+
+            if Q_HAS_TAIL or KV_HAS_TAIL:
+                zero = S.vdup(T.float32(0), accum_dtype, full)
+            if Q_HAS_TAIL:
+                # DINTLV_B32 puts adjacent Q columns into even/odd registers.
+                lanes = S.vci(0, "int32")
+                q_remaining = q_len - mt * BR
+                q_even_valid = S.vcmps(lanes, (q_remaining + 1) // 2, full, "lt")
+                q_odd_valid = S.vcmps(lanes, q_remaining // 2, full, "lt")
 
             for r in range(ROWS):
                 score_even, score_odd = S.vld2(S_ub[r, 0], "DINTLV_B32")
@@ -127,6 +137,27 @@ def flash_attention_bwd_fused_dq_atomic_staged(
                     T.float32(scale),
                     full,
                 )
+
+                if KV_HAS_TAIL:
+                    # The two AIVs own consecutive halves of the KV tile.
+                    k_row = S.vdup(kv * BC + sid * ROWS + r, "int32", full)
+                    kv_valid = S.vcmps(k_row, kv_len, full, "lt")
+                if Q_HAS_TAIL and KV_HAS_TAIL:
+                    even_valid = S.pand(q_even_valid, kv_valid, full)
+                    odd_valid = S.pand(q_odd_valid, kv_valid, full)
+                elif Q_HAS_TAIL:
+                    even_valid = q_even_valid
+                    odd_valid = q_odd_valid
+                elif KV_HAS_TAIL:
+                    even_valid = kv_valid
+                    odd_valid = kv_valid
+                if Q_HAS_TAIL or KV_HAS_TAIL:
+                    # A zero-padded key has score zero, which still yields a
+                    # nonzero probability when reconstructing from LSE.
+                    p_even = S.vsel(p_even, zero, even_valid)
+                    p_odd = S.vsel(p_odd, zero, odd_valid)
+                    ds_even = S.vsel(ds_even, zero, even_valid)
+                    ds_odd = S.vsel(ds_odd, zero, odd_valid)
 
                 p_even_bf16 = S.vcvt(p_even, dtype, full, sat=False, part=0)
                 p_odd_bf16 = S.vcvt(p_odd, dtype, full, sat=False, part=1)
@@ -163,6 +194,8 @@ def flash_attention_bwd_fused_dq_atomic_staged(
     @T.macro
     def produce_step(
         mt,
+        kv,
+        sid,
         Q,
         dO,
         LSE,
@@ -214,6 +247,9 @@ def flash_attention_bwd_fused_dq_atomic_staged(
             T.copy(LSE[mt * BR : (mt + 1) * BR], lse_ub[0:BR])
             T.copy(Delta[mt * BR : (mt + 1) * BR], delta_ub[0:BR])
             pack_p_ds(
+                mt,
+                kv,
+                sid,
                 S_ub,
                 dP_ub,
                 lse_ub,
@@ -288,7 +324,7 @@ def flash_attention_bwd_fused_dq_atomic_staged(
         dK: T.Buffer((kv_len, D), grad_dtype),
         dV: T.Buffer((kv_len, D), grad_dtype),
     ):
-        with T.Kernel(NUM_KV_TILES) as kv:
+        with T.MixedKernel(NUM_KV_TILES) as (kv, sid):
             K_l1 = T.alloc_l1((BC, D), dtype)
             V_l1 = T.alloc_l1((BC, D), dtype)
             Q_l1 = T.alloc_l1((BR, D), dtype)
@@ -346,6 +382,8 @@ def flash_attention_bwd_fused_dq_atomic_staged(
             ):
                 produce_step(
                     mt,
+                    kv,
+                    sid,
                     Q,
                     dO,
                     LSE,
@@ -384,7 +422,7 @@ def flash_attention_bwd_fused_dq_atomic_staged(
                 )
 
             T.set_atomic_none()
-            T.copy(dV_l0c, dV[kv * BC, 0])
-            T.copy(dK_l0c, dK[kv * BC, 0])
+            T.copy(dV_l0c, dV[kv * BC : (kv + 1) * BC, 0:D])
+            T.copy(dK_l0c, dK[kv * BC : (kv + 1) * BC, 0:D])
 
     return main
