@@ -50,23 +50,23 @@ def tilelang_chunk_local_cumsum_scalar(
             bb, bh = bbh // H, bbh % H
             G_shared = T.alloc_shared((1, block_S), dtype=output_dtype, scope="shared")
             if head_first:
-                T.copy(G[bb, bh, bs * block_S : (bs + 1) * block_S], G_shared)
+                T.copy(G[bb, bh, bs * block_S : (bs + 1) * block_S], G_shared[0, :])
             else:
-                T.copy(G[bb, bs * block_S : (bs + 1) * block_S, bh], G_shared)
+                T.copy(G[bb, bs * block_S : (bs + 1) * block_S, bh], G_shared[0, :])
             if use_fragment:
                 G_fragment = T.alloc_fragment((1, block_S), dtype=output_dtype, scope="shared")
                 T.copy(G_shared, G_fragment)
                 T.cumsum(G_fragment, dim=1, reverse=reverse)
                 if head_first:
-                    T.copy(G_fragment, G_new[bb, bh, bs * block_S : (bs + 1) * block_S])
+                    T.copy(G_fragment[0, :], G_new[bb, bh, bs * block_S : (bs + 1) * block_S])
                 else:
-                    T.copy(G_fragment, G_new[bb, bs * block_S : (bs + 1) * block_S, bh])
+                    T.copy(G_fragment[0, :], G_new[bb, bs * block_S : (bs + 1) * block_S, bh])
             else:
                 T.cumsum(G_shared, dim=1, reverse=reverse)
                 if head_first:
-                    T.copy(G_shared, G_new[bb, bh, bs * block_S : (bs + 1) * block_S])
+                    T.copy(G_shared[0, :], G_new[bb, bh, bs * block_S : (bs + 1) * block_S])
                 else:
-                    T.copy(G_shared, G_new[bb, bs * block_S : (bs + 1) * block_S, bh])
+                    T.copy(G_shared[0, :], G_new[bb, bs * block_S : (bs + 1) * block_S, bh])
 
     return kernel
 

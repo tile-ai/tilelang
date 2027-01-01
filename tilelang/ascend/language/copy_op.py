@@ -6,11 +6,9 @@ from math import prod
 from typing import Any
 
 from tilelang._typing import BufferLikeType
-from tilelang.language.copy_op import (
-    copy as _common_copy,
-)
-from tilelang.language.utils import _normalize_annotations
-from tilelang.utils.language import to_buffer_region
+from tilelang.language.copy_op import _emit_copy_op
+from tilelang.language.utils import _normalize_annotations, get_extent
+from tilelang.utils.language import legalize_pairwise_extents, to_buffer_region
 from tvm import arith, tirx
 
 __all__ = ["copy", "dual_copy"]
@@ -388,7 +386,15 @@ def copy(  # noqa: A001
     if data_select and "data_select" not in ann:
         ann["data_select"] = tirx.IntImm("int32", 1)
 
-    ret = _common_copy(
+    # Ascend format conversions can have different source and destination shapes.
+    src_extent, dst_extent = get_extent(src), get_extent(dst)
+    if src_extent is not None or dst_extent is not None:
+        src_extent = list(src_extent) if src_extent is not None else [1] * len(dst_extent)
+        dst_extent = list(dst_extent) if dst_extent is not None else [1] * len(src_extent)
+        src_extent, dst_extent = legalize_pairwise_extents(src_extent, dst_extent)
+        src = to_buffer_region(src, "r", src_extent)
+        dst = to_buffer_region(dst, "w", dst_extent)
+    ret = _emit_copy_op(
         src,
         dst,
         coalesced_width=coalesced_width,

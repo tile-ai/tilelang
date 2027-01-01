@@ -20,7 +20,14 @@ def _patched_buffer_getitem(self, indices):
             f"but {len(indices)} index(es) were provided: {indices}. "
             f"Please provide exactly {ndim} index/indices or slice(s)."
         )
-    return _original_buffer_getitem(self, indices)
+    result = _original_buffer_getitem(self, indices)
+    if isinstance(result, tirx.BufferRegion):
+        # A fixed index (A[0]) and a length-one slice (A[0:1]) both lower to
+        # Range(extent=1), so BufferRegion alone cannot distinguish them. Record
+        # which axes originated from a slice so that these two indexing forms
+        # can be told apart.
+        result._slice_axes = tuple(i for i, index in enumerate(indices) if isinstance(index, slice))
+    return result
 
 
 tirx.Buffer.__getitem__ = _patched_buffer_getitem
