@@ -431,7 +431,11 @@ private:
           const Map<Var, Buffer> &buffer_data_to_buffer, bool *escaped)
           : planned_stages_(planned_stages),
             loop_selected_buffers_(loop_selected_buffers),
-            buffer_data_to_buffer_(buffer_data_to_buffer), escaped_(escaped) {}
+            buffer_data_to_buffer_(buffer_data_to_buffer), escaped_(escaped) {
+        for (const auto &planned : planned_stages_) {
+          planned_data_.insert(planned.first->data.get());
+        }
+      }
 
       void CheckBuffer(const Buffer &buffer) {
         if (*escaped_) {
@@ -439,6 +443,11 @@ private:
         }
         auto it = planned_stages_.find(buffer.get());
         if (it == planned_stages_.end()) {
+          // Views and reshapes share storage through a different buffer handle.
+          // The rewriter only remaps the planned buffer itself.
+          if (planned_data_.count(buffer->data.get())) {
+            *escaped_ = true;
+          }
           return;
         }
         if (pipeline_depth_ == 0 || active_pipeline_loop_ == nullptr ||
@@ -526,6 +535,7 @@ private:
           &loop_selected_buffers_;
       const Map<Var, Buffer> &buffer_data_to_buffer_;
       bool *escaped_;
+      std::unordered_set<const VarNode *> planned_data_;
       int pipeline_depth_ = 0;
       int active_num_stages_ = 0;
       const ForNode *active_pipeline_loop_ = nullptr;
