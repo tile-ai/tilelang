@@ -885,14 +885,19 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       loop_src_stride = compact_pitch * info.row_frac;
     }
 
-    bool destination_exceeds_source =
-        analyzer->CanProve(dst_inner.size > src_inner.size) ||
-        analyzer->CanProve(dst_row.size > src_row.size);
-    ICHECK(!destination_exceeds_source)
-        << "Ascend L0C->L1 destination region must fit inside the source tile, "
-           "got source "
-        << src_row.size << "x" << src_inner.size << " and destination "
-        << dst_row.size << "x" << dst_inner.size << ".";
+    {
+      With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      bool destination_fits_source =
+          analyzer->CanProve(dst_inner.size <= src_inner.size,
+                             arith::ProofStrength::kSymbolicBound) &&
+          analyzer->CanProve(dst_row.size <= src_row.size,
+                             arith::ProofStrength::kSymbolicBound);
+      TVM_FFI_CHECK(destination_fits_source, ValueError)
+          << "Ascend L0C->L1 destination region must be proven to fit inside "
+             "the source tile, got source "
+          << src_row.size << "x" << src_inner.size << " and destination "
+          << dst_row.size << "x" << dst_inner.size << ".";
+    }
     PrimExpr copy_inner = dst_inner.size;
     PrimExpr copy_rows = dst_row.size;
 
@@ -938,16 +943,29 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       dst_row_stride = I(1);
       for (size_t i = physical_shape.size() - 3; i < physical_shape.size(); ++i)
         dst_row_stride = dst_row_stride * physical_shape[i];
+    } else {
+      constexpr int kFixpipeAlignmentBytes = 32;
+      int dst_elem_bits = op.dst->dtype.bits() * op.dst->dtype.lanes();
+      PrimExpr copy_width_bytes =
+          AscendMTEBytesFromElements(copy_inner, dst_elem_bits);
+      PrimExpr row_stride_bytes =
+          AscendMTEBytesFromElements(dst_row.stride, dst_elem_bits);
+      With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      TVM_FFI_CHECK(
+          analyzer->CanProveEqual(
+              FloorMod(copy_width_bytes, I(kFixpipeAlignmentBytes)), 0) &&
+              analyzer->CanProveEqual(
+                  FloorMod(row_stride_bytes, I(kFixpipeAlignmentBytes)), 0),
+          ValueError)
+          << "Ascend ND L0C->L1 requires 32-byte aligned destination width "
+             "and row stride on "
+          << op.dst->name << "; got width " << copy_width_bytes
+          << " bytes and row stride " << row_stride_bytes << " bytes.";
     }
     PrimExpr unit_flag_ctl_val = cast(DataType::Int(32), op.unit_flag_ctl);
     call = Call(DataType::Void(), ascend_copy_matrix_cc_to_cbuf(),
-                {dst_ptr,
-                 src_ptr,
-                 copy_inner,
-                 copy_rows,
-                 dst_row_stride,
-                 loop_src_stride,
-                 unit_flag_ctl_val,
+                {dst_ptr, src_ptr, copy_inner, copy_rows, dst_row_stride,
+                 loop_src_stride, unit_flag_ctl_val,
                  I(GetCCQuantPre(op.src->dtype, op.dst->dtype)), // quant_pre
                  zero,                                           // relu_pre
                  I(split_en ? 1 : 0),                            // split_en

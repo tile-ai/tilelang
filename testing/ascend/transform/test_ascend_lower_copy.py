@@ -311,6 +311,33 @@ def test_l0c_to_l1_rejects_unsupported_dtype_and_dual_dst():
         )
 
 
+def test_l0c_to_l1_rejects_unproven_symbolic_width_exceeding_source():
+    t = tirx.Var("t", "int32")
+    src = tirx.decl_buffer((16, 16), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((16, 32), "bfloat16", name="dst", scope="shared.l1")
+    with pytest.raises(ValueError, match="proven to fit inside the source tile"):
+        _lower(
+            src,
+            dst,
+            dst_region=_region(dst, [16, 16 * t], [0, 0]),
+            layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_major_k_layout(dst)},
+        )
+
+
+def test_l0c_to_l1_nd_rejects_unaligned_slice_without_widening():
+    src = tirx.decl_buffer((16, 16), "float32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((16, 16), "float32", name="dst", scope="shared.l1")
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        _lower(
+            src,
+            dst,
+            src_region=_region(src, [16, 4], [0, 0]),
+            dst_region=_region(dst, [16, 4], [0, 0]),
+            layouts={src: make_ascend_l0c_layout(src)},
+            normalize=True,
+        )
+
+
 @pytest.mark.parametrize("scope", ["shared.l1", "shared.dyn"])
 def test_nonrepresentable_dma_geometry_is_rejected(scope):
     src = tirx.decl_buffer((2, 3, 4), "bfloat16", name="src", strides=(20, 5, 1) if scope == "shared.l1" else (14, 4, 1))

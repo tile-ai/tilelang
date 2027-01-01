@@ -651,7 +651,7 @@ private:
         return AscendPath::kL1ToBt;
     }
     if (has_fix) {
-      if (s == "shared.l0c" && is_read) {
+      if ((s == "shared.l0c" || s == "shared.l0c.dyn") && is_read) {
         // L0C is the source; dest scope comes from the *other* region.
         return AscendPath::kL0cToUb; // refined by paired region below
       }
@@ -690,7 +690,8 @@ private:
       return AscendPath::kL1ToFpBuf;
     if (src == "shared.l0c" && (dst == "shared" || dst == "shared.dyn"))
       return AscendPath::kL0cToUb;
-    if (src == "shared.l0c" && (dst == "shared.l1" || dst == "shared.l1.dyn"))
+    if ((src == "shared.l0c" || src == "shared.l0c.dyn") &&
+        (dst == "shared.l1" || dst == "shared.l1.dyn"))
       return AscendPath::kL0cToL1;
     if (src == "shared.l0c" && dst == "global")
       return AscendPath::kL0cToGm;
