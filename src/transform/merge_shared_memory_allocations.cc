@@ -9,6 +9,7 @@
 #include <tvm/runtime/logging.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/target/target.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -95,6 +96,465 @@ public:
       static_shmem_allocs_;
 };
 
+// ---------------------------------------------------------------------------
+// Loop-carried liveness for the default (non-aggressive) planner.
+//
+// StorageRewrite hoists shared allocations to the thread scope, so a tile that
+// is reloaded in every iteration of an outer serial loop still has its
+// allocation outside that loop.  The default planner attributes every touch to
+// the frame directly below the allocation, which then is the whole loop: all
+// tiles used inside the loop get the same lifetime and can never share storage
+// (tile-ai/tilelang#5421).
+//
+// The planner may look inside a serial loop for a buffer only when no value of
+// that buffer can flow from one iteration into the next one (or into the code
+// after the loop through a partial write).  We prove this conservatively: the
+// first access of the buffer in the loop body has to be an unconditional store
+// nest that writes every element of the buffer.  Any other buffer keeps the
+// previous whole-loop lifetime, so the result is never worse than before.
+// ---------------------------------------------------------------------------
+
+/*!
+ * \brief Evaluate an integer index expression for concrete loop and thread
+ *  variable values. Returns std::nullopt for anything it does not model.
+ */
+static std::optional<int64_t>
+EvalConstIndex(const PrimExpr &expr,
+               const std::unordered_map<const VarNode *, int64_t> &env) {
+  if (const auto *imm = expr.as<IntImmNode>()) {
+    return imm->value;
+  }
+  if (const auto *var = expr.as<VarNode>()) {
+    auto it = env.find(var);
+    if (it == env.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+  if (const auto *cast = expr.as<CastNode>()) {
+    // Narrowing casts could wrap; index arithmetic is 32 or 64 bit.
+    if ((!cast->dtype.is_int() && !cast->dtype.is_uint()) ||
+        cast->dtype.bits() < 32) {
+      return std::nullopt;
+    }
+    return EvalConstIndex(cast->value, env);
+  }
+  auto binary = [&](const PrimExpr &a, const PrimExpr &b,
+                    auto fn) -> std::optional<int64_t> {
+    auto lhs = EvalConstIndex(a, env);
+    if (!lhs) {
+      return std::nullopt;
+    }
+    auto rhs = EvalConstIndex(b, env);
+    if (!rhs) {
+      return std::nullopt;
+    }
+    return fn(*lhs, *rhs);
+  };
+  using Res = std::optional<int64_t>;
+  if (const auto *op = expr.as<AddNode>()) {
+    return binary(op->a, op->b,
+                  [](int64_t x, int64_t y) -> Res { return x + y; });
+  }
+  if (const auto *op = expr.as<SubNode>()) {
+    return binary(op->a, op->b,
+                  [](int64_t x, int64_t y) -> Res { return x - y; });
+  }
+  if (const auto *op = expr.as<MulNode>()) {
+    return binary(op->a, op->b,
+                  [](int64_t x, int64_t y) -> Res { return x * y; });
+  }
+  if (const auto *op = expr.as<MinNode>()) {
+    return binary(op->a, op->b,
+                  [](int64_t x, int64_t y) -> Res { return std::min(x, y); });
+  }
+  if (const auto *op = expr.as<MaxNode>()) {
+    return binary(op->a, op->b,
+                  [](int64_t x, int64_t y) -> Res { return std::max(x, y); });
+  }
+  if (const auto *op = expr.as<DivNode>()) {
+    return binary(op->a, op->b, [](int64_t x, int64_t y) -> Res {
+      if (y == 0) {
+        return std::nullopt;
+      }
+      return x / y;
+    });
+  }
+  if (const auto *op = expr.as<ModNode>()) {
+    return binary(op->a, op->b, [](int64_t x, int64_t y) -> Res {
+      if (y == 0) {
+        return std::nullopt;
+      }
+      return x % y;
+    });
+  }
+  if (const auto *op = expr.as<FloorDivNode>()) {
+    return binary(op->a, op->b, [](int64_t x, int64_t y) -> Res {
+      if (y == 0) {
+        return std::nullopt;
+      }
+      int64_t q = x / y;
+      return (x % y != 0 && ((x < 0) != (y < 0))) ? q - 1 : q;
+    });
+  }
+  if (const auto *op = expr.as<FloorModNode>()) {
+    return binary(op->a, op->b, [](int64_t x, int64_t y) -> Res {
+      if (y == 0) {
+        return std::nullopt;
+      }
+      int64_t r = x % y;
+      return (r != 0 && ((r < 0) != (y < 0))) ? r + y : r;
+    });
+  }
+  if (const auto *call = expr.as<CallNode>()) {
+    if (call->args.size() != 2) {
+      return std::nullopt;
+    }
+    if (call->op.same_as(builtin::bitwise_and())) {
+      return binary(call->args[0], call->args[1],
+                    [](int64_t x, int64_t y) -> Res { return x & y; });
+    }
+    if (call->op.same_as(builtin::bitwise_or())) {
+      return binary(call->args[0], call->args[1],
+                    [](int64_t x, int64_t y) -> Res { return x | y; });
+    }
+    if (call->op.same_as(builtin::bitwise_xor())) {
+      return binary(call->args[0], call->args[1],
+                    [](int64_t x, int64_t y) -> Res { return x ^ y; });
+    }
+    if (call->op.same_as(builtin::shift_left())) {
+      return binary(call->args[0], call->args[1],
+                    [](int64_t x, int64_t y) -> Res {
+                      if (y < 0 || y >= 63 || x < 0) {
+                        return std::nullopt;
+                      }
+                      return x << y;
+                    });
+    }
+    if (call->op.same_as(builtin::shift_right())) {
+      return binary(call->args[0], call->args[1],
+                    [](int64_t x, int64_t y) -> Res {
+                      if (y < 0 || y >= 63 || x < 0) {
+                        return std::nullopt;
+                      }
+                      return x >> y;
+                    });
+    }
+  }
+  return std::nullopt;
+}
+
+/*! \brief Whether a call starts or waits on asynchronous shared memory work. */
+static bool IsAsyncSharedMemoryOp(const CallNode *call) {
+  const auto *op = call->op.as<OpNode>();
+  if (op == nullptr) {
+    return false;
+  }
+  // Async copies and async MMAs keep reading or writing shared memory after
+  // the statement that issued them, so lexical order does not bound their
+  // lifetime.  Match by name to cover the CUDA, Hopper and Blackwell variants.
+  static const char *kAsyncMarkers[] = {"cp_async", "tma_",    "wgmma",
+                                        "tcgen05",  "utcmma",  "bulk",
+                                        "async",    "mbarrier"};
+  const std::string name = op->name;
+  for (const char *marker : kAsyncMarkers) {
+    if (name.find(marker) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*!
+ * \brief Find the shared buffers whose value may be carried across the
+ *  iterations of a serial loop, or out of the loop through a partial write.
+ *
+ * A buffer is safe (not carried) when its first access in the loop body, in
+ * program order and outside any conditional, is a store nest that overwrites
+ * every element of the buffer. Buffers touched by asynchronous operations in
+ * the body are always treated as carried.
+ */
+class LoopCarriedBufferFinder : public StmtExprVisitor {
+public:
+  struct Context {
+    // Whether the variable is a shared buffer handled by the current planner.
+    std::function<bool(const VarNode *)> is_tracked;
+    // Allocation size in bytes, for buffers with a constant size.
+    std::function<std::optional<int64_t>(const VarNode *)> alloc_bytes;
+    // threadIdx.* variables with constant extents.
+    std::vector<std::pair<const VarNode *, int64_t>> thread_extents;
+  };
+
+  static std::unordered_set<const VarNode *> Find(const ForNode *loop,
+                                                  const Context &ctx) {
+    LoopCarriedBufferFinder finder(ctx);
+    finder.VisitStmt(loop->body);
+    return std::move(finder.carried_);
+  }
+
+private:
+  explicit LoopCarriedBufferFinder(const Context &ctx) : ctx_(ctx) {}
+
+  // Upper bound on the iteration points enumerated to prove a full overwrite.
+  static constexpr int64_t kMaxEnumeratedPoints = int64_t(1) << 20;
+
+  void Access(const VarNode *buf) {
+    if (ctx_.is_tracked(buf) && !covered_.count(buf)) {
+      carried_.insert(buf);
+    }
+  }
+
+  void VisitStmt(const Stmt &stmt) final {
+    if (cond_depth_ == 0 && !in_full_overwrite_) {
+      if (const VarNode *buf = MatchFullOverwrite(stmt)) {
+        if (!carried_.count(buf)) {
+          covered_.insert(buf);
+        }
+        in_full_overwrite_ = true;
+        StmtExprVisitor::VisitStmt(stmt);
+        in_full_overwrite_ = false;
+        return;
+      }
+    }
+    StmtExprVisitor::VisitStmt(stmt);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    StmtExprVisitor::VisitStmt_(op);
+    Access(op->buffer->data.get());
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    StmtExprVisitor::VisitExpr_(op);
+    Access(op->buffer->data.get());
+  }
+
+  void VisitExpr_(const VarNode *op) final { Access(op); }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (IsAsyncSharedMemoryOp(op)) {
+      for (const PrimExpr &arg : op->args) {
+        PostOrderVisit(arg, [&](const ObjectRef &node) {
+          const VarNode *var = nullptr;
+          if (const auto *v = node.as<VarNode>()) {
+            var = v;
+          } else if (const auto *load = node.as<BufferLoadNode>()) {
+            var = load->buffer->data.get();
+          }
+          if (var != nullptr && ctx_.is_tracked(var)) {
+            carried_.insert(var);
+          }
+        });
+      }
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    VisitExpr(op->condition);
+    ++cond_depth_;
+    VisitStmt(op->then_case);
+    if (op->else_case.defined()) {
+      VisitStmt(op->else_case.value());
+    }
+    --cond_depth_;
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    // A loop that may run zero times does not guarantee the stores below it.
+    const auto *extent = op->extent.as<IntImmNode>();
+    bool may_skip = extent == nullptr || extent->value <= 0;
+    cond_depth_ += may_skip;
+    StmtExprVisitor::VisitStmt_(op);
+    cond_depth_ -= may_skip;
+  }
+
+  void VisitStmt_(const WhileNode *op) final {
+    ++cond_depth_;
+    StmtExprVisitor::VisitStmt_(op);
+    --cond_depth_;
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    // Warp-specialized branches run concurrently, so program order means
+    // nothing inside them.
+    if (op->attr_key == "kWarpSpecializationScope") {
+      ++cond_depth_;
+      StmtExprVisitor::VisitStmt_(op);
+      --cond_depth_;
+      return;
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  /*!
+   * \brief Flatten a straight-line block of stores (and local allocations)
+   *  into `stores`. Returns false on any control flow or other statement.
+   */
+  static bool
+  CollectStraightLineStores(const Stmt &stmt,
+                            std::vector<const BufferStoreNode *> *stores) {
+    if (const auto *store = stmt.as<BufferStoreNode>()) {
+      stores->push_back(store);
+      return true;
+    }
+    if (const auto *seq = stmt.as<SeqStmtNode>()) {
+      for (const Stmt &sub : seq->seq) {
+        if (!CollectStraightLineStores(sub, stores)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (const auto *attr = stmt.as<AttrStmtNode>()) {
+      return CollectStraightLineStores(attr->body, stores);
+    }
+    return stmt->IsInstance<AllocBufferNode>() ||
+           stmt->IsInstance<DeclBufferNode>();
+  }
+
+  /*!
+   * \brief Match a perfect loop nest of constant extent whose body is straight
+   *  line code with exactly one unpredicated store to a tracked buffer, which
+   *  writes every element of that buffer, and no read of that buffer.
+   *  Returns the buffer var, or nullptr.
+   */
+  const VarNode *MatchFullOverwrite(const Stmt &stmt) const {
+    struct Iter {
+      const VarNode *var;
+      int64_t min;
+      int64_t extent;
+    };
+    std::vector<Iter> iters;
+    for (const auto &[var, extent] : ctx_.thread_extents) {
+      iters.push_back({var, 0, extent});
+    }
+    Stmt body = stmt;
+    while (const auto *loop = body.as<ForNode>()) {
+      const auto *min = loop->min.as<IntImmNode>();
+      const auto *extent = loop->extent.as<IntImmNode>();
+      if (loop->kind == ForKind::kThreadBinding || min == nullptr ||
+          extent == nullptr || extent->value <= 0) {
+        return nullptr;
+      }
+      iters.push_back({loop->loop_var.get(), min->value, extent->value});
+      body = loop->body;
+    }
+    // The loop body may stage the value through local buffers first, e.g.
+    // `local[...] = cast(frag[...]); shared[...] = local[...]`.
+    std::vector<const BufferStoreNode *> stores;
+    if (!CollectStraightLineStores(body, &stores)) {
+      return nullptr;
+    }
+    const BufferStoreNode *store = nullptr;
+    for (const BufferStoreNode *candidate : stores) {
+      if (ctx_.is_tracked(candidate->buffer->data.get())) {
+        if (store != nullptr) {
+          return nullptr;
+        }
+        store = candidate;
+      }
+    }
+    if (store == nullptr || store->predicate.defined() ||
+        store->indices.size() != 1) {
+      return nullptr;
+    }
+    const VarNode *buf = store->buffer->data.get();
+    std::optional<int64_t> bytes = ctx_.alloc_bytes(buf);
+    DataType elem = store->buffer->dtype;
+    if (!bytes || elem.bits() < 8 || elem.lanes() != 1 ||
+        *bytes % elem.bytes() != 0 || !is_zero(store->buffer->elem_offset)) {
+      return nullptr;
+    }
+    bool reads_self = false;
+    for (const BufferStoreNode *other : stores) {
+      PostOrderVisit(other->value, [&](const ObjectRef &node) {
+        if (node.get() == buf) {
+          reads_self = true;
+        } else if (const auto *load = node.as<BufferLoadNode>()) {
+          reads_self |= load->buffer->data.get() == buf;
+        }
+      });
+    }
+    if (reads_self) {
+      return nullptr;
+    }
+    PrimExpr base = store->indices[0];
+    int64_t lanes = 1;
+    int64_t stride = 0;
+    if (const auto *ramp = base.as<RampNode>()) {
+      const auto *ramp_stride = ramp->stride.as<IntImmNode>();
+      const auto *ramp_lanes = ramp->lanes.as<IntImmNode>();
+      if (ramp_stride == nullptr || ramp_lanes == nullptr) {
+        return nullptr;
+      }
+      stride = ramp_stride->value;
+      lanes = ramp_lanes->value;
+      base = ramp->base;
+    } else if (base.dtype().lanes() != 1) {
+      return nullptr;
+    }
+    const int64_t num_elems = *bytes / elem.bytes();
+    int64_t points = lanes;
+    for (const Iter &iter : iters) {
+      points *= iter.extent;
+      if (points > kMaxEnumeratedPoints) {
+        return nullptr;
+      }
+    }
+    if (points < num_elems) {
+      return nullptr;
+    }
+    std::vector<bool> hit(num_elems, false);
+    int64_t num_hit = 0;
+    std::unordered_map<const VarNode *, int64_t> env;
+    std::vector<int64_t> counter(iters.size(), 0);
+    for (size_t i = 0; i < iters.size(); ++i) {
+      env[iters[i].var] = iters[i].min;
+    }
+    while (true) {
+      std::optional<int64_t> value = EvalConstIndex(base, env);
+      if (!value) {
+        return nullptr;
+      }
+      for (int64_t lane = 0; lane < lanes; ++lane) {
+        int64_t index = *value + lane * stride;
+        if (index < 0 || index >= num_elems) {
+          return nullptr;
+        }
+        if (!hit[index]) {
+          hit[index] = true;
+          ++num_hit;
+        }
+      }
+      // Advance the mixed-radix counter over all iteration variables.
+      size_t dim = 0;
+      for (; dim < iters.size(); ++dim) {
+        if (++counter[dim] < iters[dim].extent) {
+          env[iters[dim].var] = iters[dim].min + counter[dim];
+          break;
+        }
+        counter[dim] = 0;
+        env[iters[dim].var] = iters[dim].min;
+      }
+      if (dim == iters.size()) {
+        break;
+      }
+    }
+    return num_hit == num_elems ? buf : nullptr;
+  }
+
+  const Context &ctx_;
+  // Number of enclosing conditionals inside the loop body.
+  int cond_depth_{0};
+  // Whether we are inside a statement already matched as a full overwrite.
+  bool in_full_overwrite_{false};
+  // Buffers fully overwritten before any other access in this iteration.
+  std::unordered_set<const VarNode *> covered_;
+  // Buffers that may carry a value across iterations.
+  std::unordered_set<const VarNode *> carried_;
+};
+
 // Find a linear pattern of storage access
 // Used for liveness analysis.
 // "linear" means fitting a complex access pattern into an array of StmtEntry
@@ -158,7 +618,7 @@ public:
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {
-    scope_.push_back(StmtEntry());
+    PushFrame(nullptr);
     // visit subexpr
     StmtExprVisitor::VisitStmt_(op);
     // Add write access.
@@ -172,13 +632,13 @@ public:
         if (enable_aggressive_merge) {
           scope_[scope_.size() - 1].touched.push_back(buf);
         } else {
-          scope_[it->second.level].touched.push_back(buf);
+          scope_[AttributionLevel(buf, it->second.level)].touched.push_back(
+              buf);
         }
       }
     }
 
-    StmtEntry e = scope_.back();
-    scope_.pop_back();
+    StmtEntry e = PopFrame();
     if (!e.touched.empty()) {
       e.stmt = op;
       UpdateStmtAttr(op, scope_level_);
@@ -187,11 +647,10 @@ public:
   }
 
   void VisitStmt_(const EvaluateNode *op) final {
-    scope_.push_back(StmtEntry());
+    PushFrame(nullptr);
     // visit subexpr
     StmtExprVisitor::VisitStmt_(op);
-    StmtEntry e = scope_.back();
-    scope_.pop_back();
+    StmtEntry e = PopFrame();
     if (!e.touched.empty()) {
       e.stmt = op;
       UpdateStmtAttr(op, scope_level_);
@@ -223,8 +682,8 @@ public:
           // we attribute it to that frame instead of the outer parent.  This
           // keeps the liveness window tight while still accounting for nested
           // scopes that legitimately touch the buffer deeper in the tree.
-          size_t access_level = std::min(it->second.level, scope_.size() - 1);
-          scope_[access_level].touched.push_back(buf);
+          scope_[AttributionLevel(buf, it->second.level)].touched.push_back(
+              buf);
         }
       }
     }
@@ -245,15 +704,15 @@ public:
         } else {
           // Attribute same-level uses to the allocation frame, mirroring the
           // BufferLoad handling to keep reuse decisions consistent.
-          size_t access_level = std::min(it->second.level, scope_.size() - 1);
-          scope_[access_level].touched.push_back(buf);
+          scope_[AttributionLevel(buf, it->second.level)].touched.push_back(
+              buf);
         }
       }
     }
   }
 
   template <typename T> void VisitNewScope(const T *op) {
-    scope_.push_back(StmtEntry());
+    PushFrame(op);
     StmtEntry e;
     e.stmt = op;
     UpdateStmtAttr(op, scope_level_);
@@ -262,8 +721,7 @@ public:
     linear_seq_.push_back(e);
     StmtExprVisitor::VisitStmt_(op);
     // after scope.
-    e.touched = std::move(scope_.back().touched);
-    scope_.pop_back();
+    e.touched = std::move(PopFrame().touched);
     int64_t end_index = static_cast<int64_t>(linear_seq_.size());
     ICHECK_GT(end_index, begin_index);
     // The paired entries serve as scope sentinels once we flatten the
@@ -276,6 +734,9 @@ public:
   }
 
   void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == tirx::attr::thread_extent) {
+      RecordThreadExtent(op);
+    }
     // Only record the outer most thread extent.
     if (op->attr_key == tirx::attr::thread_extent && !in_thread_env_) {
       in_thread_env_ = true;
@@ -307,6 +768,10 @@ public:
   }
 
   void VisitStmt_(const ForNode *op) final {
+    if (op->kind == ForKind::kThreadBinding || IsThreadVariant(op->min) ||
+        IsThreadVariant(op->extent)) {
+      thread_variant_vars_.insert(op->loop_var.get());
+    }
     if (ContainsSeqStmt(op->body)) {
       scope_level_++;
       VisitNewScope(op);
@@ -320,6 +785,13 @@ public:
 
   void VisitStmt_(const AssertStmtNode *op) final { VisitNewScope(op); }
 
+  void VisitStmt_(const BindNode *op) final {
+    if (IsThreadVariant(op->value)) {
+      thread_variant_vars_.insert(op->var.get());
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
   // linearized access sequence.
   std::vector<StmtEntry> linear_seq_;
   // The storage scope of each buffer
@@ -328,6 +800,126 @@ public:
   std::unordered_map<const Object *, StmtAttr> stmt_attrs_;
 
 private:
+  void PushFrame(const Object *stmt) {
+    scope_.push_back(StmtEntry());
+    frame_stmts_.push_back(stmt);
+  }
+
+  StmtEntry PopFrame() {
+    StmtEntry e = std::move(scope_.back());
+    scope_.pop_back();
+    frame_stmts_.pop_back();
+    return e;
+  }
+
+  void RecordThreadExtent(const AttrStmtNode *op) {
+    const auto *iv = op->node.as<IterVarNode>();
+    if (iv == nullptr) {
+      return;
+    }
+    std::string tag = iv->thread_tag;
+    if (tag.rfind("threadIdx", 0) != 0) {
+      return;
+    }
+    if (!thread_variant_vars_.insert(iv->var.get()).second) {
+      return;
+    }
+    if (const auto *extent = op->value.as<IntImmNode>()) {
+      thread_extents_.emplace_back(iv->var.get(), extent->value);
+    }
+  }
+
+  /*!
+   * \brief Whether an expression may differ between the threads of a block.
+   *  Loads from non-global buffers are treated as thread variant.
+   */
+  bool IsThreadVariant(const PrimExpr &expr) const {
+    bool variant = false;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        variant |= thread_variant_vars_.count(var) > 0;
+      } else if (const auto *load = node.as<BufferLoadNode>()) {
+        variant |= GetPtrStorageScope(load->buffer->data) != "global";
+      } else if (const auto *call = node.as<CallNode>()) {
+        variant |= SideEffect(GetRef<PrimExpr>(call)) > CallEffectKind::kPure;
+      }
+    });
+    return variant;
+  }
+
+  /*!
+   * \brief Whether the default planner may look inside this loop: a serial
+   *  loop that every thread of the block runs with the same trip count.
+   */
+  bool IsUniformSerialLoop(const ForNode *loop) {
+    auto it = uniform_serial_loop_.find(loop);
+    if (it != uniform_serial_loop_.end()) {
+      return it->second;
+    }
+    bool uniform =
+        (loop->kind == ForKind::kSerial || loop->kind == ForKind::kUnrolled) &&
+        !IsThreadVariant(loop->min) && !IsThreadVariant(loop->extent);
+    if (uniform) {
+      PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+        if (const auto *attr = node.as<AttrStmtNode>()) {
+          uniform &= attr->attr_key != "kWarpSpecializationScope";
+        }
+      });
+    }
+    uniform_serial_loop_[loop] = uniform;
+    return uniform;
+  }
+
+  const std::unordered_set<const VarNode *> &
+  LoopCarriedBuffers(const ForNode *loop) {
+    auto it = loop_carried_.find(loop);
+    if (it != loop_carried_.end()) {
+      return it->second;
+    }
+    LoopCarriedBufferFinder::Context ctx;
+    ctx.is_tracked = [this](const VarNode *var) {
+      auto it = alloc_info_.find(var);
+      return it != alloc_info_.end() && it->second.alloc != nullptr &&
+             IsAppropriateSharedMemory(GetRef<Var>(var));
+    };
+    ctx.alloc_bytes = [this](const VarNode *var) -> std::optional<int64_t> {
+      auto it = alloc_info_.find(var);
+      if (it == alloc_info_.end() || it->second.alloc == nullptr) {
+        return std::nullopt;
+      }
+      PrimExpr bytes = GetBufferStorageSizeBytes(it->second.alloc->buffer);
+      if (const auto *imm = bytes.as<IntImmNode>()) {
+        return imm->value;
+      }
+      return std::nullopt;
+    };
+    ctx.thread_extents = thread_extents_;
+    return loop_carried_[loop] = LoopCarriedBufferFinder::Find(loop, ctx);
+  }
+
+  /*!
+   * \brief The scope frame a default-mode touch of `buf` is attributed to.
+   *
+   * Starting from the frame directly below the allocation, step into nested
+   * uniform serial loops as long as `buf` is not carried across their
+   * iterations. A buffer that is carried stays attributed to the whole loop.
+   */
+  size_t AttributionLevel(const VarNode *buf, size_t alloc_level) {
+    size_t level = std::min(alloc_level, scope_.size() - 1);
+    while (level + 1 < scope_.size()) {
+      const Object *frame = frame_stmts_[level];
+      const auto *loop = frame != nullptr && frame->IsInstance<ForNode>()
+                             ? static_cast<const ForNode *>(frame)
+                             : nullptr;
+      if (loop == nullptr || !IsUniformSerialLoop(loop) ||
+          LoopCarriedBuffers(loop).count(buf)) {
+        break;
+      }
+      ++level;
+    }
+    return level;
+  }
+
   void VisitWarpSpecializationBody(const Stmt &stmt) {
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
       for (const auto &sub_stmt : seq->seq) {
@@ -364,6 +956,16 @@ private:
   bool in_thread_env_{false};
   // The scope stack.
   std::vector<StmtEntry> scope_;
+  // The statement that opened each frame of scope_ (nullptr for leaves).
+  std::vector<const Object *> frame_stmts_;
+  // threadIdx.* variables and their constant extents.
+  std::vector<std::pair<const VarNode *, int64_t>> thread_extents_;
+  // Variables whose value may differ between the threads of a block.
+  std::unordered_set<const VarNode *> thread_variant_vars_;
+  // Memoized per-loop analysis for the default planner.
+  std::unordered_map<const ForNode *, bool> uniform_serial_loop_;
+  std::unordered_map<const ForNode *, std::unordered_set<const VarNode *>>
+      loop_carried_;
   // The size of the scope.
   size_t scope_level_{0};
 };
