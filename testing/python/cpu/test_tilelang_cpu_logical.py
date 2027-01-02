@@ -302,3 +302,37 @@ def test_cpu_logical_while_condition_int64_slice(target, execution_backend):
     a = torch.tensor([False, True, False, False, True, True, True, True], dtype=torch.bool)
     kernel = _compile(main, target, execution_backend)
     assert kernel(a).item() == 1
+
+
+@pytest.mark.parametrize("target,execution_backend", _TARGETS)
+@pytest.mark.parametrize("op", ["any_of", "all_of"])
+@pytest.mark.parametrize("uint_dtype", ["uint32", "uint64"])
+def test_cpu_logical_unsigned_extent_above_int32_max(target, execution_backend, op, uint_dtype):
+    if op == "any_of":
+
+        @T.prim_func
+        def main(A: T.Tensor((2,), "bool"), n: T.int64, B: T.Tensor((1,), "bool")):
+            with T.Kernel(1):
+                buf = T.alloc_local((2,), "bool")
+                buf[0] = A[0]
+                buf[1] = A[1]
+                ext = T.uint32(n) if uint_dtype == "uint32" else T.uint64(n)
+                B[0] = T.any_of(buf[0:ext])
+
+    else:
+
+        @T.prim_func
+        def main(A: T.Tensor((2,), "bool"), n: T.int64, B: T.Tensor((1,), "bool")):
+            with T.Kernel(1):
+                buf = T.alloc_local((2,), "bool")
+                buf[0] = A[0]
+                buf[1] = A[1]
+                ext = T.uint32(n) if uint_dtype == "uint32" else T.uint64(n)
+                B[0] = T.all_of(buf[0:ext])
+
+    kernel = _compile(main, target, execution_backend)
+    a = torch.tensor([True, False], dtype=torch.bool)
+    # 2^31 overflows signed int32; buf[0]=True stops any_of, buf[1]=False stops all_of.
+    assert kernel(a, 1 << 31).item() is (op == "any_of")
+    # Zero extent still returns immediately without scanning.
+    assert kernel(a, 0).item() is (op == "all_of")

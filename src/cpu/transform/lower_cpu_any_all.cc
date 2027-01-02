@@ -6,6 +6,7 @@
 #include "op/builtin.h"
 #include "support/check.h"
 #include "transform/common/access_ptr_utils.h"
+#include <algorithm>
 
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -163,9 +164,17 @@ public:
     DataType index_dtype = elems->dtype;
     for (int d = 0; d < ndim; ++d) {
       auto promote_dtype = [&](DataType candidate) {
-        if (candidate.bits() > index_dtype.bits() ||
-            (!candidate.is_uint() && index_dtype.is_uint())) {
-          index_dtype = candidate;
+        if (index_dtype.is_uint() == candidate.is_uint()) {
+          if (candidate.bits() > index_dtype.bits()) {
+            index_dtype = candidate;
+          }
+        } else {
+          DataType uint_dt = index_dtype.is_uint() ? index_dtype : candidate;
+          DataType int_dt = index_dtype.is_uint() ? candidate : index_dtype;
+          int required_bits = std::max(uint_dt.bits() + 1, int_dt.bits());
+          int signed_bits =
+              required_bits <= 16 ? 16 : (required_bits <= 32 ? 32 : 64);
+          index_dtype = DataType::Int(signed_bits);
         }
       };
       promote_dtype(buffer->shape[d].dtype());
