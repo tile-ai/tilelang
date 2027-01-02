@@ -22,6 +22,7 @@
 
 #include "support/check.h"
 #include <algorithm>
+#include <limits>
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/cast.h>
@@ -46,6 +47,7 @@
 #include "op/operator.h"
 #include "op/utils.h"
 #include "transform/common/mbarrier.h"
+#include "transform/common/pipeline_utils.h"
 #include "ws_analysis.h"
 
 namespace tvm {
@@ -1043,10 +1045,12 @@ private:
     auto num_stages_anno = pipeline_loop->annotations.Get("num_stages");
     if (!num_stages_anno)
       return StmtExprMutator::VisitStmt_(op);
-    int num_stages =
-        static_cast<int>(Downcast<Integer>(num_stages_anno.value())->value);
-    if (num_stages < 1)
+    auto num_stages_value =
+        TryParseNumStagesAnnotation(num_stages_anno.value());
+    if (!num_stages_value.has_value() || *num_stages_value < 1 ||
+        *num_stages_value > std::numeric_limits<int>::max())
       return StmtExprMutator::VisitStmt_(op);
+    int num_stages = static_cast<int>(*num_stages_value);
     // The loop finder descends through every statement kind, but the WS block
     // can only be rebuilt through the kinds ReplacePipelineLoopInStmt handles
     // (no While yet). Decline so the pass falls back instead of failing.
@@ -2553,8 +2557,8 @@ private:
   void VisitStmt_(const ForNode *op) final {
     bool old = in_pipeline_;
     if (auto anno = op->annotations.Get("num_stages")) {
-      if (auto *imm = anno->as<IntImmNode>()) {
-        if (imm->value >= 1) {
+      if (auto value = TryParseNumStagesAnnotation(anno.value())) {
+        if (*value >= 1 && *value <= std::numeric_limits<int>::max()) {
           has_pipeline_loop_ = true;
           in_pipeline_ = true;
         }

@@ -470,6 +470,50 @@ def test_tiled_ws_accepts_int64_pipeline_indices():
     assert "T.tma_copy" in script
 
 
+@tilelang.testing.requires_cuda
+def test_tiled_ws_accepts_raw_int_num_stages():
+    """Raw integer num_stages annotations should match T.Pipelined in WS."""
+
+    def make_kernel(raw_int: bool):
+        if raw_int:
+
+            @T.prim_func
+            def main(
+                A: T.Buffer((64, 64), "float16"),
+                B: T.Buffer((64, 64), "float16"),
+                C: T.Buffer((64, 64), "float16"),
+            ):
+                with T.Kernel(1, 1, threads=128) as (bx, by):
+                    A_shared = T.alloc_shared((64, 32), "float16")
+                    B_shared = T.alloc_shared((32, 64), "float16")
+                    C_local = T.alloc_fragment((64, 64), "float32")
+                    T.clear(C_local)
+                    for ko in T.serial(2, annotations={"num_stages": 2}):
+                        T.copy(A[0, ko * 32], A_shared)
+                        T.copy(B[ko * 32, 0], B_shared)
+                        T.gemm(A_shared, B_shared, C_local)
+                    T.copy(C_local, C[0, 0])
+
+            return main
+
+        return matmul_pipelined(64, 64, 64, 64, 32, 64, num_stages=2)
+
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mods = {}
+    for raw_int in (False, True):
+        func = make_kernel(raw_int).with_attr("global_symbol", "main")
+        mod = tvm.IRModule.from_expr(func)
+        mod = tvm.tirx.transform.BindTarget(target)(mod)
+        mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+        mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+        script = mod["main"].script()
+        assert "tl_tiled_ws_applied" in script
+        assert "T.tma_copy" in script
+        mods[raw_int] = mod["main"]
+
+    assert tvm.ir.structural_equal(mods[False], mods[True])
+
+
 def _run_grouped_gemm_ws(kernel, batch_sizes, K=128, N=128, block_M=64, dtype="float16"):
     import torch
 

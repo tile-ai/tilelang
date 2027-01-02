@@ -1143,11 +1143,12 @@ private:
       return StmtExprMutator::VisitStmt_(loop);
     std::optional<int64_t> num_stages_value =
         TryParseNumStagesAnnotation(num_stages_anno.value());
-    ICHECK(num_stages_value.has_value())
+    CHECK(num_stages_value.has_value(), TypeError)
         << "PipelinePlanning: num_stages annotation must be an integer, got "
         << num_stages_anno.value();
-    ICHECK(*num_stages_value >= 1 &&
-           *num_stages_value <= std::numeric_limits<int>::max())
+    CHECK(*num_stages_value >= 1 &&
+              *num_stages_value <= std::numeric_limits<int>::max(),
+          ValueError)
         << "PipelinePlanning: num_stages annotation is out of range: "
         << *num_stages_value;
     int num_stages = static_cast<int>(*num_stages_value);
