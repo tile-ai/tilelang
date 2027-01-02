@@ -51,7 +51,8 @@ class Fragment(Layout):
         # Each dimension is assigned a range from 0..size and a Var like i0, i1, etc.
         forward_vars = []
         for idx, size in enumerate(shape):
-            iv = IterVar(Range(0, size), Var(f"i{idx}", "int32"), 0)
+            dom = Range(0, size)
+            iv = IterVar(dom, Var(f"i{idx}", dom.extent.dtype), 0)
             forward_vars.append(iv)
 
         # Collect the underlying variables (i.e., Var objects) from the IterVars

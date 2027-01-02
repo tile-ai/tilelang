@@ -121,7 +121,8 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   // Create the new loop iter var
   Array<Var> vars;
   for (int i = 0; i < new_loop_depth; i++) {
-    Var var = Var(std::string{char('i' + i)});
+    Var var =
+        Var(std::string{char('i' + i)}, loop_layout->OutputShape()[i].dtype());
     analyzer->Bind(var, Range::FromMinExtent(make_zero(var->dtype),
                                              loop_layout->OutputShape()[i]));
     vars.push_back(var);
@@ -156,7 +157,8 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
     body = loop->body;
   }
   // substitute and re-construct the serial loop
-  body = Substitute(body, vmap);
+  body = SubstituteWithDataTypeLegalization(
+      body, [&](const Var &v) { return vmap.Get(v); });
   // Guard executes the recovered loop body only if each inverse-mapped iterator
   // falls back into the original For ranges. We first check every axis from the
   // old loop nest (old_loop_depth) and then the extra index produced by inverse
@@ -175,9 +177,12 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   PrimExpr guard = const_true();
   for (int i = 0; i < old_loop_depth; i++) {
     PrimExpr index = indices[i];
-    PrimExpr lower_bound = analyzer->Simplify(index >= loop_mins[i]);
+    DataType bound_dtype = loop_extents[i].dtype();
+    PrimExpr aligned_index =
+        index.dtype() == bound_dtype ? index : cast(bound_dtype, index);
+    PrimExpr lower_bound = analyzer->Simplify(aligned_index >= loop_mins[i]);
     PrimExpr upper_bound =
-        analyzer->Simplify(index < loop_mins[i] + loop_extents[i]);
+        analyzer->Simplify(aligned_index < loop_mins[i] + loop_extents[i]);
     guard = And(guard, And(lower_bound, upper_bound));
   }
   auto inv_output_shape = inv_loop->OutputShape();
@@ -213,7 +218,8 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   for (int i = new_loop_depth - 1; i >= 0; i--) {
     body = For(vars[i], make_zero(vars[i]->dtype), inv_loop->InputShape()[i],
                ForKind::kSerial, body, std::nullopt, {}, std::nullopt, op_span);
-    analyzer->Bind(vars[i], Range(0, inv_loop->InputShape()[i]));
+    analyzer->Bind(vars[i], Range::FromMinExtent(make_zero(vars[i]->dtype),
+                                                 inv_loop->InputShape()[i]));
   }
 
   body = BufferIndiceSimplify(analyzer)(body);
