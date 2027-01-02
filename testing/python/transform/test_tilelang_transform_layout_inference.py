@@ -528,5 +528,64 @@ def test_layout_reshape_preserves_int64_domain():
     assert [int(x) for x in reshaped_frag.map_forward_index([T.int64(200)])] == [1]
 
 
+def test_widening_reinterpret_reshape_large_domain():
+    # 8-bit -> 32-bit (pack=4) with new flat index >= 2^29 so flat_index * 4 >= 2^31.
+    layout_i64 = Layout([T.int64(4), T.int64(1) << T.int64(30)], lambda i, j: [i, j])
+    reshaped_i64 = layout_i64.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_i64.map_forward_index([0])] == [0, 0]
+    assert [int(x) for x in reshaped_i64.map_forward_index([1 << 29])] == [2, 0]
+    assert [int(x) for x in reshaped_i64.map_forward_index([(1 << 30) - 1])] == [3, (1 << 28) - 1]
+
+    reshaped_i64_2d = layout_i64.reshape([1 << 29, 2], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_i64_2d.map_forward_index([1 << 28, 1])] == [2, 1]
+
+    layout_i32 = Layout([65536, 65536], lambda i, j: [i, j])
+    reshaped_i32 = layout_i32.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_i32.map_forward_index([1 << 29])] == [32768, 0]
+    assert [int(x) for x in reshaped_i32.map_forward_index([(1 << 30) - 1])] == [65535, 16383]
+
+    frag_i64 = Fragment(
+        [T.int64(4), T.int64(1) << T.int64(30)],
+        forward_thread_fn=lambda i, j: T.int64(0),
+        forward_index_fn=lambda i, j: i * (T.int64(1) << T.int64(30)) + j,
+    )
+    reshaped_frag_i64 = frag_i64.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_frag_i64.map_forward_index([1 << 29])] == [1 << 29]
+    assert [int(x) for x in reshaped_frag_i64.map_forward_index([(1 << 30) - 1])] == [(1 << 30) - 1]
+
+    frag_i32 = Fragment(
+        [65536, 65536],
+        forward_thread_fn=lambda i, j: 0,
+        forward_index_fn=lambda i, j: i * 65536 + j,
+    )
+    reshaped_frag_i32 = frag_i32.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_frag_i32.map_forward_index([1 << 29])] == [1 << 29]
+    assert [int(x) for x in reshaped_frag_i32.map_forward_index([(1 << 30) - 1])] == [(1 << 30) - 1]
+
+
+def test_partition_loop_int64_inverse_index_bounds_guard():
+    shifted_layout = Fragment(
+        [T.int64(1) << T.int64(32)],
+        forward_thread_fn=lambda i: T.int64(0),
+        forward_index_fn=lambda i: i,
+    )
+
+    @T.prim_func
+    def guard_func(B: T.Tensor((4,), T.int64)):
+        with T.Kernel(1, threads=1):
+            for i in T.Parallel(4, loop_layout=shifted_layout):
+                B[0] = T.Cast("int64", i)
+
+    cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    with cuda_target:
+        mod = tvm.IRModule.from_expr(guard_func.with_attr("global_symbol", "main"))
+        mod = tvm.tirx.transform.BindTarget(cuda_target)(mod)
+        mod = tl.transform.LayoutInference()(mod)
+        mod = tl.transform.LowerTileOp()(mod)
+    ir_text = mod["main"].script()
+    assert 'T.Cast("int32", i)' not in ir_text, ir_text
+    assert "if i < T.int64(4):" in ir_text, ir_text
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
