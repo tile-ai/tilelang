@@ -341,9 +341,9 @@ def copy(  # noqa: A001
             src_buf.scope() in ("shared.l1", "shared.l1.dyn")
             and dst_buf.scope() in ("shared.l0a", "shared.l0a.dyn", "shared.l0b", "shared.l0b.dyn")
             or src_buf.scope() in ("shared.l0c", "shared.l0c.dyn")
-            and dst_buf.scope() in ("shared", "shared.dyn", "global")
+            and dst_buf.scope() in ("shared", "shared.dyn", "shared.l1", "shared.l1.dyn", "global")
         ):
-            raise ValueError("Ascend T.copy l0_pitch is supported only for L1→L0A/L0B and L0C→UB/GM")
+            raise ValueError("Ascend T.copy l0_pitch is supported only for L1→L0A/L0B and L0C→UB/L1/GM")
 
     # Ascend GM→L1: use dn2nz (transpose N/D mapping) instead of nd2nz
     if transpose and "transpose" not in ann:

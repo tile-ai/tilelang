@@ -2439,6 +2439,7 @@ bool CodeGenTileLangPTO::IsAscendCubeKernel(const PrimFunc &func) const {
               call->op.same_as(tl::ascend_load_cb_sf()) ||
               call->op.same_as(tl::ascend_copy_ubuf_to_cbuf()) ||
               call->op.same_as(tl::ascend_copy_matrix_cc_to_ub()) ||
+              call->op.same_as(tl::ascend_copy_matrix_cc_to_cbuf()) ||
               call->op.same_as(tl::ascend_copy_matrix_cc_to_gm());
     }
   });
@@ -6104,6 +6105,12 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
 
   if (op->op.same_as(tl::ascend_copy_matrix_cc_to_ub())) {
     EmitAscendCopyMatrixCcToUb(op);
+    return;
+  }
+
+  if (op->op.same_as(tl::ascend_copy_matrix_cc_to_cbuf())) {
+    LOG(FATAL) << "PTO codegen does not yet support L0C->L1 copy "
+                  "(tl.ascend_copy_matrix_cc_to_cbuf)";
     return;
   }
 

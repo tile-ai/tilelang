@@ -142,7 +142,8 @@ inline uint16_t GetAscendCopyPipeMask(const Buffer &src, const Buffer &dst) {
       (IsL0ABuffer(dst) || IsL0BBuffer(dst) || IsL0SFBuffer(dst))) {
     return PipeMask(ResourcePipe::kMTE1);
   }
-  if (IsL0CBuffer(src) && (IsSharedBuffer(dst) || IsGlobalBuffer(dst))) {
+  if (IsL0CBuffer(src) &&
+      (IsSharedBuffer(dst) || IsL1Buffer(dst) || IsGlobalBuffer(dst))) {
     return PipeMask(ResourcePipe::kFixpipe);
   }
   // All remaining Ascend copies lower to element-wise work on the Vector
@@ -236,6 +237,7 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
     return PipeMask(ResourcePipe::kMTE1);
   }
   if (op.same_as(ascend_copy_matrix_cc_to_ub()) ||
+      op.same_as(ascend_copy_matrix_cc_to_cbuf()) ||
       op.same_as(ascend_copy_matrix_cc_to_gm())) {
     return PipeMask(ResourcePipe::kFixpipe);
   }

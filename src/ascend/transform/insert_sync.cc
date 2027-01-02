@@ -1626,7 +1626,7 @@ private:
         std::string consumer_pipe =
             GetResourcePipeName(consumer->GetPipeMask());
         std::string hard_event = GetHardEvent(producer_pipe, consumer_pipe);
-        bool fix_unit_flag = hard_event.find("FIX") != std::string::npos &&
+        bool fix_unit_flag = (hard_event == "M_FIX" || hard_event == "FIX_M") &&
                              (HasUnitFlagCtrl(producer->stmt) ||
                               HasUnitFlagCtrl(consumer->stmt));
         for (CoreMask producer_core : expand_cores(producer->GetCoreMask())) {
