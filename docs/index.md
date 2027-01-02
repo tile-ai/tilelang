@@ -19,6 +19,14 @@ get_started/targets
 
 :::{toctree}
 :maxdepth: 1
+:caption: ASCEND
+
+ascend/aicpu_readme
+ascend/aicpu_design
+:::
+
+:::{toctree}
+:maxdepth: 1
 :caption: TUTORIALS
 
 tutorials/debug_tools_for_tilelang
