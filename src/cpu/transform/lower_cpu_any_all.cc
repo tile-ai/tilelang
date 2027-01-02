@@ -9,6 +9,7 @@
 
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/cast.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -49,6 +50,10 @@ PrimExpr MakeTruthValue(const PrimExpr &value) {
   return nonzero;
 }
 
+PrimExpr AlignToDtype(const PrimExpr &expr, DataType target) {
+  return expr->dtype == target ? expr : tvm::cast(target, expr);
+}
+
 bool IsDenseBuffer(const Buffer &buffer) {
   if (buffer->strides.empty()) {
     return true;
@@ -59,7 +64,7 @@ bool IsDenseBuffer(const Buffer &buffer) {
   for (size_t i = 0; i < buffer->strides.size(); ++i) {
     PrimExpr expected = make_const(buffer->strides[i]->dtype, 1);
     for (size_t j = i + 1; j < buffer->shape.size(); ++j) {
-      expected = expected * buffer->shape[j];
+      expected = expected * AlignToDtype(buffer->shape[j], expected->dtype);
     }
     if (!StructuralEqual()(buffer->strides[i], expected)) {
       return false;
@@ -155,27 +160,42 @@ public:
       return make_const(DataType::Bool(), !is_any);
     }
 
+    DataType index_dtype = elems->dtype;
+    for (int d = 0; d < ndim; ++d) {
+      auto promote_dtype = [&](DataType candidate) {
+        if (candidate.bits() > index_dtype.bits() ||
+            (!candidate.is_uint() && index_dtype.is_uint())) {
+          index_dtype = candidate;
+        }
+      };
+      promote_dtype(buffer->shape[d].dtype());
+      promote_dtype(base_load->indices[d].dtype());
+    }
+
     int result_id = result_counter_++;
     Buffer result =
         decl_buffer({1}, DataType::Bool(),
                     "logical_result_" + std::to_string(result_id), "local");
     Buffer index =
-        decl_buffer({1}, elems->dtype,
+        decl_buffer({1}, index_dtype,
                     "logical_index_" + std::to_string(result_id), "local");
     pending_prefix_.push_back(AllocBuffer(result));
     pending_prefix_.push_back(
         BufferStore(result, make_const(DataType::Bool(), !is_any), {0}));
     pending_prefix_.push_back(AllocBuffer(index));
-    pending_prefix_.push_back(BufferStore(index, make_zero(elems->dtype), {0}));
+    pending_prefix_.push_back(BufferStore(index, make_zero(index_dtype), {0}));
 
     Array<PrimExpr> indices = base_load->indices;
     for (int d = ndim - 1; d >= 0; --d) {
       PrimExpr axis_index = BufferLoad(index, {0});
       for (int inner = d + 1; inner < ndim; ++inner) {
-        axis_index = FloorDiv(axis_index, buffer->shape[inner]);
+        axis_index = FloorDiv(
+            axis_index, AlignToDtype(buffer->shape[inner], axis_index->dtype));
       }
-      axis_index = FloorMod(axis_index, buffer->shape[d]);
-      indices.Set(d, base_load->indices[d] + axis_index);
+      axis_index = FloorMod(axis_index,
+                            AlignToDtype(buffer->shape[d], axis_index->dtype));
+      indices.Set(d, AlignToDtype(base_load->indices[d], axis_index->dtype) +
+                         axis_index);
     }
 
     PrimExpr value = MakeTruthValue(BufferLoad(buffer, indices));
@@ -184,19 +204,21 @@ public:
     if (is_any) {
       continue_condition = Not(continue_condition);
     }
+    PrimExpr aligned_elems = AlignToDtype(elems, index_dtype);
     auto make_scan = [&]() {
       Stmt stop =
           BufferStore(result, make_const(DataType::Bool(), is_any), {0});
       Stmt advance = BufferStore(
-          index, BufferLoad(index, {0}) + make_const(elems->dtype, 1), {0});
-      return While(And(BufferLoad(index, {0}) < elems, continue_condition),
-                   SeqStmt({IfThenElse(stop_condition, stop), advance}));
+          index, BufferLoad(index, {0}) + make_const(index_dtype, 1), {0});
+      return While(
+          And(BufferLoad(index, {0}) < aligned_elems, continue_condition),
+          SeqStmt({IfThenElse(stop_condition, stop), advance}));
     };
     if (in_while_condition_) {
       pending_condition_prefix_.push_back(
           BufferStore(result, make_const(DataType::Bool(), !is_any), {0}));
       pending_condition_prefix_.push_back(
-          BufferStore(index, make_zero(elems->dtype), {0}));
+          BufferStore(index, make_zero(index_dtype), {0}));
       pending_condition_prefix_.push_back(make_scan());
     } else {
       pending_prefix_.push_back(make_scan());
