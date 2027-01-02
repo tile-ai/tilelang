@@ -2,18 +2,13 @@
  * \file mark_cpu_atomics.cc
  * \brief Mark PrimFuncs that call atomic ops, for the CPU parallel-grid pass.
  *
- * Both atomic forms are lowered to plain read-modify-write long before the
- * tail of the CPU pipeline (region forms `tl.tileop.atomic*` inside
- * LowerTileOp, scalar `tl.atomic_*_elem_op` intrinsics by LowerCPUAtomics),
- * so the parallel-grid pass cannot see them anymore. This pass runs before
- * LowerTileOp and tags the function with the ``tl.cpu_had_atomics``
- * attribute when any atomic op call is present; MaterializeCPUParallelGrid
- * refuses to parallelize such kernels — a parallel grid would turn the
- * serial RMW into a data race.
+ * Record serial fallbacks before LowerTileOp and LowerCPUAtomics erase
+ * their identity. Native LLVM atomic adds remain visible to grid analysis.
  */
 
+#include "cpu/op/atomic_rmw.h"
 #include "cpu/op/builtin.h"
-#include "support/check.h"
+#include "op/atomic_add.h"
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -31,13 +26,24 @@ using namespace tirx::transform;
 
 namespace {
 
-bool HasAtomicCall(const Stmt &body) {
+bool HasSerialAtomicCall(const Stmt &body, bool supports_llvm_add) {
   bool found = false;
   PostOrderVisit(body, [&](const ObjectRef &node) {
     if (const auto *call = node.as<CallNode>()) {
       if (const auto *op = call->op.as<OpNode>();
           op && (op->name.find("tl.atomic") == 0 ||
                  op->name.find("tl.tileop.atomic") == 0)) {
+        if (supports_llvm_add) {
+          if (cpu::MatchLLVMAtomicAdd(*call)) {
+            return;
+          }
+          if (call->op.same_as(AtomicAdd::Get())) {
+            AtomicAdd add(call->args, call->annotations);
+            if (cpu::SupportsLLVMRegionAtomicAdd(*add.get(), add->dst)) {
+              return;
+            }
+          }
+        }
         found = true;
       }
     }
@@ -50,7 +56,10 @@ bool HasAtomicCall(const Stmt &body) {
 tvm::transform::Pass MarkCPUAtomics() {
   auto pass_func = [](PrimFunc func, const IRModule &mod,
                       const tvm::transform::PassContext &ctx) -> PrimFunc {
-    if (HasAtomicCall(func->body)) {
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    if (HasSerialAtomicCall(
+            func->body,
+            target && cpu::TargetSupportsLLVMAtomicAdd(target.value()))) {
       return WithAttr(std::move(func), attr::kCPUHadAtomics, Bool(true));
     }
     return func;

@@ -8,20 +8,26 @@ def LowerCPUKernelLaunch():
     return _ffi_api.LowerCPUKernelLaunch()  # type: ignore
 
 
-def LowerCPUAtomics():
-    """Lower tl.atomic_*_elem_op intrinsics to serial read-modify-write.
+def LowerCPUAtomics(defer_llvm_add=False):
+    """Lower scalar-path tl.atomic_*_elem_op intrinsics on CPU targets.
 
-    CPU targets only: the pass rewrites scalar-path atomic intrinsics into
-    plain BufferLoad/BufferStore RMW so that both CPU codegens (`c` and
-    `llvm`) can consume them. Tile-region atomics are lowered separately by
-    the cpu.AtomicAdd/cpu.AtomicReduce impls inside LowerTileOp.
+    The pass rewrites scalar atomics into BufferLoad/BufferStore operations
+    for the C and LLVM codegens. Eligible relaxed adds on LLVM targets
+    lower to tirx.atomic_add. Tile-region atomics are lowered separately by
+    the cpu.AtomicAdd/cpu.AtomicReduce implementations inside LowerTileOp.
+
+    Parameters
+    ----------
+    defer_llvm_add : bool
+        Preserve eligible LLVM adds through bounds legalization. A later
+        invocation with False (the default) lowers them to tirx.atomic_add.
 
     Returns
     -------
     fpass : tvm.transform.Pass
         The result pass
     """
-    return _ffi_api.LowerCPUAtomics()  # type: ignore
+    return _ffi_api.LowerCPUAtomics(defer_llvm_add)  # type: ignore
 
 
 def LowerCPUAnyAll():
