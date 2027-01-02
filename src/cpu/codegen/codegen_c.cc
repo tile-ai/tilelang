@@ -99,8 +99,14 @@ void CodeGenTileLangC::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     os << "void";
     return;
   }
-  if (t == DataType::Bool()) {
-    os << "bool";
+  if (t.is_bool()) {
+    if (t.lanes() == 1) {
+      os << "bool";
+    } else if (t.lanes() >= 2 && t.lanes() <= 16) {
+      os << "uint32_t" << t.lanes();
+    } else {
+      LOG(FATAL) << "Cannot convert type " << t << " to C type";
+    }
     return;
   }
   bool fail = false;
@@ -196,6 +202,59 @@ void CodeGenTileLangC::PrintVecConstructor(DataType t,
   }
 }
 
+std::string CodeGenTileLangC::GetVecPtr(const BufferNode *buffer,
+                                        PrimExpr base) {
+  const VarNode *buffer_var = buffer->data.get();
+  std::string vid = GetVarID(buffer_var);
+  std::string index_str = PrintExpr(base);
+  std::ostringstream os;
+  if (!HandleTypeMatch(buffer_var, buffer->dtype)) {
+    std::string scope;
+    if (alloc_storage_scope_.count(buffer_var)) {
+      scope = alloc_storage_scope_.at(buffer_var);
+    }
+    os << "((";
+    if (!scope.empty() && IsScopePartOfType()) {
+      PrintStorageScope(scope, os);
+    }
+    PrintType(buffer->dtype, os);
+    os << "*)" << vid << ")";
+  } else {
+    os << vid;
+  }
+  os << " + " << index_str;
+  return os.str();
+}
+
+std::string CodeGenTileLangC::GetVecLoad(DataType t, const BufferNode *buffer,
+                                         PrimExpr base) { // NOLINT(*)
+  if (t.lanes() > 1 && !UsesStructVecType(t) &&
+      !IsVolatile(buffer->data.get()) && buffer->dtype.bits() >= 8 &&
+      t.bits() >= 8) {
+    std::ostringstream os;
+    os << "tl_vec_load<";
+    PrintType(t, os);
+    os << ">(" << GetVecPtr(buffer, base) << ")";
+    return os.str();
+  }
+  return CodeGenC::GetVecLoad(t, buffer, base);
+}
+
+void CodeGenTileLangC::PrintVecStore(const BufferNode *buffer, DataType t,
+                                     PrimExpr base,
+                                     const std::string &value) { // NOLINT(*)
+  if (t.lanes() > 1 && !UsesStructVecType(t) &&
+      !IsVolatile(buffer->data.get()) && buffer->dtype.bits() >= 8 &&
+      t.bits() >= 8) {
+    this->PrintIndent();
+    stream << "tl_vec_store<";
+    PrintType(t, stream);
+    stream << ">(" << GetVecPtr(buffer, base) << ", " << value << ");\n";
+    return;
+  }
+  CodeGenC::PrintVecStore(buffer, t, base, value);
+}
+
 void CodeGenTileLangC::PrintVecElemLoadExpr(DataType t, int i,
                                             const std::string &value,
                                             std::ostream &os) { // NOLINT(*)
@@ -232,6 +291,21 @@ std::string CodeGenTileLangC::CastFromTo(std::string value, DataType from,
   if (from.lanes() > 1 && target.lanes() == from.lanes() &&
       from.element_of() != target.element_of()) {
     std::ostringstream os;
+    if (target.is_bool()) {
+      if (UsesStructVecType(from)) {
+        os << "tl_vec_to_bool<";
+        this->PrintType(target, os);
+        os << ", ";
+        this->PrintType(from, os);
+        os << ">(" << value << ")";
+      } else {
+        os << "((uint32_t" << target.lanes() << ")(__builtin_convertvector((("
+           << value << ") != ((";
+        this->PrintType(from, os);
+        os << "){})) & 1, uint32_t" << target.lanes() << ")))";
+      }
+      return os.str();
+    }
     if (UsesStructVecType(target) || UsesStructVecType(from)) {
       os << "tl_vec_convert<";
       this->PrintType(target, os);
@@ -598,6 +672,130 @@ void CodeGenTileLangC::VisitStmt_(const ForNode *op) {
   CodeGenC::VisitStmt_(op);
 }
 
+void CodeGenTileLangC::VisitExpr_(const LTNode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && !UsesStructVecType(op->a.dtype()) &&
+      !UsesStructVecType(op->b.dtype())) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((("
+       << a_id << ") < (" << b_id << ")) & 1, uint32_t" << op->dtype.lanes()
+       << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const LENode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && !UsesStructVecType(op->a.dtype()) &&
+      !UsesStructVecType(op->b.dtype())) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((("
+       << a_id << ") <= (" << b_id << ")) & 1, uint32_t" << op->dtype.lanes()
+       << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const GTNode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && !UsesStructVecType(op->a.dtype()) &&
+      !UsesStructVecType(op->b.dtype())) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((("
+       << a_id << ") > (" << b_id << ")) & 1, uint32_t" << op->dtype.lanes()
+       << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const GENode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && !UsesStructVecType(op->a.dtype()) &&
+      !UsesStructVecType(op->b.dtype())) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((("
+       << a_id << ") >= (" << b_id << ")) & 1, uint32_t" << op->dtype.lanes()
+       << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const EQNode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && !UsesStructVecType(op->a.dtype()) &&
+      !UsesStructVecType(op->b.dtype())) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((("
+       << a_id << ") == (" << b_id << ")) & 1, uint32_t" << op->dtype.lanes()
+       << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const NENode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && !UsesStructVecType(op->a.dtype()) &&
+      !UsesStructVecType(op->b.dtype())) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((("
+       << a_id << ") != (" << b_id << ")) & 1, uint32_t" << op->dtype.lanes()
+       << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const AndNode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && op->dtype.is_bool() &&
+      !UsesStructVecType(op->dtype)) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((((("
+       << a_id << ") != 0) & ((" << b_id << ") != 0)) & 1), uint32_t"
+       << op->dtype.lanes() << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const OrNode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && op->dtype.is_bool() &&
+      !UsesStructVecType(op->dtype)) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    std::string b_id = SSAGetID(PrintExpr(op->b), op->b.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector((((("
+       << a_id << ") != 0) | ((" << b_id << ") != 0)) & 1), uint32_t"
+       << op->dtype.lanes() << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangC::VisitExpr_(const NotNode *op,
+                                  std::ostream &os) { // NOLINT(*)
+  if (op->dtype.lanes() > 1 && op->dtype.is_bool() &&
+      !UsesStructVecType(op->dtype)) {
+    std::string a_id = SSAGetID(PrintExpr(op->a), op->a.dtype());
+    os << "((uint32_t" << op->dtype.lanes() << ")(__builtin_convertvector(((("
+       << a_id << ") == 0) & 1), uint32_t" << op->dtype.lanes() << ")))";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
 void CodeGenTileLangC::VisitExpr_(const MinNode *op,
                                   std::ostream &os) { // NOLINT(*)
   if (op->dtype.lanes() > 1 && UsesStructVecType(op->dtype)) {
@@ -633,6 +831,10 @@ void CodeGenTileLangC::VisitExpr_(const SelectNode *op,
         SSAGetID(PrintExpr(op->true_value), op->true_value.dtype());
     std::string f_id =
         SSAGetID(PrintExpr(op->false_value), op->false_value.dtype());
+    if (op->condition.dtype().lanes() == 1) {
+      os << "((" << cond_id << ") ? (" << t_id << ") : (" << f_id << "))";
+      return;
+    }
     if (op->condition.dtype() == op->dtype) {
       if (UsesStructVecType(op->dtype)) {
         os << "tl_vec_select_";

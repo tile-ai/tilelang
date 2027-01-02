@@ -159,7 +159,10 @@ template <typename Vec> struct tl_vec_traits;
 
 // Native SIMD vector types for GCC/Clang: maps directly to hardware vector
 // registers (SSE/AVX2/AVX-512 on x86-64, NEON on arm64) and preserves alias
-// disambiguation under -O2.
+// disambiguation under -O2. Unaligned-safe memory accesses go through
+// `tl_vec_load` / `tl_vec_store` (fixed-size `__builtin_memcpy`), which compile
+// to single unaligned vector loads/stores (`movups` / `vmovups`) while staying
+// safe on element-aligned (e.g. 4-byte-offset) contiguous tensor views.
 #define TL_DEFINE_NATIVE_VEC_TYPE(T, N)                                        \
   typedef T T##N __attribute__((vector_size(sizeof(T) * N)));                  \
   template <> struct tl_vec_traits<T##N> {                                     \
@@ -249,12 +252,38 @@ TL_DEFINE_VEC_TYPES(uint64_t)
 #undef TL_REP4
 #undef TL_REP2
 
+// Unaligned-safe vector memory helpers for native SIMD vector types.
+template <typename Vec, typename T>
+static inline Vec tl_vec_load(const T *ptr) {
+  Vec v;
+  __builtin_memcpy(&v, ptr, sizeof(Vec));
+  return v;
+}
+
+template <typename Vec, typename T>
+static inline void tl_vec_store(T *ptr, Vec v) {
+  __builtin_memcpy(ptr, &v, sizeof(Vec));
+}
+
 // Vector lane-type conversion for `half` and non-native vector types.
 template <typename Dst, typename Src> static inline Dst tl_vec_convert(Src v) {
   Dst r{};
   constexpr int N = tl_vec_traits<Dst>::lanes;
   for (int i = 0; i < N; ++i) {
     r[i] = static_cast<typename tl_vec_traits<Dst>::elem_type>(v[i]);
+  }
+  return r;
+}
+
+// Truthiness conversion to a 0/1 bool vector (`uint32_tN`) for struct vectors
+// (e.g. `half` or non-GNU/Clang compilers), avoiding UB on NaN or truncation.
+template <typename Dst, typename Src> static inline Dst tl_vec_to_bool(Src v) {
+  Dst r{};
+  constexpr int N = tl_vec_traits<Dst>::lanes;
+  for (int i = 0; i < N; ++i) {
+    r[i] = (v[i] != static_cast<typename tl_vec_traits<Src>::elem_type>(0))
+               ? static_cast<typename tl_vec_traits<Dst>::elem_type>(1)
+               : static_cast<typename tl_vec_traits<Dst>::elem_type>(0);
   }
   return r;
 }

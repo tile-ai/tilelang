@@ -47,7 +47,17 @@ public:
   // overload visitor functions
   void VisitExpr_(const BroadcastNode *op, std::ostream &os) final; // NOLINT(*)
   void VisitExpr_(const CallNode *op, std::ostream &os) override;   // NOLINT(*)
-  // overload min, max, and select for scalar ternary and SIMD vector helpers
+  // overload comparisons, logical ops, min, max, and select for scalar ternary
+  // and SIMD vector helpers
+  void VisitExpr_(const LTNode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const LENode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const GTNode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const GENode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const EQNode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const NENode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const AndNode *op, std::ostream &os) final;      // NOLINT(*)
+  void VisitExpr_(const OrNode *op, std::ostream &os) final;       // NOLINT(*)
+  void VisitExpr_(const NotNode *op, std::ostream &os) final;      // NOLINT(*)
   void VisitExpr_(const MinNode *op, std::ostream &os) final;      // NOLINT(*)
   void VisitExpr_(const MaxNode *op, std::ostream &os) final;      // NOLINT(*)
   void VisitExpr_(const SelectNode *op, std::ostream &os) final;   // NOLINT(*)
@@ -58,6 +68,10 @@ public:
   void PrintVecElemStore(const std::string &vec, DataType t, int i,
                          const std::string &value) final;       // NOLINT(*)
   void PrintVecConstructor(DataType t, std::ostream &os) final; // NOLINT(*)
+  std::string GetVecLoad(DataType t, const BufferNode *buffer,
+                         PrimExpr base) final; // NOLINT(*)
+  void PrintVecStore(const BufferNode *buffer, DataType t, PrimExpr base,
+                     const std::string &value) final; // NOLINT(*)
   std::string CastFromTo(std::string value, DataType from,
                          DataType target) final; // NOLINT(*)
   void PrintVecElemLoadExpr(DataType t, int i, const std::string &value,
@@ -131,6 +145,9 @@ private:
    * (fp16 `half` or non-GNU/Clang compilers) rather than a native
    * `vector_size` type. */
   static bool UsesStructVecType(DataType t);
+  /*! \brief Format an element pointer expression `ptr + index` for `buffer` at
+   * `base` for unaligned-safe native vector loads/stores. */
+  std::string GetVecPtr(const BufferNode *buffer, PrimExpr base);
 };
 
 } // namespace codegen
