@@ -47,11 +47,21 @@ public:
   // overload visitor functions
   void VisitExpr_(const BroadcastNode *op, std::ostream &os) final; // NOLINT(*)
   void VisitExpr_(const CallNode *op, std::ostream &os) override;   // NOLINT(*)
-  // overload min and max to use the ternary operator, so we don't rely on the
-  // standard library implementations
+  // overload min, max, and select for scalar ternary and SIMD vector helpers
   void VisitExpr_(const MinNode *op, std::ostream &os) final;      // NOLINT(*)
   void VisitExpr_(const MaxNode *op, std::ostream &os) final;      // NOLINT(*)
+  void VisitExpr_(const SelectNode *op, std::ostream &os) final;   // NOLINT(*)
+  void VisitExpr_(const ShuffleNode *op, std::ostream &os) final;  // NOLINT(*)
   void VisitExpr_(const FloatImmNode *op, std::ostream &os) final; // NOLINT(*)
+  void PrintVecElemLoad(const std::string &vec, DataType t, int i,
+                        std::ostream &os) final; // NOLINT(*)
+  void PrintVecElemStore(const std::string &vec, DataType t, int i,
+                         const std::string &value) final;       // NOLINT(*)
+  void PrintVecConstructor(DataType t, std::ostream &os) final; // NOLINT(*)
+  std::string CastFromTo(std::string value, DataType from,
+                         DataType target) final; // NOLINT(*)
+  void PrintVecElemLoadExpr(DataType t, int i, const std::string &value,
+                            std::ostream &os) final; // NOLINT(*)
 
   void VisitStmt_(const AssertStmtNode *op) final;  // NOLINT(*)
   void VisitStmt_(const AllocBufferNode *op) final; // NOLINT(*)
@@ -116,6 +126,11 @@ private:
   template <typename T>
   inline void PrintTernaryCondExpr(const T *op, const char *compare,
                                    std::ostream &os); // NOLINT(*)
+
+  /*! \brief True when `t` is a vector type backed by `struct vec_type`
+   * (fp16 `half` or non-GNU/Clang compilers) rather than a native
+   * `vector_size` type. */
+  static bool UsesStructVecType(DataType t);
 };
 
 } // namespace codegen
