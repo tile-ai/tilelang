@@ -86,6 +86,9 @@ class PassConfigKey(StrEnum):
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 
+    TL_ENABLE_ASCEND_REPLICATE_ARGS = "tl.enable_ascend_replicate_args"
+    """Enable Ascend kernel argument replication. Default: False."""
+
     TL_ENABLE_AUTO_WARP_SPECIALIZATION = "tl.enable_auto_warp_specialization"
     """Name of the automatic warp-specialization scheduler to run (e.g.
     "role_based"). Default: unset (disabled)."""
