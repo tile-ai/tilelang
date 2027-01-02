@@ -489,10 +489,10 @@ def test_tiled_ws_accepts_raw_int_num_stages():
                     C_local = T.alloc_fragment((64, 64), "float32")
                     T.clear(C_local)
                     for ko in T.serial(2, annotations={"num_stages": 2}):
-                        T.copy(A[0, ko * 32], A_shared)
-                        T.copy(B[ko * 32, 0], B_shared)
+                        T.copy(A[by * 64, ko * 32], A_shared)
+                        T.copy(B[ko * 32, bx * 64], B_shared)
                         T.gemm(A_shared, B_shared, C_local)
-                    T.copy(C_local, C[0, 0])
+                    T.copy(C_local, C[by * 64, bx * 64])
 
             return main
 
