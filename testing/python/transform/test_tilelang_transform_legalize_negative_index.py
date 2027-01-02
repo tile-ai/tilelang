@@ -626,5 +626,142 @@ def test_largest_in_range_constant_negative_index_is_still_legalized():
     _check(before, after)
 
 
+def test_buffer_load_vector_index_int64_ramp_unit_stride_avoids_false_negative_wrap():
+    """int64 ramp bounds must saturate instead of wrapping upper < 0 into kNegative."""
+
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.int32), B: T.Tensor((4,), T.int32), base: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[T.Ramp(base, T.int64(1), 4)]
+
+    @T.prim_func
+    def after(A: T.Tensor((16,), T.int32), B: T.Tensor((4,), T.int32), base: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[
+            T.Shuffle(
+                [
+                    T.Select(base < T.int64(0), base + T.int64(16), base),
+                    T.Select(base < T.int64(-1), base + T.int64(17), base + T.int64(1)),
+                    T.Select(base < T.int64(-2), base + T.int64(18), base + T.int64(2)),
+                    T.Select(base < T.int64(-3), base + T.int64(19), base + T.int64(3)),
+                ],
+                [0, 1, 2, 3],
+            )
+        ]
+
+    _check(before, after)
+
+
+def test_buffer_load_vector_index_int64_ramp_unknown_stride_avoids_false_nonnegative():
+    """int64 ramp bounds must not overflow lower >= 0 and skip negative-index wrapping."""
+
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.int32), B: T.Tensor((4,), T.int32), base: T.int64, stride: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[T.Ramp(base, stride, 4)]
+
+    @T.prim_func
+    def after(A: T.Tensor((16,), T.int32), B: T.Tensor((4,), T.int32), base: T.int64, stride: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[
+            T.Shuffle(
+                [
+                    T.Select(base < T.int64(0), base + T.int64(16), base),
+                    T.Select(base + stride < T.int64(0), base + stride + T.int64(16), base + stride),
+                    T.Select(
+                        stride * T.int64(2) + base < T.int64(0),
+                        stride * T.int64(2) + base + T.int64(16),
+                        stride * T.int64(2) + base,
+                    ),
+                    T.Select(
+                        stride * T.int64(3) + base < T.int64(0),
+                        stride * T.int64(3) + base + T.int64(16),
+                        stride * T.int64(3) + base,
+                    ),
+                ],
+                [0, 1, 2, 3],
+            )
+        ]
+
+    _check(before, after)
+
+
+def test_buffer_load_vector_index_int64_positive_base_unknown_stride_not_falsely_wrapped():
+    """A provably positive lane 0 must not be unconditionally shifted by buffer extent."""
+
+    N = T.dynamic("N", "int32")
+
+    @T.prim_func
+    def before(A: T.Tensor((N,), T.int32), B: T.Tensor((4,), T.int32), stride: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[T.Ramp(T.int64(10), stride, 4)]
+
+    @T.prim_func
+    def after(A: T.Tensor((N,), T.int32), B: T.Tensor((4,), T.int32), stride: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[
+            T.Shuffle(
+                [
+                    T.int64(10),
+                    T.Select(stride < T.int64(-10), T.Cast("int64", N) + stride + T.int64(10), stride + T.int64(10)),
+                    T.Select(
+                        stride < T.int64(-5),
+                        stride * T.int64(2) + T.Cast("int64", N) + T.int64(10),
+                        stride * T.int64(2) + T.int64(10),
+                    ),
+                    T.Select(
+                        stride < T.int64(-3),
+                        stride * T.int64(3) + T.Cast("int64", N) + T.int64(10),
+                        stride * T.int64(3) + T.int64(10),
+                    ),
+                ],
+                [0, 1, 2, 3],
+            )
+        ]
+
+    _check(before, after)
+
+
+def test_buffer_load_vector_index_int64_ramp_negative_stride():
+    """An int64 ramp with negative stride and unknown base must wrap negative lanes."""
+
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.int32), B: T.Tensor((4,), T.int32), base: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[T.Ramp(base, T.int64(-1), 4)]
+
+    @T.prim_func
+    def after(A: T.Tensor((16,), T.int32), B: T.Tensor((4,), T.int32), base: T.int64):
+        B[T.Ramp(0, 1, 4)] = A[
+            T.Shuffle(
+                [
+                    T.Select(base < T.int64(0), base + T.int64(16), base),
+                    T.Select(base < T.int64(1), base + T.int64(15), base - T.int64(1)),
+                    T.Select(base < T.int64(2), base + T.int64(14), base - T.int64(2)),
+                    T.Select(base < T.int64(3), base + T.int64(13), base - T.int64(3)),
+                ],
+                [0, 1, 2, 3],
+            )
+        ]
+
+    _check(before, after)
+
+
+def test_buffer_load_vector_index_int64_ramp_odd_lanes_avoids_overflow():
+    """Odd lane count (e.g. 3) must not overflow base_max + s_max * (lanes - 1) < 0."""
+
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.int32), B: T.Tensor((3,), T.int32), base: T.int64):
+        B[T.Ramp(0, 1, 3)] = A[T.Ramp(base, T.int64(1), 3)]
+
+    @T.prim_func
+    def after(A: T.Tensor((16,), T.int32), B: T.Tensor((3,), T.int32), base: T.int64):
+        B[T.Ramp(0, 1, 3)] = A[
+            T.Shuffle(
+                [
+                    T.Select(base < T.int64(0), base + T.int64(16), base),
+                    T.Select(base < T.int64(-1), base + T.int64(17), base + T.int64(1)),
+                    T.Select(base < T.int64(-2), base + T.int64(18), base + T.int64(2)),
+                ],
+                [0, 1, 2],
+            )
+        ]
+
+    _check(before, after)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
