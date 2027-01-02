@@ -165,6 +165,9 @@ Data movement
 - `T.async_copy(src, dst, ...)`: Explicit async global→shared copy via `cp.async`.
 - `T.tma_copy(src, dst, ...)`: Explicit async global→shared copy via `cp.async.bulk`
 - `T.transpose(src, dst)`: Transpose a 2D shared buffer: `dst[j, i] = src[i, j]`.
+  Available on CPU, CUDA, ROCm, Metal, and WebGPU. On Ascend, write the index
+  swap explicitly for UB-to-UB transposes. For a transposed GM-to-L1 load, use
+  `T.copy(src, dst, transpose=True)`.
 - `T.c2d_im2col(img, col, ...)`: 2D im2col transform for conv.
 
 Memory allocation and descriptors
