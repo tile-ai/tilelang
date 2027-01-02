@@ -417,6 +417,17 @@ MakePackedAPI(PrimFunc func,
 
   auto *func_ptr = func.CopyOnWrite();
   std::vector<AssumeRuntimeCheck> assume_runtime_checks;
+  // Checks of assumes that had no statement to mark (see InjectAssumes).
+  if (auto entry_checks = func->GetAttr<Array<Array<PrimExpr>>>(
+          tl::attr::kAssumeEntryRuntimeChecks)) {
+    for (const Array<PrimExpr> &check : entry_checks.value()) {
+      ICHECK_EQ(check.size(), 2U);
+      assume_runtime_checks.push_back(
+          {check[0], {Downcast<StringImm>(check[1])}, Span()});
+    }
+    func_ptr->attrs = WithoutAttr(std::move(func_ptr->attrs),
+                                  tl::attr::kAssumeEntryRuntimeChecks);
+  }
   func_ptr->body = AssumeRuntimeCheckExtractor::Extract(func_ptr->body,
                                                         &assume_runtime_checks);
   // set the global symbol to the packed function name

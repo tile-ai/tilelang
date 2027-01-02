@@ -76,7 +76,13 @@ def collect_assume_conditions(func: tvm.tirx.PrimFunc):
 
 
 def collect_runtime_check_conditions(func: tvm.tirx.PrimFunc):
-    return collect_attr_conditions(func, "tl.assume_requires_runtime_check")
+    """Runtime checks of a function: in-body markers plus the checks that
+    InjectAssumes records on the PrimFunc to run at the kernel entry."""
+    conditions = collect_attr_conditions(func, "tl.assume_requires_runtime_check")
+    entry_checks = func.attrs.get("tl.assume_entry_runtime_checks") if func.attrs is not None else None
+    if entry_checks is not None:
+        conditions.extend(check[0] for check in entry_checks)
+    return conditions
 
 
 def get_var_name(var):

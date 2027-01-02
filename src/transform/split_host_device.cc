@@ -22,6 +22,7 @@
  * \brief Split device function from host.
  */
 #include "support/check.h"
+#include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/cast.h>
 #include <tvm/ir/global_var_supply.h>
 #include <tvm/ir/transform.h>
@@ -84,6 +85,10 @@ public:
 
   void SetSourceSpan(const Span &span) { source_span_ = span; }
 
+  void SetEntryCheckConditions(Array<PrimExpr> conditions) {
+    entry_check_conditions_ = std::move(conditions);
+  }
+
   tirx::Stmt VisitStmt_(const tirx::AttrStmtNode *op) final {
     if (op->attr_key == tvm::attr::kTarget) {
       found_device_region_ = true;
@@ -123,6 +128,10 @@ private:
     PrimExpr condition;
     StringImm message;
     Span span;
+    // False for a check that InjectAssumes already recorded on the PrimFunc
+    // (kAssumeEntryRuntimeChecks): MakePackedAPI emits it from there, so the
+    // host only needs the tl.assume fact, not a second runtime-check marker.
+    bool needs_marker{true};
   };
 
   class HostEvaluableConditionChecker : public tirx::StmtExprVisitor {
@@ -168,17 +177,46 @@ private:
   class DeviceRuntimeCheckCollector : public tirx::StmtVisitor {
   public:
     static std::vector<RuntimeCheckInfo>
-    Collect(const Stmt &body, const Array<tirx::Var> &params) {
-      DeviceRuntimeCheckCollector collector(params);
+    Collect(const Stmt &body, const Array<tirx::Var> &params,
+            const Array<PrimExpr> &entry_check_conditions) {
+      DeviceRuntimeCheckCollector collector(params, entry_check_conditions);
       collector(body);
       return collector.runtime_checks_;
     }
 
   private:
-    explicit DeviceRuntimeCheckCollector(const Array<tirx::Var> &params)
-        : params_(params) {}
+    DeviceRuntimeCheckCollector(const Array<tirx::Var> &params,
+                                const Array<PrimExpr> &entry_check_conditions)
+        : params_(params), entry_check_conditions_(entry_check_conditions) {}
+
+    bool IsEntryCheck(const PrimExpr &condition) const {
+      for (const PrimExpr &entry : entry_check_conditions_) {
+        if (StructuralEqual()(entry, condition)) {
+          return true;
+        }
+      }
+      return false;
+    }
 
     void VisitStmt_(const tirx::AttrStmtNode *op) final {
+      // A device-side assume whose check InjectAssumes moved to the PrimFunc
+      // has no marker left; still lift its fact to the host, as for a marker.
+      if (op->attr_key == tirx::attr::tilelang_assume &&
+          conditional_scope_depth_ == 0) {
+        PrimExpr condition = Downcast<PrimExpr>(op->node);
+        if (IsEntryCheck(condition) &&
+            HostEvaluableConditionChecker(params_).Check(condition)) {
+          StringImm message = [&]() {
+            if (const auto *string_imm = op->value.as<StringImmNode>()) {
+              return GetRef<StringImm>(string_imm);
+            }
+            std::ostringstream os;
+            os << "Assume: " << condition;
+            return StringImm(os.str());
+          }();
+          runtime_checks_.push_back({condition, message, op->span, false});
+        }
+      }
       if (op->attr_key == tl::attr::kAssumeRequiresRuntimeCheck &&
           conditional_scope_depth_ == 0) {
         PrimExpr condition = Downcast<PrimExpr>(op->node);
@@ -217,6 +255,7 @@ private:
     }
 
     Array<tirx::Var> params_;
+    Array<PrimExpr> entry_check_conditions_;
     std::vector<RuntimeCheckInfo> runtime_checks_;
     int conditional_scope_depth_{0};
   };
@@ -408,8 +447,10 @@ private:
     for (auto it = runtime_checks.rbegin(); it != runtime_checks.rend(); ++it) {
       body = AttrStmt(it->condition, tirx::attr::tilelang_assume, it->message,
                       std::move(body), it->span);
-      body = AttrStmt(it->condition, tl::attr::kAssumeRequiresRuntimeCheck,
-                      it->message, std::move(body), it->span);
+      if (it->needs_marker) {
+        body = AttrStmt(it->condition, tl::attr::kAssumeRequiresRuntimeCheck,
+                        it->message, std::move(body), it->span);
+      }
     }
     return body;
   }
@@ -450,7 +491,8 @@ private:
     // Checks involving thread/block variables, local bindings, buffer loads,
     // calls, or conditional scopes remain device-only optimizer assumptions.
     std::vector<RuntimeCheckInfo> host_runtime_checks =
-        DeviceRuntimeCheckCollector::Collect(body, old_params);
+        DeviceRuntimeCheckCollector::Collect(body, old_params,
+                                             entry_check_conditions_);
 
     // Runtime checks execute in the host launcher. Their paired tl.assume
     // attributes remain in the device body as optimizer facts.
@@ -594,6 +636,9 @@ private:
   Span source_span_;
   // Collect assumes in host side
   Array<tirx::AttrStmt> host_assumes_;
+  // Conditions of the checks InjectAssumes recorded on the PrimFunc
+  // (kAssumeEntryRuntimeChecks).
+  Array<PrimExpr> entry_check_conditions_;
 };
 
 tirx::PrimFunc
@@ -602,6 +647,14 @@ SplitHostDevice(tirx::PrimFunc func, IRModule *device_mod,
   HostDeviceSplitter splitter(device_mod, std::move(var_supply));
   splitter.SetHostFuncSignature(func);
   splitter.SetSourceSpan(func->span);
+  if (auto entry_checks = func->GetAttr<Array<Array<PrimExpr>>>(
+          tl::attr::kAssumeEntryRuntimeChecks)) {
+    Array<PrimExpr> conditions;
+    for (const Array<PrimExpr> &check : entry_checks.value()) {
+      conditions.push_back(check[0]);
+    }
+    splitter.SetEntryCheckConditions(std::move(conditions));
+  }
   // Propagate non-restrict parameter list from host func to device kernels
   if (auto opt =
           func->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
