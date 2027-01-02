@@ -297,22 +297,31 @@ def _make_two_small_gm_to_l1_copies_program():
     return main
 
 
-def _make_l0c_copy_program(dst_scope: str, dtype: str):
+def _make_l0c_copy_program(dst_scope: str, dtype: str, src_shape=(128, 128), dst_shape=(128, 128)):
     if dst_scope == "ub":
 
         @T.prim_func
         def main():
             with T.Kernel(1):
-                src = T.alloc_l0c((128, 128), "float32")
-                dst = T.alloc_shared((128, 128), dtype)
+                src = T.alloc_l0c(src_shape, "float32")
+                dst = T.alloc_shared(dst_shape, dtype)
+                T.copy(src, dst)
+
+    elif dst_scope == "l1":
+
+        @T.prim_func
+        def main():
+            with T.Kernel(1):
+                src = T.alloc_l0c(src_shape, "float32")
+                dst = T.alloc_l1(dst_shape, dtype)
                 T.copy(src, dst)
 
     else:
 
         @T.prim_func
-        def main(dst: T.Tensor((128, 128), dtype)):
+        def main(dst: T.Tensor(dst_shape, dtype)):
             with T.Kernel(1):
-                src = T.alloc_l0c((128, 128), "float32")
+                src = T.alloc_l0c(src_shape, "float32")
                 T.copy(src, dst)
 
     return main
@@ -495,7 +504,25 @@ def test_mx_sf_copy_cost_uses_region_payload(rows, k, sf_dtype, dynamic_rows, me
 
 def test_fixpipe_quant_cost_uses_destination_payload_bytes():
     assert _estimate_copy_metadata(_make_l0c_copy_program("ub", "bfloat16")) == [(314, 258)]
+    assert _estimate_copy_metadata(_make_l0c_copy_program("l1", "bfloat16")) == [(314, 258)]
     assert _estimate_copy_metadata(_make_l0c_copy_program("gm", "bfloat16")) == [(456, 258)]
+
+
+def test_l0c_to_l1_cost_uses_destination_region_payload():
+    assert _estimate_copy_metadata(_make_l0c_copy_program("l1", "float32")) == [(570, 514)]
+
+    @T.prim_func
+    def smaller_dst_prog():
+        with T.Kernel(1):
+            src = T.alloc_l0c((32, 64), "float32")
+            dst = T.alloc_l1((32, 64), "bfloat16")
+            T.copy(src[:, :], dst[:16, :16])
+
+    smaller_dst = _estimate_copy_metadata(smaller_dst_prog)
+    equal_small = _estimate_copy_metadata(_make_l0c_copy_program("l1", "bfloat16", src_shape=(16, 16), dst_shape=(16, 16)))
+    equal_large = _estimate_copy_metadata(_make_l0c_copy_program("l1", "bfloat16", src_shape=(32, 64), dst_shape=(32, 64)))
+    assert smaller_dst == equal_small
+    assert smaller_dst[0][0] < equal_large[0][0]
 
 
 @pytest.mark.parametrize("split_n", [False, True])

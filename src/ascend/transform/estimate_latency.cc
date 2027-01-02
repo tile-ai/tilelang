@@ -1590,6 +1590,22 @@ private:
     int64_t elements = src_estimate.elements;
     PrimExpr src_elements = RegionElementCountExpr(copy->src_range);
     PrimExpr dst_elements = RegionElementCountExpr(copy->dst_range);
+    std::string src_scope = copy->src.scope();
+    std::string dst_scope = copy->dst.scope();
+    bool is_l0c_to_l1 =
+        (src_scope == "shared.l0c" || src_scope == "shared.l0c.dyn") &&
+        (dst_scope == "shared.l1" || dst_scope == "shared.l1.dyn");
+    if (is_l0c_to_l1) {
+      elements = dst_estimate.elements;
+      if (arith_analyzer_->CanProveEqual(src_elements, dst_elements)) {
+        if (src_estimate.reliable && dst_estimate.reliable) {
+          elements = std::min(src_estimate.elements, dst_estimate.elements);
+        } else if (src_estimate.reliable) {
+          elements = src_estimate.elements;
+        }
+      }
+      return ElementsToBytes(elements, DataType(copy->dst->dtype));
+    }
     if (arith_analyzer_->CanProveEqual(src_elements, dst_elements)) {
       if (src_estimate.reliable && dst_estimate.reliable) {
         elements = std::min(src_estimate.elements, dst_estimate.elements);

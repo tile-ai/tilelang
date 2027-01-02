@@ -219,7 +219,7 @@ def test_short_k_slice_does_not_consume_neighboring_gm_values_npu():
     torch.testing.assert_close(result, a[:, :15].float() @ b[:, :15].float().T, atol=1e-3, rtol=1e-3)
 
 
-def _chained_gemm_l0c_to_l1_kernel(dtype: str):
+def _chained_gemm_l0c_to_l1_kernel(dtype: str, unit_flag_ctrl: int = 0):
     @T.prim_func
     def main(
         A: T.Tensor((32, 64), dtype),
@@ -244,8 +244,8 @@ def _chained_gemm_l0c_to_l1_kernel(dtype: str):
             T.copy(D, d_l1)
             T.copy(a_l1, a_l0)
             T.copy(b_l1, b_l0)
-            T.gemm(a_l0, b_l0, acc1, transpose_B=True, clear_accum=True)
-            T.copy(acc1, mid_l1)
+            T.gemm(a_l0, b_l0, acc1, transpose_B=True, clear_accum=True, unit_flag_ctrl=unit_flag_ctrl)
+            T.copy(acc1, mid_l1, unit_flag_ctrl=unit_flag_ctrl)
             T.copy(mid_l1, mid_l0)
             T.copy(d_l1, d_l0)
             T.gemm(mid_l0, d_l0, acc2, transpose_B=True, clear_accum=True)
@@ -263,9 +263,20 @@ def test_l0c_to_l1_chained_gemm_codegen(dtype):
     assert "PIPE_FIX, PIPE_MTE1" in src
 
 
+def test_l0c_to_l1_chained_gemm_unit_flag_keeps_fix_to_mte1_sync():
+    artifact = tilelang.lower(_chained_gemm_l0c_to_l1_kernel("bfloat16", unit_flag_ctrl=3), target="ascend")
+    src = artifact.kernel_source
+    assert "asc_copy_l0c2l1(" in src
+    assert "asc_sync_notify(PIPE_FIX, PIPE_MTE1," in src
+    assert "asc_sync_wait(PIPE_FIX, PIPE_MTE1," in src
+
+
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("dtype", ["bfloat16", "float16", "float32"])
-def test_l0c_to_l1_chained_gemm_npu(dtype):
+@pytest.mark.parametrize(
+    "dtype,unit_flag_ctrl",
+    [("bfloat16", 0), ("bfloat16", 3), ("float16", 0), ("float32", 0)],
+)
+def test_l0c_to_l1_chained_gemm_npu(dtype, unit_flag_ctrl):
     import torch
 
     torch_dtype = getattr(torch, dtype)
@@ -273,7 +284,7 @@ def test_l0c_to_l1_chained_gemm_npu(dtype):
     a = (torch.randn((32, 64), device="npu", dtype=torch_dtype) * 0.25).contiguous()
     b = (torch.randn((64, 64), device="npu", dtype=torch_dtype) * 0.25).contiguous()
     d = (torch.randn((64, 64), device="npu", dtype=torch_dtype) * 0.25).contiguous()
-    result = tilelang.compile(_chained_gemm_l0c_to_l1_kernel(dtype), out_idx=-1)(a, b, d)
+    result = tilelang.compile(_chained_gemm_l0c_to_l1_kernel(dtype, unit_flag_ctrl=unit_flag_ctrl), out_idx=-1)(a, b, d)
     torch.npu.synchronize()
     mid_ref = (a.float() @ b.float().T).to(torch_dtype)
     expected = mid_ref.float() @ d.float().T

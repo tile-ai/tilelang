@@ -297,9 +297,10 @@ def test_l0c_to_l1_nz_rejects_partial_column_panels(column, width):
 
 def test_l0c_to_l1_rejects_unsupported_dtype_and_dual_dst():
     src = tirx.decl_buffer((32, 64), "float32", name="src", scope="shared.l0c")
-    dst_i32 = tirx.decl_buffer((32, 64), "int32", name="dst", scope="shared.l1")
-    with pytest.raises(ValueError, match="does not support dtype pair"):
-        _lower(src, dst_i32, layouts={src: make_ascend_l0c_layout(src), dst_i32: make_ascend_major_k_layout(dst_i32)})
+    for unsupported_dtype in ("int32", "int8", "int4", "float8_e4m3fn"):
+        dst_bad = tirx.decl_buffer((32, 64), unsupported_dtype, name="dst", scope="shared.l1")
+        with pytest.raises(ValueError, match="does not support dtype pair"):
+            _lower(src, dst_bad, layouts={src: make_ascend_l0c_layout(src)})
 
     dst_bf16 = tirx.decl_buffer((32, 64), "bfloat16", name="dst", scope="shared.l1")
     with pytest.raises(ValueError, match="does not support dual_dst_ctl"):
@@ -309,6 +310,17 @@ def test_l0c_to_l1_rejects_unsupported_dtype_and_dual_dst():
             layouts={src: make_ascend_l0c_layout(src), dst_bf16: make_ascend_major_k_layout(dst_bf16)},
             annotations={"dual_dst_ctl": 1},
         )
+
+
+def test_l0c_to_l1_nz_int32_rejects_channel_split_and_accepts_c0_16():
+    src = tirx.decl_buffer((32, 64), "int32", name="src", scope="shared.l0c")
+    dst = tirx.decl_buffer((32, 64), "int32", name="dst", scope="shared.l1")
+    with pytest.raises(ValueError, match="channel-split panels for float32 -> float32"):
+        _lower(src, dst, layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_major_k_layout(dst)})
+
+    after = _lower(src, dst, layouts={src: make_ascend_l0c_layout(src), dst: make_ascend_l0c_layout(dst)})
+    (copy,) = calls(after, "tl.ascend_copy_matrix_cc_to_cbuf")
+    _equal(copy.args[2:11], [64, 32, 32 * 16, 32, 0, 0, 0, 0, 0])
 
 
 def test_l0c_to_l1_rejects_unproven_symbolic_width_exceeding_source():
@@ -336,6 +348,37 @@ def test_l0c_to_l1_nd_rejects_unaligned_slice_without_widening():
             layouts={src: make_ascend_l0c_layout(src)},
             normalize=True,
         )
+
+
+def test_l0c_to_l1_rejects_unaligned_destination_address():
+    src = tirx.decl_buffer((16, 16), "float32", name="src", scope="shared.l0c")
+    dst_nd = tirx.decl_buffer((16, 32), "float32", name="dst_nd", scope="shared.l1")
+    with pytest.raises(ValueError, match="32-byte aligned destination address"):
+        _lower(
+            src,
+            dst_nd,
+            src_region=_region(src, [16, 8], [0, 0]),
+            dst_region=_region(dst_nd, [16, 8], [0, 1]),
+            layouts={src: make_ascend_l0c_layout(src)},
+        )
+
+    after_aligned = _lower(
+        src,
+        dst_nd,
+        src_region=_region(src, [16, 8], [0, 0]),
+        dst_region=_region(dst_nd, [16, 8], [0, 8]),
+        layouts={src: make_ascend_l0c_layout(src)},
+    )
+    (copy,) = calls(after_aligned, "tl.ascend_copy_matrix_cc_to_cbuf")
+    _equal([copy.args[0].args[2], copy.args[2], copy.args[4], copy.args[10]], [8, 8, 32, 1])
+
+    dst_offset_nd = tirx.decl_buffer((16, 16), "float32", name="dst_off_nd", scope="shared.l1", elem_offset=1)
+    with pytest.raises(ValueError, match="32-byte aligned destination address"):
+        _lower(src, dst_offset_nd, layouts={src: make_ascend_l0c_layout(src)})
+
+    dst_offset_nz = tirx.decl_buffer((16, 16), "bfloat16", name="dst_off_nz", scope="shared.l1", elem_offset=1)
+    with pytest.raises(ValueError, match="32-byte aligned destination address"):
+        _lower(src, dst_offset_nz, layouts={src: make_ascend_l0c_layout(src), dst_offset_nz: make_ascend_major_k_layout(dst_offset_nz)})
 
 
 @pytest.mark.parametrize("scope", ["shared.l1", "shared.dyn"])

@@ -135,10 +135,7 @@ static bool IsSupportedL0CToL1DTypePair(DataType src_dtype,
                                         DataType dst_dtype) {
   if (src_dtype.is_float() && src_dtype.bits() == 32) {
     return (dst_dtype.is_float() && dst_dtype.bits() == 32) ||
-           dst_dtype.is_float16() || dst_dtype.is_bfloat16() ||
-           (dst_dtype.is_float() && dst_dtype.bits() == 8) ||
-           (dst_dtype.is_int() &&
-            (dst_dtype.bits() == 8 || dst_dtype.bits() == 4));
+           dst_dtype.is_float16() || dst_dtype.is_bfloat16();
   }
   if (src_dtype.is_int() && src_dtype.bits() == 32) {
     return dst_dtype.is_int() && dst_dtype.bits() == 32;
@@ -901,20 +898,59 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     PrimExpr copy_inner = dst_inner.size;
     PrimExpr copy_rows = dst_row.size;
 
+    constexpr int kFixpipeAlignmentBytes = 32;
+    int dst_elem_bits = op.dst->dtype.bits() * op.dst->dtype.lanes();
+    auto compute_dst_elem_offset = [&]() -> PrimExpr {
+      Array<PrimExpr> origin;
+      origin.reserve(dst_range.size());
+      for (const Range &r : dst_range) {
+        origin.push_back(r->min);
+      }
+      PrimExpr offset = op.dst->elem_offset;
+      if (l1_layout.defined()) {
+        Array<PrimExpr> phys_indices = l1_layout.value()->Forward(origin);
+        Array<PrimExpr> phys_shape = l1_layout.value()->OutputShape();
+        PrimExpr stride = make_const(offset.dtype(), 1);
+        for (int i = static_cast<int>(phys_shape.size()) - 1; i >= 0; --i) {
+          offset = offset + phys_indices[i] * stride;
+          stride = stride * phys_shape[i];
+        }
+        return offset;
+      }
+      Array<PrimExpr> strides;
+      if (!op.dst->strides.empty() &&
+          op.dst->strides.size() == op.dst->shape.size()) {
+        strides = op.dst->strides;
+      } else {
+        strides.resize(op.dst->shape.size());
+        PrimExpr stride = make_const(offset.dtype(), 1);
+        for (int i = static_cast<int>(op.dst->shape.size()) - 1; i >= 0; --i) {
+          strides.Set(i, stride);
+          stride = stride * op.dst->shape[i];
+        }
+      }
+      for (size_t i = 0; i < origin.size(); ++i) {
+        offset = offset + origin[i] * strides[i];
+      }
+      return offset;
+    };
+
     bool split_en = false;
     if (nz_output) {
       AscendFractalLayoutInfo dst_info;
       ICHECK(
           TryExtractAscendFractalLayout(l1_layout.value(), op.dst, &dst_info));
-      bool is_32bit_dst = op.dst->dtype.bits() == 32;
+      bool is_fp32_pair =
+          op.src->dtype.is_float() && op.src->dtype.bits() == 32 &&
+          op.dst->dtype.is_float() && op.dst->dtype.bits() == 32;
       bool c0_is_16 = analyzer->CanProveEqual(dst_info.c0, 16);
-      bool c0_is_8 = is_32bit_dst && analyzer->CanProveEqual(dst_info.c0, 8);
+      bool c0_is_8 = is_fp32_pair && analyzer->CanProveEqual(dst_info.c0, 8);
       TVM_FFI_CHECK(dst_info.c0_axis == LogicalAxis::kCol &&
                         dst_info.row16_axis == LogicalAxis::kRow &&
                         (c0_is_16 || c0_is_8),
                     ValueError)
           << "Ascend NZ L0C->L1 requires 16-column NZ panels (or 8-column "
-             "channel-split panels for 32-bit destinations) on "
+             "channel-split panels for float32 -> float32) on "
           << op.dst->name << ".";
       split_en = c0_is_8;
       if (!op.dst->strides.empty()) {
@@ -944,8 +980,6 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       for (size_t i = physical_shape.size() - 3; i < physical_shape.size(); ++i)
         dst_row_stride = dst_row_stride * physical_shape[i];
     } else {
-      constexpr int kFixpipeAlignmentBytes = 32;
-      int dst_elem_bits = op.dst->dtype.bits() * op.dst->dtype.lanes();
       PrimExpr copy_width_bytes =
           AscendMTEBytesFromElements(copy_inner, dst_elem_bits);
       PrimExpr row_stride_bytes =
@@ -953,14 +987,32 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
       TVM_FFI_CHECK(
           analyzer->CanProveEqual(
-              FloorMod(copy_width_bytes, I(kFixpipeAlignmentBytes)), 0) &&
+              FloorMod(copy_width_bytes, make_const(copy_width_bytes.dtype(),
+                                                    kFixpipeAlignmentBytes)),
+              0) &&
               analyzer->CanProveEqual(
-                  FloorMod(row_stride_bytes, I(kFixpipeAlignmentBytes)), 0),
+                  FloorMod(row_stride_bytes,
+                           make_const(row_stride_bytes.dtype(),
+                                      kFixpipeAlignmentBytes)),
+                  0),
           ValueError)
           << "Ascend ND L0C->L1 requires 32-byte aligned destination width "
              "and row stride on "
           << op.dst->name << "; got width " << copy_width_bytes
           << " bytes and row stride " << row_stride_bytes << " bytes.";
+    }
+    {
+      PrimExpr dst_offset_bytes =
+          AscendMTEBytesFromElements(compute_dst_elem_offset(), dst_elem_bits);
+      With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+      TVM_FFI_CHECK(
+          analyzer->CanProveEqual(
+              FloorMod(dst_offset_bytes, make_const(dst_offset_bytes.dtype(),
+                                                    kFixpipeAlignmentBytes)),
+              0),
+          ValueError)
+          << "Ascend L0C->L1 requires a 32-byte aligned destination address on "
+          << op.dst->name << "; got byte offset " << dst_offset_bytes << ".";
     }
     PrimExpr unit_flag_ctl_val = cast(DataType::Int(32), op.unit_flag_ctl);
     call = Call(DataType::Void(), ascend_copy_matrix_cc_to_cbuf(),
