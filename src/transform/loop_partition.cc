@@ -24,6 +24,7 @@
 
 #include "loop_partition.h"
 #include "support/check.h"
+#include <algorithm>
 #include <tvm/ir/cast.h>
 
 #include <tvm/tirx/analysis.h>
@@ -121,7 +122,8 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   // Create the new loop iter var
   Array<Var> vars;
   for (int i = 0; i < new_loop_depth; i++) {
-    Var var = Var(std::string{char('i' + i)});
+    Var var =
+        Var(std::string{char('i' + i)}, loop_layout->OutputShape()[i].dtype());
     analyzer->Bind(var, Range::FromMinExtent(make_zero(var->dtype),
                                              loop_layout->OutputShape()[i]));
     vars.push_back(var);
@@ -156,7 +158,8 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
     body = loop->body;
   }
   // substitute and re-construct the serial loop
-  body = Substitute(body, vmap);
+  body = SubstituteWithDataTypeLegalization(
+      body, [&](const Var &v) { return vmap.Get(v); });
   // Guard executes the recovered loop body only if each inverse-mapped iterator
   // falls back into the original For ranges. We first check every axis from the
   // old loop nest (old_loop_depth) and then the extra index produced by inverse
@@ -175,9 +178,33 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   PrimExpr guard = const_true();
   for (int i = 0; i < old_loop_depth; i++) {
     PrimExpr index = indices[i];
-    PrimExpr lower_bound = analyzer->Simplify(index >= loop_mins[i]);
-    PrimExpr upper_bound =
-        analyzer->Simplify(index < loop_mins[i] + loop_extents[i]);
+    DataType cmp_dtype = index.dtype();
+    auto widen_for_bound = [&](DataType candidate) {
+      if (cmp_dtype.is_uint() == candidate.is_uint()) {
+        if (candidate.bits() > cmp_dtype.bits()) {
+          cmp_dtype = candidate;
+        }
+      } else {
+        DataType uint_dt = cmp_dtype.is_uint() ? cmp_dtype : candidate;
+        DataType int_dt = cmp_dtype.is_uint() ? candidate : cmp_dtype;
+        int required_bits = std::max(uint_dt.bits() + 1, int_dt.bits());
+        int signed_bits =
+            required_bits <= 16 ? 16 : (required_bits <= 32 ? 32 : 64);
+        cmp_dtype = DataType::Int(signed_bits);
+      }
+    };
+    widen_for_bound(loop_mins[i].dtype());
+    widen_for_bound(loop_extents[i].dtype());
+    PrimExpr cmp_index =
+        index.dtype() == cmp_dtype ? index : cast(cmp_dtype, index);
+    PrimExpr cmp_min = loop_mins[i].dtype() == cmp_dtype
+                           ? loop_mins[i]
+                           : cast(cmp_dtype, loop_mins[i]);
+    PrimExpr cmp_extent = loop_extents[i].dtype() == cmp_dtype
+                              ? loop_extents[i]
+                              : cast(cmp_dtype, loop_extents[i]);
+    PrimExpr lower_bound = analyzer->Simplify(cmp_index >= cmp_min);
+    PrimExpr upper_bound = analyzer->Simplify(cmp_index < cmp_min + cmp_extent);
     guard = And(guard, And(lower_bound, upper_bound));
   }
   auto inv_output_shape = inv_loop->OutputShape();
@@ -213,7 +240,8 @@ For PartitionLoop(For op, PrimExpr thread_index, arith::Analyzer *analyzer,
   for (int i = new_loop_depth - 1; i >= 0; i--) {
     body = For(vars[i], make_zero(vars[i]->dtype), inv_loop->InputShape()[i],
                ForKind::kSerial, body, std::nullopt, {}, std::nullopt, op_span);
-    analyzer->Bind(vars[i], Range(0, inv_loop->InputShape()[i]));
+    analyzer->Bind(vars[i], Range::FromMinExtent(make_zero(vars[i]->dtype),
+                                                 inv_loop->InputShape()[i]));
   }
 
   body = BufferIndiceSimplify(analyzer)(body);

@@ -406,6 +406,7 @@ CondenseReplicateVarKeepingBoundary(const Fragment &fragment,
 
 namespace detail {
 tirx::Var MakeLayoutVar(size_t index);
+tirx::Var MakeLayoutVar(size_t index, tvm::DataType dtype);
 
 template <size_t... Is>
 std::array<tirx::Var, sizeof...(Is)>
@@ -415,6 +416,7 @@ MakeLayoutVarsImpl(std::index_sequence<Is...>) {
 } // namespace detail
 
 ffi::Array<tirx::Var> MakeLayoutVars(size_t ndim);
+ffi::Array<tirx::Var> MakeLayoutVars(const ffi::Array<tvm::PrimExpr> &shape);
 
 template <size_t N> std::array<tirx::Var, N> MakeLayoutVars() {
   return detail::MakeLayoutVarsImpl(std::make_index_sequence<N>{});

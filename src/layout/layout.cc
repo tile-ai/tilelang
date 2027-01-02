@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -41,33 +42,97 @@ Array<Var> CreateReshapeVars(const Array<PrimExpr> &shape,
   vars.reserve(shape.size());
   for (size_t i = 0; i < shape.size(); ++i) {
     auto var = Var(std::string("n_") + std::to_string(i), shape[i].dtype());
-    analyzer->Bind(var, Range(0, shape[i]));
+    analyzer->Bind(var,
+                   Range::FromMinExtent(make_zero(shape[i].dtype()), shape[i]));
     vars.push_back(var);
   }
   return vars;
 }
 
-PrimExpr ComputeFlatIndex(const Array<PrimExpr> &shape,
-                          const Array<Var> &vars) {
-  PrimExpr flat_index = Integer(0);
-  for (size_t i = 0; i < shape.size(); ++i) {
-    PrimExpr stride = Integer(1);
-    for (size_t j = i + 1; j < shape.size(); ++j) {
-      stride = stride * shape[j];
+PrimExpr PromoteToDtype(const PrimExpr &expr, DataType dtype) {
+  return expr.dtype() == dtype ? expr : cast(dtype, expr);
+}
+
+bool ShapeNeedsInt64(const Array<PrimExpr> &shape, int64_t scale = 1) {
+  constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
+  int64_t prod = 1;
+  for (const auto &d : shape) {
+    if (d.dtype().bits() > 32) {
+      return true;
     }
-    flat_index = flat_index + vars[i] * stride;
+    if (const auto *imm = d.as<IntImmNode>()) {
+      if (imm->value > 0 && prod > kInt32Max / imm->value) {
+        return true;
+      }
+      if (imm->value > 0) {
+        prod *= imm->value;
+      }
+    }
+  }
+  if (scale > 1 && prod > kInt32Max / scale) {
+    return true;
+  }
+  return false;
+}
+
+bool HasSymbolicDim(const Array<PrimExpr> &shape) {
+  for (const auto &d : shape) {
+    if (!d.as<IntImmNode>()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+DataType SelectReshapeDtype(const Array<PrimExpr> &input_shape,
+                            const Array<PrimExpr> &shape,
+                            const PrimExpr &rescale_num,
+                            const PrimExpr &rescale_den, int64_t flat_scale = 1,
+                            bool promote_symbolic = false) {
+  if (ShapeNeedsInt64(input_shape) || ShapeNeedsInt64(shape, flat_scale) ||
+      rescale_num.dtype().bits() > 32 || rescale_den.dtype().bits() > 32) {
+    return DataType::Int(64);
+  }
+  if (promote_symbolic && HasSymbolicDim(shape)) {
+    return DataType::Int(64);
+  }
+  if (const auto *imm = rescale_den.as<IntImmNode>();
+      imm && imm->value > 0 && ShapeNeedsInt64(shape, imm->value)) {
+    return DataType::Int(64);
+  }
+  return DataType::Int(32);
+}
+
+PrimExpr ComputeShapeProduct(const Array<PrimExpr> &dims, DataType dtype) {
+  PrimExpr prod = make_const(dtype, 1);
+  for (const auto &d : dims) {
+    prod = prod * PromoteToDtype(d, dtype);
+  }
+  return prod;
+}
+
+PrimExpr ComputeFlatIndex(const Array<PrimExpr> &shape, const Array<Var> &vars,
+                          DataType idx_dtype) {
+  PrimExpr flat_index = make_zero(idx_dtype);
+  for (size_t i = 0; i < shape.size(); ++i) {
+    PrimExpr stride = make_const(idx_dtype, 1);
+    for (size_t j = i + 1; j < shape.size(); ++j) {
+      stride = stride * PromoteToDtype(shape[j], idx_dtype);
+    }
+    flat_index = flat_index + PromoteToDtype(vars[i], idx_dtype) * stride;
   }
   return flat_index;
 }
 
 Array<PrimExpr> RecoverOriginalIndices(const Array<PrimExpr> &shape,
-                                       const PrimExpr &flat_index) {
+                                       const PrimExpr &flat_index,
+                                       DataType idx_dtype) {
   Array<PrimExpr> original_indices;
-  PrimExpr remaining = flat_index;
+  PrimExpr remaining = PromoteToDtype(flat_index, idx_dtype);
   for (size_t i = 0; i < shape.size(); ++i) {
-    PrimExpr stride = Integer(1);
+    PrimExpr stride = make_const(idx_dtype, 1);
     for (size_t j = i + 1; j < shape.size(); ++j) {
-      stride = stride * shape[j];
+      stride = stride * PromoteToDtype(shape[j], idx_dtype);
     }
     original_indices.push_back(floordiv(remaining, stride));
     remaining = floormod(remaining, stride);
@@ -146,47 +211,59 @@ Layout TryReinterpretReshape(const LayoutNode *layout_node,
   const Array<PrimExpr> &input_shape = layout_node->InputShape();
   const Array<Var> &src_vars = layout_node->InputVars();
   Array<Var> new_vars = CreateReshapeVars(shape, analyzer);
-  PrimExpr flat_index = ComputeFlatIndex(shape, new_vars);
 
   if (*old_elem_bits > *new_elem_bits) {
     ICHECK_EQ(*old_elem_bits % *new_elem_bits, 0)
         << "cannot reinterpret " << *old_elem_bits << "-bit elements as "
         << *new_elem_bits << "-bit elements";
     int64_t pack_factor = *old_elem_bits / *new_elem_bits;
-    PrimExpr old_flat_index = floordiv(flat_index, Integer(pack_factor));
-    PrimExpr lane_in_pack = floormod(flat_index, Integer(pack_factor));
+    DataType idx_dtype = SelectReshapeDtype(input_shape, shape, Integer(1),
+                                            Integer(pack_factor));
+    PrimExpr flat_index = ComputeFlatIndex(shape, new_vars, idx_dtype);
+    PrimExpr pack = make_const(idx_dtype, pack_factor);
+    PrimExpr old_flat_index = floordiv(flat_index, pack);
+    PrimExpr lane_in_pack = floormod(flat_index, pack);
 
     Array<PrimExpr> original_indices =
-        RecoverOriginalIndices(input_shape, old_flat_index);
+        RecoverOriginalIndices(input_shape, old_flat_index, idx_dtype);
     Array<PrimExpr> new_forward_index = SubstituteForwardIndex(
         layout_node->GetForwardIndex(), src_vars, original_indices, analyzer);
     ICHECK(!new_forward_index.empty());
     PrimExpr last = new_forward_index.back();
     new_forward_index.Set(
         new_forward_index.size() - 1,
-        analyzer->Simplify(last * Integer(pack_factor) + lane_in_pack));
+        analyzer->Simplify(
+            last * PromoteToDtype(Integer(pack_factor), last.dtype()) +
+            PromoteToDtype(lane_in_pack, last.dtype())));
     return Layout(shape, new_vars, new_forward_index);
   } else { // *old_elem_bits < *new_elem_bits
     ICHECK_EQ(*new_elem_bits % *old_elem_bits, 0)
         << "cannot reinterpret " << *old_elem_bits << "-bit elements as "
         << *new_elem_bits << "-bit elements";
     int64_t pack_factor = *new_elem_bits / *old_elem_bits;
+    DataType idx_dtype = SelectReshapeDtype(
+        input_shape, shape, Integer(1), Integer(pack_factor),
+        /*flat_scale=*/pack_factor, /*promote_symbolic=*/true);
+    PrimExpr flat_index = ComputeFlatIndex(shape, new_vars, idx_dtype);
+    PrimExpr pack = make_const(idx_dtype, pack_factor);
 
-    Var lane("_lane", flat_index.dtype());
-    analyzer->Bind(lane, Range(0, Integer(pack_factor)));
+    Var lane("_lane", idx_dtype);
+    analyzer->Bind(lane, Range::FromMinExtent(make_zero(lane.dtype()), pack));
     Array<PrimExpr> base = SubstituteForwardIndex(
         layout_node->GetForwardIndex(), src_vars,
-        RecoverOriginalIndices(input_shape, flat_index * Integer(pack_factor)),
+        RecoverOriginalIndices(input_shape, flat_index * pack, idx_dtype),
         analyzer);
     Array<PrimExpr> probe = SubstituteForwardIndex(
         layout_node->GetForwardIndex(), src_vars,
-        RecoverOriginalIndices(input_shape,
-                               flat_index * Integer(pack_factor) + lane),
+        RecoverOriginalIndices(input_shape, flat_index * pack + lane,
+                               idx_dtype),
         analyzer);
     ICHECK(!base.empty());
-    PrimExpr slot = floordiv(base.back(), Integer(pack_factor));
+    PrimExpr last_pack = make_const(base.back().dtype(), pack_factor);
+    PrimExpr slot = floordiv(base.back(), last_pack);
     bool compatible = analyzer->CanProveEqual(
-        probe.back(), slot * Integer(pack_factor) + lane);
+        probe.back(),
+        slot * last_pack + PromoteToDtype(lane, last_pack.dtype()));
     for (size_t i = 0; compatible && i + 1 < base.size(); ++i) {
       compatible = analyzer->CanProveEqual(probe[i], base[i]);
     }
@@ -224,7 +301,6 @@ Fragment TryReinterpretReshape(const FragmentNode *fragment_node,
   const Array<PrimExpr> &input_shape = fragment_node->InputShape();
   const Array<Var> &src_vars = fragment_node->InputVars();
   Array<Var> new_vars = CreateReshapeVars(shape, analyzer);
-  PrimExpr flat_index = ComputeFlatIndex(shape, new_vars);
 
   auto make_fragment = [&](Array<PrimExpr> forward_index,
                            PrimExpr forward_thread) {
@@ -242,18 +318,24 @@ Fragment TryReinterpretReshape(const FragmentNode *fragment_node,
         << "cannot reinterpret " << *old_elem_bits << "-bit elements as "
         << *new_elem_bits << "-bit elements";
     int64_t pack_factor = *old_elem_bits / *new_elem_bits;
-    PrimExpr old_flat_index = floordiv(flat_index, Integer(pack_factor));
-    PrimExpr lane_in_pack = floormod(flat_index, Integer(pack_factor));
+    DataType idx_dtype = SelectReshapeDtype(input_shape, shape, Integer(1),
+                                            Integer(pack_factor));
+    PrimExpr flat_index = ComputeFlatIndex(shape, new_vars, idx_dtype);
+    PrimExpr pack = make_const(idx_dtype, pack_factor);
+    PrimExpr old_flat_index = floordiv(flat_index, pack);
+    PrimExpr lane_in_pack = floormod(flat_index, pack);
 
     Array<PrimExpr> original_indices =
-        RecoverOriginalIndices(input_shape, old_flat_index);
+        RecoverOriginalIndices(input_shape, old_flat_index, idx_dtype);
     Array<PrimExpr> new_forward_index = SubstituteForwardIndex(
         fragment_node->GetForwardIndex(), src_vars, original_indices, analyzer);
     ICHECK(!new_forward_index.empty());
     PrimExpr last = new_forward_index.back();
     new_forward_index.Set(
         new_forward_index.size() - 1,
-        analyzer->Simplify(last * Integer(pack_factor) + lane_in_pack));
+        analyzer->Simplify(
+            last * PromoteToDtype(Integer(pack_factor), last.dtype()) +
+            PromoteToDtype(lane_in_pack, last.dtype())));
     PrimExpr new_forward_thread =
         SubstituteReshapedExpr(fragment_node->GetForwardThread(), src_vars,
                                original_indices, analyzer);
@@ -263,13 +345,18 @@ Fragment TryReinterpretReshape(const FragmentNode *fragment_node,
         << "cannot reinterpret " << *old_elem_bits << "-bit elements as "
         << *new_elem_bits << "-bit elements";
     int64_t pack_factor = *new_elem_bits / *old_elem_bits;
+    DataType idx_dtype = SelectReshapeDtype(
+        input_shape, shape, Integer(1), Integer(pack_factor),
+        /*flat_scale=*/pack_factor, /*promote_symbolic=*/true);
+    PrimExpr flat_index = ComputeFlatIndex(shape, new_vars, idx_dtype);
+    PrimExpr pack = make_const(idx_dtype, pack_factor);
     Array<PrimExpr> original_indices =
-        RecoverOriginalIndices(input_shape, flat_index * Integer(pack_factor));
+        RecoverOriginalIndices(input_shape, flat_index * pack, idx_dtype);
 
-    Var lane("_lane", flat_index.dtype());
-    analyzer->Bind(lane, Range(0, Integer(pack_factor)));
+    Var lane("_lane", idx_dtype);
+    analyzer->Bind(lane, Range::FromMinExtent(make_zero(lane.dtype()), pack));
     Array<PrimExpr> probe_indices = RecoverOriginalIndices(
-        input_shape, flat_index * Integer(pack_factor) + lane);
+        input_shape, flat_index * pack + lane, idx_dtype);
     Array<PrimExpr> base = SubstituteForwardIndex(
         fragment_node->GetForwardIndex(), src_vars, original_indices, analyzer);
     Array<PrimExpr> probe = SubstituteForwardIndex(
@@ -280,10 +367,13 @@ Fragment TryReinterpretReshape(const FragmentNode *fragment_node,
     PrimExpr thread_probe = SubstituteReshapedExpr(
         fragment_node->GetForwardThread(), src_vars, probe_indices, analyzer);
     ICHECK(!base.empty());
-    PrimExpr slot = floordiv(base.back(), Integer(pack_factor));
-    bool compatible = analyzer->CanProveEqual(
-                          probe.back(), slot * Integer(pack_factor) + lane) &&
-                      analyzer->CanProveEqual(thread_probe, thread_base);
+    PrimExpr last_pack = make_const(base.back().dtype(), pack_factor);
+    PrimExpr slot = floordiv(base.back(), last_pack);
+    bool compatible =
+        analyzer->CanProveEqual(probe.back(),
+                                slot * last_pack +
+                                    PromoteToDtype(lane, last_pack.dtype())) &&
+        analyzer->CanProveEqual(thread_probe, thread_base);
     for (size_t i = 0; compatible && i + 1 < base.size(); ++i) {
       compatible = analyzer->CanProveEqual(probe[i], base[i]);
     }
@@ -303,10 +393,14 @@ Fragment TryReinterpretReshape(const FragmentNode *fragment_node,
 
 namespace detail {
 Var MakeLayoutVar(size_t index) {
+  return MakeLayoutVar(index, DataType::Int(32));
+}
+
+Var MakeLayoutVar(size_t index, DataType dtype) {
   std::string name = index < 16
                          ? std::string{'_', static_cast<char>('i' + index)}
                          : "_i" + std::to_string(index);
-  return Var(name, DataType::Int(32));
+  return Var(name, dtype);
 }
 } // namespace detail
 
@@ -319,19 +413,32 @@ Array<Var> MakeLayoutVars(size_t ndim) {
   return vars;
 }
 
+Array<Var> MakeLayoutVars(const Array<PrimExpr> &shape) {
+  Array<Var> vars;
+  vars.reserve(shape.size());
+  for (size_t i = 0; i < shape.size(); ++i) {
+    vars.push_back(detail::MakeLayoutVar(i, shape[i].dtype()));
+  }
+  return vars;
+}
+
 Var MakeReplicateVar() { return Var("_rep", DataType::Int(32)); }
 
 Map<Var, Range> LayoutNode::GetVarMap() const {
   Map<Var, Range> map;
   for (size_t i = 0; i < InputDim(); i++) {
-    map.Set(forward_vars_[i], {0, input_size_[i]});
+    map.Set(forward_vars_[i],
+            Range::FromMinExtent(make_zero(input_size_[i].dtype()),
+                                 input_size_[i]));
   }
   return map;
 }
 
 Map<Var, Range> FragmentNode::GetVarMap() const {
   auto map = LayoutNode::GetVarMap();
-  map.Set(replicate_var_, {0, ReplicateExtent()});
+  map.Set(replicate_var_,
+          Range::FromMinExtent(make_zero(ReplicateExtent().dtype()),
+                               ReplicateExtent()));
   return map;
 }
 
@@ -760,7 +867,7 @@ LayoutNode::LayoutNode(Array<PrimExpr> input_size, Array<Var> forward_vars,
       << "LayoutNode: input_size (" << input_size.size()
       << ") and forward_vars (" << forward_vars.size() << ") must match";
   input_size_ = std::move(input_size);
-  forward_vars_ = MakeLayoutVars(input_size_.size());
+  forward_vars_ = MakeLayoutVars(input_size_);
   Map<Var, PrimExpr> vmap;
   for (size_t i = 0; i < forward_vars.size(); ++i) {
     vmap.Set(forward_vars[i], forward_vars_[i]);
@@ -1008,7 +1115,7 @@ Layout LayoutNode::Expand(const Array<PrimExpr> &leading_shape) const {
     new_input_size.push_back(s);
   }
 
-  Array<Var> new_vars = MakeLayoutVars(offset + InputDim());
+  Array<Var> new_vars = MakeLayoutVars(new_input_size);
   Map<Var, PrimExpr> vmap;
   for (size_t i = 0; i < InputDim(); ++i) {
     vmap.Set(forward_vars_[i], new_vars[i + offset]);
@@ -1020,7 +1127,7 @@ Layout LayoutNode::Expand(const Array<PrimExpr> &leading_shape) const {
     new_forward_index.push_back(new_vars[i]);
   }
   for (const auto &e : forward_index_) {
-    new_forward_index.push_back(Substitute(e, vmap));
+    new_forward_index.push_back(SubstituteWithDataTypeLegalization(e, vmap));
   }
 
   return Layout(new_input_size, new_vars, new_forward_index);
@@ -1111,17 +1218,19 @@ Fragment FragmentNode::BindThreadRange(Range thread_range) const {
   n->input_size_ = input_size_;
   n->replicate_size_ = replicate_size_;
   n->thread_range_ = std::move(thread_range);
-  n->forward_vars_ = MakeLayoutVars(InputDim());
+  n->forward_vars_ = MakeLayoutVars(n->input_size_);
   n->replicate_var_ = MakeReplicateVar();
   Map<Var, PrimExpr> input_vmap;
   for (size_t i = 0; i < InputDim(); ++i) {
     input_vmap.Set(forward_vars_[i], n->forward_vars_[i]);
   }
-  n->forward_index_ = forward_index_.Map(
-      [&](const PrimExpr &e) { return Substitute(e, input_vmap); });
+  n->forward_index_ = forward_index_.Map([&](const PrimExpr &e) {
+    return SubstituteWithDataTypeLegalization(e, input_vmap);
+  });
   Map<Var, PrimExpr> thread_vmap = input_vmap;
   thread_vmap.Set(replicate_var_, n->replicate_var_);
-  n->forward_thread_ = Substitute(forward_thread_, thread_vmap);
+  n->forward_thread_ =
+      SubstituteWithDataTypeLegalization(forward_thread_, thread_vmap);
   return Fragment(std::move(n));
 }
 
@@ -1162,7 +1271,7 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
   }
 
   auto outputs_shape = OutputShape();
-  Array<Var> output_vars = MakeLayoutVars(OutputDim());
+  Array<Var> output_vars = MakeLayoutVars(outputs_shape);
   Array<PrimExpr> outputs;
   outputs.reserve(OutputDim());
   for (size_t i = 0; i < OutputDim(); i++) {
@@ -1208,21 +1317,18 @@ Layout LayoutNode::Reshape(const Array<PrimExpr> &shape,
 
   // Step 1. Prove the product relation holds under rescale:
   //   prod(InputShape) * rescale_num == prod(shape) * rescale_den
-  PrimExpr input_shape_product = Integer(1);
-  for (const auto &dim : InputShape()) {
-    input_shape_product *= dim;
-  }
-  PrimExpr shape_product = Integer(1);
-  for (const auto &dim : shape) {
-    shape_product *= dim;
-  }
+  DataType idx_dtype =
+      SelectReshapeDtype(InputShape(), shape, rescale_num, rescale_den);
+  PrimExpr input_shape_product = ComputeShapeProduct(InputShape(), idx_dtype);
+  PrimExpr shape_product = ComputeShapeProduct(shape, idx_dtype);
 
   // Use provided analyzer if present, otherwise a local fallback to avoid
   // potential null dereference paths flagged by static analysis.
   arith::Analyzer fallback_analyzer;
   arith::Analyzer *az = analyzer ? analyzer : &fallback_analyzer;
-  ICHECK(az->CanProveEqual(input_shape_product * rescale_num,
-                           shape_product * rescale_den))
+  ICHECK(az->CanProveEqual(
+      input_shape_product * PromoteToDtype(rescale_num, idx_dtype),
+      shape_product * PromoteToDtype(rescale_den, idx_dtype)))
       << "InputShape() = " << InputShape() << " shape = " << shape
       << ", rescale_num = " << rescale_num << ", rescale_den = " << rescale_den;
 
@@ -1239,13 +1345,15 @@ Layout LayoutNode::Reshape(const Array<PrimExpr> &shape,
   Array<Var> new_vars = CreateReshapeVars(shape, az);
   // Step 3. Compute the flat index from new shape indices
   // flat_index = k0 * (s1 * s2 * ...) + k1 * (s2 * s3 * ...) + ... + kn
-  PrimExpr flat_index = ComputeFlatIndex(shape, new_vars);
+  PrimExpr flat_index = ComputeFlatIndex(shape, new_vars, idx_dtype);
   // Convert new flat index (in units of new elements) to the old flat index
   // (in units of old elements) using the rational rescale factor.
   // old_flat = floor((flat_index * rescale_den) / rescale_num)
-  PrimExpr old_flat_index = floordiv(flat_index * rescale_den, rescale_num);
+  PrimExpr old_flat_index =
+      floordiv(flat_index * PromoteToDtype(rescale_den, idx_dtype),
+               PromoteToDtype(rescale_num, idx_dtype));
   Array<PrimExpr> original_indices =
-      RecoverOriginalIndices(InputShape(), old_flat_index);
+      RecoverOriginalIndices(InputShape(), old_flat_index, idx_dtype);
   // Step 5. Substitute original indices into forward_index_
   Array<PrimExpr> new_forward_index = SubstituteForwardIndex(
       forward_index_, forward_vars_, original_indices, az);
@@ -1263,17 +1371,16 @@ Layout FragmentNode::Reshape(const Array<PrimExpr> &shape,
   }
 
   // 1) Prove total number of elements remains the same
-  PrimExpr input_prod = Integer(1);
-  for (const auto &d : InputShape())
-    input_prod *= d;
-  PrimExpr shape_prod = Integer(1);
-  for (const auto &d : shape)
-    shape_prod *= d;
+  DataType idx_dtype =
+      SelectReshapeDtype(InputShape(), shape, rescale_num, rescale_den);
+  PrimExpr input_prod = ComputeShapeProduct(InputShape(), idx_dtype);
+  PrimExpr shape_prod = ComputeShapeProduct(shape, idx_dtype);
 
   // Use provided analyzer if present, otherwise a local fallback.
   arith::Analyzer fallback_analyzer;
   arith::Analyzer *az = analyzer ? analyzer : &fallback_analyzer;
-  ICHECK(az->CanProveEqual(input_prod * rescale_num, shape_prod * rescale_den))
+  ICHECK(az->CanProveEqual(input_prod * PromoteToDtype(rescale_num, idx_dtype),
+                           shape_prod * PromoteToDtype(rescale_den, idx_dtype)))
       << "InputShape() = " << InputShape() << " shape = " << shape
       << ", rescale_num = " << rescale_num << ", rescale_den = " << rescale_den
       << " input fragment layout is = " << DebugOutput();
@@ -1288,12 +1395,14 @@ Layout FragmentNode::Reshape(const Array<PrimExpr> &shape,
 
   // 2) Build flat index from new-shape indices
   Array<Var> new_vars = CreateReshapeVars(shape, az);
-  PrimExpr flat = ComputeFlatIndex(shape, new_vars);
+  PrimExpr flat = ComputeFlatIndex(shape, new_vars, idx_dtype);
   // Convert to old flat index units using the rational rescale factor.
   // old_flat = floor((flat * rescale_den) / rescale_num)
-  PrimExpr old_flat = floordiv(flat * rescale_den, rescale_num);
+  PrimExpr old_flat = floordiv(flat * PromoteToDtype(rescale_den, idx_dtype),
+                               PromoteToDtype(rescale_num, idx_dtype));
   // 3) Recover original indices from flat index
-  Array<PrimExpr> orig_indices = RecoverOriginalIndices(InputShape(), old_flat);
+  Array<PrimExpr> orig_indices =
+      RecoverOriginalIndices(InputShape(), old_flat, idx_dtype);
   // 4) Substitute old placeholders with expressions of new indices
   Array<PrimExpr> new_forward_index =
       SubstituteForwardIndex(forward_index_, forward_vars_, orig_indices, az);
@@ -1341,7 +1450,7 @@ FragmentNode::FragmentNode(Array<PrimExpr> input_size, Array<Var> forward_vars,
       << ") and forward_vars (" << forward_vars.size() << ") must match";
   input_size_ = std::move(input_size);
   replicate_size_ = std::move(replicate_size);
-  forward_vars_ = MakeLayoutVars(input_size_.size());
+  forward_vars_ = MakeLayoutVars(input_size_);
   replicate_var_ = MakeReplicateVar();
 
   Map<Var, PrimExpr> input_vmap;
@@ -1696,7 +1805,7 @@ CondenseReplicateVarKeepingBoundary(const Fragment &fragment,
   Map<Var, Range> vmap;
   for (size_t i = 0; i < node->InputDim(); ++i) {
     vmap.Set(node->InputVar(i),
-             Range::FromMinExtent(make_zero(DataType::Int(32)),
+             Range::FromMinExtent(make_zero(node->InputShape()[i].dtype()),
                                   node->InputShape()[i]));
   }
   vmap.Set(lo,

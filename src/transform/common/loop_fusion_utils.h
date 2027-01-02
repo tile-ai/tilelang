@@ -30,6 +30,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <limits>
 #include <queue>
 
 #include "../../op/parallel.h"
@@ -135,27 +136,40 @@ protected:
       return IRMutatorWithAnalyzer::VisitStmt_(op);
     }
 
-    // If one of the loop has extent which is not 2^n, we do not fuse
+    // If one of the loop has extent which is not 2^n, we do not fuse.
+    // Also track whether the fused domain requires 64-bit indexing and bail
+    // out if the combined extent would overflow int64.
+    constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
+    constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+    bool needs_int64 = false;
+    int64_t fused_extent_value = 1;
     for (auto l : loop_chain) {
       PrimExpr extent = l->extent;
       // If extent is not a constant integer, we cannot determine if it's power
       // of 2
-      if (!extent.as<IntImmNode>()) {
+      const IntImmNode *extent_imm = extent.as<IntImmNode>();
+      if (!extent_imm) {
         return IRMutatorWithAnalyzer::VisitStmt_(op);
       }
-      int64_t value = extent.as<IntImmNode>()->value;
+      int64_t value = extent_imm->value;
       // Check if value is power of 2: value > 0 and only has one bit set
       if (value <= 0 || (value & (value - 1)) != 0) {
         return IRMutatorWithAnalyzer::VisitStmt_(op);
       }
+      if (extent_imm->dtype.bits() > 32 ||
+          value > kInt32Max / fused_extent_value) {
+        needs_int64 = true;
+      }
+      if (value > kInt64Max / fused_extent_value) {
+        return IRMutatorWithAnalyzer::VisitStmt_(op);
+      }
+      fused_extent_value *= value;
     }
 
     // At this point we have multiple nested parallel loops starting at zero
     // We will fuse them all.
-    PrimExpr fused_extent = make_const(DataType::Int(32), 1);
-    for (auto it = loop_chain.rbegin(); it != loop_chain.rend(); ++it) {
-      fused_extent = fused_extent * (*it)->extent;
-    }
+    DataType fused_dtype = needs_int64 ? DataType::Int(64) : DataType::Int(32);
+    PrimExpr fused_extent = make_const(fused_dtype, fused_extent_value);
 
     std::string fused_name;
     for (auto it = loop_chain.begin(); it != loop_chain.end(); ++it) {
@@ -165,7 +179,7 @@ protected:
     fused_name += "fused";
 
     // Create a new fused loop var
-    Var fused_var(fused_name, DataType::Int(32));
+    Var fused_var(fused_name, fused_dtype);
 
     // The body of the last loop in the chain:
     const ForNode *innermost_loop = loop_chain.back();
@@ -193,11 +207,15 @@ protected:
     std::vector<PrimExpr> extents;
     extents.reserve(loop_chain.size());
     for (auto l : loop_chain) {
-      extents.push_back(l->extent);
+      PrimExpr extent = l->extent;
+      if (extent.dtype() != fused_dtype) {
+        extent = tvm::cast(fused_dtype, extent);
+      }
+      extents.push_back(extent);
     }
 
     std::vector<PrimExpr> strides(loop_chain.size(),
-                                  make_const(DataType::Int(32), 1));
+                                  make_const(fused_dtype, 1));
     for (int i = static_cast<int>(loop_chain.size()) - 2; i >= 0; i--) {
       strides[i] = strides[i + 1] * extents[i + 1];
     }
@@ -206,21 +224,27 @@ protected:
     // index_i = (f / strides[i]) % extents[i]
     // We'll define a helper lambda:
     auto create_index_expr = [&](int i) {
-      return FloorMod(FloorDiv(fused_var, strides[i]), extents[i]);
+      PrimExpr expr = FloorMod(FloorDiv(fused_var, strides[i]), extents[i]);
+      expr = analyzer_->Simplify(expr);
+      const ForNode *loop = loop_chain[i];
+      if (expr.dtype() != loop->loop_var.dtype()) {
+        expr = analyzer_->Simplify(tvm::cast(loop->loop_var.dtype(), expr));
+      }
+      return expr;
     };
 
     ffi::Map<Var, PrimExpr> var_map;
     for (size_t i = 0; i < loop_chain.size(); i++) {
       const ForNode *loop = loop_chain[i];
-      var_map.Set(loop->loop_var,
-                  analyzer_->Simplify(create_index_expr(static_cast<int>(i))));
+      var_map.Set(loop->loop_var, create_index_expr(static_cast<int>(i)));
     }
 
     // Perform the substitution
     body = Substitute(body, var_map);
 
     // Create the fused loop
-    For fused_for = For(fused_var, 0, fused_extent, ForKind::kParallel, body);
+    For fused_for = For(fused_var, make_zero(fused_dtype), fused_extent,
+                        ForKind::kParallel, body);
     fused_for.CopyOnWrite()->annotations = op->annotations;
 
     // If the outermost loop carried a parallel loop layout annotation,

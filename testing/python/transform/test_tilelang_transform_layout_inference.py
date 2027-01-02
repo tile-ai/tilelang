@@ -4,6 +4,7 @@ from tilelang import tvm as tvm
 from tilelang.backend.target import determine_target
 import tilelang as tl
 import tilelang.language as T
+from tilelang.layout import Fragment, Layout
 import tilelang.testing
 import pytest
 import torch
@@ -420,6 +421,170 @@ def test_reducer_update_nest_plans_vectorized_shape():
     a = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda")
     out = kern(a)
     torch.testing.assert_close(out, a.float().sum().reshape(1), rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("outer_extent", [T.int64(16), 16])
+def test_parallel_loop_fuser_int64_extents_cpu_runtime(outer_extent):
+    @T.prim_func
+    def copy_kernel(
+        A: T.Tensor((T.int64(16), T.int64(32)), T.float32),
+        B: T.Tensor((T.int64(16), T.int64(32)), T.float32),
+    ):
+        with T.Kernel(1):
+            for i in T.Parallel(outer_extent):
+                for j in T.Parallel(T.int64(32)):
+                    B[i, j] = A[i, j]
+
+    @T.prim_func
+    def tile_copy_kernel(
+        A: T.Tensor((T.int64(16), T.int64(32)), T.float32),
+        B: T.Tensor((T.int64(16), T.int64(32)), T.float32),
+    ):
+        with T.Kernel(1):
+            T.copy(A, B)
+
+    a = torch.randn(16, 32, dtype=torch.float32)
+    for kernel in (copy_kernel, tile_copy_kernel):
+        kern = tl.compile(kernel, target="c", out_idx=-1, execution_backend="cython")
+        torch.testing.assert_close(kern(a), a)
+
+
+def test_parallel_loop_fuser_product_exceeds_int32_promotes_to_int64():
+    @T.prim_func
+    def big_parallel_kernel(
+        A: T.Tensor((65536, 65536), T.float32),
+        B: T.Tensor((65536, 65536), T.float32),
+    ):
+        with T.Kernel(1):
+            for i in T.Parallel(65536):
+                for j in T.Parallel(65536):
+                    B[i, j] = A[i, j]
+
+    @T.prim_func
+    def big_copy_kernel(
+        A: T.Tensor((65536, 65536), T.float32),
+        B: T.Tensor((65536, 65536), T.float32),
+    ):
+        with T.Kernel(1):
+            T.copy(A, B)
+
+    for kernel in (big_parallel_kernel, big_copy_kernel):
+        kern = tl.compile(
+            kernel,
+            target="c",
+            pass_configs={"tl.config_index_bitwidth": 64},
+        )
+        src = kern.get_kernel_source()
+        assert "for (int64_t " in src, src
+        assert "(int64_t)1073741824" in src, src
+
+    cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    with cuda_target:
+        mod = tvm.IRModule.from_expr(big_parallel_kernel.with_attr("global_symbol", "main"))
+        mod = tvm.tirx.transform.BindTarget(cuda_target)(mod)
+        with tvm.transform.PassContext(config={"tl.config_index_bitwidth": 64}):
+            mod = tl.transform.LayoutInference()(mod)
+            inferred_ir = mod["main"].script()
+            assert "T.int64(4294967296)" in inferred_ir, inferred_ir
+            mod = tl.transform.LowerTileOp()(mod)
+    lowered_ir = mod["main"].script()
+    assert "T.int64(1073741824)" in lowered_ir, lowered_ir
+    assert "T.vectorized(T.int64(4))" in lowered_ir, lowered_ir
+
+
+def test_parallel_loop_fuser_int64_overflow_preserves_loop_nest():
+    @T.prim_func
+    def overflow_kernel(
+        A: T.Tensor((1,), T.float32),
+        B: T.Tensor((1,), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            for _i in T.Parallel(T.int64(1 << 40)):
+                for _j in T.Parallel(T.int64(1 << 40)):
+                    B[0] = A[0]
+
+    cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    with cuda_target:
+        mod = tvm.IRModule.from_expr(overflow_kernel.with_attr("global_symbol", "main"))
+        mod = tvm.tirx.transform.BindTarget(cuda_target)(mod)
+        mod = tl.transform.LayoutInference()(mod)
+    ir_text = mod["main"].script()
+    assert "T.parallel(T.int64(1099511627776))" in ir_text, ir_text
+    assert "_fused" not in ir_text, ir_text
+
+
+def test_layout_reshape_preserves_int64_domain():
+    layout = Layout([T.int64(16), T.int64(32)], lambda i, j: [i * T.int64(32) + j])
+    reshaped = layout.reshape([T.int64(512)])
+    assert [int(x) for x in reshaped.map_forward_index([T.int64(100)])] == [100]
+    assert [int(x) for x in reshaped.inverse().map_forward_index([T.int64(100)])] == [100]
+
+    frag = Fragment(
+        [T.int64(16), T.int64(32)],
+        forward_thread_fn=lambda i, j: (i * T.int64(32) + j) % T.int64(128),
+        forward_index_fn=lambda i, j: (i * T.int64(32) + j) // T.int64(128),
+    )
+    reshaped_frag = frag.reshape([T.int64(512)])
+    assert [int(x) for x in reshaped_frag.map_forward_index([T.int64(200)])] == [1]
+
+
+def test_widening_reinterpret_reshape_large_domain():
+    # 8-bit -> 32-bit (pack=4) with new flat index >= 2^29 so flat_index * 4 >= 2^31.
+    layout_i64 = Layout([T.int64(4), T.int64(1) << T.int64(30)], lambda i, j: [i, j])
+    reshaped_i64 = layout_i64.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_i64.map_forward_index([0])] == [0, 0]
+    assert [int(x) for x in reshaped_i64.map_forward_index([1 << 29])] == [2, 0]
+    assert [int(x) for x in reshaped_i64.map_forward_index([(1 << 30) - 1])] == [3, (1 << 28) - 1]
+
+    reshaped_i64_2d = layout_i64.reshape([1 << 29, 2], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_i64_2d.map_forward_index([1 << 28, 1])] == [2, 1]
+
+    layout_i32 = Layout([65536, 65536], lambda i, j: [i, j])
+    reshaped_i32 = layout_i32.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_i32.map_forward_index([1 << 29])] == [32768, 0]
+    assert [int(x) for x in reshaped_i32.map_forward_index([(1 << 30) - 1])] == [65535, 16383]
+
+    frag_i64 = Fragment(
+        [T.int64(4), T.int64(1) << T.int64(30)],
+        forward_thread_fn=lambda i, j: T.int64(0),
+        forward_index_fn=lambda i, j: i * (T.int64(1) << T.int64(30)) + j,
+    )
+    reshaped_frag_i64 = frag_i64.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_frag_i64.map_forward_index([1 << 29])] == [1 << 29]
+    assert [int(x) for x in reshaped_frag_i64.map_forward_index([(1 << 30) - 1])] == [(1 << 30) - 1]
+
+    frag_i32 = Fragment(
+        [65536, 65536],
+        forward_thread_fn=lambda i, j: 0,
+        forward_index_fn=lambda i, j: i * 65536 + j,
+    )
+    reshaped_frag_i32 = frag_i32.reshape([1 << 30], rescale_num=8, rescale_den=32)
+    assert [int(x) for x in reshaped_frag_i32.map_forward_index([1 << 29])] == [1 << 29]
+    assert [int(x) for x in reshaped_frag_i32.map_forward_index([(1 << 30) - 1])] == [(1 << 30) - 1]
+
+
+def test_partition_loop_int64_inverse_index_bounds_guard():
+    shifted_layout = Fragment(
+        [T.int64(1) << T.int64(32)],
+        forward_thread_fn=lambda i: T.int64(0),
+        forward_index_fn=lambda i: i,
+    )
+
+    @T.prim_func
+    def guard_func(B: T.Tensor((4,), T.int64)):
+        with T.Kernel(1, threads=1):
+            for i in T.Parallel(4, loop_layout=shifted_layout):
+                B[0] = T.Cast("int64", i)
+
+    cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    with cuda_target:
+        mod = tvm.IRModule.from_expr(guard_func.with_attr("global_symbol", "main"))
+        mod = tvm.tirx.transform.BindTarget(cuda_target)(mod)
+        mod = tl.transform.LayoutInference()(mod)
+        mod = tl.transform.LowerTileOp()(mod)
+    ir_text = mod["main"].script()
+    assert 'T.Cast("int32", i)' not in ir_text, ir_text
+    assert "if i < T.int64(4):" in ir_text, ir_text
 
 
 if __name__ == "__main__":
