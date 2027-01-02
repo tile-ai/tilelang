@@ -12,6 +12,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <variant>
@@ -65,26 +66,56 @@ private:
       // Common patterns are Ramp(base, stride, lanes) and Broadcast(value,
       // lanes).
       else if (const auto *ramp = simplified.as<RampNode>()) {
-        // Compute a safe lower/upper bound for the vector lanes
+        // Compute overflow-safe lower/upper bounds across all vector lanes:
         // lower_bound = base_min + min(0, stride_min) * (lanes - 1)
         // upper_bound = base_max + max(0, stride_max) * (lanes - 1)
+        // ConstIntBound represents +/-inf with +/-INT64_MAX sentinels, so
+        // signed multiplication and addition must saturate instead of
+        // overflowing.
+        if (ramp->base.dtype().lanes() != 1 ||
+            ramp->stride.dtype().lanes() != 1) {
+          states.push_back(IndexSignState::kUnknown);
+          continue;
+        }
+        const int64_t *lanes_ptr = as_const_int(ramp->lanes);
+        if (lanes_ptr == nullptr || *lanes_ptr <= 0) {
+          states.push_back(IndexSignState::kUnknown);
+          continue;
+        }
+        int64_t lanes = *lanes_ptr;
+
         auto base_bound = analyzer_.const_int_bound(ramp->base);
         auto stride_bound = analyzer_.const_int_bound(ramp->stride);
-        int lanes = *as_const_int(ramp->lanes);
+
+        constexpr int64_t kMinVal = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kMaxVal = std::numeric_limits<int64_t>::max();
 
         int64_t base_min = base_bound->min_value;
         int64_t base_max = base_bound->max_value;
         int64_t s_min = stride_bound->min_value;
         int64_t s_max = stride_bound->max_value;
 
-        // Guard against overflow is not strictly necessary here because
-        // bounds may be +/-inf represented by sentinel values.
         int64_t lower = base_min;
-        if (s_min < 0)
-          lower += s_min * (lanes - 1);
+        if (s_min < 0 && lanes > 1) {
+          int64_t span = lanes - 1;
+          if (s_min < kMinVal / span) {
+            lower = kMinVal;
+          } else {
+            int64_t delta = s_min * span;
+            lower = (base_min < kMinVal - delta) ? kMinVal : base_min + delta;
+          }
+        }
+
         int64_t upper = base_max;
-        if (s_max > 0)
-          upper += s_max * (lanes - 1);
+        if (s_max > 0 && lanes > 1) {
+          int64_t span = lanes - 1;
+          if (s_max > kMaxVal / span) {
+            upper = kMaxVal;
+          } else {
+            int64_t delta = s_max * span;
+            upper = (base_max > kMaxVal - delta) ? kMaxVal : base_max + delta;
+          }
+        }
 
         if (lower >= 0)
           state = IndexSignState::kNonNegative;
@@ -153,6 +184,11 @@ private:
   LoadStore2StateMap *result_;
 };
 
+PrimExpr CastToDtype(const PrimExpr &expr, DataType dtype) {
+  DataType target = dtype.with_lanes(expr.dtype().lanes());
+  return expr.dtype() == target ? expr : Cast(target, expr);
+}
+
 class NegativeIndexRewriter : public arith::IRMutatorWithAnalyzer {
 public:
   static PrimFunc Apply(PrimFunc func, const LoadStore2StateMap &states) {
@@ -216,21 +252,25 @@ private:
     int lanes = *as_const_int(ramp->lanes);
     ffi::Array<PrimExpr> values;
     ffi::Array<PrimExpr> shuffle_indices;
-    DataType dtype =
-        analyzer_->Simplify(buffer_extent + ramp->base).dtype().element_of();
+    DataType dtype = buffer_extent.dtype().bits() >= ramp->base.dtype().bits()
+                         ? buffer_extent.dtype().element_of()
+                         : ramp->base.dtype().element_of();
+    PrimExpr aligned_extent = CastToDtype(buffer_extent, dtype);
     for (int lane_id = 0; lane_id < lanes; ++lane_id) {
       PrimExpr lane = analyzer_->Simplify(
-          ramp->base + ramp->stride * IntImm(ramp->stride.dtype(), lane_id));
+          ramp->base +
+          ramp->stride * IntImm(ramp->stride.dtype().element_of(), lane_id));
       if (analyzer_->CanProve(lane < 0))
-        lane = analyzer_->Simplify(buffer_extent + lane);
+        lane = analyzer_->Simplify(aligned_extent + CastToDtype(lane, dtype));
       else if (!analyzer_->CanProve(lane >= 0)) {
-        PrimExpr original = lane;
-        PrimExpr wrapped = analyzer_->Simplify(buffer_extent + lane);
-        wrapped = wrapped.dtype() == dtype ? wrapped : Cast(dtype, wrapped);
-        original = original.dtype() == dtype ? original : Cast(dtype, original);
+        PrimExpr original = CastToDtype(lane, dtype);
+        PrimExpr wrapped = analyzer_->Simplify(aligned_extent + original);
+        wrapped = CastToDtype(wrapped, dtype);
         lane = analyzer_->Simplify(Select(lane < 0, wrapped, original));
+      } else {
+        lane = CastToDtype(lane, dtype);
       }
-      values.push_back(lane.dtype() == dtype ? lane : Cast(dtype, lane));
+      values.push_back(CastToDtype(lane, dtype));
       shuffle_indices.push_back(IntImm(DataType::Int(32), lane_id));
     }
     return analyzer_->Simplify(Shuffle(values, shuffle_indices, value->span));
@@ -253,7 +293,13 @@ private:
     Array<PrimExpr> new_indices = indices;
     for (size_t i = 0; i < indices.size(); ++i) {
       if (state_vec[i] == IndexSignState::kNegative) {
-        PrimExpr wrapped = analyzer_->Simplify(buffer_shape[i] + indices[i]);
+        DataType dtype =
+            buffer_shape[i].dtype().bits() >= indices[i].dtype().bits()
+                ? buffer_shape[i].dtype().element_of()
+                : indices[i].dtype().element_of();
+        PrimExpr aligned_extent = CastToDtype(buffer_shape[i], dtype);
+        PrimExpr aligned_index = CastToDtype(indices[i], dtype);
+        PrimExpr wrapped = analyzer_->Simplify(aligned_extent + aligned_index);
         // One wrap only legalizes an index that is in range. An index more
         // negative than the extent lands before the start of the buffer, and
         // emitting it would read or write outside the allocation; NumPy and
