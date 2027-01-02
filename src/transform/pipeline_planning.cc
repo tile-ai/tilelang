@@ -1,6 +1,7 @@
 #include "support/check.h"
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <tvm/arith/analyzer.h>
@@ -1140,7 +1141,17 @@ private:
 
     if (!num_stages_anno)
       return StmtExprMutator::VisitStmt_(loop);
-    int num_stages = num_stages_anno->as<IntImmNode>()->value;
+    std::optional<int64_t> num_stages_value =
+        TryParseNumStagesAnnotation(num_stages_anno.value());
+    CHECK(num_stages_value.has_value(), TypeError)
+        << "PipelinePlanning: num_stages annotation must be an integer, got "
+        << num_stages_anno.value();
+    CHECK(*num_stages_value >= 1 &&
+              *num_stages_value <= std::numeric_limits<int>::max(),
+          ValueError)
+        << "PipelinePlanning: num_stages annotation is out of range: "
+        << *num_stages_value;
+    int num_stages = static_cast<int>(*num_stages_value);
     // Skip software pipelining on ROCm targets where async-copy pipelining
     // has not been validated.  Currently only gfx950 (CDNA4 / MI350) supports
     // the full HIP async-copy pipeline path.  gfx942 (CDNA3 / MI300X) has

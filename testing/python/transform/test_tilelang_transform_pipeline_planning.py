@@ -1108,3 +1108,55 @@ def test_pipeline_planning_waits_before_dependent_copy():
     anno = _collect_pipeline_loop_annotations(mod["main"])[0]
     assert [int(v) for v in anno["software_pipeline_async_producers"]] == [1, 0, 0]
     tl.transform.InjectSoftwarePipeline()(mod)
+
+
+@pytest.mark.parametrize(
+    ("stages", "error_type", "error"),
+    [
+        (2, None, None),
+        (tvm.tirx.IntImm("int32", 3), None, None),
+        ("invalid", TypeError, "must be an integer"),
+        (True, TypeError, "must be an integer"),
+        (0, ValueError, "is out of range"),
+        (1 << 33, ValueError, "is out of range"),
+    ],
+)
+def test_pipeline_planning_serial_num_stages_annotation(stages, error_type, error):
+    @T.prim_func
+    def before(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=32):
+            buf = T.alloc_shared((32,), T.float32)
+            for k in T.serial(4, annotations={"num_stages": stages}):
+                T.copy(A[k * 32 : (k + 1) * 32], buf)
+                T.copy(buf, B[k * 32 : (k + 1) * 32])
+
+    if error_type is not None:
+        with pytest.raises(error_type, match=f"num_stages annotation {error}"):
+            _run_pipeline_planning(before, sm80_target)
+        return
+
+    mod = _run_pipeline_planning(before, sm80_target)
+    (annotations,) = _collect_pipeline_loop_annotations(mod["main"])
+    assert int(annotations["tl_pipelined_num_stages"]) == int(stages)
+
+
+def test_pipeline_planning_serial_num_stages_matches_pipelined():
+    @T.prim_func
+    def pipelined(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=32):
+            buf = T.alloc_shared((32,), T.float32)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[k * 32 : (k + 1) * 32], buf)
+                T.copy(buf, B[k * 32 : (k + 1) * 32])
+
+    @T.prim_func
+    def serial_anno(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=32):
+            buf = T.alloc_shared((32,), T.float32)
+            for k in T.serial(4, annotations={"num_stages": 2}):
+                T.copy(A[k * 32 : (k + 1) * 32], buf)
+                T.copy(buf, B[k * 32 : (k + 1) * 32])
+
+    mod_pipelined = _run_pipeline_planning(pipelined, sm80_target)
+    mod_serial = _run_pipeline_planning(serial_anno, sm80_target)
+    assert tvm.ir.structural_equal(mod_pipelined["main"], mod_serial["main"])
