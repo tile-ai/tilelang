@@ -488,19 +488,33 @@ public:
   }
 
 private:
-  // TileLang-local post-simplification: TVM's rewrite simplifier can prove
-  // singleton bounds for floor-div expressions, but does not always rewrite the
-  // expression to that singleton constant.  Keep this scoped to tl.Simplify so
-  // internal lowering passes are not affected by a global arithmetic rewrite.
-  class ContextSingletonFloorDivFolder : public StmtExprMutator {
+  // Keep these local rewrites in tl.Simplify, after arithmetic simplification
+  // exposes equal operands and singleton bounds.
+  class PostSimplifyFolder : public StmtExprMutator {
   public:
-    explicit ContextSingletonFloorDivFolder(Analyzer *analyzer)
-        : analyzer_(analyzer) {}
+    explicit PostSimplifyFolder(Analyzer *analyzer) : analyzer_(analyzer) {}
 
     PrimExpr Fold(const PrimExpr &expr) { return VisitExpr(expr); }
 
   private:
     using StmtExprMutator::VisitExpr_;
+
+    PrimExpr VisitExpr_(const CallNode *op) final {
+      PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+      const auto *call = expr.as<CallNode>();
+      if (call && call->op.same_as(builtin::if_then_else())) {
+        const auto &args = call->args;
+        // Require the same expression, since numeric equality alone can
+        // conflate distinct values such as +0.0 and -0.0. Folding also
+        // drops evaluation of the condition, so it must be pure.
+        if (args[1].same_as(args[2]) &&
+            SideEffect(args[0]) <= CallEffectKind::kPure &&
+            SideEffect(args[1]) <= CallEffectKind::kPure) {
+          return args[1];
+        }
+      }
+      return expr;
+    }
 
     PrimExpr VisitExpr_(const FloorDivNode *op) final {
       PrimExpr expr = StmtExprMutator::VisitExpr_(op);
@@ -542,7 +556,7 @@ private:
       simplified = analyzer_->Simplify(expr);
     }
 
-    ContextSingletonFloorDivFolder folder(analyzer_);
+    PostSimplifyFolder folder(analyzer_);
     PrimExpr folded = folder.Fold(simplified);
     if (!folded.same_as(simplified)) {
       // Clean up arithmetic exposed by singleton folding, e.g.

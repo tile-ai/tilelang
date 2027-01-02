@@ -406,6 +406,30 @@ def test_if_then_else_expr():
     simplify_and_compare(mod_before, mod_expected)
 
 
+def test_if_then_else_identical_pure_indices():
+    @T.prim_func
+    def before(A: T.Tensor(16, "float32"), B: T.Tensor(16, "float32"), flag: T.int32):
+        for i in T.serial(8):
+            B[i] = A[8 + T.if_then_else(flag > 0, i, i)]
+
+    @T.prim_func
+    def expected(A: T.Tensor(16, "float32"), B: T.Tensor(16, "float32"), flag: T.int32):
+        for i in T.serial(8):
+            B[i] = A[i + 8]
+
+    simplify_and_compare(tvm.IRModule({"main": before}), tvm.IRModule({"main": expected}))
+
+
+def test_if_then_else_preserves_effectful_condition():
+    A, B = buffer_pair()
+    cond = tirx.call_extern("bool", "read_flag")
+    index = tirx.if_then_else(cond, 2, 2)
+    store = tirx.BufferStore(B, tirx.BufferLoad(A, [index]), [0])
+    mod = tvm.IRModule.from_expr(tirx.PrimFunc([A, B], store))
+    body = tl.transform.Simplify()(mod)["main"].body
+    tvm.ir.assert_structural_equal(body, store)
+
+
 def test_ceil_log2_int():
     """Simplify expressions resulting from topi.math.ceil_log2"""
 
